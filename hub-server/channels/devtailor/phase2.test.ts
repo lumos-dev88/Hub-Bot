@@ -11,7 +11,7 @@ import path from "node:path";
 import { createDevTailorPlugin, ensureDevTailorAllowlist, DEVTAILOR_SENDER_ID, CANCEL_CONTENT } from "./plugin.js";
 import type { DevTailorPlugin } from "./plugin.js";
 import { segmentSeparator } from "./server.js";
-import { openSse, rawRequest, sleep, TEST_EXTENSION_ORIGIN } from "./test-helpers.js";
+import { nextOfType, openSse, rawRequest, sleep, TEST_EXTENSION_ORIGIN } from "./test-helpers.js";
 import type { SseStream } from "./test-helpers.js";
 import { handleDevTailorReply, handleDevTailorTool, handleDevTailorTools } from "../../routes/devtailor.js";
 import { getHubDir } from "../../config.js";
@@ -55,7 +55,7 @@ describe("devtailor allowlist (fixed sender)", () => {
 
   it("review is not blocked by hub's allowlist check and keeps meta; @text does not break routing", async () => {
     const { hub, pushed } = realStateHub();
-    const plugin = createDevTailorPlugin({ port: 0 });
+    const plugin = createDevTailorPlugin({ port: 0, hasOnlineInstance: () => true });
     await plugin.start(hub); // creates the allowlist
     const port = plugin.server!.listeningPort;
     try {
@@ -106,7 +106,7 @@ describe("devtailor reply / cancel / tools", () => {
   beforeEach(async () => {
     pushed = [];
     const hub = { pushMessage: (m: InboundMessage) => pushed.push(m), getState: () => null, setState: () => {}, log: () => {}, logError: () => {}, reportReady: () => {}, reportFailed: () => {} } as unknown as HubAPI;
-    plugin = createDevTailorPlugin({ port: 0, activeClientGraceMs: 50, browserActionTimeoutMs: 1000 });
+    plugin = createDevTailorPlugin({ port: 0, hasOnlineInstance: () => true, activeClientGraceMs: 50, browserActionTimeoutMs: 1000 });
     await plugin.start(hub);
     port = plugin.server!.listeningPort;
     sse = await openSse(port, "tab_r");
@@ -128,12 +128,12 @@ describe("devtailor reply / cancel / tools", () => {
     const t = await review("tab_r");
     assert.ok(!(await reply({ turn_id: t, text: "one" })).isError);
     assert.ok(!(await reply({ text: "two" })).isError); // default = latest in-flight turn
-    const s1 = await sse.next();
-    const s2 = await sse.next();
+    const s1 = await nextOfType(sse, "stream");
+    const s2 = await nextOfType(sse, "stream");
     assert.deepStrictEqual([s1.delta, s2.delta], ["one", "\n\ntwo"]);
     const fin = await reply({ turn_id: t, text: "", final: true });
     assert.ok(!fin.isError);
-    const done = await sse.next();
+    const done = await nextOfType(sse, "done");
     assert.deepStrictEqual([done.type, done.reason, done.turnId], ["done", "end_turn", t]);
     const again = await reply({ turn_id: t, text: "late" });
     assert.strictEqual(again.isError, true);
@@ -156,7 +156,7 @@ describe("devtailor reply / cancel / tools", () => {
     assert.deepStrictEqual(c.raw, { kind: "cancel", turn_id: t, page_url: "", client_id: "tab_r" });
     assert.strictEqual(c.content, CANCEL_CONTENT);
     assert.strictEqual(c.fromId, DEVTAILOR_SENDER_ID);
-    const evs: any[] = [await sse.next(), await sse.next()];
+    const evs: any[] = [await nextOfType(sse, "tool_status"), await nextOfType(sse, "done")];
     assert.deepStrictEqual(evs.map((e) => e.type), ["tool_status", "done"]);
     assert.strictEqual(evs[1].reason, "cancelled");
     assert.strictEqual((await reply({ turn_id: t, text: "x" })).isError, true);

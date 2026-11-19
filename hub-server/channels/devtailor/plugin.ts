@@ -4,7 +4,12 @@
  * as the default export; the implementation lives in this directory.
  */
 
+import path from "node:path";
 import { ChannelStartSkipError } from "../../types.js";
+import { getHubDir, isLocked } from "../../config.js";
+import { getInstances } from "../../instance-manager.js";
+import { filterBySubscription } from "../../resolve.js";
+import { SessionStore } from "../../devtailor-store/session-store.js";
 import type { AllowEntry, Allowlist, ChannelPlugin, HubAPI, InboundMessage, SendParams, SendResult } from "../../types.js";
 import { DEFAULT_DEVTAILOR_PORT, DevTailorServer } from "./server.js";
 import type { DevTailorServerOptions } from "./server.js";
@@ -37,8 +42,19 @@ function inbound(kind: "review" | "cancel", turnId: string, clientId: string, pa
   };
 }
 
+/** Is any Claude instance online and subscribed to devtailor (and the Hub not locked)? */
+export function hasOnlineDevTailorInstance(): boolean {
+  if (isLocked()) return false;
+  return filterBySubscription([...getInstances().keys()], "devtailor", false).length > 0;
+}
+
 export interface DevTailorPluginOptions {
   port?: number;
+  /** Directory of sessions.db; default <FORGE_HUB_DIR>/devtailor. */
+  dataDir?: string;
+  hasOnlineInstance?: () => boolean;
+  replyTimeoutMs?: number;
+  noticeDelayMs?: number;
   activeClientGraceMs?: number;
   browserActionTimeoutMs?: number;
 }
@@ -53,6 +69,7 @@ export interface DevTailorPlugin extends ChannelPlugin {
 export function createDevTailorPlugin(opts: DevTailorPluginOptions = {}): DevTailorPlugin {
   let server: DevTailorServer | null = null;
   let hubRef: HubAPI | null = null;
+  let store: SessionStore | null = null;
 
   const plugin: DevTailorPlugin = {
     name: "devtailor",
@@ -66,7 +83,13 @@ export function createDevTailorPlugin(opts: DevTailorPluginOptions = {}): DevTai
     async start(hub: HubAPI): Promise<void> {
       hubRef = hub;
       ensureDevTailorAllowlist(hub);
+      const dataDir = opts.dataDir ?? path.join(getHubDir(), "devtailor");
+      store = new SessionStore(path.join(dataDir, "sessions.db"), { log: (m) => hub.log(m) });
       const serverOpts: DevTailorServerOptions = {
+        store,
+        hasOnlineInstance: opts.hasOnlineInstance ?? hasOnlineDevTailorInstance,
+        replyTimeoutMs: opts.replyTimeoutMs,
+        noticeDelayMs: opts.noticeDelayMs,
         port: opts.port ?? (Number(process.env.DEVTAILOR_PORT) || DEFAULT_DEVTAILOR_PORT),
         activeClientGraceMs: opts.activeClientGraceMs,
         browserActionTimeoutMs: opts.browserActionTimeoutMs,
@@ -89,8 +112,12 @@ export function createDevTailorPlugin(opts: DevTailorPluginOptions = {}): DevTai
         const code = (err as NodeJS.ErrnoException)?.code;
         if (code === "EADDRINUSE") {
           // Never kill whoever holds the port (could be a standalone Bridge).
+          store?.close();
+          store = null;
           throw new ChannelStartSkipError(`端口 ${serverOpts.port} 已被占用（可能有独立 Bridge 在运行），devtailor 通道跳过`);
         }
+        store?.close();
+        store = null;
         throw err;
       }
     },
@@ -118,6 +145,8 @@ export function createDevTailorPlugin(opts: DevTailorPluginOptions = {}): DevTai
       server = null;
       setActiveDevTailorPlugin(null);
       if (s) await s.stop();
+      store?.close();
+      store = null;
       hubRef?.log("stopped");
     },
 

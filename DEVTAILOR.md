@@ -1,12 +1,12 @@
 # DevTailor 通道（devtailor-hub）
 
-本项目是 forge-hub（MIT）的二开版本。目标：把 DevTailor Chrome 扩展原来依赖的独立 Bridge（`DOM-Review/devtailor-bridge`，Node/TS）并进 Hub，作为名为 `devtailor` 的通道，让 Hub 成为唯一常驻进程。阶段 1：通道骨架 + 守卫 + SSE + 浏览器动作路由。阶段 2：review/reply/cancel 与浏览器工具经 hub-client 打通（见「阶段 2」）。
+本项目是 forge-hub（MIT）的二开版本。目标：把 DevTailor Chrome 扩展原来依赖的独立 Bridge（`DOM-Review/devtailor-bridge`，Node/TS）并进 Hub，作为名为 `devtailor` 的通道，让 Hub 成为唯一常驻进程。阶段 1：通道骨架 + 守卫 + SSE + 浏览器动作路由。阶段 2：review/reply/cancel 与浏览器工具经 hub-client 打通（见「阶段 2」）。阶段 3：展示会话与 turn 生命周期（见「阶段 3」）。
 
 ## 通道设计
 
 - Hub loader 只加载 `hub-server/channels/*.ts` 顶层文件，所以入口是 `channels/devtailor.ts`（`export default createDevTailorPlugin()`），实现拆在 `channels/devtailor/`：
   - `guard.ts`：统一守卫（Host / Origin / 客户端头 / 拒绝日志）。
-  - `server.ts`：`DevTailorServer`，HTTP/SSE，路由 `GET /events?clientId=`、`POST /activate`、`GET /health`、`POST /browser-action-result`、`POST /review`。
+  - `server.ts`：`DevTailorServer`，HTTP/SSE，路由 `GET /events?clientId=`、`POST /activate`、`GET /health`、`POST /browser-action-result`、`POST /review`、`POST /cancel`，阶段 3 起另有 `/new-session`、`/sessions*`。
   - `browser-action-router.ts` / `browser-action-types.ts` / `browser-tool-definitions.ts`：自 Bridge 移植（router 的日志改为注入的 logger）。
   - `browser-tools.ts`：`listBrowserTools()` / `createBrowserTools({run})`，把 19 个浏览器工具包成 MCP 形状（name/description/inputSchema + `call`），供后续挂到 hub-client。
   - `plugin.ts`：`createDevTailorPlugin({port})`，`start` 起 server，`send` 走回复路径。
@@ -32,7 +32,7 @@
 
 - 没有 `/agent-status` 守卫例外（hook 上报路由未迁移，因此「无 Origin 也可访问」的例外一律不存在，比 Bridge 更严）。
 - `/health` 受信字段不同：无 projectId/projectName/agentKey 等（Hub 没有“项目”概念），改为 `hubInstanceId`。
-- `/review` 不做队列/串行/持久化/截图落盘；只拼最小文本（页面 URL、用户意图、选中元素 selector/annotation/text），然后转成 Hub 内部消息。每 client 最多 10 个未完成轮次（429）。
+- （阶段 1/2 描述，阶段 3 已补队列/串行/持久化，见「阶段 3」）`/review` 不做截图落盘；只拼最小文本（页面 URL、用户意图、选中元素 selector/annotation/text），然后转成 Hub 内部消息。每 client 最多 10 个未完成轮次（429）。
 - `/activate` 不关联 projectId/sessionId。
 - 浏览器工具结果里的 `data:image/...` 一律替换为占位说明（Bridge 会转成 MCP image 内容并落盘）。
 - BrowserActionRouter 日志注入（原来写 stderr）。
@@ -56,17 +56,38 @@ devtailor 的内容（元素、selector、outerHTML、截图路径等调试上�
 
 1. 不写 Hub 主历史：`history.ts` 的 `HISTORY_ISOLATED_CHANNELS = {"devtailor"}`，`appendHistory` 对其是 no-op（同时不进搜索索引），hub.ts 入站路径也显式跳过。
 2. 不回放：`readRecentHistory` 对其恒返回空，所以 `hub_replay_history`、`/history`、ready 自动回放都拿不到。
-3. 不离线排队：hub.ts 的 `enqueueInbound` 对其不入队（队列会明文落盘）。无在线实例时 review 直接丢弃（turn 在内存里，需靠后续阶段的超时/提示兜底）。
+3. 不离线排队：hub.ts 的 `enqueueInbound` 对其不入队（队列会明文落盘）。无在线实例时 `/review` 在 devtailor 层就被拒绝并给侧边栏提示（阶段 3），不会走到入队。
 4. 不转发其它通道：devtailor 消息只推给订阅的 Claude 实例，Hub 没有跨通道转发。
-5. turn 状态只在内存（`DevTailorServer.turns`）；之后若要持久化，用独立 devtailor store，不落主历史。回复用 `reply`，不用 `hub_reply`。
+5. turn 状态只在内存（`DevTailorServer.turns`/`queues`）；展示会话与消息持久化在独立 devtailor store（`<FORGE_HUB_DIR>/devtailor/sessions.db`，阶段 3），不落主历史。回复用 `reply`，不用 `hub_reply`。
 6. 微信 turn 调用浏览器工具后，回微信只给简短结论（见上）。
 7. 未覆盖：`/send` 对其它通道仍照常写历史；本隔离只针对 `channel === "devtailor"`。hub.ts 本身没有可单测入口，隔离用 history.ts 层测试覆盖，入队跳过靠代码审查。
+
+## 阶段 3：展示会话与 turn 生命周期
+
+- **存储**：通道 `start` 打开 `<FORGE_HUB_DIR>/devtailor/sessions.db`（`devtailor-store/session-store.ts`，bun:sqlite，`stop` 时关闭）。`sessions.ts`（`DisplaySessions`）封装展示会话：每个 `projectId`（取请求里的 `projectId`：body / `payload.projectId` / query；缺省 `''`）一个内存中的“当前会话”，重启后回落到该 project 最近更新的会话；session 的 `client_id` 列固定为 `project`（同 Bridge 的项目级会话）。每会话最多保留 80 条消息。
+- **路由**（返回结构对齐 Bridge）：`POST /new-session`（运行中 409；当前会话为空则复用；发 SSE `session_reset`+`session_info`）、`GET /sessions`、`GET /sessions/active?clientId&projectId`（`session/messages/activeSessionId/isProcessing/processingSessionId`）、`POST /sessions/delete`（跨 project 404；删当前会话时回落最新或新建，并发 `session_info`+`session_snapshot`）、`POST /sessions/load` 恒 410。`/health` 受信字段增加 `activeSessionId/isProcessing/processingSessionId`（`clientId`/`projectId` 取 query；无 clientId 时 `isProcessing=false`）。
+- **SSE**：`stream/tool_status/done/error/queue_status/display_message` 都经 `sendRuntimeEvent`，带 `sessionId`、`activeSessionId`、`isProcessing`、`processingSessionId`。`connected` 带 `activeSessionId/Title`。`/events?projectId=` 可选，用于让事件对应该 project 的当前会话（否则取该 client 最近一次请求里的 project）。
+- **turn 生命周期**：`/review` 返回 `{ok, queued, queueDepth, sessionId, isProcessing, turnId}`（202）；同一 client 串行（`queues` + `processing`），等待队列上限 10（429）。轮到该 review 时才写用户消息、发 `display_message`、向 Hub 推送入站通知（`onReview`）。`reply` 增量写入 assistant 消息（段间补空行），`final` 才发唯一 `done(end_turn)` 并启动下一条。`/cancel`：发 `tool_status canceled` + `done(cancelled)`、清空该 client 排队、释放串行槽、推 `kind=cancel`；之后迟到的 `reply` 被拒绝。
+- **兜底**：10 分钟无 `final` → `error`（`DEVTAILOR_REPLY_TIMEOUT_MS` 覆盖，timer `unref`），该轮结束、队列继续；通知发出 30 秒无 `reply`/浏览器工具调用 → 一次（每进程一次）瞬态 `stream` 提示（无 `appendAssistantDelta`/`displayMessage`，不入库）。`reply` 与任何浏览器工具调用刷新所有进行中轮次的计时（并取消尚未触发的 30 秒提示）。
+- **无在线实例**：`hasOnlineDevTailorInstance()`（Hub 未锁定且存在订阅 devtailor 的实例，复用 `filterBySubscription`）为假时，`/review` 立即返回 503 `{ok:false,error:"no_claude_instance",message}`，并给侧边栏发 `error` 事件；不写用户消息、不开 turn。排队期间实例消失同样发 `error` 并跳过该条。
+- **路由扩展点**：`DevTailorServer.registerRoute("METHOD /path", handler)`（`server.ts`）。在守卫之后、404 之前分发，内置路由不可覆盖；handler 拿到 `{req,res,url,trusted,readJson,sendJson,store,log}`，`store` 就是会话 store（元素库路由用它的 `*ElementTarget*` 方法，按 `projectId` 隔离）。element-targets 由别的任务在这里挂，阶段 3 没加。
+
+### 阶段 3 与 Bridge 的差异
+
+- 没有 per-display-session 的 `AgentSession`：AI 是 Claude Code，上下文在它那边；`new-session` 只重置展示层。
+- `done` 事件发出时该 client 已不再 processing（`isProcessing=false`）；Bridge 的 `done` 在释放队列前发出，带 `isProcessing=true`。
+- 没有 `session_snapshot`/`active` 之外的 transcript 修剪逻辑差异：消息上限在每次追加后由 store 的 `trimMessages` 执行（80 条）。
+- 目标标签页断开时 `reply` 不再报错：仍写入 assistant 消息，刷新/重连后可从 `/sessions/active` 恢复（Bridge 同样持久化）。
+- 项目维度来自请求的 `projectId`，Hub 没有项目身份；`/health` 仍无 projectName 等字段。
+- 用户消息里的截图仍原样存在消息 extra 里（同 Bridge），入站图片落盘/MCP image 未迁移。
 
 ## 已迁移 / 尚未迁移
 
 已迁移：守卫、SSE、`/activate`、`/review`、`/cancel`、`/browser-action-result`、BrowserActionRouter、19 个浏览器工具、reply 工具与语义、固定 sender allowlist、meta 透传、截图落盘（占位文字 + 路径）。
 
-尚未迁移：会话持久化/展示会话/`/sessions*`/`/new-session`、元素库实际存储（`/element-targets`）、`/approval-decision` 与 `/question-answer`、权限转发、`/agent-status` + hooks、design docs、入站图片与落盘、完整 prompt builder、回复超时（10 分钟）与 30 秒无响应提示、项目身份与多项目、MCP `image` content（现为占位文字）、`isProcessing` 精确语义、无在线实例时给侧边栏的提示、hub-client 的 meta/工具链端到端自动化测试（hub-client 无 node_modules，仅手工 `bun build` 通过）。
+阶段 3 已迁移：展示会话持久化、`/new-session`、`/sessions*`、串行队列、reply 增量持久化、cancel 清队列、超时与 30 秒提示、无实例错误、`isProcessing` 语义、SSE session 字段。
+
+尚未迁移：元素库实际存储（`/element-targets`，别的任务）、`/approval-decision` 与 `/question-answer`、权限转发、`/agent-status` + hooks、design docs、入站图片与落盘、完整 prompt builder、项目身份与多项目（仅有请求级 `projectId`）、MCP `image` content（现为占位文字）、hub-client 的 meta/工具链端到端自动化测试（hub-client 无 node_modules，仅手工 `bun build` 通过）。
 
 ## 已知注意点
 

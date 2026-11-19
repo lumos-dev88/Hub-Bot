@@ -11,21 +11,38 @@ import http from "node:http";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { randomUUID } from "node:crypto";
 
+import { SessionStore } from "../../devtailor-store/session-store.js";
+import type { StoredMessage } from "../../devtailor-store/session-store.js";
 import { BrowserActionRouter } from "./browser-action-router.js";
 import type { BrowserActionName, BrowserActionResult } from "./browser-action-types.js";
 import { formatDenyLog, guardRequest } from "./guard.js";
+import { DisplaySessions } from "./sessions.js";
+import type { ReviewPayloadLike } from "./sessions.js";
 
 /** Bumped when the extension <-> hub HTTP/SSE contract changes incompatibly. */
 export const DEVTAILOR_PROTOCOL_VERSION = 1;
 export const DEFAULT_DEVTAILOR_PORT = 34781;
 export const ACTIVE_CLIENT_GRACE_MS = 3000;
+/** No `final` within this window -> error and the turn ends (DEVTAILOR_REPLY_TIMEOUT_MS overrides). */
+export const DEFAULT_REPLY_TIMEOUT_MS = 10 * 60 * 1000;
+/** Notification written but no reply / tool call within this window -> one transient hint per process. */
+export const DEFAULT_NOTICE_DELAY_MS = 30 * 1000;
+export const REPLY_TIMEOUT_MESSAGE =
+  "Claude 长时间没有回复，请检查终端里的 Claude Code 会话是否仍在运行/是否在等待你确认权限";
+export const WAIT_NOTICE_TEXT =
+  "⏳ 已发送给 Claude Code，等待响应…（若终端里没有反应，请确认是否用 --dangerously-load-development-channels 启动）";
+export const NO_INSTANCE_MESSAGE =
+  "没有在线的 Claude Code 实例：请先在目标项目目录里用 scripts/claude-devtailor.sh 启动 Claude Code 并连上 Hub";
 const MAX_BODY_BYTES = 12 * 1024 * 1024;
-const MAX_PENDING_TURNS_PER_CLIENT = 10;
+/** Maximum queued (waiting) reviews per client; beyond this /review answers 429. */
+const MAX_REVIEW_QUEUE_DEPTH = 10;
 
-/** Review handed to the Hub (becomes an InboundMessage in plugin.ts). */
+/** Review handed to the Hub (becomes an InboundMessage in plugin.ts). Emitted when the turn starts. */
 export interface DevTailorReview {
   turnId: string;
   clientId: string;
+  projectId: string;
+  sessionId: string;
   pageUrl: string;
   content: string;
 }
@@ -34,24 +51,59 @@ export interface DevTailorServerOptions {
   /** 0 = random free port (tests). Default 34781 (the extension hardcodes it). */
   port?: number;
   log?: (msg: string) => void;
+  /** Session store. Omitted -> private in-memory store (closed on stop). */
+  store?: SessionStore;
+  /** Is a Claude instance online to receive the review? Default: always true. */
+  hasOnlineInstance?: () => boolean;
   onReview?: (review: DevTailorReview) => void;
   /** Called after /cancel ended an in-flight turn (plugin pushes kind=cancel to Claude). */
   onCancel?: (cancel: { turnId: string; clientId: string }) => void;
   /** SSE disconnect grace before the active tab is released. Default 3000ms. */
   activeClientGraceMs?: number;
   browserActionTimeoutMs?: number;
+  replyTimeoutMs?: number;
+  noticeDelayMs?: number;
 }
+
+/** Context handed to routes registered through `registerRoute` (extension point, e.g. /element-targets). */
+export interface DevTailorRouteContext {
+  req: IncomingMessage;
+  res: ServerResponse;
+  url: URL;
+  /** Guard verdict: request carried a valid extension Origin / client header. */
+  trusted: boolean;
+  readJson: (maxBytes?: number) => Promise<unknown>;
+  sendJson: (status: number, body: unknown) => void;
+  /** Store shared with the session routes (project-scoped via `projectId`). */
+  store: SessionStore;
+  log: (msg: string) => void;
+}
+export type DevTailorRouteHandler = (ctx: DevTailorRouteContext) => void | Promise<void>;
 
 interface SseClient {
   id: string;
   res: ServerResponse;
 }
 
+interface PendingReview {
+  turnId: string;
+  payload: ReviewPayloadLike & { pageUrl?: unknown };
+  projectId: string;
+  sessionId: string;
+}
+
 interface Turn {
+  turnId: string;
   clientId: string;
+  projectId: string;
+  sessionId: string;
   createdAt: number;
   /** Tail of the last streamed segment (null before the first reply); drives paragraph separators. */
   tail: string | null;
+  /** Assistant message accumulating this turn's reply (created on the first text). */
+  assistant: StoredMessage | null;
+  timeoutTimer: ReturnType<typeof setTimeout> | null;
+  noticeTimer: ReturnType<typeof setTimeout> | null;
 }
 
 export type ReplyResult = { ok: true; turnId: string } | { ok: false; error: string };
@@ -64,6 +116,16 @@ export function segmentSeparator(prevTail: string | null): string {
   return "\n\n";
 }
 
+function str(v: unknown): string {
+  return typeof v === "string" ? v : "";
+}
+
+/** First non-empty string among the candidates (projectId may come from query, body or payload). */
+function pickProjectId(...candidates: unknown[]): string {
+  for (const c of candidates) if (typeof c === "string" && c) return c;
+  return "";
+}
+
 class BodyError extends Error {
   constructor(message: string, readonly status: number) {
     super(message);
@@ -73,19 +135,39 @@ class BodyError extends Error {
 export class DevTailorServer {
   readonly router: BrowserActionRouter;
   readonly instanceId = randomUUID();
+  readonly store: SessionStore;
+  readonly sessions: DisplaySessions;
+  private readonly ownsStore: boolean;
   private server: http.Server | null = null;
   private port: number;
   private clients = new Map<string, SseClient>();
+  /** Started (notified) turns by id. At most one per client; queued reviews live in `queues`. */
   private turns = new Map<string, Turn>();
+  private processing = new Map<string, Turn>();
+  private queues = new Map<string, PendingReview[]>();
+  /** Last project a client talked about (events carry that project's active session). */
+  private clientProjects = new Map<string, string>();
+  private extraRoutes = new Map<string, DevTailorRouteHandler>();
+  private noticeSent = false;
   private releaseTimers = new Set<ReturnType<typeof setTimeout>>();
   private allowedOrigins = new WeakMap<ServerResponse, string>();
   private readonly log: (msg: string) => void;
   private readonly graceMs: number;
+  private readonly replyTimeoutMs: number;
+  private readonly noticeDelayMs: number;
+  private readonly hasOnlineInstance: () => boolean;
 
   constructor(private readonly options: DevTailorServerOptions = {}) {
     this.port = options.port ?? DEFAULT_DEVTAILOR_PORT;
     this.log = options.log ?? (() => {});
     this.graceMs = options.activeClientGraceMs ?? ACTIVE_CLIENT_GRACE_MS;
+    const envTimeout = Number(process.env.DEVTAILOR_REPLY_TIMEOUT_MS);
+    this.replyTimeoutMs = options.replyTimeoutMs ?? (envTimeout > 0 ? envTimeout : DEFAULT_REPLY_TIMEOUT_MS);
+    this.noticeDelayMs = options.noticeDelayMs ?? DEFAULT_NOTICE_DELAY_MS;
+    this.hasOnlineInstance = options.hasOnlineInstance ?? (() => true);
+    this.ownsStore = !options.store;
+    this.store = options.store ?? new SessionStore(":memory:", { log: this.log });
+    this.sessions = new DisplaySessions(this.store);
     this.router = new BrowserActionRouter(
       (clientId, event) => this.send(clientId, event as unknown as Record<string, unknown>),
       options.browserActionTimeoutMs ?? 15000,
@@ -95,6 +177,15 @@ export class DevTailorServer {
 
   get listeningPort(): number {
     return this.port;
+  }
+
+  /**
+   * Extension point for other route groups (e.g. element-targets). `route` is "METHOD /path".
+   * Registered routes run after the guard (so they are protected) and before the 404 fallback;
+   * built-in routes cannot be overridden.
+   */
+  registerRoute(route: string, handler: DevTailorRouteHandler): void {
+    this.extraRoutes.set(route, handler);
   }
 
   /** Resolves with the bound port. Rejects (e.g. EADDRINUSE) without killing anything else. */
@@ -122,10 +213,13 @@ export class DevTailorServer {
   async stop(): Promise<void> {
     for (const t of this.releaseTimers) clearTimeout(t);
     this.releaseTimers.clear();
+    for (const turn of this.turns.values()) this.clearTurnTimers(turn);
     this.router.stop();
     for (const c of this.clients.values()) c.res.end();
     this.clients.clear();
     this.turns.clear();
+    this.processing.clear();
+    this.queues.clear();
     const server = this.server;
     this.server = null;
     if (server) {
@@ -134,11 +228,14 @@ export class DevTailorServer {
         server.closeAllConnections?.();
       });
     }
+    if (this.ownsStore) this.store.close();
   }
 
   // ── Public API used by the plugin ────────────────────────────────────────
 
+  /** Any browser tool call proves Claude is alive: refresh every in-flight turn's timers. */
   runBrowserAction(action: BrowserActionName, params: Record<string, unknown> = {}): Promise<BrowserActionResult> {
+    this.touchTurns();
     return this.router.run(action, params);
   }
 
@@ -146,44 +243,54 @@ export class DevTailorServer {
     return this.clients.has(clientId);
   }
 
-  /** Most recent in-flight turn for a client (or across all clients when omitted). */
+  /** Most recent in-flight (started) turn for a client (or across all clients when omitted). */
   latestTurnFor(clientId?: string): string | null {
-    let best: [string, number] | null = null;
-    for (const [id, t] of this.turns) {
-      if ((clientId === undefined || t.clientId === clientId) && (!best || t.createdAt >= best[1])) best = [id, t.createdAt];
+    let best: Turn | null = null;
+    for (const t of this.turns.values()) {
+      if ((clientId === undefined || t.clientId === clientId) && (!best || t.createdAt >= best.createdAt)) best = t;
     }
-    return best ? best[0] : null;
+    return best ? best.turnId : null;
   }
 
   /**
    * Reply path (`reply` tool semantics, see DOM-Review docs/HANDOFF.md): stream `text` to the
-   * turn's client with a paragraph separator between segments; `final` emits the single `done`.
-   * turn_id defaults to the latest in-flight turn. Never throws; returns an error result for
-   * unknown/finished turns, missing turns, empty calls and disconnected clients.
+   * turn's client with a paragraph separator between segments (and persist it as the assistant
+   * message); `final` emits the single `done`. turn_id defaults to the latest in-flight turn.
+   * Never throws; returns an error result for unknown/finished turns, missing turns and empty calls.
+   * A disconnected tab does not fail the reply: it is still persisted and shows up on reconnect.
    */
   handleReply(input: { turnId?: string; text?: string; final?: boolean }): ReplyResult {
     const { text, final } = input;
     if ((text === undefined || text === null) && final === undefined) {
       return { ok: false, error: "reply needs text and/or final" };
     }
+    this.touchTurns();
     const explicit = typeof input.turnId === "string" && input.turnId !== "";
     const turnId = explicit ? input.turnId! : this.latestTurnFor();
     if (!turnId) return { ok: false, error: "No active turn to reply to." };
     const turn = this.turns.get(turnId);
     if (!turn) return { ok: false, error: `Turn ${turnId} is not active (finished, cancelled, timed out or unknown). Do not reply to it.` };
-    const isFinal = final === true;
-    if (!this.clients.has(turn.clientId)) {
-      if (isFinal) this.turns.delete(turnId);
-      return { ok: false, error: `Turn ${turnId}: the browser tab is disconnected.` };
-    }
     if (typeof text === "string" && text) {
       const delta = segmentSeparator(turn.tail) + text;
       turn.tail = text;
-      this.send(turn.clientId, { type: "stream", turnId, delta, appendAssistantDelta: true });
+      if (!turn.assistant) turn.assistant = this.sessions.startAssistantMessage(turn.projectId, turn.sessionId);
+      this.sessions.appendAssistantDelta(turn.projectId, turn.sessionId, turn.assistant, delta);
+      this.sessions.trim(turn.projectId, turn.sessionId);
+      this.sendRuntimeEvent(turn.clientId, {
+        type: "stream",
+        turnId,
+        sessionId: turn.sessionId,
+        delta,
+        appendAssistantDelta: true,
+        displayMessage: turn.assistant,
+      }, turn.projectId);
     }
-    if (isFinal) {
-      this.turns.delete(turnId);
-      this.send(turn.clientId, { type: "done", turnId, reason: "end_turn" });
+    if (final === true) {
+      this.releaseTurn(turn);
+      this.sendRuntimeEvent(turn.clientId, {
+        type: "done", turnId, sessionId: turn.sessionId, summary: "Done", reason: "end_turn",
+      }, turn.projectId);
+      this.startNext(turn.clientId);
     }
     return { ok: true, turnId };
   }
@@ -193,14 +300,147 @@ export class DevTailorServer {
     return this.handleReply({ turnId, text, final }).ok;
   }
 
-  /** Cancel the client's latest in-flight turn. Returns the cancelled turn id, or null. */
+  /**
+   * Cancel the client's in-flight turn and drop its queue. Returns the cancelled turn id, or null
+   * (queue is cleared either way). Late replies for the turn are rejected afterwards.
+   */
   cancelLatest(clientId: string): string | null {
-    const turnId = this.latestTurnFor(clientId);
-    if (!turnId) return null;
-    this.turns.delete(turnId);
-    this.send(clientId, { type: "tool_status", tabId: clientId, toolStatus: "canceled" });
-    this.send(clientId, { type: "done", turnId, tabId: clientId, summary: "Cancelled", reason: "cancelled" });
-    return turnId;
+    this.queues.delete(clientId);
+    const turn = this.processing.get(clientId);
+    if (!turn) return null;
+    this.releaseTurn(turn);
+    this.sendRuntimeEvent(clientId, { type: "tool_status", tabId: clientId, sessionId: turn.sessionId, toolStatus: "canceled" }, turn.projectId);
+    this.sendRuntimeEvent(clientId, {
+      type: "done", turnId: turn.turnId, tabId: clientId, sessionId: turn.sessionId, summary: "Cancelled", reason: "cancelled",
+    }, turn.projectId);
+    this.startNext(clientId);
+    return turn.turnId;
+  }
+
+  // ── Turn lifecycle ───────────────────────────────────────────────────────
+
+  private clearTurnTimers(turn: Turn): void {
+    if (turn.timeoutTimer) clearTimeout(turn.timeoutTimer);
+    if (turn.noticeTimer) clearTimeout(turn.noticeTimer);
+    turn.timeoutTimer = null;
+    turn.noticeTimer = null;
+  }
+
+  /** Remove a turn from the in-flight sets (so later replies are rejected) and free the serial slot. */
+  private releaseTurn(turn: Turn): void {
+    this.clearTurnTimers(turn);
+    this.turns.delete(turn.turnId);
+    if (this.processing.get(turn.clientId) === turn) this.processing.delete(turn.clientId);
+  }
+
+  private armTimeout(turn: Turn): void {
+    if (turn.timeoutTimer) clearTimeout(turn.timeoutTimer);
+    turn.timeoutTimer = setTimeout(() => this.onTurnTimeout(turn), this.replyTimeoutMs);
+    turn.timeoutTimer.unref();
+  }
+
+  /** Reply / browser tool call seen: every in-flight turn restarts its timeout and drops the wait hint. */
+  private touchTurns(): void {
+    for (const turn of this.turns.values()) {
+      if (turn.noticeTimer) {
+        clearTimeout(turn.noticeTimer);
+        turn.noticeTimer = null;
+      }
+      this.armTimeout(turn);
+    }
+  }
+
+  private onTurnTimeout(turn: Turn): void {
+    if (this.turns.get(turn.turnId) !== turn) return;
+    this.log(`turn ${turn.turnId} timed out without final`);
+    this.releaseTurn(turn);
+    this.sendRuntimeEvent(turn.clientId, {
+      type: "error", turnId: turn.turnId, sessionId: turn.sessionId, message: REPLY_TIMEOUT_MESSAGE,
+    }, turn.projectId);
+    this.startNext(turn.clientId);
+  }
+
+  private onNoticeDelay(turn: Turn): void {
+    turn.noticeTimer = null;
+    if (this.turns.get(turn.turnId) !== turn || this.noticeSent) return;
+    this.noticeSent = true;
+    // Transient: no appendAssistantDelta / displayMessage, never persisted.
+    this.sendRuntimeEvent(turn.clientId, { type: "stream", turnId: turn.turnId, sessionId: turn.sessionId, delta: WAIT_NOTICE_TEXT }, turn.projectId);
+  }
+
+  /** Start the next queued review of a client (serial). Emits queue_status depth 0 when drained. */
+  private startNext(clientId: string): void {
+    if (this.processing.has(clientId)) return;
+    const queue = this.queues.get(clientId);
+    while (queue && queue.length > 0) {
+      const pending = queue.shift()!;
+      const projectId = pending.projectId;
+      if (!this.hasOnlineInstance()) {
+        // The Claude instance vanished while the review waited: tell the sidebar, do not hang.
+        this.sendRuntimeEvent(clientId, {
+          type: "error", turnId: pending.turnId, sessionId: pending.sessionId, message: NO_INSTANCE_MESSAGE,
+        }, projectId);
+        continue;
+      }
+      const display = this.sessions.get(projectId, pending.sessionId) ?? this.sessions.getOrCreate(projectId);
+      const turn: Turn = {
+        turnId: pending.turnId, clientId, projectId, sessionId: display.id, createdAt: Date.now(),
+        tail: null, assistant: null, timeoutTimer: null, noticeTimer: null,
+      };
+      this.processing.set(clientId, turn);
+      this.turns.set(turn.turnId, turn);
+      this.sendRuntimeEvent(clientId, { type: "queue_status", tabId: clientId, sessionId: display.id, queueDepth: queue.length }, projectId);
+      const userMessage = this.sessions.appendUserMessage(projectId, display.id, pending.payload);
+      this.sendRuntimeEvent(clientId, { type: "display_message", tabId: clientId, sessionId: display.id, displayMessage: userMessage }, projectId);
+      this.armTimeout(turn);
+      if (!this.noticeSent) {
+        turn.noticeTimer = setTimeout(() => this.onNoticeDelay(turn), this.noticeDelayMs);
+        turn.noticeTimer.unref();
+      }
+      try {
+        this.options.onReview?.({
+          turnId: turn.turnId, clientId, projectId, sessionId: display.id,
+          pageUrl: str(pending.payload.pageUrl), content: buildReviewContent(pending.payload),
+        });
+        return;
+      } catch (err) {
+        this.log(`onReview failed: ${err instanceof Error ? err.message : String(err)}`);
+        this.releaseTurn(turn);
+        this.sendRuntimeEvent(clientId, { type: "error", turnId: turn.turnId, sessionId: display.id, message: "Hub failed to accept the review" }, projectId);
+      }
+    }
+    this.queues.delete(clientId);
+    this.sendRuntimeEvent(clientId, { type: "queue_status", tabId: clientId, queueDepth: 0 }, this.clientProjects.get(clientId));
+  }
+
+  // ── Session state helpers ────────────────────────────────────────────────
+
+  private projectOf(clientId: string): string {
+    return this.clientProjects.get(clientId) ?? "";
+  }
+
+  private rememberProject(clientId: string, projectId: string): void {
+    if (clientId) this.clientProjects.set(clientId, projectId);
+  }
+
+  private isClientProcessingSession(clientId: string, sessionId: string | null): boolean {
+    if (!sessionId) return false;
+    return this.processing.get(clientId)?.sessionId === sessionId;
+  }
+
+  private runtimeState(clientId: string, sessionId: string | null, projectId: string): Record<string, unknown> {
+    return {
+      activeSessionId: this.sessions.activeId(projectId),
+      isProcessing: sessionId ? this.isClientProcessingSession(clientId, sessionId) : this.processing.has(clientId),
+      processingSessionId: this.processing.get(clientId)?.sessionId ?? null,
+    };
+  }
+
+  /** stream / tool_status / done / error / queue_status / display_message: always carry session + processing state. */
+  private sendRuntimeEvent(clientId: string, msg: Record<string, unknown>, projectId?: string): void {
+    const pid = projectId ?? this.projectOf(clientId);
+    const sessionId = (typeof msg.sessionId === "string" && msg.sessionId) || this.sessions.activeId(pid);
+    this.send(clientId, { ...msg, sessionId, ...this.runtimeState(clientId, sessionId, pid) });
   }
 
   // ── Routing ──────────────────────────────────────────────────────────────
@@ -237,7 +477,7 @@ export class DevTailorServer {
       case "GET /events":
         return this.handleEvents(url, req, res);
       case "POST /review":
-        return this.handleReview(req, res);
+        return this.handleReview(req, res, url);
       case "POST /cancel":
         return this.handleCancel(req, res);
       case "POST /activate":
@@ -245,29 +485,60 @@ export class DevTailorServer {
       case "POST /browser-action-result":
         return this.handleBrowserActionResult(req, res);
       case "GET /health":
-        return this.handleHealth(res, guard.trusted);
-      default:
+        return this.handleHealth(url, res, guard.trusted);
+      case "POST /new-session":
+        return this.handleNewSession(req, res, url);
+      case "GET /sessions":
+        return this.handleSessionsList(url, res);
+      case "GET /sessions/active":
+        return this.handleActiveSession(url, res);
+      case "POST /sessions/load":
+        // Retired in Bridge too: the sidebar recovers through /sessions/active.
+        this.sendJson(res, 410, { ok: false, error: "Session loading has been removed" });
+        return;
+      case "POST /sessions/delete":
+        return this.handleDeleteSession(req, res, url);
+      default: {
+        const extra = this.extraRoutes.get(route);
+        if (extra) {
+          await extra({
+            req, res, url, trusted: guard.trusted,
+            readJson: (max) => this.readJson(req, max),
+            sendJson: (status, body) => this.sendJson(res, status, body),
+            store: this.store,
+            log: this.log,
+          });
+          return;
+        }
         this.sendJson(res, 404, { error: "Not found" });
+      }
     }
   }
 
-  private handleHealth(res: ServerResponse, trusted: boolean): void {
+  private handleHealth(url: URL, res: ServerResponse, trusted: boolean): void {
     if (!trusted) {
       // No Origin / foreign Origin: liveness only. Do not add pid, paths or titles.
       this.sendJson(res, 200, { ok: true, protocolVersion: DEVTAILOR_PROTOCOL_VERSION });
       return;
     }
+    const clientId = url.searchParams.get("clientId") || "";
+    const projectId = pickProjectId(url.searchParams.get("projectId"));
+    const activeSessionId = this.sessions.activeId(projectId);
     this.sendJson(res, 200, {
       ok: true,
       protocolVersion: DEVTAILOR_PROTOCOL_VERSION,
       hubInstanceId: this.instanceId,
       activeClientId: this.router.activeClientId,
-      isProcessing: this.turns.size > 0,
+      activeSessionId,
+      isProcessing: clientId ? this.isClientProcessingSession(clientId, activeSessionId) : false,
+      processingSessionId: clientId ? this.processing.get(clientId)?.sessionId ?? null : null,
     });
   }
 
   private handleEvents(url: URL, req: IncomingMessage, res: ServerResponse): void {
     const clientId = url.searchParams.get("clientId") || "default";
+    const projectParam = url.searchParams.get("projectId");
+    if (projectParam !== null) this.rememberProject(clientId, projectParam);
     res.writeHead(200, {
       "Content-Type": "text/event-stream",
       "Cache-Control": "no-cache, no-transform",
@@ -280,12 +551,15 @@ export class DevTailorServer {
     if (previous) previous.res.end();
     this.clients.set(clientId, { id: clientId, res });
     this.log(`[SSE] Client connected: ${clientId}`);
+    const activeDisplay = this.sessions.current(this.projectOf(clientId));
     this.send(clientId, {
       type: "connected",
       tabId: clientId,
       activeClientId: this.router.activeClientId,
       isActiveClient: this.router.activeClientId === clientId,
       hubInstanceId: this.instanceId,
+      activeSessionId: activeDisplay?.id ?? null,
+      activeSessionTitle: activeDisplay?.title ?? null,
     });
 
     req.on("close", () => {
@@ -343,13 +617,14 @@ export class DevTailorServer {
     }
   }
 
-  private async handleReview(req: IncomingMessage, res: ServerResponse): Promise<void> {
+  private async handleReview(req: IncomingMessage, res: ServerResponse, url: URL): Promise<void> {
     try {
       const msg = (await this.readJson(req)) as {
         type?: string;
         clientId?: string;
         tabId?: string;
-        payload?: { pageUrl?: unknown; userIntent?: unknown; items?: unknown };
+        projectId?: string;
+        payload?: ReviewPayloadLike & { pageUrl?: unknown; projectId?: unknown };
       };
       if (msg.type !== "review" || !msg.payload || typeof msg.payload !== "object") {
         this.sendJson(res, 400, { error: "Missing review payload" });
@@ -360,28 +635,40 @@ export class DevTailorServer {
         this.sendJson(res, 409, { error: "SSE client is not connected" });
         return;
       }
-      let pending = 0;
-      for (const t of this.turns.values()) if (t.clientId === clientId) pending++;
-      if (pending >= MAX_PENDING_TURNS_PER_CLIENT) {
+      const projectId = pickProjectId(msg.projectId, msg.payload.projectId, url.searchParams.get("projectId"));
+      this.rememberProject(clientId, projectId);
+      if (!this.hasOnlineInstance()) {
+        // Never swallow silently: structured error to the caller and a visible hint in the sidebar.
+        this.sendJson(res, 503, { ok: false, error: "no_claude_instance", message: NO_INSTANCE_MESSAGE });
+        this.sendRuntimeEvent(clientId, { type: "error", message: NO_INSTANCE_MESSAGE, code: "no_claude_instance" }, projectId);
+        return;
+      }
+      const queue = this.queues.get(clientId) ?? [];
+      if (queue.length >= MAX_REVIEW_QUEUE_DEPTH) {
         this.sendJson(res, 429, {
           ok: false,
-          error: `Review queue full (max ${MAX_PENDING_TURNS_PER_CLIENT}). Wait for current reviews to complete.`,
-          queueDepth: pending,
-          maxDepth: MAX_PENDING_TURNS_PER_CLIENT,
+          error: `Review queue full (max ${MAX_REVIEW_QUEUE_DEPTH}). Wait for current reviews to complete.`,
+          queueDepth: queue.length,
+          maxDepth: MAX_REVIEW_QUEUE_DEPTH,
         });
         return;
       }
+      const display = this.sessions.getOrCreate(projectId);
       const turnId = randomUUID().replace(/-/g, "").slice(0, 12);
-      const pageUrl = typeof msg.payload.pageUrl === "string" ? msg.payload.pageUrl : "";
-      this.turns.set(turnId, { clientId, createdAt: Date.now(), tail: null });
-      this.sendJson(res, 202, { ok: true, queued: pending > 0, queueDepth: pending + 1, turnId });
-      try {
-        this.options.onReview?.({ turnId, clientId, pageUrl, content: buildReviewContent(msg.payload) });
-      } catch (err) {
-        this.log(`onReview failed: ${err instanceof Error ? err.message : String(err)}`);
-        this.send(clientId, { type: "error", turnId, message: "Hub failed to accept the review" });
-        this.turns.delete(turnId);
-      }
+      const queueDepth = queue.length + 1;
+      const isProcessing = this.processing.has(clientId);
+      this.sendJson(res, 202, {
+        ok: true,
+        queued: isProcessing || queueDepth > 1,
+        queueDepth,
+        sessionId: display.id,
+        isProcessing,
+        turnId,
+      });
+      queue.push({ turnId, payload: msg.payload, projectId, sessionId: display.id });
+      this.queues.set(clientId, queue);
+      this.sendRuntimeEvent(clientId, { type: "queue_status", tabId: clientId, sessionId: display.id, queueDepth: queue.length }, projectId);
+      this.startNext(clientId);
     } catch (err) {
       this.sendBodyError(res, err, "Invalid request body");
     }
@@ -404,6 +691,93 @@ export class DevTailorServer {
       }
     } catch (err) {
       this.sendBodyError(res, err, "Invalid request body");
+    }
+  }
+
+  // ── Display sessions ─────────────────────────────────────────────────────
+
+  private async handleNewSession(req: IncomingMessage, res: ServerResponse, url: URL): Promise<void> {
+    try {
+      const msg = (await this.readJson(req)) as { clientId?: string; tabId?: string; projectId?: string };
+      const clientId = msg.clientId || msg.tabId || "default";
+      const projectId = pickProjectId(msg.projectId, url.searchParams.get("projectId"));
+      this.rememberProject(clientId, projectId);
+      if (this.processing.has(clientId)) {
+        this.sendJson(res, 409, { ok: false, error: "Cannot create a new session while a request is running" });
+        return;
+      }
+      const current = this.sessions.current(projectId);
+      const reused = Boolean(current && this.sessions.isEmpty(current));
+      const display = current && reused ? current : this.sessions.create(projectId);
+      this.sessions.setActive(projectId, display.id);
+      this.queues.delete(clientId);
+      this.sendJson(res, 200, { ok: true, reset: true, reused, sessionId: display.id, sessionTitle: display.title });
+      this.send(clientId, { type: "session_reset", tabId: clientId, reason: "user_requested", sessionId: display.id });
+      this.send(clientId, { type: "session_info", tabId: clientId, sessionId: display.id, sessionTitle: display.title });
+      this.log(`[Session] ${reused ? "Reused empty" : "New"} display session for ${clientId}: ${display.id}`);
+    } catch (err) {
+      this.sendBodyError(res, err, "Invalid request");
+    }
+  }
+
+  private handleSessionsList(url: URL, res: ServerResponse): void {
+    const projectId = pickProjectId(url.searchParams.get("projectId"));
+    const activeSessionId = this.sessions.getOrCreate(projectId).id;
+    const sessions = this.sessions.list(projectId).map((s) => this.sessions.publicSession(s));
+    this.sendJson(res, 200, { ok: true, supported: true, activeSessionId, sessions });
+  }
+
+  private handleActiveSession(url: URL, res: ServerResponse): void {
+    const clientId = url.searchParams.get("clientId") || "default";
+    const projectId = pickProjectId(url.searchParams.get("projectId"));
+    this.rememberProject(clientId, projectId);
+    const display = this.sessions.getOrCreate(projectId);
+    this.sendJson(res, 200, {
+      ok: true,
+      session: this.sessions.publicSession(display),
+      messages: display.messages,
+      activeSessionId: display.id,
+      isProcessing: this.isClientProcessingSession(clientId, display.id),
+      processingSessionId: this.processing.get(clientId)?.sessionId ?? null,
+    });
+  }
+
+  private async handleDeleteSession(req: IncomingMessage, res: ServerResponse, url: URL): Promise<void> {
+    try {
+      const msg = (await this.readJson(req)) as { clientId?: string; tabId?: string; sessionId?: string; projectId?: string };
+      const clientId = msg.clientId || msg.tabId || "default";
+      const projectId = pickProjectId(msg.projectId, url.searchParams.get("projectId"));
+      this.rememberProject(clientId, projectId);
+      const sessionId = msg.sessionId;
+      if (!sessionId) {
+        this.sendJson(res, 400, { ok: false, error: "Missing sessionId" });
+        return;
+      }
+      if (!this.sessions.get(projectId, sessionId)) {
+        this.sendJson(res, 404, { ok: false, error: "Session not found" });
+        return;
+      }
+      const wasActive = this.sessions.activeId(projectId) === sessionId;
+      this.sessions.delete(projectId, sessionId);
+      if (!wasActive) {
+        const active = this.sessions.current(projectId);
+        this.sendJson(res, 200, { ok: true, deleted: sessionId, activeSessionId: active?.id ?? null, activeSessionTitle: active?.title ?? null });
+        return;
+      }
+      const next = this.sessions.getOrCreate(projectId);
+      this.send(clientId, { type: "session_info", tabId: clientId, sessionId: next.id, sessionTitle: next.title });
+      this.send(clientId, {
+        type: "session_snapshot",
+        tabId: clientId,
+        sessionId: next.id,
+        sessionTitle: next.title,
+        messages: next.messages,
+        isProcessing: this.isClientProcessingSession(clientId, next.id),
+        processingSessionId: this.processing.get(clientId)?.sessionId ?? null,
+      });
+      this.sendJson(res, 200, { ok: true, deleted: sessionId, activeSessionId: next.id, activeSessionTitle: next.title });
+    } catch (err) {
+      this.sendBodyError(res, err, "Failed to delete session");
     }
   }
 

@@ -5,7 +5,7 @@ import net from "node:net";
 import { createDevTailorPlugin } from "./plugin.js";
 import { ChannelStartSkipError } from "../../types.js";
 import type { HubAPI, InboundMessage } from "../../types.js";
-import { rawRequest, openSse, TEST_EXTENSION_ORIGIN } from "./test-helpers.js";
+import { nextOfType, rawRequest, openSse, TEST_EXTENSION_ORIGIN } from "./test-helpers.js";
 
 function mockHub() {
   const pushed: InboundMessage[] = [];
@@ -26,7 +26,7 @@ function mockHub() {
 describe("devtailor plugin", () => {
   it("pushes /review as an InboundMessage and replies through send()", async () => {
     const { hub, pushed, ready } = mockHub();
-    const plugin = createDevTailorPlugin({ port: 0 });
+    const plugin = createDevTailorPlugin({ port: 0, hasOnlineInstance: () => true });
     await plugin.start(hub);
     assert.strictEqual(ready(), 1);
     const port = plugin.server!.listeningPort;
@@ -49,7 +49,7 @@ describe("devtailor plugin", () => {
       const sent = await plugin.send({ to: "tab_p", content: "answer", type: "text" });
       assert.deepStrictEqual(sent, { success: true });
       const types: string[] = [];
-      for (let i = 0; i < 2; i++) types.push((await sse.next()).type);
+      for (let i = 0; i < 2; i++) types.push((await nextOfType(sse, "stream", "done")).type);
       assert.deepStrictEqual(types, ["stream", "done"]);
       assert.strictEqual((await plugin.send({ to: "tab_p", content: "x", type: "text" })).success, false);
       assert.strictEqual((await plugin.send({ to: "tab_p", content: "x", type: "file" })).success, false);
