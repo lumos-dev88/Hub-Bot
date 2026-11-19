@@ -7,7 +7,7 @@
 import path from "node:path";
 import { ChannelStartSkipError } from "../../types.js";
 import { getHubDir, isLocked } from "../../config.js";
-import { getInstances } from "../../instance-manager.js";
+import { getInstances, touchInstance } from "../../instance-manager.js";
 import { filterBySubscription } from "../../resolve.js";
 import { SessionStore } from "../../devtailor-store/session-store.js";
 import type { AllowEntry, Allowlist, ChannelPlugin, HubAPI, InboundMessage, SendParams, SendResult } from "../../types.js";
@@ -15,6 +15,9 @@ import { DEFAULT_DEVTAILOR_PORT, DevTailorServer } from "./server.js";
 import type { DevTailorServerOptions } from "./server.js";
 import { createBrowserTools } from "./browser-tools.js";
 import { setActiveDevTailorPlugin } from "./runtime.js";
+import { listDevTailorProjects, resolveDevTailorInstance } from "./projects.js";
+import type { ResolvedInstance } from "./projects.js";
+import { mountElementRoutes } from "./element-mount.js";
 
 /** Fixed sender id for every devtailor inbound message (real client id goes to raw.client_id). */
 export const DEVTAILOR_SENDER_ID = "devtailor-local";
@@ -32,8 +35,9 @@ export function ensureDevTailorAllowlist(hub: HubAPI): void {
   hub.setState("allowlist", { ...allowlist, allowed: [...allowlist.allowed, { id: DEVTAILOR_SENDER_ID, nickname: DEVTAILOR_SENDER_NICKNAME }] });
 }
 
-function inbound(kind: "review" | "cancel", turnId: string, clientId: string, pageUrl: string, content: string): InboundMessage {
+function inbound(kind: "review" | "cancel", turnId: string, clientId: string, pageUrl: string, content: string, targetInstanceId?: string): InboundMessage {
   return {
+    ...(targetInstanceId ? { targetInstanceId } : {}),
     channel: "devtailor",
     from: DEVTAILOR_SENDER_NICKNAME,
     fromId: DEVTAILOR_SENDER_ID,
@@ -43,8 +47,9 @@ function inbound(kind: "review" | "cancel", turnId: string, clientId: string, pa
 }
 
 /** Is any Claude instance online and subscribed to devtailor (and the Hub not locked)? */
-export function hasOnlineDevTailorInstance(): boolean {
+export function hasOnlineDevTailorInstance(projectId?: string): boolean {
   if (isLocked()) return false;
+  if (projectId) return resolveDevTailorInstance(projectId) !== null;
   return filterBySubscription([...getInstances().keys()], "devtailor", false).length > 0;
 }
 
@@ -52,7 +57,9 @@ export interface DevTailorPluginOptions {
   port?: number;
   /** Directory of sessions.db; default <FORGE_HUB_DIR>/devtailor. */
   dataDir?: string;
-  hasOnlineInstance?: () => boolean;
+  hasOnlineInstance?: (projectId?: string) => boolean;
+  /** Test hook: how a project maps to a Claude instance. Default: projects.ts rules. */
+  resolveInstance?: (projectId?: string) => ResolvedInstance | null;
   replyTimeoutMs?: number;
   noticeDelayMs?: number;
   activeClientGraceMs?: number;
@@ -63,7 +70,7 @@ export interface DevTailorPlugin extends ChannelPlugin {
   /** Underlying server (null before start / after stop). For hub-client tool wiring and tests. */
   readonly server: DevTailorServer | null;
   /** Browser tools bound to the router; hub-client can expose these as MCP tools later. */
-  browserTools(): ReturnType<typeof createBrowserTools>;
+  browserTools(opts?: { projectId?: string }): ReturnType<typeof createBrowserTools>;
 }
 
 export function createDevTailorPlugin(opts: DevTailorPluginOptions = {}): DevTailorPlugin {
@@ -85,9 +92,20 @@ export function createDevTailorPlugin(opts: DevTailorPluginOptions = {}): DevTai
       ensureDevTailorAllowlist(hub);
       const dataDir = opts.dataDir ?? path.join(getHubDir(), "devtailor");
       store = new SessionStore(path.join(dataDir, "sessions.db"), { log: (m) => hub.log(m) });
+      const resolveInstance = opts.resolveInstance ?? resolveDevTailorInstance;
+      // Strict routing (no instance for the project -> the review is not accepted) unless a test overrides hasOnlineInstance.
+      const strict = !opts.hasOnlineInstance;
+      const target = (projectId: string): string | undefined => {
+        const r = resolveInstance(projectId || undefined);
+        if (!r && strict) throw new Error("no_claude_instance");
+        if (r) touchInstance(r.instanceId);
+        return r?.instanceId;
+      };
       const serverOpts: DevTailorServerOptions = {
         store,
-        hasOnlineInstance: opts.hasOnlineInstance ?? hasOnlineDevTailorInstance,
+        hasOnlineInstance: opts.hasOnlineInstance ?? ((projectId) => !isLocked() && resolveInstance(projectId || undefined) !== null),
+        listProjects: listDevTailorProjects,
+        defaultProjectId: () => resolveInstance(undefined)?.projectId ?? "",
         replyTimeoutMs: opts.replyTimeoutMs,
         noticeDelayMs: opts.noticeDelayMs,
         port: opts.port ?? (Number(process.env.DEVTAILOR_PORT) || DEFAULT_DEVTAILOR_PORT),
@@ -95,13 +113,14 @@ export function createDevTailorPlugin(opts: DevTailorPluginOptions = {}): DevTai
         browserActionTimeoutMs: opts.browserActionTimeoutMs,
         log: (m) => hub.log(m),
         onReview: (review) => {
-          hub.pushMessage(inbound("review", review.turnId, review.clientId, review.pageUrl, review.content));
+          hub.pushMessage(inbound("review", review.turnId, review.clientId, review.pageUrl, review.content, target(review.projectId)));
         },
-        onCancel: ({ turnId, clientId }) => {
-          hub.pushMessage(inbound("cancel", turnId, clientId, "", CANCEL_CONTENT));
+        onCancel: ({ turnId, clientId, projectId }) => {
+          hub.pushMessage(inbound("cancel", turnId, clientId, "", CANCEL_CONTENT, target(projectId)));
         },
       };
       const s = new DevTailorServer(serverOpts);
+      mountElementRoutes(s);
       try {
         const port = await s.start();
         server = s;
@@ -154,11 +173,11 @@ export function createDevTailorPlugin(opts: DevTailorPluginOptions = {}): DevTai
       return to === DEVTAILOR_SENDER_ID || !!server?.hasClient(to);
     },
 
-    browserTools() {
+    browserTools(toolOpts) {
       return createBrowserTools({
         run: (action, params) => {
           if (!server) return Promise.resolve({ requestId: "", ok: false, error: { code: "NO_ACTIVE_TAB", message: "devtailor channel not running" } });
-          return server.runBrowserAction(action, params);
+          return server.runBrowserAction(action, params, toolOpts?.projectId ?? "");
         },
       });
     },

@@ -16,6 +16,7 @@ import type { StoredMessage } from "../../devtailor-store/session-store.js";
 import { BrowserActionRouter } from "./browser-action-router.js";
 import type { BrowserActionName, BrowserActionResult } from "./browser-action-types.js";
 import { formatDenyLog, guardRequest } from "./guard.js";
+import { isLocalElementAction, runLocalElementAction } from "./element-local.js";
 import { DisplaySessions } from "./sessions.js";
 import type { ReviewPayloadLike } from "./sessions.js";
 
@@ -54,10 +55,15 @@ export interface DevTailorServerOptions {
   /** Session store. Omitted -> private in-memory store (closed on stop). */
   store?: SessionStore;
   /** Is a Claude instance online to receive the review? Default: always true. */
-  hasOnlineInstance?: () => boolean;
+  /** `projectId` is the review's project ('' = unspecified -> fallback rules). */
+  hasOnlineInstance?: (projectId?: string) => boolean;
+  /** Projects of online Claude instances (trusted /health `projects`). */
+  listProjects?: () => Array<{ projectId: string; projectName: string }>;
+  /** Project used when an element-library request carries none (fallback rule of the project channel). */
+  defaultProjectId?: () => string;
   onReview?: (review: DevTailorReview) => void;
   /** Called after /cancel ended an in-flight turn (plugin pushes kind=cancel to Claude). */
-  onCancel?: (cancel: { turnId: string; clientId: string }) => void;
+  onCancel?: (cancel: { turnId: string; clientId: string; projectId: string }) => void;
   /** SSE disconnect grace before the active tab is released. Default 3000ms. */
   activeClientGraceMs?: number;
   browserActionTimeoutMs?: number;
@@ -72,6 +78,8 @@ export interface DevTailorRouteContext {
   url: URL;
   /** Guard verdict: request carried a valid extension Origin / client header. */
   trusted: boolean;
+  /** Values of `:name` segments of a parameterized route (e.g. DELETE /element-targets/:id). */
+  params: Record<string, string>;
   readJson: (maxBytes?: number) => Promise<unknown>;
   sendJson: (status: number, body: unknown) => void;
   /** Store shared with the session routes (project-scoped via `projectId`). */
@@ -148,6 +156,8 @@ export class DevTailorServer {
   /** Last project a client talked about (events carry that project's active session). */
   private clientProjects = new Map<string, string>();
   private extraRoutes = new Map<string, DevTailorRouteHandler>();
+  /** Parameterized routes (`:name` segments), matched after exact routes. */
+  private patternRoutes: Array<{ method: string; segments: string[]; handler: DevTailorRouteHandler }> = [];
   private noticeSent = false;
   private releaseTimers = new Set<ReturnType<typeof setTimeout>>();
   private allowedOrigins = new WeakMap<ServerResponse, string>();
@@ -155,7 +165,7 @@ export class DevTailorServer {
   private readonly graceMs: number;
   private readonly replyTimeoutMs: number;
   private readonly noticeDelayMs: number;
-  private readonly hasOnlineInstance: () => boolean;
+  private readonly hasOnlineInstance: (projectId?: string) => boolean;
 
   constructor(private readonly options: DevTailorServerOptions = {}) {
     this.port = options.port ?? DEFAULT_DEVTAILOR_PORT;
@@ -185,7 +195,42 @@ export class DevTailorServer {
    * built-in routes cannot be overridden.
    */
   registerRoute(route: string, handler: DevTailorRouteHandler): void {
+    const space = route.indexOf(" ");
+    const method = route.slice(0, space);
+    const pathPart = route.slice(space + 1);
+    if (pathPart.split("/").some((seg) => seg.startsWith(":"))) {
+      this.patternRoutes.push({ method, segments: pathPart.split("/"), handler });
+      return;
+    }
     this.extraRoutes.set(route, handler);
+  }
+
+  private matchPatternRoute(method: string, pathname: string): { handler: DevTailorRouteHandler; params: Record<string, string> } | null {
+    const parts = pathname.split("/");
+    for (const r of this.patternRoutes) {
+      if (r.method !== method || r.segments.length !== parts.length) continue;
+      const params: Record<string, string> = {};
+      let ok = true;
+      for (let i = 0; i < parts.length && ok; i++) {
+        const seg = r.segments[i];
+        if (seg.startsWith(":")) {
+          if (!parts[i]) ok = false;
+          else params[seg.slice(1)] = parts[i];
+        } else if (seg !== parts[i]) ok = false;
+      }
+      if (ok) return { handler: r.handler, params };
+    }
+    return null;
+  }
+
+  /** Project used for element-library requests that carry none. */
+  defaultProjectId(): string {
+    return this.options.defaultProjectId?.() ?? "";
+  }
+
+  /** Does the caller's project match a turn / the active tab's project? Empty on either side matches. */
+  private static projectsCompatible(a: string | null | undefined, b: string | null | undefined): boolean {
+    return !a || !b || a === b;
   }
 
   /** Resolves with the bound port. Rejects (e.g. EADDRINUSE) without killing anything else. */
@@ -234,8 +279,20 @@ export class DevTailorServer {
   // ── Public API used by the plugin ────────────────────────────────────────
 
   /** Any browser tool call proves Claude is alive: refresh every in-flight turn's timers. */
-  runBrowserAction(action: BrowserActionName, params: Record<string, unknown> = {}): Promise<BrowserActionResult> {
-    this.touchTurns();
+  runBrowserAction(action: BrowserActionName, params: Record<string, unknown> = {}, projectId = ""): Promise<BrowserActionResult> {
+    this.touchTurns(projectId);
+    if (isLocalElementAction(action)) {
+      // Element library: local store, no taken-over tab needed (Bridge: BrowserActionRouter local handler).
+      return Promise.resolve(runLocalElementAction(this.store, action, params, projectId || this.defaultProjectId()));
+    }
+    const activeProject = this.router.activeProjectId;
+    if (this.router.activeClientId && !DevTailorServer.projectsCompatible(projectId, activeProject)) {
+      return Promise.resolve({
+        requestId: "",
+        ok: false,
+        error: { code: "PROJECT_MISMATCH", message: "The taken-over tab belongs to another project" },
+      });
+    }
     return this.router.run(action, params);
   }
 
@@ -244,10 +301,10 @@ export class DevTailorServer {
   }
 
   /** Most recent in-flight (started) turn for a client (or across all clients when omitted). */
-  latestTurnFor(clientId?: string): string | null {
+  latestTurnFor(clientId?: string, projectId?: string): string | null {
     let best: Turn | null = null;
     for (const t of this.turns.values()) {
-      if ((clientId === undefined || t.clientId === clientId) && (!best || t.createdAt >= best.createdAt)) best = t;
+      if ((clientId === undefined || t.clientId === clientId) && DevTailorServer.projectsCompatible(projectId, t.projectId) && (!best || t.createdAt >= best.createdAt)) best = t;
     }
     return best ? best.turnId : null;
   }
@@ -259,17 +316,20 @@ export class DevTailorServer {
    * Never throws; returns an error result for unknown/finished turns, missing turns and empty calls.
    * A disconnected tab does not fail the reply: it is still persisted and shows up on reconnect.
    */
-  handleReply(input: { turnId?: string; text?: string; final?: boolean }): ReplyResult {
+  handleReply(input: { turnId?: string; text?: string; final?: boolean; projectId?: string }): ReplyResult {
     const { text, final } = input;
     if ((text === undefined || text === null) && final === undefined) {
       return { ok: false, error: "reply needs text and/or final" };
     }
-    this.touchTurns();
+    this.touchTurns(input.projectId);
     const explicit = typeof input.turnId === "string" && input.turnId !== "";
-    const turnId = explicit ? input.turnId! : this.latestTurnFor();
+    const turnId = explicit ? input.turnId! : this.latestTurnFor(undefined, input.projectId);
     if (!turnId) return { ok: false, error: "No active turn to reply to." };
     const turn = this.turns.get(turnId);
     if (!turn) return { ok: false, error: `Turn ${turnId} is not active (finished, cancelled, timed out or unknown). Do not reply to it.` };
+    if (!DevTailorServer.projectsCompatible(input.projectId, turn.projectId)) {
+      return { ok: false, error: `Turn ${turnId} belongs to another project. Do not reply to it.` };
+    }
     if (typeof text === "string" && text) {
       const delta = segmentSeparator(turn.tail) + text;
       turn.tail = text;
@@ -340,8 +400,9 @@ export class DevTailorServer {
   }
 
   /** Reply / browser tool call seen: every in-flight turn restarts its timeout and drops the wait hint. */
-  private touchTurns(): void {
+  private touchTurns(projectId?: string): void {
     for (const turn of this.turns.values()) {
+      if (!DevTailorServer.projectsCompatible(projectId, turn.projectId)) continue;
       if (turn.noticeTimer) {
         clearTimeout(turn.noticeTimer);
         turn.noticeTimer = null;
@@ -375,7 +436,7 @@ export class DevTailorServer {
     while (queue && queue.length > 0) {
       const pending = queue.shift()!;
       const projectId = pending.projectId;
-      if (!this.hasOnlineInstance()) {
+      if (!this.hasOnlineInstance(projectId)) {
         // The Claude instance vanished while the review waited: tell the sidebar, do not hang.
         this.sendRuntimeEvent(clientId, {
           type: "error", turnId: pending.turnId, sessionId: pending.sessionId, message: NO_INSTANCE_MESSAGE,
@@ -463,7 +524,7 @@ export class DevTailorServer {
     if (origin) {
       res.setHeader("Access-Control-Allow-Origin", origin);
       res.setHeader("Access-Control-Allow-Methods", "GET,POST,DELETE,OPTIONS");
-      res.setHeader("Access-Control-Allow-Headers", "Content-Type, X-DevTailor-Client");
+      res.setHeader("Access-Control-Allow-Headers", "Content-Type, X-DevTailor-Client, X-DevTailor-Project");
     }
 
     if (req.method === "OPTIONS") {
@@ -499,10 +560,11 @@ export class DevTailorServer {
       case "POST /sessions/delete":
         return this.handleDeleteSession(req, res, url);
       default: {
-        const extra = this.extraRoutes.get(route);
-        if (extra) {
-          await extra({
-            req, res, url, trusted: guard.trusted,
+        const exact = this.extraRoutes.get(route);
+        const matched = exact ? { handler: exact, params: {} as Record<string, string> } : this.matchPatternRoute(req.method || "", url.pathname);
+        if (matched) {
+          await matched.handler({
+            req, res, url, trusted: guard.trusted, params: matched.params,
             readJson: (max) => this.readJson(req, max),
             sendJson: (status, body) => this.sendJson(res, status, body),
             store: this.store,
@@ -532,6 +594,7 @@ export class DevTailorServer {
       activeSessionId,
       isProcessing: clientId ? this.isClientProcessingSession(clientId, activeSessionId) : false,
       processingSessionId: clientId ? this.processing.get(clientId)?.sessionId ?? null : null,
+      projects: this.options.listProjects?.() ?? [],
     });
   }
 
@@ -589,13 +652,13 @@ export class DevTailorServer {
 
   private async handleActivate(req: IncomingMessage, res: ServerResponse): Promise<void> {
     try {
-      const msg = (await this.readJson(req)) as { clientId?: string; tabId?: string };
+      const msg = (await this.readJson(req)) as { clientId?: string; tabId?: string; projectId?: string };
       const clientId = msg.clientId || msg.tabId || "default";
       if (!this.clients.has(clientId)) {
         this.sendJson(res, 409, { ok: false, error: "SSE client is not connected" });
         return;
       }
-      this.router.activate(clientId, null, null);
+      this.router.activate(clientId, pickProjectId(msg.projectId, this.clientProjects.get(clientId)) || null, null);
       this.broadcastActiveClient();
       this.sendJson(res, 200, { ok: true, activeClientId: clientId });
     } catch (err) {
@@ -637,7 +700,7 @@ export class DevTailorServer {
       }
       const projectId = pickProjectId(msg.projectId, msg.payload.projectId, url.searchParams.get("projectId"));
       this.rememberProject(clientId, projectId);
-      if (!this.hasOnlineInstance()) {
+      if (!this.hasOnlineInstance(projectId)) {
         // Never swallow silently: structured error to the caller and a visible hint in the sidebar.
         this.sendJson(res, 503, { ok: false, error: "no_claude_instance", message: NO_INSTANCE_MESSAGE });
         this.sendRuntimeEvent(clientId, { type: "error", message: NO_INSTANCE_MESSAGE, code: "no_claude_instance" }, projectId);
@@ -678,6 +741,7 @@ export class DevTailorServer {
     try {
       const msg = (await this.readJson(req)) as { clientId?: string; tabId?: string };
       const clientId = msg.clientId || msg.tabId || "default";
+      const cancelProject = this.processing.get(clientId)?.projectId ?? this.projectOf(clientId);
       const turnId = this.cancelLatest(clientId);
       if (!turnId) {
         this.sendJson(res, 200, { ok: true, canceled: false, reason: "not_running" });
@@ -685,7 +749,7 @@ export class DevTailorServer {
       }
       this.sendJson(res, 200, { ok: true, canceled: true });
       try {
-        this.options.onCancel?.({ turnId, clientId });
+        this.options.onCancel?.({ turnId, clientId, projectId: cancelProject });
       } catch (err) {
         this.log(`onCancel failed: ${err instanceof Error ? err.message : String(err)}`);
       }

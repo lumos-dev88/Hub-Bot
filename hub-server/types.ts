@@ -301,7 +301,7 @@ export interface WsData {
 
 /** Client → Hub（WebSocket 消息） */
 export type WsClientMessage =
-  | { type: "ready"; tag?: string; description?: string; channels?: string[]; history?: Record<string, number>; isChannel?: boolean };
+  | { type: "ready"; tag?: string; description?: string; channels?: string[]; history?: Record<string, number>; isChannel?: boolean; projectId?: string; projectName?: string };
 
 /** Hub → 实例的实时事件 */
 export interface HubEvent {
@@ -366,6 +366,11 @@ export interface ConnectedInstance {
   channels?: string[];
   connectedAt: string;
   summary?: string;
+  /** DevTailor 项目通道：实例所在项目（sha256(realpath).slice(0,12)）与目录名；老 client 不带 */
+  projectId?: string;
+  projectName?: string;
+  /** 最近活跃时间（ms）：ready / 收到 devtailor 投递 / 调用 devtailor 工具时刷新 */
+  lastActiveAt?: number;
   /** WebSocket 连接引用 */
   ws: import("bun").ServerWebSocket<WsData>;
   /**

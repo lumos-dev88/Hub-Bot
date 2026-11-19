@@ -206,6 +206,13 @@ export function handleWsOpen(ws: ServerWebSocket<WsData>): void {
   ws.send(JSON.stringify({ type: "connected", protocol: 1 }));
 }
 
+/** 标记实例刚刚活跃（devtailor 路由“最近活跃”的依据）。 */
+export function touchInstance(instanceId: string | undefined | null): void {
+  if (!instanceId) return;
+  const inst = instances.get(instanceId);
+  if (inst) inst.lastActiveAt = Math.max(inst.lastActiveAt ?? 0, Date.now());
+}
+
 export function handleWsMessage(ws: ServerWebSocket<WsData>, raw: string | Buffer): void {
   const instanceId = ws.data.instanceId;
   try {
@@ -217,6 +224,14 @@ export function handleWsMessage(ws: ServerWebSocket<WsData>, raw: string | Buffe
         // ?? true: 旧版 client 不发 isChannel，但连了 WS 就是 channel 模式
         instance.isChannel = msg.isChannel ?? true;
         saveIdentity(instanceId, { isChannel: instance.isChannel });
+      }
+      if (instance) {
+        const pid = typeof msg.projectId === "string" ? msg.projectId.slice(0, 64) : "";
+        if (pid) {
+          instance.projectId = pid;
+          instance.projectName = typeof msg.projectName === "string" ? msg.projectName.slice(0, 200) : undefined;
+        }
+        instance.lastActiveAt = Date.now();
       }
       // Only apply ready values if Hub doesn't already have a saved value
       // (user may have renamed via menubar — don't overwrite)

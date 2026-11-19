@@ -63,6 +63,10 @@ export class BrowserActionRouter {
     }
   }
 
+  get activeProjectId(): string | null {
+    return this.context.activeProjectId;
+  }
+
   get activeClientId(): string | null {
     return this.context.activeClientId;
   }

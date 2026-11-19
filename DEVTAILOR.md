@@ -1,6 +1,6 @@
 # DevTailor 通道（devtailor-hub）
 
-本项目是 forge-hub（MIT）的二开版本。目标：把 DevTailor Chrome 扩展原来依赖的独立 Bridge（`DOM-Review/devtailor-bridge`，Node/TS）并进 Hub，作为名为 `devtailor` 的通道，让 Hub 成为唯一常驻进程。阶段 1：通道骨架 + 守卫 + SSE + 浏览器动作路由。阶段 2：review/reply/cancel 与浏览器工具经 hub-client 打通（见「阶段 2」）。阶段 3：展示会话与 turn 生命周期（见「阶段 3」）。
+本项目是 forge-hub（MIT）的二开版本。目标：把 DevTailor Chrome 扩展原来依赖的独立 Bridge（`DOM-Review/devtailor-bridge`，Node/TS）并进 Hub，作为名为 `devtailor` 的通道，让 Hub 成为唯一常驻进程。阶段 1：通道骨架 + 守卫 + SSE + 浏览器动作路由。阶段 2：review/reply/cancel 与浏览器工具经 hub-client 打通（见「阶段 2」）。阶段 3：展示会话与 turn 生命周期（见「阶段 3」）。阶段 4：元素库与项目通道路由（见「阶段 4」）。
 
 ## 通道设计
 
@@ -70,7 +70,7 @@ devtailor 的内容（元素、selector、outerHTML、截图路径等调试上�
 - **turn 生命周期**：`/review` 返回 `{ok, queued, queueDepth, sessionId, isProcessing, turnId}`（202）；同一 client 串行（`queues` + `processing`），等待队列上限 10（429）。轮到该 review 时才写用户消息、发 `display_message`、向 Hub 推送入站通知（`onReview`）。`reply` 增量写入 assistant 消息（段间补空行），`final` 才发唯一 `done(end_turn)` 并启动下一条。`/cancel`：发 `tool_status canceled` + `done(cancelled)`、清空该 client 排队、释放串行槽、推 `kind=cancel`；之后迟到的 `reply` 被拒绝。
 - **兜底**：10 分钟无 `final` → `error`（`DEVTAILOR_REPLY_TIMEOUT_MS` 覆盖，timer `unref`），该轮结束、队列继续；通知发出 30 秒无 `reply`/浏览器工具调用 → 一次（每进程一次）瞬态 `stream` 提示（无 `appendAssistantDelta`/`displayMessage`，不入库）。`reply` 与任何浏览器工具调用刷新所有进行中轮次的计时（并取消尚未触发的 30 秒提示）。
 - **无在线实例**：`hasOnlineDevTailorInstance()`（Hub 未锁定且存在订阅 devtailor 的实例，复用 `filterBySubscription`）为假时，`/review` 立即返回 503 `{ok:false,error:"no_claude_instance",message}`，并给侧边栏发 `error` 事件；不写用户消息、不开 turn。排队期间实例消失同样发 `error` 并跳过该条。
-- **路由扩展点**：`DevTailorServer.registerRoute("METHOD /path", handler)`（`server.ts`）。在守卫之后、404 之前分发，内置路由不可覆盖；handler 拿到 `{req,res,url,trusted,readJson,sendJson,store,log}`，`store` 就是会话 store（元素库路由用它的 `*ElementTarget*` 方法，按 `projectId` 隔离）。element-targets 由别的任务在这里挂，阶段 3 没加。
+- **路由扩展点**：`DevTailorServer.registerRoute("METHOD /path", handler)`（`server.ts`）。在守卫之后、404 之前分发，内置路由不可覆盖；handler 拿到 `{req,res,url,trusted,readJson,sendJson,store,log}`，`store` 就是会话 store（元素库路由用它的 `*ElementTarget*` 方法，按 `projectId` 隔离）。阶段 4 已用它挂上 element-targets，并扩展为支持 `:param` 路径段（见「阶段 4」）。
 
 ### 阶段 3 与 Bridge 的差异
 
@@ -81,13 +81,41 @@ devtailor 的内容（元素、selector、outerHTML、截图路径等调试上�
 - 项目维度来自请求的 `projectId`，Hub 没有项目身份；`/health` 仍无 projectName 等字段。
 - 用户消息里的截图仍原样存在消息 extra 里（同 Bridge），入站图片落盘/MCP image 未迁移。
 
+## 阶段 4：元素库与项目通道路由
+
+### 元素库
+- `plugin.start` 里 `mountElementRoutes(server)`（`element-mount.ts`）挂 `GET/POST /element-targets`、`DELETE /element-targets/:id`。`element-routes.ts` 对外签名不变（只多导出 `publicElementTarget`），适配层把 Node req/res 转成 Web Request/Response。
+- `registerRoute` 现支持 `:param` 路径段（`ctx.params`）；精确路由优先，内置路由仍不可覆盖，仍在守卫之后、404 之前。CORS 允许头增加 `X-DevTailor-Project`（只是多一个自定义头，不放宽 Origin 规则）。
+- projectId 取法：body（`projectId` / `payload.projectId`）> query `projectId` > header `X-DevTailor-Project` > 回落项目（见下，当前扩展不带 projectId，所以落到“唯一/最近活跃实例”的项目；无实例时为 `''`）。
+- 元素库三工具（`get_element_targets` / `save_element_target` / `delete_element_target`）在 `DevTailorServer.runBrowserAction` 里直接走本地 store（`element-local.ts`，移植自 Bridge `handleLocalBrowserAction`），不需要接管 tab；与 HTTP 路由共用同一 store。以调用方（hub-client）的 projectId 为作用域。
+
+### 项目通道
+- hub-client 的 `ready` 带 `projectId` = `sha256(realpath(dir)).slice(0,12)`、`projectName` = basename；dir 取 `DEVTAILOR_PROJECT_DIR` → `CLAUDE_PROJECT_DIR` → cwd。hub-server 存在 `ConnectedInstance.projectId/projectName/lastActiveAt`。
+- “最近活跃”：ready、收到 devtailor 投递、实例调用 `/devtailor/tool|reply`（hub-client 带 `X-Hub-Instance` 头）时刷新，单调递增。
+- review/cancel 通知用 `InboundMessage.targetInstanceId` 只投给目标实例（`projects.ts#resolveDevTailorInstance`）：请求带 projectId → 该 projectId 的实例（多个取最近活跃）；没带 → 只有一个订阅 devtailor 的实例就给它，多个取最近活跃。无匹配 → 沿用 503 `no_claude_instance`（review 入口与排队出队时都检查；投递瞬间若实例消失则 `onReview` 抛错，侧边栏收到 error）。
+- `/health` 受信字段增加 `projects: [{projectId, projectName}]`（订阅 devtailor 且带 projectId 的实例去重）。未受信仍只返回 `{ok, protocolVersion}`。
+- reply 与浏览器工具按调用方 projectId 路由：`reply` 缺省 turn 只在“项目兼容”的进行中轮次里选最近；显式 turn_id 属于别的项目 → isError；浏览器工具遇到被别的项目接管的 tab → `PROJECT_MISMATCH`。“兼容” = 任一侧 projectId 为空或相等（当前扩展不带 projectId，turn/tab 的项目为空，因此不受限）。`/activate` 接受可选 `projectId`。hub-client 的 `/devtailor/*` 调用自动带 `projectId` 与 `X-Hub-Instance`。
+- 微信 turn 调浏览器工具规则不变（工具不看 turn 来源），但同样带所在实例的项目，跨项目接管的 tab 会被拒。
+
+### 与 Bridge 的差异
+- Bridge 一个进程一个项目（元素库、会话全按进程）；Hub 多项目共进程，靠请求/实例的 projectId 隔离，扩展不带 projectId 时靠回落规则。
+- 元素库按 projectId 隔离存储；Bridge 无此维度。`delete_element_target` 按名删除只在该项目库内查找。
+- Tab 接管不持久化项目身份，只在 `/activate` 时记录 projectId（可选）；没有 Bridge 的“项目身份与 Tab 接管”完整握手。
+- 测试：`project-channel.test.ts`。
+
+### 阶段 4 未完成
+- 扩展侧尚未发送 projectId（`/review`、`/element-targets`、`/activate`），目前依赖回落规则；多项目同时在线时扩展应带 projectId，否则 review 只会给“最近活跃”实例。
+- hub-client 无 node_modules，projectId 注册与请求头未做自动化测试（服务端行为已测）。
+
 ## 已迁移 / 尚未迁移
 
 已迁移：守卫、SSE、`/activate`、`/review`、`/cancel`、`/browser-action-result`、BrowserActionRouter、19 个浏览器工具、reply 工具与语义、固定 sender allowlist、meta 透传、截图落盘（占位文字 + 路径）。
 
 阶段 3 已迁移：展示会话持久化、`/new-session`、`/sessions*`、串行队列、reply 增量持久化、cancel 清队列、超时与 30 秒提示、无实例错误、`isProcessing` 语义、SSE session 字段。
 
-尚未迁移：元素库实际存储（`/element-targets`，别的任务）、`/approval-decision` 与 `/question-answer`、权限转发、`/agent-status` + hooks、design docs、入站图片与落盘、完整 prompt builder、项目身份与多项目（仅有请求级 `projectId`）、MCP `image` content（现为占位文字）、hub-client 的 meta/工具链端到端自动化测试（hub-client 无 node_modules，仅手工 `bun build` 通过）。
+阶段 4 已迁移：`/element-targets`（GET/POST/DELETE :id）、元素库三 MCP 工具本地 handler、项目身份注册与按项目路由（见「阶段 4」）。
+
+尚未迁移：`/approval-decision` 与 `/question-answer`、权限转发、`/agent-status` + hooks、design docs、入站图片与落盘、完整 prompt builder、Bridge 式的项目身份 / Tab 接管持久化（Hub 仅有实例级 projectId）、MCP `image` content（现为占位文字）、hub-client 的 meta/工具链端到端自动化测试（hub-client 无 node_modules，仅手工 `bun build` 通过）。
 
 ## 已知注意点
 

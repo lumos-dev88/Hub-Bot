@@ -47,7 +47,7 @@ export interface ElementTargetStore {
  * Wire shape of a target: the free-form payload plus the canonical fields, with
  * timestamps as ISO strings — identical to the original `publicElementTarget`.
  */
-function publicElementTarget(target: StoredElementTarget): Record<string, unknown> {
+export function publicElementTarget(target: StoredElementTarget): Record<string, unknown> {
   return {
     ...target.payload,
     id: target.id,

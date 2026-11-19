@@ -20,6 +20,7 @@ import { z } from "zod/v4-mini";
 import fs from "node:fs";
 import path from "node:path";
 import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import {
   getSessionConfigPaths,
   isChannelMode,
@@ -73,6 +74,19 @@ function getInstanceId(): string {
   return `forge-${process.ppid ?? "default"}`;
 }
 const INSTANCE_ID = getInstanceId();
+
+// DevTailor 项目通道：一个 Claude 实例对应一个项目目录。
+// 目录取 DEVTAILOR_PROJECT_DIR → CLAUDE_PROJECT_DIR → cwd；projectId = sha256(realpath).slice(0,12)。
+function resolveProjectIdentity(): { projectId: string; projectName: string } {
+  const dir = process.env.DEVTAILOR_PROJECT_DIR || process.env.CLAUDE_PROJECT_DIR || process.cwd();
+  let real = dir;
+  try { real = fs.realpathSync(dir); } catch { /* 目录不存在时用原值 */ }
+  return {
+    projectId: createHash("sha256").update(real).digest("hex").slice(0, 12),
+    projectName: path.basename(real) || real,
+  };
+}
+const PROJECT = resolveProjectIdentity();
 
 // ── Session Config ─────────────────────────────────────────────────────────
 
@@ -512,7 +526,7 @@ async function connectWebSocket(): Promise<void> {
       mcpReady = true;
 
       // Build ready message from session config
-      const readyMsg: Record<string, unknown> = { type: "ready", isChannel: true };
+      const readyMsg: Record<string, unknown> = { type: "ready", isChannel: true, projectId: PROJECT.projectId, projectName: PROJECT.projectName };
       if (SESSION_CONFIG) {
         if (SESSION_CONFIG.tag) readyMsg.tag = SESSION_CONFIG.tag;
         if (SESSION_CONFIG.description) readyMsg.description = SESSION_CONFIG.description;
@@ -809,8 +823,8 @@ async function callDevTailor(pathname: string, body: unknown): Promise<ToolResul
   try {
     const res = await fetch(`${HUB_URL}${pathname}`, {
       method: "POST",
-      headers: { "Content-Type": "application/json", ...authHeaders() },
-      body: JSON.stringify(body),
+      headers: { "Content-Type": "application/json", "X-Hub-Instance": INSTANCE_ID, ...authHeaders() },
+      body: JSON.stringify({ ...(body as Record<string, unknown>), projectId: PROJECT.projectId }),
     });
     const data = (await res.json()) as ToolResult;
     if (!data || !Array.isArray(data.content)) return { content: [{ type: "text", text: `Hub ${pathname} 响应格式异常 (HTTP ${res.status})` }], isError: true };
