@@ -1,3 +1,5 @@
+> **DevTailor Hub** 是 [forge-hub](https://github.com/LinekForge/forge-hub)（MIT，Copyright (c) 2026 LinekForge & ForgeLinek）的二次开发版本，在其上新增 `devtailor` 通道（承接 DevTailor 浏览器扩展 Bridge）。原始 LICENSE 保留于 [LICENSE](LICENSE)。设计与迁移进度见 [DEVTAILOR.md](DEVTAILOR.md)。
+
 # Forge Hub
 
 **让 Claude Code 一次接入微信、Telegram、飞书、iMessage，再加一条本地 Homeland 通道**——手机远程聊，浏览器本地看实例和审批，不用守在电脑前。

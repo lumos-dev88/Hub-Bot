@@ -10,5 +10,5 @@
     "rootDir": ".",
     "types": ["bun"]
   },
-  "include": ["*.ts", "channels/*.ts"]
+  "include": ["*.ts", "channels/*.ts", "channels/devtailor/*.ts"]
 }
