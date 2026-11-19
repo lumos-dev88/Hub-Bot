@@ -15,7 +15,7 @@ import { DEFAULT_DEVTAILOR_PORT, DevTailorServer } from "./server.js";
 import type { DevTailorServerOptions } from "./server.js";
 import { createBrowserTools } from "./browser-tools.js";
 import { setActiveDevTailorPlugin } from "./runtime.js";
-import { listDevTailorProjects, resolveDevTailorInstance } from "./projects.js";
+import { fallbackDevTailorProject, listDevTailorProjects, resolveDevTailorInstance } from "./projects.js";
 import type { ResolvedInstance } from "./projects.js";
 import { mountElementRoutes } from "./element-mount.js";
 
@@ -105,6 +105,8 @@ export function createDevTailorPlugin(opts: DevTailorPluginOptions = {}): DevTai
         store,
         hasOnlineInstance: opts.hasOnlineInstance ?? ((projectId) => !isLocked() && resolveInstance(projectId || undefined) !== null),
         listProjects: listDevTailorProjects,
+        fallbackProject: () => fallbackDevTailorProject(resolveInstance),
+        // Kept explicit: the fallback project follows the injected resolver in tests.
         defaultProjectId: () => resolveInstance(undefined)?.projectId ?? "",
         replyTimeoutMs: opts.replyTimeoutMs,
         noticeDelayMs: opts.noticeDelayMs,

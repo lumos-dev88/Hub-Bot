@@ -24,6 +24,8 @@ import type { ReviewPayloadLike } from "./sessions.js";
 export const DEVTAILOR_PROTOCOL_VERSION = 1;
 export const DEFAULT_DEVTAILOR_PORT = 34781;
 export const ACTIVE_CLIENT_GRACE_MS = 3000;
+/** Project the extension belongs to; the unified project source of every route (lower-case name). */
+export const DEVTAILOR_PROJECT_HEADER = "x-devtailor-project";
 /** No `final` within this window -> error and the turn ends (DEVTAILOR_REPLY_TIMEOUT_MS overrides). */
 export const DEFAULT_REPLY_TIMEOUT_MS = 10 * 60 * 1000;
 /** Notification written but no reply / tool call within this window -> one transient hint per process. */
@@ -59,7 +61,13 @@ export interface DevTailorServerOptions {
   hasOnlineInstance?: (projectId?: string) => boolean;
   /** Projects of online Claude instances (trusted /health `projects`). */
   listProjects?: () => Array<{ projectId: string; projectName: string }>;
-  /** Project used when an element-library request carries none (fallback rule of the project channel). */
+  /**
+   * Fallback project of the project channel: the only devtailor-subscribed instance's project,
+   * several -> the most recently active one's, none -> `""`. Used when a request carries no
+   * projectId (and for /health's top-level projectId/projectName).
+   */
+  fallbackProject?: () => { projectId?: string; projectName?: string };
+  /** Project used when a request carries none. Defaults to `fallbackProject().projectId`. */
   defaultProjectId?: () => string;
   onReview?: (review: DevTailorReview) => void;
   /** Called after /cancel ended an in-flight turn (plugin pushes kind=cancel to Claude). */
@@ -132,6 +140,23 @@ function str(v: unknown): string {
 function pickProjectId(...candidates: unknown[]): string {
   for (const c of candidates) if (typeof c === "string" && c) return c;
   return "";
+}
+
+/** Value of the extension's project header (`X-DevTailor-Project`), '' when absent/malformed. */
+function headerProjectId(req: IncomingMessage): string {
+  const raw = req.headers[DEVTAILOR_PROJECT_HEADER];
+  const value = Array.isArray(raw) ? raw[0] : raw;
+  return typeof value === "string" ? value : "";
+}
+
+/** Body fields that may carry a project (top-level `projectId` and `payload.projectId`). */
+function bodyProjectId(body: unknown): string {
+  if (!body || typeof body !== "object" || Array.isArray(body)) return "";
+  const b = body as Record<string, unknown>;
+  const payload = b.payload && typeof b.payload === "object" && !Array.isArray(b.payload)
+    ? (b.payload as Record<string, unknown>)
+    : {};
+  return pickProjectId(b.projectId, payload.projectId);
 }
 
 class BodyError extends Error {
@@ -223,9 +248,29 @@ export class DevTailorServer {
     return null;
   }
 
-  /** Project used for element-library requests that carry none. */
+  /** Project used for requests that carry none (fallback rule of the project channel). */
   defaultProjectId(): string {
-    return this.options.defaultProjectId?.() ?? "";
+    if (this.options.defaultProjectId) return this.options.defaultProjectId();
+    return this.options.fallbackProject?.().projectId ?? "";
+  }
+
+  /**
+   * Project explicitly carried by the request: `body.projectId` > `body.payload.projectId` >
+   * query `projectId` > header `X-DevTailor-Project`; `""` when the request carries none.
+   */
+  private requestProjectId(req: IncomingMessage, url: URL, body?: unknown): string {
+    return bodyProjectId(body) || pickProjectId(url.searchParams.get("projectId"), headerProjectId(req));
+  }
+
+  /**
+   * Single project source of every route. Priority: `body.projectId` > `body.payload.projectId` >
+   * query `projectId` > header `X-DevTailor-Project` > the fallback project (see
+   * `DevTailorServerOptions.fallbackProject`; unchanged project-channel rule).
+   * Callers that already read the body pass it in; streaming/GET routes pass nothing and fall back
+   * to the query/header.
+   */
+  resolveProjectId(req: IncomingMessage, url: URL, body?: unknown): string {
+    return this.requestProjectId(req, url, body) || this.defaultProjectId();
   }
 
   /** Does the caller's project match a turn / the active tab's project? Empty on either side matches. */
@@ -540,19 +585,19 @@ export class DevTailorServer {
       case "POST /review":
         return this.handleReview(req, res, url);
       case "POST /cancel":
-        return this.handleCancel(req, res);
+        return this.handleCancel(req, res, url);
       case "POST /activate":
-        return this.handleActivate(req, res);
+        return this.handleActivate(req, res, url);
       case "POST /browser-action-result":
         return this.handleBrowserActionResult(req, res);
       case "GET /health":
-        return this.handleHealth(url, res, guard.trusted);
+        return this.handleHealth(url, req, res, guard.trusted);
       case "POST /new-session":
         return this.handleNewSession(req, res, url);
       case "GET /sessions":
-        return this.handleSessionsList(url, res);
+        return this.handleSessionsList(url, req, res);
       case "GET /sessions/active":
-        return this.handleActiveSession(url, res);
+        return this.handleActiveSession(url, req, res);
       case "POST /sessions/load":
         // Retired in Bridge too: the sidebar recovers through /sessions/active.
         this.sendJson(res, 410, { ok: false, error: "Session loading has been removed" });
@@ -577,14 +622,16 @@ export class DevTailorServer {
     }
   }
 
-  private handleHealth(url: URL, res: ServerResponse, trusted: boolean): void {
+  private handleHealth(url: URL, req: IncomingMessage, res: ServerResponse, trusted: boolean): void {
     if (!trusted) {
       // No Origin / foreign Origin: liveness only. Do not add pid, paths or titles.
       this.sendJson(res, 200, { ok: true, protocolVersion: DEVTAILOR_PROTOCOL_VERSION });
       return;
     }
     const clientId = url.searchParams.get("clientId") || "";
-    const projectId = pickProjectId(url.searchParams.get("projectId"));
+    // Session state follows the request's project (query / header / fallback), like the session routes.
+    const projectId = this.resolveProjectId(req, url);
+    const fallback = this.fallbackProject();
     const activeSessionId = this.sessions.activeId(projectId);
     this.sendJson(res, 200, {
       ok: true,
@@ -594,14 +641,28 @@ export class DevTailorServer {
       activeSessionId,
       isProcessing: clientId ? this.isClientProcessingSession(clientId, activeSessionId) : false,
       processingSessionId: clientId ? this.processing.get(clientId)?.sessionId ?? null : null,
+      // Fallback project: the sidebar shows its name and whether a Claude instance took it over.
+      projectId: fallback.projectId,
+      projectName: fallback.projectName,
       projects: this.options.listProjects?.() ?? [],
     });
   }
 
+  /** Fallback project (`projectId` + `projectName`) of the project channel; `""`/`""` when no instance. */
+  private fallbackProject(): { projectId: string; projectName: string } {
+    const resolved = this.options.fallbackProject?.();
+    if (resolved) return { projectId: resolved.projectId ?? "", projectName: resolved.projectName ?? "" };
+    // Only a custom defaultProjectId was injected: the name is unknown, the id is not.
+    return { projectId: this.defaultProjectId(), projectName: "" };
+  }
+
   private handleEvents(url: URL, req: IncomingMessage, res: ServerResponse): void {
     const clientId = url.searchParams.get("clientId") || "default";
-    const projectParam = url.searchParams.get("projectId");
-    if (projectParam !== null) this.rememberProject(clientId, projectParam);
+    // Query `projectId` or the `X-DevTailor-Project` header scope the session shown in `connected`.
+    // No explicit project -> keep the client's last project (not the fallback: reconnect must not
+    // move an already-scoped tab to another project).
+    const projectId = this.requestProjectId(req, url);
+    if (projectId) this.rememberProject(clientId, projectId);
     res.writeHead(200, {
       "Content-Type": "text/event-stream",
       "Cache-Control": "no-cache, no-transform",
@@ -650,7 +711,7 @@ export class DevTailorServer {
     this.releaseTimers.add(timer);
   }
 
-  private async handleActivate(req: IncomingMessage, res: ServerResponse): Promise<void> {
+  private async handleActivate(req: IncomingMessage, res: ServerResponse, url: URL): Promise<void> {
     try {
       const msg = (await this.readJson(req)) as { clientId?: string; tabId?: string; projectId?: string };
       const clientId = msg.clientId || msg.tabId || "default";
@@ -658,7 +719,10 @@ export class DevTailorServer {
         this.sendJson(res, 409, { ok: false, error: "SSE client is not connected" });
         return;
       }
-      this.router.activate(clientId, pickProjectId(msg.projectId, this.clientProjects.get(clientId)) || null, null);
+      // The tab's project: body / query / header, else the client's last project, else the fallback
+      // project (same priority as resolveProjectId, with the client memory in between).
+      const projectId = this.requestProjectId(req, url, msg) || this.clientProjects.get(clientId) || this.defaultProjectId();
+      this.router.activate(clientId, projectId || null, null);
       this.broadcastActiveClient();
       this.sendJson(res, 200, { ok: true, activeClientId: clientId });
     } catch (err) {
@@ -698,7 +762,7 @@ export class DevTailorServer {
         this.sendJson(res, 409, { error: "SSE client is not connected" });
         return;
       }
-      const projectId = pickProjectId(msg.projectId, msg.payload.projectId, url.searchParams.get("projectId"));
+      const projectId = this.resolveProjectId(req, url, msg);
       this.rememberProject(clientId, projectId);
       if (!this.hasOnlineInstance(projectId)) {
         // Never swallow silently: structured error to the caller and a visible hint in the sidebar.
@@ -737,11 +801,16 @@ export class DevTailorServer {
     }
   }
 
-  private async handleCancel(req: IncomingMessage, res: ServerResponse): Promise<void> {
+  private async handleCancel(req: IncomingMessage, res: ServerResponse, url: URL): Promise<void> {
     try {
-      const msg = (await this.readJson(req)) as { clientId?: string; tabId?: string };
+      const msg = (await this.readJson(req)) as { clientId?: string; tabId?: string; projectId?: string };
       const clientId = msg.clientId || msg.tabId || "default";
-      const cancelProject = this.processing.get(clientId)?.projectId ?? this.projectOf(clientId);
+      // Project of the turn being cancelled: the request's explicit project (body / query / header)
+      // wins, else the running turn's project, else the unified fallback
+      // (`resolveProjectId`); keeps routing to the instance that actually runs the turn.
+      const running = this.processing.get(clientId);
+      const cancelProject =
+        this.requestProjectId(req, url, msg) || running?.projectId || this.resolveProjectId(req, url, msg);
       const turnId = this.cancelLatest(clientId);
       if (!turnId) {
         this.sendJson(res, 200, { ok: true, canceled: false, reason: "not_running" });
@@ -764,7 +833,7 @@ export class DevTailorServer {
     try {
       const msg = (await this.readJson(req)) as { clientId?: string; tabId?: string; projectId?: string };
       const clientId = msg.clientId || msg.tabId || "default";
-      const projectId = pickProjectId(msg.projectId, url.searchParams.get("projectId"));
+      const projectId = this.resolveProjectId(req, url, msg);
       this.rememberProject(clientId, projectId);
       if (this.processing.has(clientId)) {
         this.sendJson(res, 409, { ok: false, error: "Cannot create a new session while a request is running" });
@@ -784,16 +853,16 @@ export class DevTailorServer {
     }
   }
 
-  private handleSessionsList(url: URL, res: ServerResponse): void {
-    const projectId = pickProjectId(url.searchParams.get("projectId"));
+  private handleSessionsList(url: URL, req: IncomingMessage, res: ServerResponse): void {
+    const projectId = this.resolveProjectId(req, url);
     const activeSessionId = this.sessions.getOrCreate(projectId).id;
     const sessions = this.sessions.list(projectId).map((s) => this.sessions.publicSession(s));
     this.sendJson(res, 200, { ok: true, supported: true, activeSessionId, sessions });
   }
 
-  private handleActiveSession(url: URL, res: ServerResponse): void {
+  private handleActiveSession(url: URL, req: IncomingMessage, res: ServerResponse): void {
     const clientId = url.searchParams.get("clientId") || "default";
-    const projectId = pickProjectId(url.searchParams.get("projectId"));
+    const projectId = this.resolveProjectId(req, url);
     this.rememberProject(clientId, projectId);
     const display = this.sessions.getOrCreate(projectId);
     this.sendJson(res, 200, {
@@ -810,7 +879,7 @@ export class DevTailorServer {
     try {
       const msg = (await this.readJson(req)) as { clientId?: string; tabId?: string; sessionId?: string; projectId?: string };
       const clientId = msg.clientId || msg.tabId || "default";
-      const projectId = pickProjectId(msg.projectId, url.searchParams.get("projectId"));
+      const projectId = this.resolveProjectId(req, url, msg);
       this.rememberProject(clientId, projectId);
       const sessionId = msg.sessionId;
       if (!sessionId) {

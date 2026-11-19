@@ -43,6 +43,21 @@ export function resolveDevTailorInstance(projectId?: string): ResolvedInstance |
   return { instanceId: inst.id, projectId: inst.projectId ?? "" };
 }
 
+/**
+ * The "fallback" project: the only devtailor-subscribed instance's project, or — when several are
+ * online — the most recently active one's; `{projectId:"", projectName:""}` when none is online.
+ * Same rule as `resolveDevTailorInstance(undefined)`; the name comes from the instance's ready message.
+ * `resolve` lets a test (or the plugin's injected resolver) keep the fallback consistent with routing.
+ */
+export function fallbackDevTailorProject(
+  resolve: (projectId?: string) => ResolvedInstance | null = resolveDevTailorInstance,
+): DevTailorProject {
+  const resolved = resolve(undefined);
+  if (!resolved) return { projectId: "", projectName: "" };
+  const inst = resolved.instanceId ? getInstances().get(resolved.instanceId) : undefined;
+  return { projectId: resolved.projectId, projectName: inst?.projectName ?? "" };
+}
+
 /** Distinct projects of devtailor-subscribed instances (instances without a projectId are omitted). */
 export function listDevTailorProjects(): DevTailorProject[] {
   const seen = new Map<string, DevTailorProject>();

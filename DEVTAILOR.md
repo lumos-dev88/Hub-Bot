@@ -1,6 +1,6 @@
 # DevTailor 通道（devtailor-hub）
 
-本项目是 forge-hub（MIT）的二开版本。目标：把 DevTailor Chrome 扩展原来依赖的独立 Bridge（`DOM-Review/devtailor-bridge`，Node/TS）并进 Hub，作为名为 `devtailor` 的通道，让 Hub 成为唯一常驻进程。阶段 1：通道骨架 + 守卫 + SSE + 浏览器动作路由。阶段 2：review/reply/cancel 与浏览器工具经 hub-client 打通（见「阶段 2」）。阶段 3：展示会话与 turn 生命周期（见「阶段 3」）。阶段 4：元素库与项目通道路由（见「阶段 4」）。
+本项目是 forge-hub（MIT）的二开版本。目标：把 DevTailor Chrome 扩展原来依赖的独立 Bridge（`DOM-Review/devtailor-bridge`，Node/TS）并进 Hub，作为名为 `devtailor` 的通道，让 Hub 成为唯一常驻进程。阶段 1：通道骨架 + 守卫 + SSE + 浏览器动作路由。阶段 2：review/reply/cancel 与浏览器工具经 hub-client 打通（见「阶段 2」）。阶段 3：展示会话与 turn 生命周期（见「阶段 3」）。阶段 4：元素库与项目通道路由（见「阶段 4」）。阶段 5：项目统一从请求头读取 + `/health` 顶层项目（见「阶段 5」）。
 
 ## 通道设计
 
@@ -104,8 +104,16 @@ devtailor 的内容（元素、selector、outerHTML、截图路径等调试上�
 - 测试：`project-channel.test.ts`。
 
 ### 阶段 4 未完成
-- 扩展侧尚未发送 projectId（`/review`、`/element-targets`、`/activate`），目前依赖回落规则；多项目同时在线时扩展应带 projectId，否则 review 只会给“最近活跃”实例。
+- ~~扩展侧尚未发送 projectId~~（见「阶段 5」：扩展改为所有请求带 `X-DevTailor-Project` 头）。
 - hub-client 无 node_modules，projectId 注册与请求头未做自动化测试（服务端行为已测）。
+
+## 阶段 5：项目统一从请求头读取 + /health 顶层项目
+
+- **统一解析**：`DevTailorServer.resolveProjectId(req, url, body?)`，优先级 `body.projectId` > `body.payload.projectId` > query `projectId` > 请求头 `X-DevTailor-Project` > 回落项目。`/review`、`/cancel`、`/new-session`、`/sessions`、`/sessions/active`、`/sessions/delete`、`/activate`、`/events`（query 或头）以及元素库路由（`element-mount.ts` 复用同一函数）都走它；`/browser-action-result` 无项目维度。响应结构全部不变。
+- **回落项目**（`projects.ts#fallbackDevTailorProject`）：只订阅 devtailor 的实例的项目；多个取最近活跃的；没有实例则 `''`。与 `resolveDevTailorInstance(undefined)` 同规则。`/cancel` 仍优先“正在跑的轮次”的项目（不被回落改写）。
+- **`/health` 受信字段**新增顶层 `projectId`/`projectName`（取回落项目；侧边栏用于显示项目名与接管状态），保留 `projects` 数组；未受信仍只有 `{ok, protocolVersion}`。`activeSessionId/isProcessing` 仍按请求的 projectId（query/头/回落）。
+- **CORS**：`Access-Control-Allow-Headers` 含 `X-DevTailor-Project`（阶段 4 已加，未改）。
+- 测试：`project-header.test.ts`（头隔离、body 优先于头、头缺省回落、/health 顶层与未受信、两实例最近活跃）。
 
 ## 已迁移 / 尚未迁移
 
@@ -114,6 +122,8 @@ devtailor 的内容（元素、selector、outerHTML、截图路径等调试上�
 阶段 3 已迁移：展示会话持久化、`/new-session`、`/sessions*`、串行队列、reply 增量持久化、cancel 清队列、超时与 30 秒提示、无实例错误、`isProcessing` 语义、SSE session 字段。
 
 阶段 4 已迁移：`/element-targets`（GET/POST/DELETE :id）、元素库三 MCP 工具本地 handler、项目身份注册与按项目路由（见「阶段 4」）。
+
+阶段 5 已迁移：`resolveProjectId` 统一项目解析（`X-DevTailor-Project` 头）、`/health` 顶层 `projectId`/`projectName`。
 
 尚未迁移：`/approval-decision` 与 `/question-answer`、权限转发、`/agent-status` + hooks、design docs、入站图片与落盘、完整 prompt builder、Bridge 式的项目身份 / Tab 接管持久化（Hub 仅有实例级 projectId）、MCP `image` content（现为占位文字）、hub-client 的 meta/工具链端到端自动化测试（hub-client 无 node_modules，仅手工 `bun build` 通过）。
 
