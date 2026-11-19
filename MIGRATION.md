@@ -54,8 +54,8 @@
 
 | 项 | 状态 | 说明 |
 |---|---|---|
-| ApprovalRouter / QuestionRouter 传输层（/approval-decision、/question-answer） | ⬜ | 任务 D（设计相关） |
-| 权限转发 permission relay（Claude 权限请求 → 侧边栏卡片 → 裁决回传） | ⬜ | 任务 D，需与 Hub 自带审批决定谁生效 |
+| ApprovalRouter / QuestionRouter 传输层（/approval-decision、/question-answer） | ✅ | `channels/devtailor/approval-router.ts` / `question-router.ts`（事件契约与 Bridge 一致）+ `server.ts` 两个 POST 路由；原单测逐条迁移（approval-router.test.ts / question-router.test.ts） |
+| 权限转发 permission relay（Claude 权限请求 → 侧边栏卡片 → 裁决回传） | ✅ | 分流规则（`routes/approval.ts` 最小钩子 + `DevTailorServer#canApproveInSidebar`）：请求所属实例 `projectId` 的项目在 devtailor 里**有进行中 turn**（`hasActiveTurnFor`）**且有在线 SSE client**（`hasClientFor`）→ 只推该项目 SSE（发起 client `approval_request`、其余 `approval_pending`），不推 IM / 不写 pending / 不写 chat-history，裁决经 `sendPermissionVerdict` 回传到发起实例；任一不满足 → 完全走原 IM 流程不变。300s 超时按 deny（不回传）、turn 取消/结束时取消未决卡片。见 approval-wiring.test.ts |
 | AI 状态（hooks 上报：AgentStatus 状态机、/agent-status、SSE agent_status、claude-plugin/hooks/report.cjs） | ✅ | 由 MCP 工具层 `tool_status` 事件替代（`runBrowserAction` → running / success / error / timeout，见 DEVTAILOR.md「工具调用事件」与 tool-status.test.ts）；原 hooks 方案已放弃 |
 | Claude 插件：skills/devtailor-browser、commands/status.md | ⬜ | 启动入口任务（#3） |
 | scripts/claude-devtailor.sh 启动脚本 | ⬜ | 启动入口任务（#3） |
