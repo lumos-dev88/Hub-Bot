@@ -391,6 +391,8 @@ async function safeNotify(params: { content: string; meta: Record<string, string
 
 // ── Message Handler ────────────────────────────────────────────────────────
 
+const DEVTAILOR_META_KEYS = ["kind", "turn_id", "page_url", "client_id"] as const;
+
 async function handleMessage(msg: Record<string, unknown>): Promise<void> {
   switch (msg.type) {
     case "connected":
@@ -435,6 +437,13 @@ async function handleMessage(msg: Record<string, unknown>): Promise<void> {
         hub_channel: msg.channel as string,
       };
       if (typeof raw?.format_hints === "string") meta.format_hints = raw.format_hints;
+      if (msg.channel === "devtailor" && raw) {
+        // turn_id / page_url / client_id / kind reach Claude as channel meta (keys: [A-Za-z0-9_], values: strings).
+        for (const key of DEVTAILOR_META_KEYS) {
+          const v = raw[key];
+          if (typeof v === "string" && v) meta[key] = v;
+        }
+      }
       await safeNotify({ content: msg.content as string, meta });
       break;
     }
@@ -654,6 +663,8 @@ mcpServer = new Server(
       "to 参数填消息的 sender_id。",
       "发文件用 hub_send_file，发语音用 hub_send_voice。",
       "",
+      '来自 DevTailor 浏览器侧边栏的消息：<channel hub_channel="devtailor" kind="review|cancel" turn_id="…" page_url="…" client_id="…">。回复用 reply 工具（turn_id 取通知里的，可多段，final=true 才结束该轮），不要用 hub_reply。kind=cancel 表示用户取消，停止相关操作且不要再回复。浏览器工具（read_page、run_actions 等）来自哪个通道的消息都可以调用；结果用该消息对应通道的回复方式发回（如微信用 hub_reply，截图用 hub_send_file 发工具结果里给的路径）。',
+      "",
       "管理操作用 Bash 调 forge CLI（如 `fh hub peers`、`fh hub channels`）。",
       "通道订阅：`fh hub listen wx tg` 设置监听通道（wx=微信, tg=Telegram, im=iMessage, fs=飞书, all=全部）。用户说「关掉微信」就跑 fh hub listen 去掉 wx。",
       "紧急锁定：收到「🔒 Hub 已锁定」表示用户从某个通道触发了安全锁定——所有远程通道已关闭（入站不转发、出站被拦截）。这是正常的安全功能，不是故障。锁定期间 hub_reply 会返回失败。等用户在 Terminal 解锁（`fh hub unlock`）后恢复。不需要你做任何事。",
@@ -753,8 +764,66 @@ mcpServer.setNotificationHandler(PermissionRequestNotification, async ({ params 
 
 // ── Tool Definitions ────────────────────────────────────────────────────────
 
+// ── DevTailor tools ─────────────────────────────────────────────────────────
+// reply + browser tools. The browser tool list is owned by hub-server (GET /devtailor/tools);
+// hub-client is deployed standalone so it cannot import it. Cached after the first success.
+// stdout is the MCP protocol channel: nothing here may console.log (use log/logError → stderr).
+
+const DEVTAILOR_REPLY_TOOL = {
+  name: "reply",
+  description:
+    "回复 DevTailor 浏览器侧边栏里的某一轮请求（<channel hub_channel=\"devtailor\"> 通知，带 turn_id）。可多次调用发送多段；只有 final=true 才结束该轮。turn_id 缺省为最近一个进行中的轮次。",
+  inputSchema: {
+    type: "object" as const,
+    properties: {
+      turn_id: { type: "string", description: "通知 meta 里的 turn_id；缺省为最近进行中的轮次" },
+      text: { type: "string", description: "回复文本（可为空，配合 final=true 仅结束该轮）" },
+      final: { type: "boolean", description: "true 才结束该轮；默认 false" },
+    },
+  },
+};
+
+type McpToolDescriptor = { name: string; description?: string; inputSchema: Record<string, unknown> };
+let browserToolCache: McpToolDescriptor[] = [];
+const browserToolNames = new Set<string>();
+
+async function fetchBrowserTools(): Promise<McpToolDescriptor[]> {
+  try {
+    const res = await fetch(`${HUB_URL}/devtailor/tools`, { headers: authHeaders(), signal: AbortSignal.timeout(HUB_STATUS_TIMEOUT_MS) });
+    if (!res.ok) return browserToolCache;
+    const data = (await res.json()) as { tools?: McpToolDescriptor[] };
+    if (Array.isArray(data.tools) && data.tools.length > 0) {
+      browserToolCache = data.tools;
+      for (const t of data.tools) browserToolNames.add(t.name);
+    }
+  } catch (err) {
+    logError(`拉取 devtailor 浏览器工具列表失败: ${String(err)}`);
+  }
+  return browserToolCache;
+}
+
+type ToolResult = { content: Array<{ type: "text"; text: string }>; isError?: boolean };
+
+/** POST to a hub devtailor endpoint; never throws, always returns an MCP-shaped result. */
+async function callDevTailor(pathname: string, body: unknown): Promise<ToolResult> {
+  try {
+    const res = await fetch(`${HUB_URL}${pathname}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", ...authHeaders() },
+      body: JSON.stringify(body),
+    });
+    const data = (await res.json()) as ToolResult;
+    if (!data || !Array.isArray(data.content)) return { content: [{ type: "text", text: `Hub ${pathname} 响应格式异常 (HTTP ${res.status})` }], isError: true };
+    return data;
+  } catch (err) {
+    return { content: [{ type: "text", text: `Hub 连接失败: ${String(err)}` }], isError: true };
+  }
+}
+
 mcpServer.setRequestHandler(ListToolsRequestSchema, async () => ({
   tools: [
+    DEVTAILOR_REPLY_TOOL,
+    ...(await fetchBrowserTools()),
     {
       name: "hub_reply",
       description: "通过指定通道发送文本消息。",
@@ -814,6 +883,11 @@ mcpServer.setRequestHandler(ListToolsRequestSchema, async () => ({
 
 mcpServer.setRequestHandler(CallToolRequestSchema, async (req) => {
   const text = (type: string) => ({ content: [{ type: "text" as const, text: type }] });
+
+  // devtailor reply
+  if (req.params.name === "reply") {
+    return await callDevTailor("/devtailor/reply", req.params.arguments ?? {});
+  }
 
   // hub_reply
   if (req.params.name === "hub_reply") {
@@ -909,6 +983,11 @@ mcpServer.setRequestHandler(CallToolRequestSchema, async (req) => {
     } catch (err) {
       return text(`Hub 连接失败: ${String(err)}`);
     }
+  }
+
+  // devtailor browser tools (names unchanged from Bridge)
+  if (browserToolNames.has(req.params.name) || (await fetchBrowserTools()).some((t) => t.name === req.params.name)) {
+    return await callDevTailor("/devtailor/tool", { name: req.params.name, arguments: req.params.arguments ?? {} });
   }
 
   throw new Error(`unknown tool: ${req.params.name}`);

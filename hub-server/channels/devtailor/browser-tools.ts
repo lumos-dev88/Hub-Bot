@@ -4,13 +4,14 @@
  * returning MCP-style content). This module is transport-free: it only needs a
  * `run(action, params)` function (BrowserActionRouter#run).
  *
- * Not yet ported: MCP `image` content extraction + saving screenshots to disk
- * (Bridge `mcp-browser-tools.ts#extractImages`). Data-URL images are replaced
- * by a short note so a screenshot can never flood the text channel.
+ * Not yet ported: MCP `image` content blocks (Bridge `mcp-browser-tools.ts#extractImages`).
+ * Data-URL images are replaced by a short note that includes the path of the copy saved under
+ * <FORGE_HUB_DIR>/devtailor/images/ (see images.ts), so a screenshot can never flood the text channel.
  */
 
 import type { BrowserActionName, BrowserActionResult } from "./browser-action-types.js";
 import { createBrowserToolDefinitions, isBrowserToolName } from "./browser-tool-definitions.js";
+import { MAX_IMAGES_PER_RESULT, saveDataImage } from "./images.js";
 
 export const NO_ACTIVE_TAB_HINT = "请先在浏览器扩展里点击“接管”当前页面";
 
@@ -43,14 +44,21 @@ function text(payload: unknown, isError = false): BrowserToolCallResult {
   return { content: [{ type: "text", text: JSON.stringify(payload) }], ...(isError ? { isError: true } : {}) };
 }
 
-function stripImages(value: unknown, depth = 0): unknown {
+/** Replaces data:image strings by a placeholder note (+ saved file path when persisting succeeded). */
+function stripImages(value: unknown, state = { saved: 0 }, depth = 0): unknown {
   if (typeof value === "string") {
-    return value.startsWith("data:image/") ? "[image omitted: image transport not migrated yet]" : value;
+    if (!value.startsWith("data:image/")) return value;
+    const note = "[image omitted: image transport not migrated yet";
+    if (state.saved >= MAX_IMAGES_PER_RESULT) return `${note}; too many images in one result]`;
+    const saved = saveDataImage(value);
+    if (!saved.ok) return `${note}; not saved: ${saved.reason}]`;
+    state.saved++;
+    return `${note}; saved to ${saved.path}]`;
   }
   if (depth > 20 || value === null || typeof value !== "object") return value;
-  if (Array.isArray(value)) return value.map((v) => stripImages(v, depth + 1));
+  if (Array.isArray(value)) return value.map((v) => stripImages(v, state, depth + 1));
   const out: Record<string, unknown> = {};
-  for (const [k, v] of Object.entries(value as Record<string, unknown>)) out[k] = stripImages(v, depth + 1);
+  for (const [k, v] of Object.entries(value as Record<string, unknown>)) out[k] = stripImages(v, state, depth + 1);
   return out;
 }
 

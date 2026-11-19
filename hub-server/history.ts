@@ -24,7 +24,18 @@ function historyFilePath(channel: string): string {
   return `${HUB_DIR}/state/${channel}/chat-history.jsonl`;
 }
 
+/**
+ * 消息域隔离：这些通道的内容（元素/selector/outerHTML/截图路径等调试上下文）不进主历史、
+ * 不进搜索索引、不进 hub_replay_history / ready 回放。见 DEVTAILOR.md「消息域隔离」。
+ */
+export const HISTORY_ISOLATED_CHANNELS: ReadonlySet<string> = new Set(["devtailor"]);
+
+export function isHistoryIsolated(channel: string): boolean {
+  return HISTORY_ISOLATED_CHANNELS.has(channel);
+}
+
 export function appendHistory(channel: string, direction: "in" | "out", from: string, text: string): void {
+  if (isHistoryIsolated(channel)) return;
   if (direction === "out") recordOutbound(channel);
   const entry = JSON.stringify({ ts: new Date().toISOString(), direction, from, text });
   enqueueAppend(historyFilePath(channel), entry + "\n", {
@@ -36,6 +47,7 @@ export function appendHistory(channel: string, direction: "in" | "out", from: st
 }
 
 export async function readRecentHistory(channel: string, limit: number, sinceTs?: string): Promise<HistoryEntry[]> {
+  if (isHistoryIsolated(channel)) return [];
   return await readRecentHistoryFile(historyFilePath(channel), limit, sinceTs);
 }
 

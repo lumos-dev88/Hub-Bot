@@ -13,6 +13,8 @@ function mockHub() {
   let ready = 0;
   const hub = {
     pushMessage: (m: InboundMessage) => pushed.push(m),
+    getState: () => null,
+    setState: () => {},
     log: (m: string) => logs.push(m),
     logError: (m: string) => logs.push(`ERR ${m}`),
     reportReady: () => { ready++; },
@@ -40,7 +42,7 @@ describe("devtailor plugin", () => {
       assert.strictEqual(pushed.length, 1);
       const m = pushed[0];
       assert.strictEqual(m.channel, "devtailor");
-      assert.strictEqual(m.fromId, "tab_p");
+      assert.strictEqual(m.fromId, "devtailor-local");
       assert.deepStrictEqual(m.raw, { kind: "review", turn_id: res.json().turnId, page_url: "http://x/", client_id: "tab_p" });
       assert.strictEqual(plugin.isNativeId!("tab_p"), true);
 

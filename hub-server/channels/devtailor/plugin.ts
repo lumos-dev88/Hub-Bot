@@ -5,10 +5,37 @@
  */
 
 import { ChannelStartSkipError } from "../../types.js";
-import type { ChannelPlugin, HubAPI, SendParams, SendResult } from "../../types.js";
+import type { AllowEntry, Allowlist, ChannelPlugin, HubAPI, InboundMessage, SendParams, SendResult } from "../../types.js";
 import { DEFAULT_DEVTAILOR_PORT, DevTailorServer } from "./server.js";
 import type { DevTailorServerOptions } from "./server.js";
 import { createBrowserTools } from "./browser-tools.js";
+import { setActiveDevTailorPlugin } from "./runtime.js";
+
+/** Fixed sender id for every devtailor inbound message (real client id goes to raw.client_id). */
+export const DEVTAILOR_SENDER_ID = "devtailor-local";
+export const DEVTAILOR_SENDER_NICKNAME = "DevTailor";
+export const CANCEL_CONTENT = "用户在浏览器里取消了上一条请求，请停止相关操作，不要继续回复。";
+
+/**
+ * Make sure the fixed sender is in this channel's own allowlist (state/devtailor/allowlist.json),
+ * so Hub's unchanged allowlist check passes. Existing entries/fields are preserved; no duplicate write.
+ */
+export function ensureDevTailorAllowlist(hub: HubAPI): void {
+  const current = hub.getState<Allowlist>("allowlist");
+  const allowlist: Allowlist = current && Array.isArray(current.allowed) ? current : { allowed: [], auto_allow_next: false };
+  if (allowlist.allowed.some((e: AllowEntry) => e.id === DEVTAILOR_SENDER_ID)) return;
+  hub.setState("allowlist", { ...allowlist, allowed: [...allowlist.allowed, { id: DEVTAILOR_SENDER_ID, nickname: DEVTAILOR_SENDER_NICKNAME }] });
+}
+
+function inbound(kind: "review" | "cancel", turnId: string, clientId: string, pageUrl: string, content: string): InboundMessage {
+  return {
+    channel: "devtailor",
+    from: DEVTAILOR_SENDER_NICKNAME,
+    fromId: DEVTAILOR_SENDER_ID,
+    content,
+    raw: { kind, turn_id: turnId, page_url: pageUrl, client_id: clientId },
+  };
+}
 
 export interface DevTailorPluginOptions {
   port?: number;
@@ -38,30 +65,24 @@ export function createDevTailorPlugin(opts: DevTailorPluginOptions = {}): DevTai
 
     async start(hub: HubAPI): Promise<void> {
       hubRef = hub;
+      ensureDevTailorAllowlist(hub);
       const serverOpts: DevTailorServerOptions = {
         port: opts.port ?? (Number(process.env.DEVTAILOR_PORT) || DEFAULT_DEVTAILOR_PORT),
         activeClientGraceMs: opts.activeClientGraceMs,
         browserActionTimeoutMs: opts.browserActionTimeoutMs,
         log: (m) => hub.log(m),
         onReview: (review) => {
-          hub.pushMessage({
-            channel: "devtailor",
-            from: `devtailor:${review.clientId}`,
-            fromId: review.clientId,
-            content: review.content,
-            raw: {
-              kind: "review",
-              turn_id: review.turnId,
-              page_url: review.pageUrl,
-              client_id: review.clientId,
-            },
-          });
+          hub.pushMessage(inbound("review", review.turnId, review.clientId, review.pageUrl, review.content));
+        },
+        onCancel: ({ turnId, clientId }) => {
+          hub.pushMessage(inbound("cancel", turnId, clientId, "", CANCEL_CONTENT));
         },
       };
       const s = new DevTailorServer(serverOpts);
       try {
         const port = await s.start();
         server = s;
+        setActiveDevTailorPlugin(plugin);
         hub.log(`listening on 127.0.0.1:${port}`);
         hub.reportReady();
       } catch (err) {
@@ -82,7 +103,10 @@ export function createDevTailorPlugin(opts: DevTailorPluginOptions = {}): DevTai
       if (!server) return { success: false, error: "devtailor server not running" };
       if (params.type !== "text") return { success: false, error: "unsupported" };
       const rawTurn = params.raw?.turn_id;
-      const turnId = typeof rawTurn === "string" && rawTurn ? rawTurn : server.latestTurnFor(params.to);
+      // `to` is the fixed sender id (or a real client id): the fixed id means "latest turn of any tab".
+      const turnId = typeof rawTurn === "string" && rawTurn
+        ? rawTurn
+        : params.to === DEVTAILOR_SENDER_ID ? server.latestTurnFor() : server.latestTurnFor(params.to);
       if (!turnId) return { success: false, error: "no active turn for this client" };
       const final = params.raw?.final !== false;
       const ok = server.reply(turnId, params.content, final);
@@ -92,12 +116,13 @@ export function createDevTailorPlugin(opts: DevTailorPluginOptions = {}): DevTai
     async stop(): Promise<void> {
       const s = server;
       server = null;
+      setActiveDevTailorPlugin(null);
       if (s) await s.stop();
       hubRef?.log("stopped");
     },
 
     isNativeId(to: string): boolean {
-      return !!server?.hasClient(to);
+      return to === DEVTAILOR_SENDER_ID || !!server?.hasClient(to);
     },
 
     browserTools() {

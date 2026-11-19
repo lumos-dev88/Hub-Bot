@@ -15,6 +15,7 @@ import { handlePermissionRequest, handleDeletePending, handleDashboardApprove, h
 import { handleInstances, handleChannels, handleSetTag, handleSetDescription, handleSetChannels, handleSetSummary } from "./routes/instances.js";
 import { handleHomelandSend, handleHomelandStream, handleHomelandPresence } from "./routes/homeland.js";
 import { handleSearch } from "./routes/search.js";
+import { handleDevTailorTools, handleDevTailorTool, handleDevTailorReply } from "./routes/devtailor.js";
 import {
   hasDashboardSession, shouldRejectUntrustedBrowserOrigin, trustedDashboardOrigins, trustedDashboardCorsHeaders,
   isDashboardStaticRequest, serveDashboardStaticOrSpa,
@@ -131,6 +132,11 @@ export function startServer(config: HubConfig): void {
           } catch { /* body parse best-effort for logging */ }
           return Response.json({ success: false, error: "Hub 已锁定" });
         }
+
+        // DevTailor internal API (hub-client → plugin). Token-authed like everything else here.
+        if (req.method === "GET" && routePath === "/devtailor/tools") return handleDevTailorTools();
+        if (req.method === "POST" && routePath === "/devtailor/tool") return await handleDevTailorTool(req);
+        if (req.method === "POST" && routePath === "/devtailor/reply") return await handleDevTailorReply(req);
 
         // Send
         if (req.method === "POST" && routePath === "/send") return await handleSend(req);

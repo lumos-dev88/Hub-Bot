@@ -100,6 +100,12 @@ function loadConfig(): HubConfig {
 
 import { assertLockPhraseHealthy, isLockTrigger, triggerLock } from "./lock.js";
 
+/** 离线排队会把消息明文落盘到 queue；devtailor 的 turn 只放内存，不入队（消息域隔离）。 */
+function enqueueInbound(channel: string, payload: Parameters<typeof enqueue>[1]): void {
+  if (isHistoryIsolated(channel)) return;
+  enqueue(channel, payload);
+}
+
 type AllowlistGuardResult =
   | { ok: true; isAllowed: boolean; authSenderId: string }
   | { ok: false; error: string; authSenderId: string };
@@ -409,8 +415,8 @@ function onMessageImpl(msg: InboundMessage): InboundHandleResult {
     }
   }
 
-  // Normal message: record history + health
-  appendHistory(msg.channel, "in", msg.from, msg.content);
+  // Normal message: record history + health（devtailor 消息域隔离：appendHistory 内对 isolated 通道是 no-op）
+  if (!isHistoryIsolated(msg.channel)) appendHistory(msg.channel, "in", msg.from, msg.content);
   recordInbound(msg.channel);
 
   // When locked: log but don't forward
@@ -437,25 +443,25 @@ function onMessageImpl(msg: InboundMessage): InboundHandleResult {
   };
 
   if (result.targets.length === 0) {
-    enqueue(msg.channel, payload);
+    enqueueInbound(msg.channel, payload);
     log(`← [${msg.channel}] ${msg.from}: ${msg.content.slice(0, 60)}... (已入队，等待实例上线)`);
     return { accepted: true, reason: "queued", detail: "无在线实例，消息已入队" };
   }
   const filtered = filterBySubscription(result.targets, msg.channel, result.targeted);
   if (filtered.length === 0) {
-    enqueue(msg.channel, payload);
+    enqueueInbound(msg.channel, payload);
     log(`← [${msg.channel}] ${msg.from}: ${msg.content.slice(0, 60)}... (已入队，无订阅实例)`);
     return { accepted: true, reason: "queued", detail: `${msg.channel} 无订阅实例，消息已入队` };
   }
   const actualOnline = filtered.filter((id) => getInstances().has(id));
   if (actualOnline.length === 0 && filtered.length > 0) {
-    enqueue(msg.channel, payload);
+    enqueueInbound(msg.channel, payload);
     log(`← [${msg.channel}] ${msg.from}: ${msg.content.slice(0, 60)}... (已入队，目标离线)`);
     return { accepted: true, reason: "queued", targets: filtered, targeted: result.targeted };
   }
   const pushFailed = pushToInstances(filtered, payload);
   if (pushFailed.length > 0) {
-    enqueue(msg.channel, payload);
+    enqueueInbound(msg.channel, payload);
     log(`⚠ ${pushFailed.length}/${filtered.length} 个实例推送失败，消息已入队`);
   }
   const targetInfo = result.targeted ? ` → ${filtered.join(",")}` : "";
@@ -472,7 +478,7 @@ function onMessageImpl(msg: InboundMessage): InboundHandleResult {
 // Registry 抽到 channel-registry.ts——main() 用 populate() 填充，其他模块共享
 // 同一 Map 引用。
 
-import { appendHistory, readRecentHistory } from "./history.js";
+import { appendHistory, readRecentHistory, isHistoryIsolated } from "./history.js";
 import { channelPlugins, channelPluginsMeta, populate as populateRegistry } from "./channel-registry.js";
 import { filterBySubscription } from "./resolve.js";
 import { startServer } from "./endpoints.js";

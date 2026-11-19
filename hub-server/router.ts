@@ -205,6 +205,11 @@ export function route(
     return { targets: [], targeted: true, content: msg.content };
   }
 
+  // devtailor: review text is page/selector/user text, not chat — "@foo" in it is never a mention.
+  if (msg.channel === "devtailor") {
+    return { targets: instanceIds, targeted: false, content: msg.content };
+  }
+
   // Parse @mentions anywhere in message
   const {
     targets: requestedTargets,

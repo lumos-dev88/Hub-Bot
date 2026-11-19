@@ -1,6 +1,6 @@
 # DevTailor 通道（devtailor-hub）
 
-本项目是 forge-hub（MIT）的二开版本。目标：把 DevTailor Chrome 扩展原来依赖的独立 Bridge（`DOM-Review/devtailor-bridge`，Node/TS）并进 Hub，作为名为 `devtailor` 的通道，让 Hub 成为唯一常驻进程。**阶段 1 只做：通道骨架 + 守卫 + SSE + 浏览器动作路由。**
+本项目是 forge-hub（MIT）的二开版本。目标：把 DevTailor Chrome 扩展原来依赖的独立 Bridge（`DOM-Review/devtailor-bridge`，Node/TS）并进 Hub，作为名为 `devtailor` 的通道，让 Hub 成为唯一常驻进程。阶段 1：通道骨架 + 守卫 + SSE + 浏览器动作路由。阶段 2：review/reply/cancel 与浏览器工具经 hub-client 打通（见「阶段 2」）。
 
 ## 通道设计
 
@@ -13,7 +13,7 @@
 - 监听 `127.0.0.1:34781`（扩展写死）。`DEVTAILOR_PORT` 仅测试/调试覆盖；测试用 `port: 0`（随机端口）。端口被占用（例如独立 Bridge 还在跑）时抛 `ChannelStartSkipError`，通道跳过，**不杀占用者**。
 - 入站：`POST /review` → `hub.pushMessage({channel:"devtailor", from:"devtailor:<client_id>", fromId:<client_id>, content, raw:{kind:"review", turn_id, page_url, client_id}})`，响应 202 `{ok, queued, queueDepth, turnId}`。`turn_id` 12 位十六进制。
 - 出站（`hub_reply` → `plugin.send`）：`to` = client_id；`raw.turn_id` 缺省取该 client 最近进行中的轮次；默认 `final=true`（`raw.final === false` 保持轮次打开）。SSE 发 `stream`（`delta`、`turnId`）和唯一一次 `done`（`reason: end_turn`）。只支持 `text`。
-- 日志：hub-server 内用 `hub.log`（→ hub.log），通道内不 `console.log`。hub-client 是 MCP stdio 进程，stdout 是协议通道，**hub-client 内不得向 stdout 打印**；本阶段没有改 hub-client。
+- 日志：hub-server 内用 `hub.log`（→ hub.log），通道内不 `console.log`。hub-client 是 MCP stdio 进程，stdout 是协议通道，**hub-client 内不得向 stdout 打印**（阶段 2 已改 hub-client，日志只走 stderr）。
 
 ## 守卫规则（逐条保留，不要放宽）
 
@@ -38,11 +38,37 @@
 - BrowserActionRouter 日志注入（原来写 stderr）。
 - 响应头合并方式不同但语义一致（CORS/Vary 通过 `setHeader` 在所有响应上生效）。
 
-## 尚未迁移
+## 阶段 2：review / reply / 浏览器工具
 
-会话持久化/展示会话/`/sessions*`/`/new-session`、元素库（`/element-targets` 与本地 handler 的实际存储）、`/approval-decision` 与 `/question-answer`、权限转发、`/cancel`、`/agent-status` + hooks、design docs、图片入站与落盘、完整 prompt builder、回复超时与无响应兜底、项目身份（projectId）与多项目、hub-client 侧 MCP 工具挂载（含 `reply` 工具）、微信联动、`isProcessing` 精确语义、Hub 入站 allowlist 对 `devtailor` 通道的处理（见下）。
+- **入站放行（固定 sender）**：Hub 的 allowlist 校验（hub.ts）未改。devtailor 所有入站统一 `fromId = "devtailor-local"`（`from = "DevTailor"`），真实 client_id 放 `raw.client_id`。通道 `start` 时 `ensureDevTailorAllowlist` 通过 `hub.getState/setState` 把该 id 写进 `state/devtailor/allowlist.json`（已存在不重复写，保留其它条目和字段）。理由：不绕过白名单、不放宽 hub.ts，授权范围只限本通道自己的 allowlist；扩展只连回环端口且有守卫，回环信任由守卫保证。
+- **meta 透传**：hub-client 在 `hub_channel=devtailor` 的通知里把 `raw.kind / turn_id / page_url / client_id`（字符串）放进 channel meta。`kind` 为 `review` 或 `cancel`。
+- **router**：`route()` 对 devtailor 跳过 @mention 解析（review 文本里的 `@xxx` 不当路由），按无 @ 广播给订阅实例。
+- **/cancel**：扩展 `POST /cancel {clientId}` → 结束该 client 最近进行中轮次（SSE `tool_status canceled` + `done reason=cancelled`），并推 `kind=cancel` 通知（content 固定文案）。无进行中轮次返回 `{ok, canceled:false, reason:"not_running"}`，不推通知。
+- **reply 工具**（hub-client 新增，语义同 Bridge）：`reply(turn_id?, text?, final?)`；段间补空行；只有 `final:true` 才发唯一一次 `done`；缺省 turn 为最近进行中轮次；已结束/未知/无进行中/text 与 final 都缺失 → `isError` 文本，不抛。
+- **浏览器工具**：hub-client 暴露 `reply` + 19 个浏览器工具（名字不变）。工具列表由 hub-server `GET /devtailor/tools` 提供（hub-client 是单独拷贝部署，不能 import hub-server；首次拉取成功后缓存）。调用链：hub-client → `POST /devtailor/tool`（9900，同 Hub token 鉴权，不开新端口）→ `plugin.browserTools().call` → `server.runBrowserAction` → SSE → `POST /browser-action-result`。`POST /devtailor/reply` 同理。Hub 锁定时两者都拒绝。无接管 tab → `NO_ACTIVE_TAB` + hint。34781 上仍没有 `/browser-tool`，守卫规则 8 不变（这里是 9900 上的鉴权内部接口）。
+- **微信 turn 调浏览器工具**：工具调用不看 turn 来源，全开。结果回微信仍用 `hub_reply`，截图用 `hub_send_file`。约定：回微信只给简短结论，不要把整页 snapshot / 元素详情塞回微信（不强制截断，靠 instructions 约束）。
+- **截图**：`data:image/...` 在文本里仍是占位说明，另落盘 `<FORGE_HUB_DIR>/devtailor/images/shot-<ts>-<n>.<ext>` 并在占位里给路径；文件名只含 `[A-Za-z0-9_-]`，校验解析后路径在目录内，png/jpeg/webp/gif，单张 ≤8MB，单次结果最多 8 张。
+- `plugin.send`（`hub_reply` 到 devtailor）：`to = devtailor-local` 表示全局最近进行中轮次；`isNativeId` 认该固定 id。正常回复请用 `reply` 工具。
+
+## 消息域隔离
+
+devtailor 的内容（元素、selector、outerHTML、截图路径等调试上下文）单独维护，不混入主沟通渠道：
+
+1. 不写 Hub 主历史：`history.ts` 的 `HISTORY_ISOLATED_CHANNELS = {"devtailor"}`，`appendHistory` 对其是 no-op（同时不进搜索索引），hub.ts 入站路径也显式跳过。
+2. 不回放：`readRecentHistory` 对其恒返回空，所以 `hub_replay_history`、`/history`、ready 自动回放都拿不到。
+3. 不离线排队：hub.ts 的 `enqueueInbound` 对其不入队（队列会明文落盘）。无在线实例时 review 直接丢弃（turn 在内存里，需靠后续阶段的超时/提示兜底）。
+4. 不转发其它通道：devtailor 消息只推给订阅的 Claude 实例，Hub 没有跨通道转发。
+5. turn 状态只在内存（`DevTailorServer.turns`）；之后若要持久化，用独立 devtailor store，不落主历史。回复用 `reply`，不用 `hub_reply`。
+6. 微信 turn 调用浏览器工具后，回微信只给简短结论（见上）。
+7. 未覆盖：`/send` 对其它通道仍照常写历史；本隔离只针对 `channel === "devtailor"`。hub.ts 本身没有可单测入口，隔离用 history.ts 层测试覆盖，入队跳过靠代码审查。
+
+## 已迁移 / 尚未迁移
+
+已迁移：守卫、SSE、`/activate`、`/review`、`/cancel`、`/browser-action-result`、BrowserActionRouter、19 个浏览器工具、reply 工具与语义、固定 sender allowlist、meta 透传、截图落盘（占位文字 + 路径）。
+
+尚未迁移：会话持久化/展示会话/`/sessions*`/`/new-session`、元素库实际存储（`/element-targets`）、`/approval-decision` 与 `/question-answer`、权限转发、`/agent-status` + hooks、design docs、入站图片与落盘、完整 prompt builder、回复超时（10 分钟）与 30 秒无响应提示、项目身份与多项目、MCP `image` content（现为占位文字）、`isProcessing` 精确语义、无在线实例时给侧边栏的提示、hub-client 的 meta/工具链端到端自动化测试（hub-client 无 node_modules，仅手工 `bun build` 通过）。
 
 ## 已知注意点
 
-- Hub 的 router 对入站 sender 做 allowlist 校验；`devtailor` 的 sender 是 client_id（`tab_<id>`），阶段 2 需要决定放行策略（例如通道内自动授权回环通道，或固定 sender_id），否则 review 会被当作未授权消息。
 - 开发时若本机还跑着独立 Bridge，会占 34781，通道会跳过；两者同时只能一个。
+- hub-client 的工具列表来自 Hub；Hub 不可达且无缓存时只有 `reply` 和 hub_* 工具。

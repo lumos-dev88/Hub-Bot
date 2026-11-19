@@ -35,6 +35,8 @@ export interface DevTailorServerOptions {
   port?: number;
   log?: (msg: string) => void;
   onReview?: (review: DevTailorReview) => void;
+  /** Called after /cancel ended an in-flight turn (plugin pushes kind=cancel to Claude). */
+  onCancel?: (cancel: { turnId: string; clientId: string }) => void;
   /** SSE disconnect grace before the active tab is released. Default 3000ms. */
   activeClientGraceMs?: number;
   browserActionTimeoutMs?: number;
@@ -48,6 +50,18 @@ interface SseClient {
 interface Turn {
   clientId: string;
   createdAt: number;
+  /** Tail of the last streamed segment (null before the first reply); drives paragraph separators. */
+  tail: string | null;
+}
+
+export type ReplyResult = { ok: true; turnId: string } | { ok: false; error: string };
+
+/** Separator so consecutive reply segments never glue into one line (appendAssistantDelta). */
+export function segmentSeparator(prevTail: string | null): string {
+  if (prevTail === null || prevTail === "") return "";
+  if (prevTail.endsWith("\n\n")) return "";
+  if (prevTail.endsWith("\n")) return "\n";
+  return "\n\n";
 }
 
 class BodyError extends Error {
@@ -132,32 +146,61 @@ export class DevTailorServer {
     return this.clients.has(clientId);
   }
 
-  /** Most recent in-flight turn for a client, if any. */
-  latestTurnFor(clientId: string): string | null {
+  /** Most recent in-flight turn for a client (or across all clients when omitted). */
+  latestTurnFor(clientId?: string): string | null {
     let best: [string, number] | null = null;
     for (const [id, t] of this.turns) {
-      if (t.clientId === clientId && (!best || t.createdAt >= best[1])) best = [id, t.createdAt];
+      if ((clientId === undefined || t.clientId === clientId) && (!best || t.createdAt >= best[1])) best = [id, t.createdAt];
     }
     return best ? best[0] : null;
   }
 
   /**
-   * Reply path: stream text to the turn's client, and with `final` emit the single `done`.
-   * Returns false for unknown/finished turns or disconnected clients (never throws).
+   * Reply path (`reply` tool semantics, see DOM-Review docs/HANDOFF.md): stream `text` to the
+   * turn's client with a paragraph separator between segments; `final` emits the single `done`.
+   * turn_id defaults to the latest in-flight turn. Never throws; returns an error result for
+   * unknown/finished turns, missing turns, empty calls and disconnected clients.
    */
-  reply(turnId: string, text: string, final = true): boolean {
-    const turn = this.turns.get(turnId);
-    if (!turn) return false;
-    if (!this.clients.has(turn.clientId)) {
-      if (final) this.turns.delete(turnId);
-      return false;
+  handleReply(input: { turnId?: string; text?: string; final?: boolean }): ReplyResult {
+    const { text, final } = input;
+    if ((text === undefined || text === null) && final === undefined) {
+      return { ok: false, error: "reply needs text and/or final" };
     }
-    if (text) this.send(turn.clientId, { type: "stream", turnId, delta: text, appendAssistantDelta: true });
-    if (final) {
+    const explicit = typeof input.turnId === "string" && input.turnId !== "";
+    const turnId = explicit ? input.turnId! : this.latestTurnFor();
+    if (!turnId) return { ok: false, error: "No active turn to reply to." };
+    const turn = this.turns.get(turnId);
+    if (!turn) return { ok: false, error: `Turn ${turnId} is not active (finished, cancelled, timed out or unknown). Do not reply to it.` };
+    const isFinal = final === true;
+    if (!this.clients.has(turn.clientId)) {
+      if (isFinal) this.turns.delete(turnId);
+      return { ok: false, error: `Turn ${turnId}: the browser tab is disconnected.` };
+    }
+    if (typeof text === "string" && text) {
+      const delta = segmentSeparator(turn.tail) + text;
+      turn.tail = text;
+      this.send(turn.clientId, { type: "stream", turnId, delta, appendAssistantDelta: true });
+    }
+    if (isFinal) {
       this.turns.delete(turnId);
       this.send(turn.clientId, { type: "done", turnId, reason: "end_turn" });
     }
-    return true;
+    return { ok: true, turnId };
+  }
+
+  /** Back-compat boolean wrapper used by plugin.send(). */
+  reply(turnId: string, text: string, final = true): boolean {
+    return this.handleReply({ turnId, text, final }).ok;
+  }
+
+  /** Cancel the client's latest in-flight turn. Returns the cancelled turn id, or null. */
+  cancelLatest(clientId: string): string | null {
+    const turnId = this.latestTurnFor(clientId);
+    if (!turnId) return null;
+    this.turns.delete(turnId);
+    this.send(clientId, { type: "tool_status", tabId: clientId, toolStatus: "canceled" });
+    this.send(clientId, { type: "done", turnId, tabId: clientId, summary: "Cancelled", reason: "cancelled" });
+    return turnId;
   }
 
   // ── Routing ──────────────────────────────────────────────────────────────
@@ -195,6 +238,8 @@ export class DevTailorServer {
         return this.handleEvents(url, req, res);
       case "POST /review":
         return this.handleReview(req, res);
+      case "POST /cancel":
+        return this.handleCancel(req, res);
       case "POST /activate":
         return this.handleActivate(req, res);
       case "POST /browser-action-result":
@@ -328,7 +373,7 @@ export class DevTailorServer {
       }
       const turnId = randomUUID().replace(/-/g, "").slice(0, 12);
       const pageUrl = typeof msg.payload.pageUrl === "string" ? msg.payload.pageUrl : "";
-      this.turns.set(turnId, { clientId, createdAt: Date.now() });
+      this.turns.set(turnId, { clientId, createdAt: Date.now(), tail: null });
       this.sendJson(res, 202, { ok: true, queued: pending > 0, queueDepth: pending + 1, turnId });
       try {
         this.options.onReview?.({ turnId, clientId, pageUrl, content: buildReviewContent(msg.payload) });
@@ -336,6 +381,26 @@ export class DevTailorServer {
         this.log(`onReview failed: ${err instanceof Error ? err.message : String(err)}`);
         this.send(clientId, { type: "error", turnId, message: "Hub failed to accept the review" });
         this.turns.delete(turnId);
+      }
+    } catch (err) {
+      this.sendBodyError(res, err, "Invalid request body");
+    }
+  }
+
+  private async handleCancel(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    try {
+      const msg = (await this.readJson(req)) as { clientId?: string; tabId?: string };
+      const clientId = msg.clientId || msg.tabId || "default";
+      const turnId = this.cancelLatest(clientId);
+      if (!turnId) {
+        this.sendJson(res, 200, { ok: true, canceled: false, reason: "not_running" });
+        return;
+      }
+      this.sendJson(res, 200, { ok: true, canceled: true });
+      try {
+        this.options.onCancel?.({ turnId, clientId });
+      } catch (err) {
+        this.log(`onCancel failed: ${err instanceof Error ? err.message : String(err)}`);
       }
     } catch (err) {
       this.sendBodyError(res, err, "Invalid request body");
