@@ -1,6 +1,6 @@
 # DevTailor 通道（devtailor-hub）
 
-本项目是 forge-hub（MIT）的二开版本。目标：把 DevTailor Chrome 扩展原来依赖的独立 Bridge（`DOM-Review/devtailor-bridge`，Node/TS）并进 Hub，作为名为 `devtailor` 的通道，让 Hub 成为唯一常驻进程。阶段 1：通道骨架 + 守卫 + SSE + 浏览器动作路由。阶段 2：review/reply/cancel 与浏览器工具经 hub-client 打通（见「阶段 2」）。阶段 3：展示会话与 turn 生命周期（见「阶段 3」）。阶段 4：元素库与项目通道路由（见「阶段 4」）。阶段 5：项目统一从请求头读取 + `/health` 顶层项目（见「阶段 5」）。
+本项目是 forge-hub（MIT）的二开版本。目标：把 DevTailor Chrome 扩展原来依赖的独立 Bridge（`DOM-Review/devtailor-bridge`，Node/TS）并进 Hub，作为名为 `devtailor` 的通道，让 Hub 成为唯一常驻进程。阶段 1：通道骨架 + 守卫 + SSE + 浏览器动作路由。阶段 2：review/reply/cancel 与浏览器工具经 hub-client 打通（见「阶段 2」）。阶段 3：展示会话与 turn 生命周期（见「阶段 3」）。阶段 4：元素库与项目通道路由（见「阶段 4」）。阶段 5：项目统一从请求头读取 + `/health` 顶层项目（见「阶段 5」）。工具调用的开始/结束状态由 MCP 工具层发 `tool_status` SSE 事件上报（见「工具调用事件」）。
 
 ## 通道设计
 
@@ -30,7 +30,7 @@
 
 ## 与原 Bridge 的差异
 
-- 没有 `/agent-status` 守卫例外（hook 上报路由未迁移，因此「无 Origin 也可访问」的例外一律不存在，比 Bridge 更严）。
+- 没有 `/agent-status` 守卫例外：`/agent-status` + hooks 方案**已放弃**，改由 MCP 工具层的 `tool_status` 事件替代（见「工具调用事件」），因此「无 Origin 也可访问」的例外一律不存在，比 Bridge 更严。
 - `/health` 受信字段不同：无 projectId/projectName/agentKey 等（Hub 没有“项目”概念），改为 `hubInstanceId`。
 - （阶段 1/2 描述，阶段 3 已补队列/串行/持久化，见「阶段 3」）`/review` 不做截图落盘；只拼最小文本（页面 URL、用户意图、选中元素 selector/annotation/text），然后转成 Hub 内部消息。每 client 最多 10 个未完成轮次（429）。
 - `/activate` 不关联 projectId/sessionId。
@@ -115,6 +115,34 @@ devtailor 的内容（元素、selector、outerHTML、截图路径等调试上�
 - **CORS**：`Access-Control-Allow-Headers` 含 `X-DevTailor-Project`（阶段 4 已加，未改）。
 - 测试：`project-header.test.ts`（头隔离、body 优先于头、头缺省回落、/health 顶层与未受信、两实例最近活跃）。
 
+## 工具调用事件（tool_status）
+
+AI 状态不再用 `/agent-status` + hooks 上报（**已放弃**：hooks 触发点不准，常与实际工具调用错位），改由 MCP 工具层在浏览器工具调用的开始/结束时直接发 SSE 事件。实现位置：`server.ts#runBrowserAction`（外层包住元素库本地工具与 `PROJECT_MISMATCH` 分支：先发 `running`，再 `await` 真实结果，结尾按结果发终态；异常路径同样发 `error` 后原样抛出），发送方法 `DevTailorServer#emitToolStatus`。
+
+**事件契约**（扩展侧按它实现，不得随意加字段）：
+
+```jsonc
+{
+  "type": "tool_status",
+  "tabId": "…",        // 收到事件的 SSE client
+  "sessionId": "…",    // sendRuntimeEvent 自动补（该 client 当前展示会话）
+  "toolName": "click_page",  // = BrowserActionName，与 browser-tools.ts 的工具名一一对应
+  "requestId": "tool_<uuid>",
+  "toolStatus": "running" | "success" | "error" | "timeout",
+  "errorCode": "NO_ACTIVE_TAB",  // 仅 error/timeout
+  "durationMs": 12               // 仅结束事件，>= 0
+}
+```
+
+- `running`：工具开始时发一次，无 `durationMs`、无 `errorCode`。
+- 结束事件：`success`（`result.ok === true`）/ `timeout`（`error.code === "ACTION_TIMEOUT"`）/ `error`（其余失败，`errorCode` 取 `BrowserActionResult.error.code`，缺失补 `ACTION_FAILED`），带 `durationMs`。
+- **`requestId` 全程一致**：`runBrowserAction` 在调用前自己生成 `tool_<uuid>`，用它做 `tool_status` 的相关 id，并作为该次 `BrowserActionRouter#run` / `runLocalElementAction` 的 `requestId`（扩展回的 `/browser-action-result` 也用同一个），所以同一次调用的开始与结束必然同 id。
+- **不发敏感内容**：只有工具名、id、状态、错误码和耗时；不带工具 arguments/params，不带 `errorMessage` / 错误原文。
+- **发送目标**：优先 `router.activeClientId`；没有活动 client 时发给 `clientProjects` 里与该 `projectId` 兼容（`projectsCompatible`）的所有 SSE client；都没有则静默不发（不抛错）。走 `sendRuntimeEvent`（自动带 `sessionId` 与 `isProcessing`/`processingSessionId`/`activeSessionId`）。
+- **不影响工具结果**：emit 过程的任何异常（例如 SSE 流已死）都被吞掉并记一行 `log`（`[tool_status] emit failed …`），工具返回值与抛出的异常原样透传。
+- `/cancel` 的 `tool_status`（`toolStatus:"canceled"`）**保持不变**：没有 `toolName`/`requestId`/`durationMs`，仍是“取消当前轮次”的信号，与上面工具调用事件共存于同一个 `type`。
+- 测试：`tool-status.test.ts`。
+
 ## 已迁移 / 尚未迁移
 
 已迁移：守卫、SSE、`/activate`、`/review`、`/cancel`、`/browser-action-result`、BrowserActionRouter、19 个浏览器工具、reply 工具与语义、固定 sender allowlist、meta 透传、截图落盘（占位文字 + 路径）。
@@ -125,7 +153,9 @@ devtailor 的内容（元素、selector、outerHTML、截图路径等调试上�
 
 阶段 5 已迁移：`resolveProjectId` 统一项目解析（`X-DevTailor-Project` 头）、`/health` 顶层 `projectId`/`projectName`。
 
-尚未迁移：`/approval-decision` 与 `/question-answer`、权限转发、`/agent-status` + hooks、design docs、入站图片与落盘、完整 prompt builder、Bridge 式的项目身份 / Tab 接管持久化（Hub 仅有实例级 projectId）、MCP `image` content（现为占位文字）、hub-client 的 meta/工具链端到端自动化测试（hub-client 无 node_modules，仅手工 `bun build` 通过）。
+工具调用事件已迁移：`runBrowserAction` 发 `tool_status` running/success/error/timeout（`tool-status.test.ts`）；`/agent-status` + hooks 不迁。
+
+尚未迁移：`/approval-decision` 与 `/question-answer`、权限转发、design docs、入站图片与落盘、完整 prompt builder、Bridge 式的项目身份 / Tab 接管持久化（Hub 仅有实例级 projectId）、MCP `image` content（现为占位文字）、hub-client 的 meta/工具链端到端自动化测试（hub-client 无 node_modules，仅手工 `bun build` 通过）。`/agent-status` + hooks **已放弃**（不迁），AI 状态改由 MCP 工具层的 `tool_status` 事件替代（见「工具调用事件」）。
 
 ## 已知注意点
 

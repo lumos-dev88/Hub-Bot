@@ -14,7 +14,7 @@
 | HTTP/SSE 服务 127.0.0.1:34781，只绑回环 | ✅ | channels/devtailor/server.ts |
 | Host / Origin / X-DevTailor-Client 守卫、CORS 回显 | ✅ | channels/devtailor/guard.ts（规则不得放宽） |
 | /health 无 Origin 仅 {ok, protocolVersion} | ✅ | 受信字段与 Bridge 不同（见 DEVTAILOR.md） |
-| /agent-status 守卫例外（Bearer 令牌，无 Origin） | ⬜ | 任务 C |
+| /agent-status 守卫例外（Bearer 令牌，无 Origin） | ❌ | 不迁：hooks 上报的触发点不准确，改由 MCP 工具层 `tool_status` 事件替代（见「五、AI 状态」） |
 | 端口被占用不杀占用者 | ✅ | ChannelStartSkipError |
 
 ## 二、会话与 turn
@@ -56,7 +56,7 @@
 |---|---|---|
 | ApprovalRouter / QuestionRouter 传输层（/approval-decision、/question-answer） | ⬜ | 任务 D（设计相关） |
 | 权限转发 permission relay（Claude 权限请求 → 侧边栏卡片 → 裁决回传） | ⬜ | 任务 D，需与 Hub 自带审批决定谁生效 |
-| AI 状态（hooks 上报：AgentStatus 状态机、/agent-status、SSE agent_status、claude-plugin/hooks/report.cjs） | ⬜ | 任务 C |
+| AI 状态（hooks 上报：AgentStatus 状态机、/agent-status、SSE agent_status、claude-plugin/hooks/report.cjs） | ✅ | 由 MCP 工具层 `tool_status` 事件替代（`runBrowserAction` → running / success / error / timeout，见 DEVTAILOR.md「工具调用事件」与 tool-status.test.ts）；原 hooks 方案已放弃 |
 | Claude 插件：skills/devtailor-browser、commands/status.md | ⬜ | 启动入口任务（#3） |
 | scripts/claude-devtailor.sh 启动脚本 | ⬜ | 启动入口任务（#3） |
 | /model-config 等已删除路由 | ❌ | Bridge 已删除，不迁 |

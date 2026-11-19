@@ -18,13 +18,15 @@ export function isLocalElementAction(action: string): boolean {
   return LOCAL_ELEMENT_ACTIONS.has(action);
 }
 
+/** `callerRequestId`: correlation id owned by the caller (hub-server tool_status events), else `local_<uuid>`. */
 export function runLocalElementAction(
   store: ElementTargetStore,
   action: BrowserActionName,
   params: Record<string, unknown>,
   projectId: string,
+  callerRequestId?: string,
 ): BrowserActionResult {
-  const requestId = `local_${randomUUID()}`;
+  const requestId = callerRequestId || `local_${randomUUID()}`;
   const fail = (code: string, message: string): BrowserActionResult => ({ requestId, ok: false, error: { code, message } });
   try {
     switch (action) {

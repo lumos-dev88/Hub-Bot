@@ -124,6 +124,12 @@ interface Turn {
 
 export type ReplyResult = { ok: true; turnId: string } | { ok: false; error: string };
 
+/**
+ * Value of the `tool_status` SSE event. `canceled` is the (unchanged) /cancel payload field;
+ * `running` / `success` / `error` / `timeout` describe one browser tool call (start / end).
+ */
+export type ToolStatusValue = "running" | "success" | "error" | "timeout" | "canceled";
+
 /** Separator so consecutive reply segments never glue into one line (appendAssistantDelta). */
 export function segmentSeparator(prevTail: string | null): string {
   if (prevTail === null || prevTail === "") return "";
@@ -323,22 +329,109 @@ export class DevTailorServer {
 
   // ── Public API used by the plugin ────────────────────────────────────────
 
-  /** Any browser tool call proves Claude is alive: refresh every in-flight turn's timers. */
-  runBrowserAction(action: BrowserActionName, params: Record<string, unknown> = {}, projectId = ""): Promise<BrowserActionResult> {
+  /**
+   * Any browser tool call proves Claude is alive: refresh every in-flight turn's timers.
+   * Every call also emits `tool_status` events (running before, success/error/timeout after; see
+   * DEVTAILOR.md 「工具调用事件」). The tool's own result and exceptions are passed through unchanged.
+   */
+  async runBrowserAction(action: BrowserActionName, params: Record<string, unknown> = {}, projectId = ""): Promise<BrowserActionResult> {
     this.touchTurns(projectId);
+    const requestId = `tool_${randomUUID()}`;
+    const startedAt = Date.now();
+    this.emitToolStatus({ projectId, toolName: action, requestId, toolStatus: "running" });
+    try {
+      const result = await this.dispatchBrowserAction(action, params, projectId, requestId);
+      const failed = !result.ok;
+      const code = result.error?.code;
+      this.emitToolStatus({
+        projectId,
+        toolName: action,
+        requestId: result.requestId || requestId,
+        toolStatus: failed ? (code === "ACTION_TIMEOUT" ? "timeout" : "error") : "success",
+        ...(failed ? { errorCode: code || "ACTION_FAILED" } : {}),
+        durationMs: Math.max(0, Date.now() - startedAt),
+      });
+      return result;
+    } catch (err) {
+      this.emitToolStatus({
+        projectId,
+        toolName: action,
+        requestId,
+        toolStatus: "error",
+        errorCode: "ACTION_FAILED",
+        durationMs: Math.max(0, Date.now() - startedAt),
+      });
+      throw err;
+    }
+  }
+
+  /** Route one browser tool call: element library (local store) / project mismatch / SSE round-trip. */
+  private dispatchBrowserAction(
+    action: BrowserActionName,
+    params: Record<string, unknown>,
+    projectId: string,
+    requestId: string,
+  ): Promise<BrowserActionResult> {
     if (isLocalElementAction(action)) {
       // Element library: local store, no taken-over tab needed (Bridge: BrowserActionRouter local handler).
-      return Promise.resolve(runLocalElementAction(this.store, action, params, projectId || this.defaultProjectId()));
+      return Promise.resolve(runLocalElementAction(this.store, action, params, projectId || this.defaultProjectId(), requestId));
     }
     const activeProject = this.router.activeProjectId;
     if (this.router.activeClientId && !DevTailorServer.projectsCompatible(projectId, activeProject)) {
       return Promise.resolve({
-        requestId: "",
+        requestId,
         ok: false,
         error: { code: "PROJECT_MISMATCH", message: "The taken-over tab belongs to another project" },
       });
     }
-    return this.router.run(action, params);
+    return this.router.run(action, params, requestId);
+  }
+
+  /** SSE clients that should see a tool_status event of `projectId` ([] = nobody: emit is a no-op). */
+  private toolStatusTargets(projectId: string): string[] {
+    const active = this.router.activeClientId;
+    if (active) return [active];
+    const out: string[] = [];
+    for (const clientId of this.clients.keys()) {
+      if (DevTailorServer.projectsCompatible(projectId, this.projectOf(clientId))) out.push(clientId);
+    }
+    return out;
+  }
+
+  /**
+   * Emit one `tool_status` frame (never the tool's arguments / error message: name, ids, status,
+   * error code and duration only). Fire-and-forget by design: no target client and any exception
+   * (e.g. a dead SSE stream) are swallowed after logging, so a tool result is never affected.
+   */
+  private emitToolStatus(ev: {
+    projectId: string;
+    toolName: BrowserActionName;
+    requestId: string;
+    toolStatus: ToolStatusValue;
+    errorCode?: string;
+    durationMs?: number;
+  }): void {
+    try {
+      const targets = this.toolStatusTargets(ev.projectId);
+      for (const clientId of targets) {
+        try {
+          const payload: Record<string, unknown> = {
+            type: "tool_status",
+            tabId: clientId,
+            toolName: ev.toolName,
+            requestId: ev.requestId,
+            toolStatus: ev.toolStatus,
+          };
+          if (ev.errorCode !== undefined) payload.errorCode = ev.errorCode;
+          if (ev.durationMs !== undefined) payload.durationMs = ev.durationMs;
+          this.sendRuntimeEvent(clientId, payload, ev.projectId || undefined);
+        } catch (err) {
+          this.log(`[tool_status] emit failed for ${clientId} (${ev.toolName} ${ev.toolStatus}): ${err instanceof Error ? err.message : String(err)}`);
+        }
+      }
+    } catch (err) {
+      this.log(`[tool_status] emit failed (${ev.toolName} ${ev.toolStatus}): ${err instanceof Error ? err.message : String(err)}`);
+    }
   }
 
   hasClient(clientId: string): boolean {
