@@ -365,13 +365,19 @@ export type ApprovalDeliveryResult =
   | { ok: true; sendStatus: number }
   | { ok: false; reason: ApprovalDeliveryReason; sendStatus?: number };
 
-export function sendPendingApprovalResponse(
+/**
+ * Relay one permission verdict (`allow` / `deny`) to a single instance over the instance bus.
+ * Extracted from `sendPendingApprovalResponse` so callers that do not own a pending-table row
+ * (the DevTailor sidebar cards, `channels/devtailor/approval-router.ts`) relay through the very
+ * same path instead of duplicating the `permission_response` payload shape.
+ */
+export function sendPermissionVerdict(
+  instanceId: string,
   requestId: string,
-  pending: PendingPermission,
   behavior: "allow" | "deny",
   source: { channel: string; from: string; fromId: string },
 ): ApprovalDeliveryResult {
-  const instance = getInstances().get(pending.from_instance);
+  const instance = getInstances().get(instanceId);
   if (!instance) {
     return { ok: false, reason: "offline" };
   }
@@ -395,6 +401,15 @@ export function sendPendingApprovalResponse(
   }
 
   return { ok: true, sendStatus };
+}
+
+export function sendPendingApprovalResponse(
+  requestId: string,
+  pending: PendingPermission,
+  behavior: "allow" | "deny",
+  source: { channel: string; from: string; fromId: string },
+): ApprovalDeliveryResult {
+  return sendPermissionVerdict(pending.from_instance, requestId, behavior, source);
 }
 
 export function resolveApprovalFromDashboard(

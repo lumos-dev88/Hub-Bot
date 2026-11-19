@@ -8,6 +8,7 @@ import path from "node:path";
 import { ChannelStartSkipError } from "../../types.js";
 import { getHubDir, isLocked } from "../../config.js";
 import { getInstances, touchInstance } from "../../instance-manager.js";
+import { sendPermissionVerdict } from "../../approval.js";
 import { filterBySubscription } from "../../resolve.js";
 import { SessionStore } from "../../devtailor-store/session-store.js";
 import type { AllowEntry, Allowlist, ChannelPlugin, HubAPI, InboundMessage, SendParams, SendResult } from "../../types.js";
@@ -88,6 +89,10 @@ export interface DevTailorPluginOptions {
   noticeDelayMs?: number;
   activeClientGraceMs?: number;
   browserActionTimeoutMs?: number;
+  /** Sidebar approval card timeout (no decision -> deny). Default 300_000 (the Bridge constant). */
+  approvalTimeoutMs?: number;
+  /** Sidebar question card timeout (no answer -> dismissed). Default 300_000. */
+  questionTimeoutMs?: number;
 }
 
 export interface DevTailorPlugin extends ChannelPlugin {
@@ -143,6 +148,8 @@ export function createDevTailorPlugin(opts: DevTailorPluginOptions = {}): DevTai
         port: opts.port ?? (Number(process.env.DEVTAILOR_PORT) || DEFAULT_DEVTAILOR_PORT),
         activeClientGraceMs: opts.activeClientGraceMs,
         browserActionTimeoutMs: opts.browserActionTimeoutMs,
+        approvalTimeoutMs: opts.approvalTimeoutMs,
+        questionTimeoutMs: opts.questionTimeoutMs,
         // Reviews: screenshots land in <dataDir>/images (same convention as the image store).
         imagesDir: path.join(dataDir, "images"),
         log: (m) => hub.log(m),
@@ -151,6 +158,23 @@ export function createDevTailorPlugin(opts: DevTailorPluginOptions = {}): DevTai
         },
         onCancel: ({ turnId, clientId, projectId }) => {
           hub.pushMessage(inbound("cancel", turnId, clientId, "", CANCEL_CONTENT, target(projectId)));
+        },
+        // Sidebar approval verdict -> the hub-client instance of that project (the same
+        // `permission_response` relay the IM approval uses; see hub-server/approval.ts).
+        onPermissionVerdict: ({ requestId, behavior, projectId }) => {
+          const instanceId = resolveInstance(projectId || undefined)?.instanceId;
+          if (!instanceId) {
+            hub.log(`[approval] ${requestId} ${behavior} dropped: no instance for project ${projectId || "-"}`);
+            return;
+          }
+          const delivery = sendPermissionVerdict(instanceId, requestId, behavior, {
+            channel: "devtailor",
+            from: DEVTAILOR_SENDER_NICKNAME,
+            fromId: DEVTAILOR_SENDER_ID,
+          });
+          if (!delivery.ok) {
+            hub.log(`[approval] ${requestId} ${behavior} not delivered (${delivery.reason})`);
+          }
         },
       };
       const s = new DevTailorServer(serverOpts);

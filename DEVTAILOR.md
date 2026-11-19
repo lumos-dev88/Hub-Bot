@@ -37,6 +37,7 @@
 - 浏览器工具结果里的 `data:image/...` 一律替换为占位说明（Bridge 会转成 MCP image 内容并落盘）。
 - BrowserActionRouter 日志注入（原来写 stderr）。
 - 响应头合并方式不同但语义一致（CORS/Vary 通过 `setHeader` 在所有响应上生效）。
+- 权限转发/审批卡/提问卡：事件字段与 HTTP 契约与 Bridge 一致，但**分发范围更窄**（只发该项目自己的 SSE client，不全局广播）；接入点是 Hub 自带 `/permission-request`，按「有 in-flight turn + 有在线 client」分流，不满足时原 IM 流程完全不变（见「权限转发与审批 / 提问卡」）。
 
 ## 阶段 2：review / reply / 浏览器工具
 
@@ -162,6 +163,87 @@ AI 状态不再用 `/agent-status` + hooks 上报（**已放弃**：hooks 触发
 - `/cancel` 的 `tool_status`（`toolStatus:"canceled"`）**保持不变**：没有 `toolName`/`requestId`/`durationMs`，仍是“取消当前轮次”的信号，与上面工具调用事件共存于同一个 `type`。
 - 测试：`tool-status.test.ts`。
 
+## 权限转发与审批 / 提问卡
+
+把原 Bridge 的「权限转发 + 审批卡 + 提问卡」传输层忠实移植到 Hub。Claude Code 需要工具权限时，
+hub-client（`hub-channel.ts` 的 `permission_request` handler）照旧 POST `/permission-request`；
+**分流规则**决定这次请求是走 Hub 原有 IM 审批，还是变成侧边栏审批卡。
+
+### 分流规则（判据只看请求所属实例的项目）
+
+1. 判据：请求所属实例（`getInstances().get(body.instance)?.projectId`，即 instance-manager.ts 的 ready
+   注册值，与 `routes/devtailor.ts#callerProject` 同一来源）对应的项目，在 `DevTailorServer` 里
+   **同时**满足：
+   - `hasActiveTurnFor(projectId)`：该项目有一个**进行中**（已开始，`processing`）的 turn；
+   - `hasClientFor(projectId)`：该项目有在线的 SSE client。
+2. 两者都满足 → 走侧边栏（`DevTailorServer#requestPermission` → `approval-router.ts`）。此时：
+   - 只推给该项目自己的 SSE client：发起 / 活跃 client 收到 `approval_request`，同项目其余 client 收到
+     `approval_pending` 观察态；**不全局广播**（另一个项目的 client 一条都收不到）、不推任何 IM 通道、
+     不写 chat-history / 主历史 / pendingPermissions / dashboard SSE approval；
+   - 卡片的目标 client：项目里有 turn 的用该 turn 的 client（发起者），否则活跃 tab，最后才是该项目第一个
+     在线 client（Bridge 的 `activeClientId ?? live[0]` 语义，但限定在被分流判据确认过的项目内）；
+   - `tool_name` / `description` / `input_preview` **只进卡片**，不进 Hub 日志（日志只有 `approvalId`、
+     状态、耗时）。
+3. 任一不满足 → **完全走原有 IM 流程**，行为不变（注册 pending、按 `approval_channels` 推送、
+   homeland / dashboard 审批、`yes/no <id>` 回复）。缺 projectId 的实例也按不满足处理。
+
+### 事件契约（与 Bridge 完全一致，扩展侧已按它实现，不要改字段）
+
+```jsonc
+// 发给发起/活跃 client
+{ "type": "approval_request", "approvalId": "approval_<uuid>", "toolCallId": "abcde",
+  "toolName": "Bash", "action": "执行 shell 命令", "risk": "medium", "detail": "npm run build",
+  "sessionId": "…" }
+// 发给同项目其余 client（观察态）
+{ "type": "approval_pending", "approvalId": "approval_<uuid>", "toolName": "Bash", "targetClientId": "tab-a" }
+// 裁决 / 超时 / 取消后发给该项目所有 client
+{ "type": "approval_resolved", "approvalId": "approval_<uuid>", "decision": "approved" | "rejected" | "cancelled", "reason": "timeout" }
+```
+
+提问卡同理（`question-router.ts`）：`question_request {type, questionId, toolCallId?, turnId?, questions[]}`、
+`question_pending {type, questionId, targetClientId}`、`question_resolved {type, questionId, answered, reason?}`。
+
+### 裁决回传
+
+- `POST /approval-decision {approvalId, decision:'approved'|'rejected'}` → `DevTailorServer#decideApproval`
+  → `ApprovalRouter#receiveDecision`；200 `{ok:true}` 第一次生效，409 `{ok:false}` 重复/未知，
+  400 缺 `approvalId` 或 decision 非法（与 Bridge 同）。
+- 回传：`DevTailorServer` 只在**显式裁决**时调用 `onPermissionVerdict`，`plugin.ts` 用
+  `hub-server/approval.ts#sendPermissionVerdict`（从 `sendPendingApprovalResponse` 抽出的同一个
+  `permission_response` 回传函数，`sendPendingApprovalResponse` 现在是它的薄包装）发给该项目的
+  hub-client 实例 → MCP permission 通知。超时 / 取消 / 停止**什么都不回传**，终端弹窗继续有效
+  （Bridge `requestChannelPermission` 的 `null` 语义）。
+- `POST /question-answer {questionId, answers}` → `QuestionRouter#receiveAnswer`，同样的 200 / 409 / 400。
+- `POST /activate` 照 Bridge 的 `resendPending` 重发该项目仍在等答案的卡片。
+- 两个路由都是带扩展 Origin / `X-DevTailor-Client` 头的普通 POST，守卫现有规则已覆盖，**没有例外**。
+- `/permission-request` 走侧边栏时仍返回 `200 {success:true, pushed:["devtailor"]}`：hub-client 只在
+  `!success` 或非 503 错误时 auto-deny，回 `success` 才能把「无裁决」留给终端弹窗。
+
+### 超时与取消
+
+- 300 秒无裁决按 deny（`APPROVAL_TIMEOUT_MS`，与原 `ApprovalRouter` 常量一致），广播
+  `approval_resolved(decision:'rejected', reason:'timeout')`，**不回传** deny（终端接管）。
+- turn 被 `/cancel`、正常结束（`final`）或超时时，该项目的未决卡片全部取消：
+  `approval_resolved(decision:'cancelled', reason:'cancelled')`，agent 侧拿到 `cancelled` 而非 allow；
+  提问卡按 dismissed（`answered:false`）收尾。取消按**项目**匹配（卡片本身不带 turnId，与分流的判据
+  一致）：同一项目里两个 tab 各有一轮时，任一轮结束会取消该项目的未决卡片。`server.stop()` 取消全部
+  未决卡片。
+
+### 不落盘、日志不含内容
+
+卡片状态只在本进程内存里（`ApprovalRouter` / `QuestionRouter` 的 Map + `DevTailorServer` 的
+`approvalProjects` / `questionProjects`）：不写 session store、不写 `state/_hub/pending.json`、
+不进 chat-history、不发 homeland / dashboard 审批事件。日志只有 `approval_<uuid>` / `question_<uuid>`、
+裁决状态和耗时，**没有** `tool_name` / `description` / `input_preview`。
+
+### 提问卡现状
+
+`QuestionRouter` 在 Hub 里与 Bridge 一样**没有生产调用方**：传输层（`requestQuestion` /
+`answerQuestion` / `/question-answer` / 事件）+ 测试已就绪，触发入口（Claude 的提问工具）尚未接。
+`DEVTAILOR_ASK_TIMEOUT` 之类配置不新增，超时常量走 `DevTailorPluginOptions.questionTimeoutMs`。
+
+测试：`approval-router.test.ts` / `question-router.test.ts`（原 Bridge 单测逐条迁移）、`approval-wiring.test.ts`（真实插件 + 随机端口 + 临时目录 + 假 hub-client：分流两条路径、回传到正确实例、超时、/cancel 取消卡片、日志不含内容、多 client 的 pending 观察态、路由状态码）。
+
 ## 已迁移 / 尚未迁移
 
 已迁移：守卫、SSE、`/activate`、`/review`、`/cancel`、`/browser-action-result`、BrowserActionRouter、19 个浏览器工具、reply 工具与语义、固定 sender allowlist、meta 透传、截图落盘（占位文字 + 路径）、完整 prompt builder 与设计规范注入（见「/review 内容与设计规范接线」）。
@@ -178,7 +260,9 @@ AI 状态不再用 `/agent-status` + hooks 上报（**已放弃**：hooks 触发
 
 任务 G 已迁移（启动入口，见「启动入口」）：`scripts/claude-devtailor.sh`（改用 `server:hub` 的 development channel，内建 Hub / 34781 / MCP 注册 / skill 检查，导出 `DEVTAILOR_PROJECT_DIR`）、`scripts/install-devtailor-skill.sh`、`skills/devtailor-browser/SKILL.md`（Hub 形态重写，并入旧 `/status` 内容）。**插件形态与 `commands/` 不迁**（hub-client 已是用户级 MCP server `hub`，skills 直接装到 `~/.claude/skills/`），**hooks 不迁**。测试 `tests/launch.test.ts`。
 
-尚未迁移：`/approval-decision` 与 `/question-answer`、权限转发、Bridge 式的项目身份 / Tab 接管持久化（Hub 仅有实例级 projectId）、工具结果截图转 MCP `image` content（现为占位文字 + 落盘路径）、hub-client 的 meta/工具链端到端自动化测试（hub-client 无 node_modules，仅手工 `bun build` 通过）。`/agent-status` + hooks **已放弃**（不迁），AI 状态改由 MCP 工具层的 `tool_status` 事件替代（见「工具调用事件」）。hub-client 的 `DEVTAILOR_META_KEYS` 仍只取 4 个基础键（`has_images` / `image_paths` 已在 `raw` 里，未扩 meta）。启动入口脚本尚未在真实 claude 会话里端到端验证（`--dangerously-load-development-channels server:hub` + 用户参数透传只做了 dry-run 与单测）。
+任务 D 已迁移（见「权限转发与审批 / 提问卡」）：`ApprovalRouter` / `QuestionRouter` 传输层、`POST /approval-decision`、`POST /question-answer`、权限转发 permission relay（分流规则：in-flight turn + 在线 SSE client 才走侧边栏，否则原 IM 流程不变）；测试 `approval-router.test.ts` / `question-router.test.ts` / `approval-wiring.test.ts`。
+
+尚未迁移：Bridge 式的项目身份 / Tab 接管持久化（Hub 仅有实例级 projectId）、提问卡的触发入口（`QuestionRouter` 传输层就绪但无生产调用方）、工具结果截图转 MCP `image` content（现为占位文字 + 落盘路径）、hub-client 的 meta/工具链端到端自动化测试（hub-client 无 node_modules，仅手工 `bun build` 通过）。`/agent-status` + hooks **已放弃**（不迁），AI 状态改由 MCP 工具层的 `tool_status` 事件替代（见「工具调用事件」）。hub-client 的 `DEVTAILOR_META_KEYS` 仍只取 4 个基础键（`has_images` / `image_paths` 已在 `raw` 里，未扩 meta）。 启动入口脚本尚未在真实 claude 会话里端到端验证（`--dangerously-load-development-channels server:hub` + 用户参数透传只做了 dry-run 与单测）。
 
 ## 启动入口
 

@@ -21,6 +21,10 @@ import { SessionStore } from "../../devtailor-store/session-store.js";
 import type { StoredMessage } from "../../devtailor-store/session-store.js";
 import { BrowserActionRouter } from "./browser-action-router.js";
 import type { BrowserActionName, BrowserActionResult } from "./browser-action-types.js";
+import { ApprovalRouter } from "./approval-router.js";
+import type { ApprovalEvent } from "./approval-router.js";
+import { QuestionRouter } from "./question-router.js";
+import type { QuestionAnswerInput, QuestionEvent, QuestionRequestPayload } from "./question-router.js";
 import { formatDenyLog, guardRequest } from "./guard.js";
 import { isLocalElementAction, runLocalElementAction } from "./element-local.js";
 import { DisplaySessions } from "./sessions.js";
@@ -40,6 +44,9 @@ export const DEVTAILOR_PROJECT_HEADER = "x-devtailor-project";
 export const DEFAULT_REPLY_TIMEOUT_MS = 10 * 60 * 1000;
 /** Notification written but no reply / tool call within this window -> one transient hint per process. */
 export const DEFAULT_NOTICE_DELAY_MS = 30 * 1000;
+/** Sidebar approval / question card lifetime without an answer (same constant as the Bridge). */
+export const APPROVAL_TIMEOUT_MS = 300_000;
+export const QUESTION_TIMEOUT_MS = 300_000;
 export const REPLY_TIMEOUT_MESSAGE =
   "Claude 长时间没有回复，请检查终端里的 Claude Code 会话是否仍在运行/是否在等待你确认权限";
 export const WAIT_NOTICE_TEXT =
@@ -102,6 +109,16 @@ export interface DevTailorServerOptions {
   browserActionTimeoutMs?: number;
   replyTimeoutMs?: number;
   noticeDelayMs?: number;
+  /** Sidebar approval card timeout (no decision -> deny). Default 300_000, same as the Bridge. */
+  approvalTimeoutMs?: number;
+  /** Question card timeout (no answer -> dismissed). Default 300_000, same as the Bridge. */
+  questionTimeoutMs?: number;
+  /**
+   * A sidebar approval was answered: relay `allow`/`deny` back to the hub-client instance that
+   * raised the permission request (plugin.ts -> hub-server's instance bus). Never called for a
+   * timeout / cancelled / stopped approval (the terminal dialog stays in charge then).
+   */
+  onPermissionVerdict?: (verdict: { requestId: string; behavior: "allow" | "deny"; projectId: string }) => void;
 }
 
 /** Context handed to routes registered through `registerRoute` (extension point, e.g. /element-targets). */
@@ -124,6 +141,14 @@ export type DevTailorRouteHandler = (ctx: DevTailorRouteContext) => void | Promi
 interface SseClient {
   id: string;
   res: ServerResponse;
+}
+
+/** Which SSE clients a sidebar card event may reach (no global broadcast, ever). */
+interface CardScope {
+  /** Project of the request; only that project's clients see the pending/resolved events. */
+  projectId: string;
+  /** Client that received `approval_request` / `question_request` (the card's owner). */
+  clientId: string | null;
 }
 
 interface PendingReview {
@@ -202,6 +227,10 @@ class BodyError extends Error {
 
 export class DevTailorServer {
   readonly router: BrowserActionRouter;
+  /** Sidebar approval cards (permission relay). See `approval-router.ts` / DEVTAILOR.md. */
+  readonly approvals: ApprovalRouter;
+  /** Sidebar question cards. Transport only — no production trigger yet (see DEVTAILOR.md). */
+  readonly questions: QuestionRouter;
   readonly instanceId = randomUUID();
   readonly store: SessionStore;
   readonly sessions: DisplaySessions;
@@ -230,6 +259,16 @@ export class DevTailorServer {
   private readonly replyTimeoutMs: number;
   private readonly noticeDelayMs: number;
   private readonly hasOnlineInstance: (projectId?: string) => boolean;
+  /**
+   * Scope of every in-flight sidebar card: the project it belongs to (bounds `*_pending` /
+   * `*_resolved` to that project's SSE clients and `/cancel`) and the client it was addressed to.
+   */
+  private readonly approvalCards = new Map<string, CardScope>();
+  private readonly questionCards = new Map<string, CardScope>();
+  /** Project of the card being created right now (set around `request()`, read by `noteCard`). */
+  private cardProjectHint: string | null = null;
+  /** Id of the card created by the last `request()` call (same mechanism, see `noteCard`). */
+  private lastCardId: string | null = null;
 
   constructor(private readonly options: DevTailorServerOptions = {}) {
     this.port = options.port ?? DEFAULT_DEVTAILOR_PORT;
@@ -248,6 +287,20 @@ export class DevTailorServer {
       (clientId, event) => this.send(clientId, event as unknown as Record<string, unknown>),
       options.browserActionTimeoutMs ?? 15000,
       this.log,
+    );
+    // Sidebar cards. Never broadcast globally (DEVTAILOR.md「权限转发」): every event is scoped to
+    // the project of the approval/question it belongs to, and no IM channel is ever touched.
+    this.approvals = new ApprovalRouter(
+      (clientId, event) => this.sendApproval(clientId, event),
+      (event) => this.broadcastApproval(event),
+      () => this.activeCardTarget(),
+      options.approvalTimeoutMs ?? APPROVAL_TIMEOUT_MS,
+    );
+    this.questions = new QuestionRouter(
+      (clientId, event) => this.sendQuestion(clientId, event),
+      (event) => this.broadcastQuestion(event),
+      () => this.activeCardTarget(),
+      options.questionTimeoutMs ?? QUESTION_TIMEOUT_MS,
     );
   }
 
@@ -370,6 +423,11 @@ export class DevTailorServer {
     this.releaseTimers.clear();
     for (const turn of this.turns.values()) this.clearTurnTimers(turn);
     this.router.stop();
+    // Bridge rule: a stopped server relays no verdicts. Pending cards resolve `cancelled` / dismissed.
+    this.approvals.stop();
+    this.questions.stop();
+    this.approvalCards.clear();
+    this.questionCards.clear();
     for (const c of this.clients.values()) c.res.end();
     this.clients.clear();
     this.turns.clear();
@@ -497,6 +555,248 @@ export class DevTailorServer {
     return this.clients.has(clientId);
   }
 
+  /** Is a turn of `projectId` in flight (started; queued reviews do not count)? */
+  hasActiveTurnFor(projectId: string): boolean {
+    for (const t of this.processing.values()) {
+      if (DevTailorServer.projectsCompatible(projectId, t.projectId)) return true;
+    }
+    return false;
+  }
+
+  /** Is an SSE client of `projectId` connected? */
+  hasClientFor(projectId: string): boolean {
+    for (const clientId of this.clients.keys()) {
+      if (DevTailorServer.projectsCompatible(projectId, this.projectOf(clientId))) return true;
+    }
+    return false;
+  }
+
+  /**
+   * Division rule of the permission relay (`routes/approval.ts` asks this): a permission request of
+   * `projectId` goes to the sidebar only when that project has an in-flight turn AND a connected SSE
+   * client. Otherwise the Hub's own IM approval flow is used, unchanged.
+   */
+  canApproveInSidebar(projectId: string): boolean {
+    return this.hasActiveTurnFor(projectId) && this.hasClientFor(projectId);
+  }
+
+  /**
+   * Sidebar approval card for one Claude Code permission request — port of the Bridge's
+   * `WSServer#requestChannelPermission`. Resolves `'allow'` / `'deny'` only for an explicit click;
+   * `null` means "no verdict" (no compatible SSE client, 300s timeout, turn cancelled, server
+   * stopped) — nothing is relayed then, so the terminal's permission dialog stays in charge.
+   *
+   * Only ids / state / elapsed time are logged: `tool_name`, `description` and `input_preview` never
+   * reach the Hub log. Nothing is written to chat history, the pending table or an IM channel.
+   */
+  async requestPermission(input: {
+    requestId: string;
+    toolName: string;
+    description: string;
+    inputPreview: string;
+    projectId?: string;
+  }): Promise<"allow" | "deny" | null> {
+    const projectId = input.projectId ?? "";
+    const target = this.cardTargetClient(projectId);
+    // No browser UI at all: relay nothing so the terminal's dialog takes over.
+    if (!target) return null;
+    const startedAt = Date.now();
+    // `dispatch()` inside request() runs synchronously, so the hint / last id are still current.
+    this.cardProjectHint = projectId;
+    this.lastCardId = null;
+    const pending = this.approvals.request({
+      toolCallId: input.requestId,
+      toolName: input.toolName,
+      action: input.description,
+      risk: "medium",
+      detail: input.inputPreview,
+    }, { targetClientId: target });
+    this.cardProjectHint = null;
+    const approvalId = this.lastCardId;
+    this.lastCardId = null;
+    const result = await pending;
+    if (approvalId) this.approvalCards.delete(approvalId);
+    this.log(
+      `[approval] ${approvalId ?? "(unknown)"} ` +
+      `${result.cancelled ? `cancelled(${result.reason ?? "cancelled"})` : (result.reason ?? result.decision)} ` +
+      `(${Math.max(0, Date.now() - startedAt)}ms)`,
+    );
+    if (result.decision === "approved") {
+      this.relayVerdict(input.requestId, "allow", projectId);
+      return "allow";
+    }
+    if (result.decision === "rejected" && !result.cancelled && !result.reason) {
+      this.relayVerdict(input.requestId, "deny", projectId);
+      return "deny";
+    }
+    return null;
+  }
+
+  /**
+   * Sidebar question card — port of the Bridge's `QuestionRouter` wiring. `null` = dismissed
+   * (no answer: no client, timeout or stop); an answer is never invented.
+   *
+   * Transport only: no production caller yet (see DEVTAILOR.md「权限转发与审批/提问卡」).
+   */
+  async requestQuestion(input: QuestionRequestPayload & { projectId?: string }): Promise<Record<string, string | true> | null> {
+    const projectId = input.projectId ?? "";
+    this.cardProjectHint = projectId;
+    this.lastCardId = null;
+    const pending = this.questions.request({
+      toolCallId: input.toolCallId,
+      turnId: input.turnId,
+      questions: input.questions,
+    });
+    this.cardProjectHint = null;
+    const questionId = this.lastCardId;
+    this.lastCardId = null;
+    const answers = await pending;
+    if (questionId) this.questionCards.delete(questionId);
+    if (questionId) {
+      this.log(`[question] ${questionId} ${answers ? "answered" : "dismissed"} (${input.questions.length} question(s))`);
+    }
+    return answers;
+  }
+
+  /** Answer one pending question card (POST /question-answer). false = unknown / already answered. */
+  answerQuestion(input: QuestionAnswerInput): boolean {
+    return this.questions.receiveAnswer(input);
+  }
+
+  /** Decide one pending approval card (POST /approval-decision). false = unknown / already decided. */
+  decideApproval(input: { approvalId: string; decision: "approved" | "rejected"; feedback?: string }): boolean {
+    return this.approvals.receiveDecision(input);
+  }
+
+  /**
+   * Cancel every pending sidebar card of `projectId` (`/cancel`, a turn ending or a turn timeout):
+   * the pending promise resolves `cancelled` / dismissed, nothing is relayed to the instance —
+   * the same rule as the Bridge's `ApprovalRouter#cancel`. Another project's cards stay untouched.
+   */
+  cancelCardsFor(projectId: string, reason: "cancelled" | "stopped" = "cancelled"): void {
+    const belongs = (scope: CardScope) => scope.projectId === projectId || scope.projectId === "";
+    for (const [approvalId, scope] of [...this.approvalCards]) {
+      if (!belongs(scope)) continue;
+      // Cancel first (it broadcasts `approval_resolved` while the scope is still known), then forget.
+      const cancelled = this.approvals.cancel(approvalId, reason);
+      if (cancelled) this.approvalCards.delete(approvalId);
+    }
+    for (const [questionId, scope] of [...this.questionCards]) {
+      if (!belongs(scope)) continue;
+      const answered = this.questions.receiveAnswer({ questionId, answers: null });
+      if (answered) this.questionCards.delete(questionId);
+    }
+  }
+
+  /** Relay a sidebar verdict to the hub-client instance that raised the request (never for timeout). */
+  private relayVerdict(requestId: string, behavior: "allow" | "deny", projectId: string): void {
+    try {
+      this.options.onPermissionVerdict?.({ requestId, behavior, projectId });
+    } catch (err) {
+      this.log(`[approval] verdict relay failed (${err instanceof Error ? err.message : String(err)})`);
+    }
+  }
+
+  /**
+   * Client that receives a card: the active tab of that project, else the client of that project's
+   * in-flight turn (the turn initiator), else its first live SSE client. Never another project's.
+   */
+  private cardTargetClient(projectId: string): string | null {
+    const active = this.router.activeClientId;
+    if (active && this.clients.has(active) && DevTailorServer.projectsCompatible(projectId, this.projectOf(active))) return active;
+    for (const turn of this.processing.values()) {
+      if (!DevTailorServer.projectsCompatible(projectId, turn.projectId)) continue;
+      if (this.clients.has(turn.clientId)) return turn.clientId;
+    }
+    for (const [clientId, client] of this.clients) {
+      if (client.res.destroyed) continue;
+      if (DevTailorServer.projectsCompatible(projectId, this.projectOf(clientId))) return clientId;
+    }
+    return null;
+  }
+
+  /**
+   * Default target of a card being created (`QuestionRouter` asks through its `getActiveClientId`).
+   * The project hint is set around `request()`, so a card reaches the SSE client of its own project
+   * even when no tab has been taken over; outside a request the Bridge rule applies (active tab).
+   */
+  private activeCardTarget(): string | null {
+    if (this.cardProjectHint !== null) return this.cardTargetClient(this.cardProjectHint);
+    return this.router.activeClientId;
+  }
+
+  /**
+   * Remember which project (and which client) a card belongs to. Called from the routers'
+   * send/broadcast callbacks, which run synchronously inside `request()` (so `cardProjectHint` is
+   * still the request's project).
+   */
+  private noteCard(
+    kind: "approval" | "question",
+    id: string | undefined,
+    targetClientId?: string | null,
+  ): CardScope | undefined {
+    if (!id) return undefined;
+    this.lastCardId = id;
+    const map = kind === "approval" ? this.approvalCards : this.questionCards;
+    const known = map.get(id);
+    if (known) return known;
+    const scope: CardScope = {
+      projectId: this.cardProjectHint ?? (targetClientId ? this.projectOf(targetClientId) : ""),
+      clientId: targetClientId ?? (this.cardProjectHint !== null ? this.cardTargetClient(this.cardProjectHint) : null),
+    };
+    map.set(id, scope);
+    return scope;
+  }
+
+  private sendApproval(clientId: string, event: ApprovalEvent): boolean {
+    if (event.type !== "approval_request") return this.send(clientId, event as unknown as Record<string, unknown>);
+    this.noteCard("approval", event.approvalId, clientId);
+    // The card contract lists `sessionId` (the sidebar keys the card to a session); every other
+    // field is the Bridge's `approval_request` verbatim, nothing else is added.
+    const sessionId = this.sessions.activeId(this.projectOf(clientId));
+    return this.send(clientId, {
+      ...(event as unknown as Record<string, unknown>),
+      ...(sessionId ? { sessionId } : {}),
+    });
+  }
+
+  /** `approval_pending` / `approval_resolved`: the card's project + owner only — never a broadcast. */
+  private broadcastApproval(event: ApprovalEvent): void {
+    const target = event.type === "approval_pending" ? event.targetClientId : null;
+    if (event.type !== "approval_resolved") this.noteCard("approval", event.approvalId, target);
+    this.sendCard(this.approvalCards.get(event.approvalId), event as unknown as Record<string, unknown>);
+  }
+
+  private sendQuestion(clientId: string, event: QuestionEvent): boolean {
+    if (event.type === "question_request") this.noteCard("question", event.questionId, clientId);
+    return this.send(clientId, event as unknown as Record<string, unknown>);
+  }
+
+  private broadcastQuestion(event: QuestionEvent): void {
+    const target = event.type === "question_pending" ? event.targetClientId : null;
+    if (event.type !== "question_resolved") this.noteCard("question", event.questionId, target);
+    this.sendCard(this.questionCards.get(event.questionId), event as unknown as Record<string, unknown>);
+  }
+
+  /**
+   * Send one card event to the scope's clients: the owner always, the rest of the project's clients
+   * only while the project is known (`approval_pending` / `question_pending` observers). An unknown
+   * scope falls back to the active tab alone — a card event is never sent to everybody.
+   */
+  private sendCard(scope: CardScope | undefined, msg: Record<string, unknown>): void {
+    // The pending event answers "who owns this card?" — record it before anyone reads the scope.
+    if (scope && typeof msg.targetClientId === "string" && msg.targetClientId) scope.clientId = msg.targetClientId;
+    const projectId = scope?.projectId ?? "";
+    const owner = scope?.clientId ?? null;
+    if (owner) this.send(owner, msg);
+    if (!projectId) return;
+    for (const clientId of this.clients.keys()) {
+      if (clientId === owner) continue;
+      if (!DevTailorServer.projectsCompatible(projectId, this.projectOf(clientId))) continue;
+      this.send(clientId, msg);
+    }
+  }
+
   /** Most recent in-flight (started) turn for a client (or across all clients when omitted). */
   latestTurnFor(clientId?: string, projectId?: string): string | null {
     let best: Turn | null = null;
@@ -588,6 +888,9 @@ export class DevTailorServer {
     this.clearTurnTimers(turn);
     this.turns.delete(turn.turnId);
     if (this.processing.get(turn.clientId) === turn) this.processing.delete(turn.clientId);
+    // A turn that ends (final reply, /cancel, timeout) can no longer act on an approval: its pending
+    // sidebar cards are cancelled, so the agent gets `cancelled` and never a late allow.
+    this.cancelCardsFor(turn.projectId, "cancelled");
   }
 
   private armTimeout(turn: Turn): void {
@@ -742,6 +1045,10 @@ export class DevTailorServer {
         return this.handleActivate(req, res, url);
       case "POST /browser-action-result":
         return this.handleBrowserActionResult(req, res);
+      case "POST /approval-decision":
+        return this.handleApprovalDecision(req, res);
+      case "POST /question-answer":
+        return this.handleQuestionAnswer(req, res);
       case "GET /health":
         return this.handleHealth(url, req, res, guard.trusted);
       case "POST /new-session":
@@ -876,9 +1183,59 @@ export class DevTailorServer {
       const projectId = this.requestProjectId(req, url, msg) || this.clientProjects.get(clientId) || this.defaultProjectId();
       this.router.activate(clientId, projectId || null, null);
       this.broadcastActiveClient();
+      // Bridge behaviour: a (re)connecting / activated tab gets the cards still awaiting an answer.
+      this.approvals.resendPending(clientId);
+      this.questions.resendPending(clientId);
       this.sendJson(res, 200, { ok: true, activeClientId: clientId });
     } catch (err) {
       this.sendBodyError(res, err, "Invalid request");
+    }
+  }
+
+  /**
+   * POST /approval-decision — the sidebar clicked "allow" / "deny". Contract of the Bridge:
+   * 400 without `approvalId` + a valid `decision`, 200 `{ok:true}` for the first decision,
+   * 409 `{ok:false}` for an unknown / already decided id. Never logs the tool name or the preview.
+   */
+  private async handleApprovalDecision(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    try {
+      const body = (await this.readJson(req)) as { approvalId?: unknown; decision?: unknown; feedback?: unknown };
+      const approvalId = typeof body.approvalId === "string" ? body.approvalId : "";
+      const decision: "approved" | "rejected" | null =
+        body.decision === "approved" ? "approved" : body.decision === "rejected" ? "rejected" : null;
+      if (!approvalId || !decision) {
+        this.sendJson(res, 400, { ok: false, error: "Missing approvalId or decision" });
+        return;
+      }
+      const startedAt = Date.now();
+      const accepted = this.approvals.receiveDecision({
+        approvalId,
+        decision,
+        feedback: typeof body.feedback === "string" ? body.feedback : undefined,
+      });
+      this.log(`[approval] ${approvalId} ${accepted ? decision : "rejected-unknown"} (${Math.max(0, Date.now() - startedAt)}ms)`);
+      this.sendJson(res, accepted ? 200 : 409, { ok: accepted });
+    } catch (err) {
+      this.sendBodyError(res, err, "Invalid approval decision");
+    }
+  }
+
+  /** POST /question-answer — Bridge contract: 400 without `questionId`, 200 first answer, 409 otherwise. */
+  private async handleQuestionAnswer(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    try {
+      const body = (await this.readJson(req)) as { questionId?: unknown; answers?: unknown };
+      const questionId = typeof body.questionId === "string" ? body.questionId : "";
+      if (!questionId) {
+        this.sendJson(res, 400, { ok: false, error: "Missing questionId" });
+        return;
+      }
+      const answers = body.answers && typeof body.answers === "object"
+        ? (body.answers as Record<string, string | true>)
+        : null;
+      const accepted = this.questions.receiveAnswer({ questionId, answers });
+      this.sendJson(res, accepted ? 200 : 409, { ok: accepted });
+    } catch (err) {
+      this.sendBodyError(res, err, "Invalid question answer");
     }
   }
 
