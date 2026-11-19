@@ -4,18 +4,12 @@
  * any web page can reach 127.0.0.1:34781 (simple requests skip preflight, DNS
  * rebinding is possible), so this is the only thing between a page and the Hub.
  *
- * `/agent-status` is the single documented exception (a Claude Code hook
- * subprocess, not a browser): it is the only Origin-less request this guard
- * lets through without the extension client header, and the hook token is
- * verified by the route itself (`agent-status-service.ts`). A browser Origin
- * (a web page, `null`, …) is still refused there like anywhere else, so nothing
- * else on the Hub is exempt — everything but GET/OPTIONS /health requires an
- * extension Origin or the extension client header.
+ * Differences from the Bridge: the `/agent-status` hook exemption is NOT
+ * ported (no hook route exists in the Hub yet) — everything but GET/OPTIONS
+ * /health requires an extension Origin or the extension client header.
  */
 
 import type { IncomingMessage } from "node:http";
-
-import { AGENT_STATUS_PATH } from "./agent-status-service.js";
 
 /** Optional: pin to a single extension id (chrome-extension://<id>). */
 export const EXTENSION_ID_ENV = "DEVTAILOR_EXTENSION_ID";
@@ -55,11 +49,6 @@ export function validateExtensionOrigin(origin: string): string | null {
  *   (Chrome service-worker GETs carry no Origin; pages cannot send custom headers
  *   without a preflight, and the preflight carries the page Origin and is refused).
  * - Page Origins never ride on the client header.
- * - `/agent-status` is the single documented exception: the caller is a Claude
- *   Code hook subprocess, not a browser, so an Origin-less request to that exact
- *   path is let through to the route, which verifies the hook token itself (and
- *   answers 405 for anything but POST). A browser Origin — including `null` —
- *   never reaches it. Nothing else is exempt.
  */
 export function guardRequest(req: IncomingMessage, pathname: string, port: number): GuardResult {
   const host = String(req.headers.host || "").toLowerCase();
@@ -70,13 +59,8 @@ export function guardRequest(req: IncomingMessage, pathname: string, port: numbe
   const rawOrigin = req.headers.origin;
   const origin = typeof rawOrigin === "string" ? rawOrigin : null;
   const isHealth = pathname === "/health" && (req.method === "GET" || req.method === "OPTIONS");
-  // Hook report from a non-browser caller: the one path reachable without an
-  // extension Origin. It is token-authenticated by the route (POST) or answers
-  // 405; it never serves data, and a browser Origin is still refused below.
-  const isAgentStatus = pathname === AGENT_STATUS_PATH;
 
   if (!origin) {
-    if (isAgentStatus) return { allowed: true, origin: null, trusted: false };
     const clientError = validateExtensionClientHeader(req.headers[EXTENSION_CLIENT_HEADER]);
     if (!clientError) return { allowed: true, origin: null, trusted: true };
     return isHealth
@@ -85,8 +69,6 @@ export function guardRequest(req: IncomingMessage, pathname: string, port: numbe
   }
   const originError = validateExtensionOrigin(origin);
   if (originError) {
-    // A browser Origin (web page CSRF attempt, `null` sandbox origin, …) never
-    // reaches /agent-status either: only the empty-Origin path is exempt.
     // /health stays reachable for liveness checks, but without CORS access or details.
     return isHealth
       ? { allowed: true, origin: null, trusted: false }
