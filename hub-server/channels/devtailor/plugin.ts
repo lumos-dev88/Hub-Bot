@@ -18,6 +18,8 @@ import { setActiveDevTailorPlugin } from "./runtime.js";
 import { fallbackDevTailorProject, listDevTailorProjects, resolveDevTailorInstance } from "./projects.js";
 import type { ResolvedInstance } from "./projects.js";
 import { mountElementRoutes } from "./element-mount.js";
+import { mountDesignDocs } from "./design-docs-mount.js";
+import type { DesignDocs } from "./design-docs.js";
 
 /** Fixed sender id for every devtailor inbound message (real client id goes to raw.client_id). */
 export const DEVTAILOR_SENDER_ID = "devtailor-local";
@@ -35,14 +37,36 @@ export function ensureDevTailorAllowlist(hub: HubAPI): void {
   hub.setState("allowlist", { ...allowlist, allowed: [...allowlist.allowed, { id: DEVTAILOR_SENDER_ID, nickname: DEVTAILOR_SENDER_NICKNAME }] });
 }
 
-function inbound(kind: "review" | "cancel", turnId: string, clientId: string, pageUrl: string, content: string, targetInstanceId?: string): InboundMessage {
+/**
+ * Hub InboundMessage of a review / cancel. `raw` is what hub-client turns into channel meta:
+ * its four base keys (kind / turn_id / page_url / client_id) plus, for a review, every key of
+ * `review-content.ts`'s meta (has_images / image_count / image_paths) verbatim.
+ */
+function inbound(
+  kind: "review" | "cancel",
+  turnId: string,
+  clientId: string,
+  pageUrl: string,
+  content: string,
+  targetInstanceId?: string,
+  meta?: Record<string, string>,
+): InboundMessage {
+  // The four base keys are written last so they always describe this message (meta.page_url is
+  // truncated to 500 chars; raw keeps the full one like before).
+  const raw: Record<string, unknown> = {
+    ...(kind === "review" ? meta ?? {} : {}),
+    kind,
+    turn_id: turnId,
+    page_url: pageUrl,
+    client_id: clientId,
+  };
   return {
     ...(targetInstanceId ? { targetInstanceId } : {}),
     channel: "devtailor",
     from: DEVTAILOR_SENDER_NICKNAME,
     fromId: DEVTAILOR_SENDER_ID,
     content,
-    raw: { kind, turn_id: turnId, page_url: pageUrl, client_id: clientId },
+    raw,
   };
 }
 
@@ -69,6 +93,8 @@ export interface DevTailorPluginOptions {
 export interface DevTailorPlugin extends ChannelPlugin {
   /** Underlying server (null before start / after stop). For hub-client tool wiring and tests. */
   readonly server: DevTailorServer | null;
+  /** Design-spec library mounted on the server (null before start / after stop). */
+  readonly designDocs: DesignDocs | null;
   /** Browser tools bound to the router; hub-client can expose these as MCP tools later. */
   browserTools(opts?: { projectId?: string }): ReturnType<typeof createBrowserTools>;
 }
@@ -77,6 +103,7 @@ export function createDevTailorPlugin(opts: DevTailorPluginOptions = {}): DevTai
   let server: DevTailorServer | null = null;
   let hubRef: HubAPI | null = null;
   let store: SessionStore | null = null;
+  let designDocs: DesignDocs | null = null;
 
   const plugin: DevTailorPlugin = {
     name: "devtailor",
@@ -85,6 +112,9 @@ export function createDevTailorPlugin(opts: DevTailorPluginOptions = {}): DevTai
     capabilities: ["text"],
     get server() {
       return server;
+    },
+    get designDocs() {
+      return designDocs;
     },
 
     async start(hub: HubAPI): Promise<void> {
@@ -113,9 +143,11 @@ export function createDevTailorPlugin(opts: DevTailorPluginOptions = {}): DevTai
         port: opts.port ?? (Number(process.env.DEVTAILOR_PORT) || DEFAULT_DEVTAILOR_PORT),
         activeClientGraceMs: opts.activeClientGraceMs,
         browserActionTimeoutMs: opts.browserActionTimeoutMs,
+        // Reviews: screenshots land in <dataDir>/images (same convention as the image store).
+        imagesDir: path.join(dataDir, "images"),
         log: (m) => hub.log(m),
         onReview: (review) => {
-          hub.pushMessage(inbound("review", review.turnId, review.clientId, review.pageUrl, review.content, target(review.projectId)));
+          hub.pushMessage(inbound("review", review.turnId, review.clientId, review.pageUrl, review.content, target(review.projectId), review.meta));
         },
         onCancel: ({ turnId, clientId, projectId }) => {
           hub.pushMessage(inbound("cancel", turnId, clientId, "", CANCEL_CONTENT, target(projectId)));
@@ -123,6 +155,12 @@ export function createDevTailorPlugin(opts: DevTailorPluginOptions = {}): DevTai
       };
       const s = new DevTailorServer(serverOpts);
       mountElementRoutes(s);
+      // Design specs (DESIGN.md): files in <dataDir>/design/<project>/<uuid>.md, metadata in the
+      // session store. Mounted right where the element routes are; the returned instance feeds
+      // the /review prompt (`server.designDocPaths`). Its lifetime is the plugin's.
+      const docs = mountDesignDocs(s, { dataDir, store: s.store, log: (m) => hub.log(m) });
+      designDocs = docs;
+      s.setDesignDocs(docs);
       try {
         const port = await s.start();
         server = s;
@@ -131,6 +169,8 @@ export function createDevTailorPlugin(opts: DevTailorPluginOptions = {}): DevTai
         hub.reportReady();
       } catch (err) {
         const code = (err as NodeJS.ErrnoException)?.code;
+        designDocs = null;
+        s.setDesignDocs(null);
         if (code === "EADDRINUSE") {
           // Never kill whoever holds the port (could be a standalone Bridge).
           store?.close();
@@ -165,7 +205,11 @@ export function createDevTailorPlugin(opts: DevTailorPluginOptions = {}): DevTai
       const s = server;
       server = null;
       setActiveDevTailorPlugin(null);
-      if (s) await s.stop();
+      if (s) {
+        s.setDesignDocs(null);
+        await s.stop();
+      }
+      designDocs = null;
       store?.close();
       store = null;
       hubRef?.log("stopped");

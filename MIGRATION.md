@@ -36,9 +36,9 @@
 
 | 项 | 状态 | 说明 |
 |---|---|---|
-| buildPrompt 完整版（URL、意图、selector、组件、样式、outerHTML、bbox） | ⬜ | **任务 A**（当前只有最小文本，核心缺口） |
-| 截图落盘 + `## Screenshots` 路径清单（8MB、格式白名单、文件名受控） | ⬜ | 任务 A |
-| 设计规范 DESIGN.md（上传/启停/删除，路径注入 prompt） | ⬜ | 任务 B |
+| buildPrompt 完整版（URL、意图、selector、组件、样式、outerHTML、bbox） | ✅ | prompt-builder.ts，`/review` 经 review-content.ts 调用（review-wiring.test.ts） |
+| 截图落盘 + `## Screenshots` 路径清单（8MB、格式白名单、文件名受控） | ✅ | inbound-images.ts + review-content.ts，落 `<dataDir>/images/<turnId>-<n>.<ext>`（review-wiring.test.ts） |
+| 设计规范 DESIGN.md（上传/启停/删除，路径注入 prompt） | ✅ | design-docs.ts + design-docs-mount.ts，插件挂载 `/design-docs` 并经 `server.designDocPaths` 注入 `## Design Spec`（review-wiring.test.ts） |
 | 元素库 HTTP 路由 + 三个本地 MCP 工具 | ✅ | element-routes/element-mount/element-local |
 
 ## 四、浏览器工具

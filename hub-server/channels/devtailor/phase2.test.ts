@@ -73,7 +73,12 @@ describe("devtailor allowlist (fixed sender)", () => {
       assert.ok(al.ok);
       if (al.ok) assert.ok(al.allowlist.allowed.some((e) => isAuthorizedSenderMatch(m.channel, getAuthSenderId(m), e.id)));
       assert.ok(isAllowedSender("devtailor", m.fromId));
-      assert.deepStrictEqual(m.raw, { kind: "review", turn_id: res.json().turnId, page_url: "http://x/", client_id: "tab_a" });
+      // The four base keys stay; review-content meta (has_images / image_count / …) rides along.
+      assert.deepStrictEqual(
+        { kind: m.raw.kind, turn_id: m.raw.turn_id, page_url: m.raw.page_url, client_id: m.raw.client_id },
+        { kind: "review", turn_id: res.json().turnId, page_url: "http://x/", client_id: "tab_a" },
+      );
+      assert.strictEqual(m.raw.has_images, "false");
       const inst = new Map([["i1", { tag: "x" } as any]]);
       const routed = route(m, inst, {} as any);
       assert.strictEqual(routed.failure, undefined);

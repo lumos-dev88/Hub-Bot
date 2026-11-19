@@ -43,7 +43,13 @@ describe("devtailor plugin", () => {
       const m = pushed[0];
       assert.strictEqual(m.channel, "devtailor");
       assert.strictEqual(m.fromId, "devtailor-local");
-      assert.deepStrictEqual(m.raw, { kind: "review", turn_id: res.json().turnId, page_url: "http://x/", client_id: "tab_p" });
+      assert.deepStrictEqual(
+        { kind: m.raw.kind, turn_id: m.raw.turn_id, page_url: m.raw.page_url, client_id: m.raw.client_id },
+        { kind: "review", turn_id: res.json().turnId, page_url: "http://x/", client_id: "tab_p" },
+      );
+      // review-content meta keys ride along (screenshots / design spec wiring).
+      assert.strictEqual(m.raw.has_images, "false");
+      assert.strictEqual(m.raw.image_count, "0");
       assert.strictEqual(plugin.isNativeId!("tab_p"), true);
 
       const sent = await plugin.send({ to: "tab_p", content: "answer", type: "text" });

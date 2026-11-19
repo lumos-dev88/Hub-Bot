@@ -32,7 +32,7 @@
 
 - 没有 `/agent-status` 守卫例外：`/agent-status` + hooks 方案**已放弃**，改由 MCP 工具层的 `tool_status` 事件替代（见「工具调用事件」），因此「无 Origin 也可访问」的例外一律不存在，比 Bridge 更严。
 - `/health` 受信字段不同：无 projectId/projectName/agentKey 等（Hub 没有“项目”概念），改为 `hubInstanceId`。
-- （阶段 1/2 描述，阶段 3 已补队列/串行/持久化，见「阶段 3」）`/review` 不做截图落盘；只拼最小文本（页面 URL、用户意图、选中元素 selector/annotation/text），然后转成 Hub 内部消息。每 client 最多 10 个未完成轮次（429）。
+- （阶段 1/2 描述，阶段 3 已补队列/串行/持久化，见「阶段 3」）`/review` 不再只拼最小文本：现在推给 Claude 的是完整 prompt + 截图落盘 + 设计规范（见「/review 内容与设计规范接线」）。每 client 最多 10 个未完成轮次（429）。
 - `/activate` 不关联 projectId/sessionId。
 - 浏览器工具结果里的 `data:image/...` 一律替换为占位说明（Bridge 会转成 MCP image 内容并落盘）。
 - BrowserActionRouter 日志注入（原来写 stderr）。
@@ -115,6 +115,25 @@ devtailor 的内容（元素、selector、outerHTML、截图路径等调试上�
 - **CORS**：`Access-Control-Allow-Headers` 含 `X-DevTailor-Project`（阶段 4 已加，未改）。
 - 测试：`project-header.test.ts`（头隔离、body 优先于头、头缺省回落、/health 顶层与未受信、两实例最近活跃）。
 
+## /review 内容与设计规范接线
+
+把已合入但没被 `server.ts` / `plugin.ts` 使用的三个模块接进通道。**不改这些模块本身的语义**（`prompt-builder.ts` / `review-content.ts` / `inbound-images.ts` / `design-docs*.ts` 一行未动）。
+
+- **发给 Claude 的 content**：`/review` 收到 payload 后调用 `review-content.ts#buildReviewContent(payload, { turnId, imagesDir, designDocPaths, clientId })`，得到 `{ content, meta }`：
+  - `content` = `buildPrompt` 的完整文本（`## Current Page`、`## User Intent`、`## Marked Elements (n total)` 及每条的 selector / annotation / 组件文件与名字 / computed style / outerHTML / bounding box；没有标记元素时是 `No elements were marked` 提示），有截图时再接 `## Screenshots` 路径清单 + 「用 Read 工具看」提示，有启用的设计规范时中间还有 `## Design Spec` 段。
+  - `turnId` 就是本轮 turn 的 id（12 位 hex，仍是 `/review` 202 里返回的那个）；截图文件名因此是 `<turnId>-<n>.<ext>`。
+  - `imagesDir` = `<dataDir>/images`（`plugin.start` 里 `path.join(dataDir, "images")` 传给 `DevTailorServerOptions.imagesDir`；`dataDir` 默认 `<FORGE_HUB_DIR>/devtailor`，与 `images.ts#imagesDir()` 同一约定）。`DevTailorServer` 未注入时回落到 `imagesDir()`。
+  - `clientId` = 发起该 SSE 的 client（`body.clientId || body.tabId || "default"`）。
+  - `designDocPaths` = `designDocs.getEnabledDesignDocPaths(projectId)`，projectId 是本轮 review 的项目（见「阶段 5」的统一解析）；没挂设计规范时是 `[]`（查一次出错也只记一行 log，不让 review 失败）。
+  - **截图落盘/超限语义沿用 `inbound-images.ts`**：png/jpeg/webp/gif，单张 ≤8MB，写不进/格式不符就跳过并在 content 里留 `- (skipped) screenshot <n>: <原因>`，`has_images` 相应为 `false`。超限或落盘失败**不会**让 `/review` 失败。
+  - 内容在 **enqueue 时**算好放进队列条目（`PendingReview.content/meta`），轮次真正开始时原样推给 Hub（`onReview`），所以排队期间启停设计规范不影响已排队的 review。
+- **meta 透传**：`DevTailorReview` 新增 `meta`（`review-content.ts` 的 `kind / turn_id / page_url / client_id / has_images / image_count / image_paths`），`plugin.ts#inbound` 把它并进 `InboundMessage.raw`，再写最后 4 个基础键（`kind / turn_id / page_url / client_id`）以保证描述本条消息。hub-client 的 `DEVTAILOR_META_KEYS` 目前只取这 4 个，其余键留在 raw 里（后续要用直接加进那个数组即可）。`kind=cancel` 的 raw 不变。
+- **设计规范路由**：`plugin.start` 在 `mountElementRoutes(s)` 之后、`s.start()` 之前调用 `mountDesignDocs(s, { dataDir, store: s.store, log })`（与元素库同一挂载位置、同一 dataDir/store/log 传法），把返回的 `DesignDocs` 交给 `s.setDesignDocs(docs)`：`/review` 时通过 `server.designDocPaths(projectId)` 读；`plugin.designDocs` 暴露实例。生命周期随 `start`/`stop`（stop 时 `setDesignDocs(null)`，start 失败也清空）。
+  - GET/POST `/design-docs`（以及 `/design-docs/toggle`、`/design-docs/delete`）走 `registerRoute`，即**在守卫之后**：只接受扩展 Origin 或 `X-DevTailor-Client` 头。
+  - 文件落在 `<dataDir>/design/<项目段>/<uuid>.md`，元数据存 session store 的 `design_docs` 设置键；项目隔离、10 份上限、256KB 上限、id 校验都在 `design-docs.ts` 里（未改）。
+- **只有一句话的 review**（`items` 为空）正常工作：content 是 `## Current Page` + `## User Intent` + `No elements were marked…`，没有 `## Marked Elements (…)` 段。
+- 测试：`review-wiring.test.ts`（真实插件 + 随机端口 + 临时目录 + 假 Hub）：两个标记元素的完整 prompt（`## Marked Elements (2 total)`、selector、outerHTML）、截图真实落在 `<dataDir>/images` 且 `## Screenshots` 列出路径、启用/停用设计规范、另一项目的规范不串、无元素只有一句话、GET/POST `/design-docs` 经真实 server 可达且无扩展 Origin/头时 403。
+
 ## 工具调用事件（tool_status）
 
 AI 状态不再用 `/agent-status` + hooks 上报（**已放弃**：hooks 触发点不准，常与实际工具调用错位），改由 MCP 工具层在浏览器工具调用的开始/结束时直接发 SSE 事件。实现位置：`server.ts#runBrowserAction`（外层包住元素库本地工具与 `PROJECT_MISMATCH` 分支：先发 `running`，再 `await` 真实结果，结尾按结果发终态；异常路径同样发 `error` 后原样抛出），发送方法 `DevTailorServer#emitToolStatus`。
@@ -145,7 +164,7 @@ AI 状态不再用 `/agent-status` + hooks 上报（**已放弃**：hooks 触发
 
 ## 已迁移 / 尚未迁移
 
-已迁移：守卫、SSE、`/activate`、`/review`、`/cancel`、`/browser-action-result`、BrowserActionRouter、19 个浏览器工具、reply 工具与语义、固定 sender allowlist、meta 透传、截图落盘（占位文字 + 路径）。
+已迁移：守卫、SSE、`/activate`、`/review`、`/cancel`、`/browser-action-result`、BrowserActionRouter、19 个浏览器工具、reply 工具与语义、固定 sender allowlist、meta 透传、截图落盘（占位文字 + 路径）、完整 prompt builder 与设计规范注入（见「/review 内容与设计规范接线」）。
 
 阶段 3 已迁移：展示会话持久化、`/new-session`、`/sessions*`、串行队列、reply 增量持久化、cancel 清队列、超时与 30 秒提示、无实例错误、`isProcessing` 语义、SSE session 字段。
 
@@ -153,9 +172,11 @@ AI 状态不再用 `/agent-status` + hooks 上报（**已放弃**：hooks 触发
 
 阶段 5 已迁移：`resolveProjectId` 统一项目解析（`X-DevTailor-Project` 头）、`/health` 顶层 `projectId`/`projectName`。
 
+任务 F 已迁移（接线，见「/review 内容与设计规范接线」）：完整 prompt builder、入站截图落盘 + `## Screenshots` 路径清单、设计规范（`/design-docs` 路由 + 路径注入 prompt）；测试 `review-wiring.test.ts`。
+
 工具调用事件已迁移：`runBrowserAction` 发 `tool_status` running/success/error/timeout（`tool-status.test.ts`）；`/agent-status` + hooks 不迁。
 
-尚未迁移：`/approval-decision` 与 `/question-answer`、权限转发、design docs、入站图片与落盘、完整 prompt builder、Bridge 式的项目身份 / Tab 接管持久化（Hub 仅有实例级 projectId）、MCP `image` content（现为占位文字）、hub-client 的 meta/工具链端到端自动化测试（hub-client 无 node_modules，仅手工 `bun build` 通过）。`/agent-status` + hooks **已放弃**（不迁），AI 状态改由 MCP 工具层的 `tool_status` 事件替代（见「工具调用事件」）。
+尚未迁移：`/approval-decision` 与 `/question-answer`、权限转发、Bridge 式的项目身份 / Tab 接管持久化（Hub 仅有实例级 projectId）、工具结果截图转 MCP `image` content（现为占位文字 + 落盘路径）、hub-client 的 meta/工具链端到端自动化测试（hub-client 无 node_modules，仅手工 `bun build` 通过）。`/agent-status` + hooks **已放弃**（不迁），AI 状态改由 MCP 工具层的 `tool_status` 事件替代（见「工具调用事件」）。hub-client 的 `DEVTAILOR_META_KEYS` 仍只取 4 个基础键（`has_images` / `image_paths` 已在 `raw` 里，未扩 meta）。
 
 ## 已知注意点
 

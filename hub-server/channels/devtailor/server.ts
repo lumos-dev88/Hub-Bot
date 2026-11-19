@@ -1,7 +1,13 @@
 /**
  * DevTailor HTTP/SSE server (loopback only), ported from devtailor-bridge
- * `ws-server.ts` — phase 1 subset: guard, /events, /activate, /health,
- * /browser-action-result, /review (inbound only). See DEVTAILOR.md.
+ * `ws-server.ts` — guard, /events, /activate, /health, /browser-action-result,
+ * /review, /cancel and the session routes, plus the routes other modules mount
+ * through `registerRoute` (/element-targets, /design-docs). See DEVTAILOR.md.
+ *
+ * `/review` content is the full `buildPrompt` text plus the `## Screenshots`
+ * list (`review-content.ts`, which also writes the screenshots) and the enabled
+ * `DESIGN.md` paths of the review's project (`design-docs.ts`, mounted by
+ * `plugin.ts`).
  *
  * Logging goes through the injected `log` (hub.log → hub.log file). Nothing here
  * may write to stdout.
@@ -19,6 +25,10 @@ import { formatDenyLog, guardRequest } from "./guard.js";
 import { isLocalElementAction, runLocalElementAction } from "./element-local.js";
 import { DisplaySessions } from "./sessions.js";
 import type { ReviewPayloadLike } from "./sessions.js";
+import { imagesDir as defaultImagesDir } from "./images.js";
+import { buildReviewContent } from "./review-content.js";
+import type { ReviewPromptPayload } from "./prompt-builder.js";
+import type { DesignDocs } from "./design-docs.js";
 
 /** Bumped when the extension <-> hub HTTP/SSE contract changes incompatibly. */
 export const DEVTAILOR_PROTOCOL_VERSION = 1;
@@ -47,7 +57,10 @@ export interface DevTailorReview {
   projectId: string;
   sessionId: string;
   pageUrl: string;
+  /** Full prompt text + `## Screenshots` list (see `review-content.ts`). */
   content: string;
+  /** Notification meta of `review-content.ts` (kind / turn_id / page_url / client_id / image keys). */
+  meta: Record<string, string>;
 }
 
 export interface DevTailorServerOptions {
@@ -72,6 +85,18 @@ export interface DevTailorServerOptions {
   onReview?: (review: DevTailorReview) => void;
   /** Called after /cancel ended an in-flight turn (plugin pushes kind=cancel to Claude). */
   onCancel?: (cancel: { turnId: string; clientId: string; projectId: string }) => void;
+  /**
+   * Directory the review screenshots are written to (files: `<turnId>-<n>.<ext>`).
+   * Default: `imagesDir()` of `images.ts` (`<FORGE_HUB_DIR>/devtailor/images`); the plugin
+   * passes `<dataDir>/images`, the same convention.
+   */
+  imagesDir?: string;
+  /**
+   * Design-spec library the prompt builder asks for the review's enabled DESIGN.md paths.
+   * `plugin.ts` mounts it with `mountDesignDocs` and hands the instance over through
+   * `setDesignDocs`; without one the prompt has no `## Design Spec` section.
+   */
+  designDocs?: DesignDocs | null;
   /** SSE disconnect grace before the active tab is released. Default 3000ms. */
   activeClientGraceMs?: number;
   browserActionTimeoutMs?: number;
@@ -106,6 +131,10 @@ interface PendingReview {
   payload: ReviewPayloadLike & { pageUrl?: unknown };
   projectId: string;
   sessionId: string;
+  /** Notification text built at enqueue time (full prompt + screenshots + design spec). */
+  content: string;
+  /** Notification meta of `review-content.ts`, passed to the Hub unchanged. */
+  meta: Record<string, string>;
 }
 
 interface Turn {
@@ -186,6 +215,10 @@ export class DevTailorServer {
   private queues = new Map<string, PendingReview[]>();
   /** Last project a client talked about (events carry that project's active session). */
   private clientProjects = new Map<string, string>();
+  /** Design-spec library of /design-docs (set by the plugin after mountDesignDocs). */
+  private designDocs: DesignDocs | null;
+  /** Directory the review screenshots are written to (default: `imagesDir()`). */
+  private readonly imagesDirOption: string | null;
   private extraRoutes = new Map<string, DevTailorRouteHandler>();
   /** Parameterized routes (`:name` segments), matched after exact routes. */
   private patternRoutes: Array<{ method: string; segments: string[]; handler: DevTailorRouteHandler }> = [];
@@ -206,6 +239,8 @@ export class DevTailorServer {
     this.replyTimeoutMs = options.replyTimeoutMs ?? (envTimeout > 0 ? envTimeout : DEFAULT_REPLY_TIMEOUT_MS);
     this.noticeDelayMs = options.noticeDelayMs ?? DEFAULT_NOTICE_DELAY_MS;
     this.hasOnlineInstance = options.hasOnlineInstance ?? (() => true);
+    this.designDocs = options.designDocs ?? null;
+    this.imagesDirOption = options.imagesDir ?? null;
     this.ownsStore = !options.store;
     this.store = options.store ?? new SessionStore(":memory:", { log: this.log });
     this.sessions = new DisplaySessions(this.store);
@@ -258,6 +293,30 @@ export class DevTailorServer {
   defaultProjectId(): string {
     if (this.options.defaultProjectId) return this.options.defaultProjectId();
     return this.options.fallbackProject?.().projectId ?? "";
+  }
+
+  /**
+   * Hand over the design-spec library once `mountDesignDocs` created it (`plugin.ts` does this
+   * right after mounting the routes). `null` detaches it (plugin stop); the prompt then has no
+   * `## Design Spec` section.
+   */
+  setDesignDocs(docs: DesignDocs | null): void {
+    this.designDocs = docs;
+  }
+
+  /** Directory the review screenshots are written to (`<dataDir>/images` by convention). */
+  get imagesDir(): string {
+    return this.imagesDirOption ?? defaultImagesDir();
+  }
+
+  /** Enabled DESIGN.md paths of a project ([] when no design-spec library is mounted). */
+  designDocPaths(projectId: string): string[] {
+    try {
+      return this.designDocs?.getEnabledDesignDocPaths(projectId) ?? [];
+    } catch (err) {
+      this.log(`design docs lookup failed: ${err instanceof Error ? err.message : String(err)}`);
+      return [];
+    }
   }
 
   /**
@@ -599,7 +658,7 @@ export class DevTailorServer {
       try {
         this.options.onReview?.({
           turnId: turn.turnId, clientId, projectId, sessionId: display.id,
-          pageUrl: str(pending.payload.pageUrl), content: buildReviewContent(pending.payload),
+          pageUrl: str(pending.payload.pageUrl), content: pending.content, meta: pending.meta,
         });
         return;
       } catch (err) {
@@ -837,6 +896,23 @@ export class DevTailorServer {
     }
   }
 
+  /** Payload → notification text + meta of `review-content.ts` (screenshots land in `imagesDir`). */
+  private reviewContent(
+    payload: ReviewPayloadLike & { pageUrl?: unknown },
+    turnId: string,
+    projectId: string,
+    clientId: string,
+  ): ReturnType<typeof buildReviewContent> {
+    // The extension's JSON is untrusted: `buildPrompt` skips every mistyped field, so the
+    // payload is handed over as-is (same convention as `ReviewPromptPayload`'s doc comment).
+    return buildReviewContent(payload as ReviewPromptPayload, {
+      turnId,
+      imagesDir: this.imagesDir,
+      designDocPaths: this.designDocPaths(projectId),
+      clientId,
+    });
+  }
+
   private async handleReview(req: IncomingMessage, res: ServerResponse, url: URL): Promise<void> {
     try {
       const msg = (await this.readJson(req)) as {
@@ -877,6 +953,8 @@ export class DevTailorServer {
       const turnId = randomUUID().replace(/-/g, "").slice(0, 12);
       const queueDepth = queue.length + 1;
       const isProcessing = this.processing.has(clientId);
+      // Full prompt + screenshots (written now, keyed by the turn id) + design spec paths.
+      const { content, meta } = await this.reviewContent(msg.payload, turnId, projectId, clientId);
       this.sendJson(res, 202, {
         ok: true,
         queued: isProcessing || queueDepth > 1,
@@ -885,7 +963,7 @@ export class DevTailorServer {
         isProcessing,
         turnId,
       });
-      queue.push({ turnId, payload: msg.payload, projectId, sessionId: display.id });
+      queue.push({ turnId, payload: msg.payload, projectId, sessionId: display.id, content, meta });
       this.queues.set(clientId, queue);
       this.sendRuntimeEvent(clientId, { type: "queue_status", tabId: clientId, sessionId: display.id, queueDepth: queue.length }, projectId);
       this.startNext(clientId);
@@ -1065,20 +1143,3 @@ export class DevTailorServer {
   }
 }
 
-/** Minimal prompt text for phase 1 (screenshots / design docs / richer prompt are not migrated). */
-export function buildReviewContent(payload: { pageUrl?: unknown; userIntent?: unknown; items?: unknown }): string {
-  const lines: string[] = [];
-  if (typeof payload.pageUrl === "string" && payload.pageUrl) lines.push(`Page: ${payload.pageUrl}`);
-  if (typeof payload.userIntent === "string" && payload.userIntent) lines.push("", payload.userIntent);
-  if (Array.isArray(payload.items) && payload.items.length) {
-    lines.push("", "Selected elements:");
-    payload.items.slice(0, 50).forEach((raw, i) => {
-      const it = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>;
-      const parts = [`${i + 1}. ${String(it.selector ?? "")}`.trim()];
-      if (typeof it.annotation === "string" && it.annotation) parts.push(`note: ${it.annotation}`);
-      if (typeof it.text === "string" && it.text) parts.push(`text: ${it.text.slice(0, 200)}`);
-      lines.push(parts.join(" | "));
-    });
-  }
-  return lines.join("\n");
-}
