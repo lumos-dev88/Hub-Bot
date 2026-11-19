@@ -176,7 +176,40 @@ AI 状态不再用 `/agent-status` + hooks 上报（**已放弃**：hooks 触发
 
 工具调用事件已迁移：`runBrowserAction` 发 `tool_status` running/success/error/timeout（`tool-status.test.ts`）；`/agent-status` + hooks 不迁。
 
-尚未迁移：`/approval-decision` 与 `/question-answer`、权限转发、Bridge 式的项目身份 / Tab 接管持久化（Hub 仅有实例级 projectId）、工具结果截图转 MCP `image` content（现为占位文字 + 落盘路径）、hub-client 的 meta/工具链端到端自动化测试（hub-client 无 node_modules，仅手工 `bun build` 通过）。`/agent-status` + hooks **已放弃**（不迁），AI 状态改由 MCP 工具层的 `tool_status` 事件替代（见「工具调用事件」）。hub-client 的 `DEVTAILOR_META_KEYS` 仍只取 4 个基础键（`has_images` / `image_paths` 已在 `raw` 里，未扩 meta）。
+任务 G 已迁移（启动入口，见「启动入口」）：`scripts/claude-devtailor.sh`（改用 `server:hub` 的 development channel，内建 Hub / 34781 / MCP 注册 / skill 检查，导出 `DEVTAILOR_PROJECT_DIR`）、`scripts/install-devtailor-skill.sh`、`skills/devtailor-browser/SKILL.md`（Hub 形态重写，并入旧 `/status` 内容）。**插件形态与 `commands/` 不迁**（hub-client 已是用户级 MCP server `hub`，skills 直接装到 `~/.claude/skills/`），**hooks 不迁**。测试 `tests/launch.test.ts`。
+
+尚未迁移：`/approval-decision` 与 `/question-answer`、权限转发、Bridge 式的项目身份 / Tab 接管持久化（Hub 仅有实例级 projectId）、工具结果截图转 MCP `image` content（现为占位文字 + 落盘路径）、hub-client 的 meta/工具链端到端自动化测试（hub-client 无 node_modules，仅手工 `bun build` 通过）。`/agent-status` + hooks **已放弃**（不迁），AI 状态改由 MCP 工具层的 `tool_status` 事件替代（见「工具调用事件」）。hub-client 的 `DEVTAILOR_META_KEYS` 仍只取 4 个基础键（`has_images` / `image_paths` 已在 `raw` 里，未扩 meta）。启动入口脚本尚未在真实 claude 会话里端到端验证（`--dangerously-load-development-channels server:hub` + 用户参数透传只做了 dry-run 与单测）。
+
+## 启动入口
+
+入口是一个 bash 脚本：`scripts/claude-devtailor.sh [claude 参数...]`。**在要调试的目标项目目录里运行**（脚本不要求在项目里：可以放进 PATH、用绝对路径调用，项目目录固定取 `pwd -P`）。
+
+```bash
+cd ~/code/my-app
+<本仓库>/scripts/claude-devtailor.sh            # 透传 claude 参数，如 --resume abc
+```
+
+逐步行为（`set -euo pipefail`，任何一步失败都给可执行的下一步并以非 0 退出，除非标注“只提示”）：
+
+1. **同意提醒（stderr）**：告知 `--dangerously-load-development-channels` 允许 hub 通道向本会话注入消息。
+2. **claude CLI**：不在 PATH → 退出并给安装提示；`claude --version` 能解析且 < 2.1.80 → 只 warn（不拦）。
+3. **项目身份**：`PWD_REAL = pwd -P`，`projectId = sha256(PWD_REAL)` 前 12 位十六进制（`shasum -a 256` / `sha256sum`，算法与 `hub-client/hub-channel.ts` 的 `resolveProjectIdentity` 完全一致），`projectName = basename`；打印一行 `claude-devtailor: project=<name> id=<id>`（stderr）。
+4. **Hub 存活**：`curl -fsS -m 2 ${FORGE_HUB_URL:-http://127.0.0.1:9900}/health`。不活 → 退出，提示 `launchctl kickstart -k gui/$(id -u)/com.forge-hub`。**脚本绝不自己启动 Hub**（Hub 由 launchd KeepAlive 托管，抢着起会互相挤掉）。
+5. **devtailor 通道**：`curl -fsS -m 2 http://127.0.0.1:${DEVTAILOR_PORT:-34781}/health`（无 Origin 只返回 `{ok, protocolVersion}`，够证明端口被通道占着）。没响应时用 `lsof -nP -iTCP:34781 -sTCP:LISTEN` 分三种情况：端口空闲 → Hub 没启动 devtailor 通道（提示看 Hub 日志，常见原因是启动时端口被占触发 `ChannelStartSkipError`）；占用者 pid ≠ Hub 端口（从 `FORGE_HUB_URL` 取的 9900）的监听 pid → 明确报“被其他进程占用，可能是旧 DevTailor Bridge”，给 kill 提示；占着但 `/health` 不响应 → 同上按“不是 Hub 的通道”处理。
+6. **MCP 注册**：用 `bun -e`（没有 bun 用 `node -e`）解析 `~/.claude.json`（不 grep），要求 `mcpServers.hub` 存在且 `args[0]` 文件存在；否则提示 `bun cli.ts install` 后退出。
+7. **skill**：`~/.claude/skills/devtailor-browser/SKILL.md` 不存在 → 只打印一行 `scripts/install-devtailor-skill.sh` 提示，**不阻塞**。
+8. **环境**：`export DEVTAILOR_PROJECT_DIR="$PWD_REAL"`（让 hub-client 精确上报本项目）、`export MCP_PROTOCOL_NEGOTIATION=legacy`（保险：docs 里 channel 握手兼容，旧脚本也有）。`FORGE_HUB_URL` / `FORGE_HUB_DIR` 只在用户自己设置时自然继承，脚本不设置。
+9. **exec**：`cd "$PWD_REAL"` 后 `exec claude --dangerously-load-development-channels "${DEVTAILOR_CHANNEL_ENTRY:-server:hub}" "$@"`。
+
+**为什么是 `server:hub` 而不是 plugin 条目**：hub-client 已由 `forge-hub install`（`cli.ts#registerMcp`）注册成用户级 MCP server `hub`（`~/.claude.json` 的 `mcpServers.hub`）。channel 条目直接引用它；**不要**再叠一个 plugin 形态，否则同一个 hub-client 会以两个实例 id 各连一次 Hub（双连接、闪断）。
+
+**边界**（有意为之）：不读/不 export `HUB_API_TOKEN`（hub-client 自己从 `$FORGE_HUB_DIR/api-token` 读）；不写 Hub 的任何会话/通道状态文件（会打乱通道订阅，还有竞态）；不写任何 channels 配置；不杀端口占用者。
+
+**调试开关**：`CLAUDE_DEVTAILOR_DRY_RUN=1` 只打印将执行的命令（不 cd、不 exec）；`CLAUDE_DEVTAILOR_SKIP_CHECKS=1` 跳过需要网络/真实 claude 的检查，也可以只跳子集（`=hub,devtailor`，子检查名 `claude|hub|devtailor|mcp`）；`CLAUDE_DEVTAILOR_CONFIG` 覆盖 `~/.claude.json` 路径；`CLAUDE_SKILLS_DIR` 覆盖 skills 目录。测试见 `tests/launch.test.ts`（`bun test tests/launch.test.ts`）。
+
+**skill 安装**：`scripts/install-devtailor-skill.sh` 把仓库里的 `skills/devtailor-browser/` **符号链接**到 `~/.claude/skills/devtailor-browser`（改仓库即生效，不留副本）。已存在且指向别处 → 报错不覆盖；已正确链接 → 幂等成功；`--uninstall` 只删指向本仓库的链接；`--dry-run` 只打印。`CLAUDE_SKILLS_DIR` 覆盖目标目录（测试用临时目录）。
+
+**skill 内容**（`skills/devtailor-browser/SKILL.md`）：旧 `SKILL.md` 的 7 条工作流要点语义保留，改动是——description 用 `<channel source="hub" hub_channel="devtailor" kind="review">`；点明本会话同时收主通道（微信等）消息，只有 `hub_channel=devtailor` 的用 `reply`、其它用 `hub_reply`；工具在 Claude 里叫 `mcp__hub__<tool>`；截图路径改为 `~/.forge-hub/devtailor/images/`（或 `$FORGE_HUB_DIR/devtailor/images/`）且“截图与会话库在 Hub 数据目录，不在项目里”；新增“其它通道的消息也可以调浏览器工具”一段；旧 `/status` 命令的内容并入末尾「排查连接」（34781 `/health`、`NO_ACTIVE_TAB` 含义、必须用本脚本启动否则侧边栏消息被丢弃、`fh hub status`）。旧文案里重复的编号 `3.` 已修（原两条都编 3）。
 
 ## 已知注意点
 

@@ -56,9 +56,9 @@
 |---|---|---|
 | ApprovalRouter / QuestionRouter 传输层（/approval-decision、/question-answer） | ⬜ | 任务 D（设计相关） |
 | 权限转发 permission relay（Claude 权限请求 → 侧边栏卡片 → 裁决回传） | ⬜ | 任务 D，需与 Hub 自带审批决定谁生效 |
-| AI 状态（hooks 上报：AgentStatus 状态机、/agent-status、SSE agent_status、claude-plugin/hooks/report.cjs） | ✅ | 由 MCP 工具层 `tool_status` 事件替代（`runBrowserAction` → running / success / error / timeout，见 DEVTAILOR.md「工具调用事件」与 tool-status.test.ts）；原 hooks 方案已放弃 |
-| Claude 插件：skills/devtailor-browser、commands/status.md | ⬜ | 启动入口任务（#3） |
-| scripts/claude-devtailor.sh 启动脚本 | ⬜ | 启动入口任务（#3） |
+| AI 状态（hooks 上报：AgentStatus 状态机、/agent-status、SSE agent_status、claude-plugin/hooks/report.cjs） | ✅ | 由 MCP 工具层 `tool_status` 事件替代（`runBrowserAction` → running / success / error / timeout，见 DEVTAILOR.md「工具调用事件」与 tool-status.test.ts）；原 hooks 方案已放弃。**hooks 不迁**（原因同上：触发点不准） |
+| Claude 插件：skills/devtailor-browser、commands/status.md | ✅ | `skills/devtailor-browser/SKILL.md` 已按 Hub 形态重写（`<channel source="hub" hub_channel="devtailor">`、`mcp__hub__*` 前缀、截图落 Hub 数据目录），`scripts/install-devtailor-skill.sh` 把它符号链接到 `~/.claude/skills/`。**插件形态不迁**：hub-client 已由 `forge-hub install` 注册为用户级 MCP server `hub`（`~/.claude.json` 的 `mcpServers.hub`），再叠 plugin 会让同一 hub-client 双连接；**commands/status.md 也不迁**，内容并入 skill 末尾「排查连接」小节 |
+| scripts/claude-devtailor.sh 启动脚本 | ✅ | 改为 `claude --dangerously-load-development-channels server:hub "$@"`（不再用 plugin 条目），另加 Hub 存活 / 34781 占用者 / MCP 注册 / skill 检查，`export DEVTAILOR_PROJECT_DIR`；见 DEVTAILOR.md「启动入口」与 tests/launch.test.ts |
 | /model-config 等已删除路由 | ❌ | Bridge 已删除，不迁 |
 
 ## 六、扩展侧（DOM-Review 仓库，需单独改）

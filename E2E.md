@@ -22,15 +22,35 @@ FORGE_HUB_DIR=$E2E_DIR bun hub.ts
 
 ## 2. 启动 Claude Code 并加载 hub-client（终端 B，在要调试的项目目录）
 
-hub-client 通过环境变量连新 Hub：
+先确认 MCP server `hub` 指向**本项目**的 hub-client（`mcpServers.hub` 在 `~/.claude.json`）：
+
+- 常规路径是 `cd <本仓库> && bun cli.ts install`（= `forge-hub install`），它会把 `hub-client/` 拷到 `~/.claude/channels/hub/` 并写 `~/.claude.json` 的 `mcpServers.hub = {command: <bun 绝对路径>, args: ["~/.claude/channels/hub/hub-channel.ts"], env: {}}`（见 cli.ts `registerMcp`）。
+  注意：注册的是**运行时拷贝**，不是仓库里的 `hub-client/hub-channel.ts`；改了 hub-client 源码要重跑 install 才生效。
+- 如果 `mcpServers.hub` 已被别的项目占着（cli.ts 对 name 冲突会 refuse），或你想在本 e2e 里直接用仓库的源码，可以用 Claude Code 自己的项目级注册（在目标项目目录里执行）：
 
 ```bash
-export FORGE_HUB_URL=http://localhost:9911 FORGE_HUB_DIR=/tmp/devtailor-hub-e2e
-# 按 hub-client/README.md 的方式把 hub-channel.ts 注册为 MCP server（名字 hub），
-# 并用 --dangerously-load-development-channels server:hub 启动 claude
+# 项目级 MCP 注册（写目标项目的 .mcp.json，不动 ~/.claude.json）；
+# 首次在项目里用该 server 时 Claude Code 会要求确认，选 approve
+claude mcp add --scope project hub -- "$(command -v bun)" "$REPO/hub-client/hub-channel.ts"
 ```
 
-期望：Claude 会话里能看到 `reply` 与浏览器工具；终端 A 日志显示实例注册，带 projectId/projectName。
+  两个来源同名 `hub` 时以更靠内的 scope（project > local > user）为准；先 `claude mcp list` 确认只剩一个 `hub`，否则会出现同实例 id 双连接、闪断。
+  未验证项：本 e2e 没有实际跑过 `claude mcp add --scope project` + `--dangerously-load-development-channels server:hub` 的组合（只 `claude mcp add --help` 核对了参数形式）；如遇 channel 没注册，改用 `forge-hub install` 的 user 级注册。
+
+然后用启动脚本起会话（**必须**带 development channels flag，否则侧边栏消息被静默丢弃）。hub-client 通过环境变量连新 Hub，脚本会原样继承并把 `DEVTAILOR_PROJECT_DIR` 设成当前目录：
+
+```bash
+cd /path/to/project-you-want-to-debug
+FORGE_HUB_URL=http://localhost:9911 \
+FORGE_HUB_DIR=/tmp/devtailor-hub-e2e \
+  <本仓库>/scripts/claude-devtailor.sh
+```
+
+- 脚本会自己打印 `claude-devtailor: project=<name> id=<12位>`（这个 id 是 `sha256(realpath(pwd))` 前 12 位，应与 Hub 日志里实例的 projectId 一致）。
+- 脚本内建的检查在 e2e 下会有两处需要留意：Hub 存活检查读的是 `FORGE_HUB_URL`，所以 url 必须是 `http://localhost:9911`；devtailor 通道检查固定看 `127.0.0.1:34781`（扩展写死的端口，e2e 也用这个端口，所以不用改）。
+- 需要临时放宽时：`CLAUDE_DEVTAILOR_SKIP_CHECKS=1`（全跳）或 `=hub,devtailor`（只跳网络检查）；`CLAUDE_DEVTAILOR_DRY_RUN=1` 只打印将执行的命令。
+
+期望：Claude 会话里能看到 `reply` 与浏览器工具（`mcp__hub__*`）；终端 A 日志显示实例注册，带 projectId/projectName。
 
 ## 3. 扩展侧
 

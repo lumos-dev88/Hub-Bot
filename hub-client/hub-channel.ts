@@ -677,7 +677,7 @@ mcpServer = new Server(
       "to 参数填消息的 sender_id。",
       "发文件用 hub_send_file，发语音用 hub_send_voice。",
       "",
-      '来自 DevTailor 浏览器侧边栏的消息：<channel hub_channel="devtailor" kind="review|cancel" turn_id="…" page_url="…" client_id="…">。回复用 reply 工具（turn_id 取通知里的，可多段，final=true 才结束该轮），不要用 hub_reply。kind=cancel 表示用户取消，停止相关操作且不要再回复。浏览器工具（read_page、run_actions 等）来自哪个通道的消息都可以调用；结果用该消息对应通道的回复方式发回（如微信用 hub_reply，截图用 hub_send_file 发工具结果里给的路径）。',
+      '来自 DevTailor 浏览器侧边栏的消息：<channel hub_channel="devtailor" kind="review|cancel" turn_id="…" page_url="…" client_id="…">。回复用 reply 工具（turn_id 取通知里的，可多段，final=true 才结束该轮），不要用 hub_reply。kind=cancel 表示用户取消，停止相关操作且不要再回复。浏览器工具（get_page_snapshot、run_actions 等）来自哪个通道的消息都可以调用；结果用该消息对应通道的回复方式发回（如微信用 hub_reply，截图用 hub_send_file 发工具结果里给的路径）。',
       "",
       "管理操作用 Bash 调 forge CLI（如 `fh hub peers`、`fh hub channels`）。",
       "通道订阅：`fh hub listen wx tg` 设置监听通道（wx=微信, tg=Telegram, im=iMessage, fs=飞书, all=全部）。用户说「关掉微信」就跑 fh hub listen 去掉 wx。",
