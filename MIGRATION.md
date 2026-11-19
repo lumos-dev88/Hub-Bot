@@ -1,0 +1,85 @@
+# 迁移台账：DOM-Review/devtailor-bridge → devtailor-hub
+
+> 目的：防止忘记。原则：**不简化迁移**——原 Bridge 有的行为都要么迁过来，要么在这里写明“不迁”及理由。
+> 原项目：`/Users/liguangzhen/代码/DOM-Review`（Chrome 扩展 + devtailor-bridge，Node/TS）。
+> 目标：本项目（forge-hub 二开，MIT，来源 LinekForge/forge-hub），Hub 为唯一常驻进程，DevTailor 为独立“项目通道”。
+> 规则参考：原项目 `docs/HANDOFF.md`（防回归规则必须带过来）。
+
+状态：✅已迁并有测试 / 🟡部分 / ⬜未迁 / ❌不迁（写理由）
+
+## 一、传输与安全
+
+| 项 | 状态 | 位置/说明 |
+|---|---|---|
+| HTTP/SSE 服务 127.0.0.1:34781，只绑回环 | ✅ | channels/devtailor/server.ts |
+| Host / Origin / X-DevTailor-Client 守卫、CORS 回显 | ✅ | channels/devtailor/guard.ts（规则不得放宽） |
+| /health 无 Origin 仅 {ok, protocolVersion} | ✅ | 受信字段与 Bridge 不同（见 DEVTAILOR.md） |
+| /agent-status 守卫例外（Bearer 令牌，无 Origin） | ⬜ | 任务 C |
+| 端口被占用不杀占用者 | ✅ | ChannelStartSkipError |
+
+## 二、会话与 turn
+
+| 项 | 状态 | 说明 |
+|---|---|---|
+| 展示会话、/new-session、/sessions*、/sessions/load=410 | ✅ | sessions.ts |
+| 会话持久化（SQLite，project_id） | ✅ | devtailor-store（bun:sqlite） |
+| /review 串行队列、queued/queueDepth | ✅ | |
+| reply 语义（段间空行、final、未知 turn） | ✅ | |
+| /cancel、kind=cancel、迟到回复丢弃 | ✅ | |
+| 10 分钟超时、30 秒无响应提示 | ✅ | |
+| 无在线 Claude 时明确报错 | ✅ | 503 no_claude_instance |
+| 项目通道路由（projectId） | 🟡 | 服务端 ✅；**扩展尚未发 projectId**（任务 #2） |
+| SSE 断开 3s 宽限期 deactivate | ✅ | |
+| done 时 isProcessing 语义 | 🟡 | Hub 为 false，Bridge 为 true，需 e2e 确认扩展不依赖 |
+
+## 三、prompt 与输入
+
+| 项 | 状态 | 说明 |
+|---|---|---|
+| buildPrompt 完整版（URL、意图、selector、组件、样式、outerHTML、bbox） | ⬜ | **任务 A**（当前只有最小文本，核心缺口） |
+| 截图落盘 + `## Screenshots` 路径清单（8MB、格式白名单、文件名受控） | ⬜ | 任务 A |
+| 设计规范 DESIGN.md（上传/启停/删除，路径注入 prompt） | ⬜ | 任务 B |
+| 元素库 HTTP 路由 + 三个本地 MCP 工具 | ✅ | element-routes/element-mount/element-local |
+
+## 四、浏览器工具
+
+| 项 | 状态 | 说明 |
+|---|---|---|
+| 19 个工具定义 + BrowserActionRouter | ✅ | |
+| NO_ACTIVE_TAB 带 hint | ✅ | |
+| 工具返回截图转 MCP image content | ⬜ | 当前为占位文字 + 落盘路径（任务 A 一并处理） |
+| 工具结果最多 8 张图、落盘 shot-<ts>-<n> | ✅ | |
+
+## 五、审批、状态、插件
+
+| 项 | 状态 | 说明 |
+|---|---|---|
+| ApprovalRouter / QuestionRouter 传输层（/approval-decision、/question-answer） | ⬜ | 任务 D（设计相关） |
+| 权限转发 permission relay（Claude 权限请求 → 侧边栏卡片 → 裁决回传） | ⬜ | 任务 D，需与 Hub 自带审批决定谁生效 |
+| AI 状态（hooks 上报：AgentStatus 状态机、/agent-status、SSE agent_status、claude-plugin/hooks/report.cjs） | ⬜ | 任务 C |
+| Claude 插件：skills/devtailor-browser、commands/status.md | ⬜ | 启动入口任务（#3） |
+| scripts/claude-devtailor.sh 启动脚本 | ⬜ | 启动入口任务（#3） |
+| /model-config 等已删除路由 | ❌ | Bridge 已删除，不迁 |
+
+## 六、扩展侧（DOM-Review 仓库，需单独改）
+
+| 项 | 状态 | 说明 |
+|---|---|---|
+| 扩展请求带 projectId（/review、/element-targets、/activate、/events） | ⬜ | 任务 #2 |
+| 扩展 e2e（npm run e2e:ext）对新 Hub 通过 | ⬜ | 切换前验收线 |
+
+## 七、切换步骤（旧 Hub / 旧 Bridge → 新 Hub）
+
+1. 旧 Hub 由 launchd 托管（com.forge-hub），**kill 会被拉起**，需 `launchctl bootout` / unload 后再停。
+2. 新 Hub 默认复用 `~/.forge-hub`（微信账号、allowlist、sync 游标），无需拷贝；先确认旧 Hub 已停，避免两个进程同时轮询同一个微信账号。
+3. 启动新 Hub（hub-server），确认 devtailor 通道监听 34781、微信通道登录成功。
+4. 发一条微信测试消息，用户回复后确认收发链路。
+5. 旧 Hub 的 launchd plist 改指向新项目（或保留旧的备份后替换），确认开机自启。
+6. 验收通过后删除旧 Bridge 与旧 Hub 的运行配置，保留 DOM-Review 的扩展。
+
+## 八、中期重构（不挡路）
+
+- 隔离由“跳过名单”改为 devtailor 独立通道线（只复用实例路由和 WS 推送）。
+- 去掉固定发送方 `devtailor-local` 入白名单、router.ts 里为 devtailor 跳过 @mention 的绕弯。
+- 修 hub-server 测试文件 3 处类型报错。
+- 安全评估（用户已确认先功能后评估）：微信 turn 可无限制驱动已登录浏览器、Hub 默认无 token 的 GET 路由。
