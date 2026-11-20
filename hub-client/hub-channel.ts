@@ -677,7 +677,7 @@ mcpServer = new Server(
       "to 参数填消息的 sender_id。",
       "发文件用 hub_send_file，发语音用 hub_send_voice。",
       "",
-      '来自 DevTailor 浏览器侧边栏的消息：<channel hub_channel="devtailor" kind="review|cancel" turn_id="…" page_url="…" client_id="…">。回复用 reply 工具（turn_id 取通知里的，可多段，final=true 才结束该轮），不要用 hub_reply。kind=cancel 表示用户取消，停止相关操作且不要再回复。浏览器工具（get_page_snapshot、run_actions 等）来自哪个通道的消息都可以调用；结果用该消息对应通道的回复方式发回（如微信用 hub_reply，截图用 hub_send_file 发工具结果里给的路径）。',
+      '来自 DevTailor 浏览器侧边栏的消息：<channel hub_channel="devtailor" kind="review|cancel" turn_id="…" page_url="…" client_id="…">。回复用 reply 工具（turn_id 取通知里的；每次调用就是一条独立消息，没有结束标记，可连续多条），不要用 hub_reply。kind=cancel 表示用户取消，停止相关操作且不要再回复。浏览器工具（get_page_snapshot、run_actions 等）来自哪个通道的消息都可以调用；结果用该消息对应通道的回复方式发回（如微信用 hub_reply，截图用 hub_send_file 发工具结果里给的路径）。',
       "",
       "管理操作用 Bash 调 forge CLI（如 `fh hub peers`、`fh hub channels`）。",
       "通道订阅：`fh hub listen wx tg` 设置监听通道（wx=微信, tg=Telegram, im=iMessage, fs=飞书, all=全部）。用户说「关掉微信」就跑 fh hub listen 去掉 wx。",
@@ -786,13 +786,13 @@ mcpServer.setNotificationHandler(PermissionRequestNotification, async ({ params 
 const DEVTAILOR_REPLY_TOOL = {
   name: "reply",
   description:
-    "回复 DevTailor 浏览器侧边栏里的某一轮请求（<channel hub_channel=\"devtailor\"> 通知，带 turn_id）。可多次调用发送多段；只有 final=true 才结束该轮。turn_id 缺省为最近一个进行中的轮次。",
+    "回复 DevTailor 浏览器侧边栏里的请求（<channel hub_channel=\"devtailor\"> 通知，带 turn_id）。每次调用就是一条独立消息，可连续多次调用；没有“结束该轮”的概念。turn_id 只是路由标签，缺省为该项目最近一次请求。",
   inputSchema: {
     type: "object" as const,
     properties: {
-      turn_id: { type: "string", description: "通知 meta 里的 turn_id；缺省为最近进行中的轮次" },
-      text: { type: "string", description: "回复文本（可为空，配合 final=true 仅结束该轮）" },
-      final: { type: "boolean", description: "true 才结束该轮；默认 false" },
+      turn_id: { type: "string", description: "通知 meta 里的 turn_id；缺省为该项目最近一次请求" },
+      text: { type: "string", description: "回复文本" },
+      final: { type: "boolean", description: "已废弃：接受但忽略" },
     },
   },
 };
