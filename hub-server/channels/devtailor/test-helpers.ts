@@ -74,7 +74,7 @@ export function openSse(port: number, clientId: string, headers: Record<string, 
 
 export const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
-/** Next SSE event whose type is in `types` (skips queue_status / display_message noise). */
+/** Next SSE event whose type is in `types` (skips display_message / other noise). */
 export async function nextOfType(sse: SseStream, ...types: string[]): Promise<Record<string, any>> {
   for (;;) {
     const m = await sse.next();

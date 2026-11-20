@@ -40,24 +40,16 @@ export const DEFAULT_DEVTAILOR_PORT = 34781;
 export const ACTIVE_CLIENT_GRACE_MS = 3000;
 /** Project the extension belongs to; the unified project source of every route (lower-case name). */
 export const DEVTAILOR_PROJECT_HEADER = "x-devtailor-project";
-/** No `final` within this window -> error and the turn ends (DEVTAILOR_REPLY_TIMEOUT_MS overrides). */
-export const DEFAULT_REPLY_TIMEOUT_MS = 10 * 60 * 1000;
-/** Notification written but no reply / tool call within this window -> one transient hint per process. */
-export const DEFAULT_NOTICE_DELAY_MS = 30 * 1000;
 /** Sidebar approval / question card lifetime without an answer (same constant as the Bridge). */
 export const APPROVAL_TIMEOUT_MS = 300_000;
 export const QUESTION_TIMEOUT_MS = 300_000;
-export const REPLY_TIMEOUT_MESSAGE =
-  "Claude 长时间没有回复，请检查终端里的 Claude Code 会话是否仍在运行/是否在等待你确认权限";
-export const WAIT_NOTICE_TEXT =
-  "⏳ 已发送给 Claude Code，等待响应…（若终端里没有反应，请确认是否用 --dangerously-load-development-channels 启动）";
 export const NO_INSTANCE_MESSAGE =
   "没有在线的 Claude Code 实例：请先在目标项目目录里用 scripts/claude-devtailor.sh 启动 Claude Code 并连上 Hub";
 const MAX_BODY_BYTES = 12 * 1024 * 1024;
-/** Maximum queued (waiting) reviews per client; beyond this /review answers 429. */
-const MAX_REVIEW_QUEUE_DEPTH = 10;
+/** Review routing labels kept for `reply` (turn_id -> target); oldest are evicted beyond this. */
+const MAX_REVIEW_TARGETS = 200;
 
-/** Review handed to the Hub (becomes an InboundMessage in plugin.ts). Emitted when the turn starts. */
+/** Review handed to the Hub (becomes an InboundMessage in plugin.ts). Emitted right when /review is accepted. */
 export interface DevTailorReview {
   turnId: string;
   clientId: string;
@@ -90,7 +82,7 @@ export interface DevTailorServerOptions {
   /** Project used when a request carries none. Defaults to `fallbackProject().projectId`. */
   defaultProjectId?: () => string;
   onReview?: (review: DevTailorReview) => void;
-  /** Called after /cancel ended an in-flight turn (plugin pushes kind=cancel to Claude). */
+  /** Called on /cancel (plugin pushes kind=cancel to Claude). `turnId` = the client's latest review turn ('' when none). */
   onCancel?: (cancel: { turnId: string; clientId: string; projectId: string }) => void;
   /**
    * Directory the review screenshots are written to (files: `<turnId>-<n>.<ext>`).
@@ -107,8 +99,6 @@ export interface DevTailorServerOptions {
   /** SSE disconnect grace before the active tab is released. Default 3000ms. */
   activeClientGraceMs?: number;
   browserActionTimeoutMs?: number;
-  replyTimeoutMs?: number;
-  noticeDelayMs?: number;
   /** Sidebar approval card timeout (no decision -> deny). Default 300_000, same as the Bridge. */
   approvalTimeoutMs?: number;
   /** Question card timeout (no answer -> dismissed). Default 300_000, same as the Bridge. */
@@ -151,29 +141,11 @@ interface CardScope {
   clientId: string | null;
 }
 
-interface PendingReview {
-  turnId: string;
-  payload: ReviewPayloadLike & { pageUrl?: unknown };
-  projectId: string;
-  sessionId: string;
-  /** Notification text built at enqueue time (full prompt + screenshots + design spec). */
-  content: string;
-  /** Notification meta of `review-content.ts`, passed to the Hub unchanged. */
-  meta: Record<string, string>;
-}
-
-interface Turn {
-  turnId: string;
+/** Routing label of one review: where a `reply` carrying its turn_id goes (no lifecycle, just a lookup). */
+interface ReviewTarget {
   clientId: string;
   projectId: string;
   sessionId: string;
-  createdAt: number;
-  /** Tail of the last streamed segment (null before the first reply); drives paragraph separators. */
-  tail: string | null;
-  /** Assistant message accumulating this turn's reply (created on the first text). */
-  assistant: StoredMessage | null;
-  timeoutTimer: ReturnType<typeof setTimeout> | null;
-  noticeTimer: ReturnType<typeof setTimeout> | null;
 }
 
 export type ReplyResult = { ok: true; turnId: string } | { ok: false; error: string };
@@ -183,14 +155,6 @@ export type ReplyResult = { ok: true; turnId: string } | { ok: false; error: str
  * `running` / `success` / `error` / `timeout` describe one browser tool call (start / end).
  */
 export type ToolStatusValue = "running" | "success" | "error" | "timeout" | "canceled";
-
-/** Separator so consecutive reply segments never glue into one line (appendAssistantDelta). */
-export function segmentSeparator(prevTail: string | null): string {
-  if (prevTail === null || prevTail === "") return "";
-  if (prevTail.endsWith("\n\n")) return "";
-  if (prevTail.endsWith("\n")) return "\n";
-  return "\n\n";
-}
 
 function str(v: unknown): string {
   return typeof v === "string" ? v : "";
@@ -238,10 +202,8 @@ export class DevTailorServer {
   private server: http.Server | null = null;
   private port: number;
   private clients = new Map<string, SseClient>();
-  /** Started (notified) turns by id. At most one per client; queued reviews live in `queues`. */
-  private turns = new Map<string, Turn>();
-  private processing = new Map<string, Turn>();
-  private queues = new Map<string, PendingReview[]>();
+  /** turn_id -> routing target of recent reviews (insertion order = age; capped at MAX_REVIEW_TARGETS). */
+  private reviewTargets = new Map<string, ReviewTarget>();
   /** Last project a client talked about (events carry that project's active session). */
   private clientProjects = new Map<string, string>();
   /** Design-spec library of /design-docs (set by the plugin after mountDesignDocs). */
@@ -251,13 +213,10 @@ export class DevTailorServer {
   private extraRoutes = new Map<string, DevTailorRouteHandler>();
   /** Parameterized routes (`:name` segments), matched after exact routes. */
   private patternRoutes: Array<{ method: string; segments: string[]; handler: DevTailorRouteHandler }> = [];
-  private noticeSent = false;
   private releaseTimers = new Set<ReturnType<typeof setTimeout>>();
   private allowedOrigins = new WeakMap<ServerResponse, string>();
   private readonly log: (msg: string) => void;
   private readonly graceMs: number;
-  private readonly replyTimeoutMs: number;
-  private readonly noticeDelayMs: number;
   private readonly hasOnlineInstance: (projectId?: string) => boolean;
   /**
    * Scope of every in-flight sidebar card: the project it belongs to (bounds `*_pending` /
@@ -274,9 +233,6 @@ export class DevTailorServer {
     this.port = options.port ?? DEFAULT_DEVTAILOR_PORT;
     this.log = options.log ?? (() => {});
     this.graceMs = options.activeClientGraceMs ?? ACTIVE_CLIENT_GRACE_MS;
-    const envTimeout = Number(process.env.DEVTAILOR_REPLY_TIMEOUT_MS);
-    this.replyTimeoutMs = options.replyTimeoutMs ?? (envTimeout > 0 ? envTimeout : DEFAULT_REPLY_TIMEOUT_MS);
-    this.noticeDelayMs = options.noticeDelayMs ?? DEFAULT_NOTICE_DELAY_MS;
     this.hasOnlineInstance = options.hasOnlineInstance ?? (() => true);
     this.designDocs = options.designDocs ?? null;
     this.imagesDirOption = options.imagesDir ?? null;
@@ -421,7 +377,6 @@ export class DevTailorServer {
   async stop(): Promise<void> {
     for (const t of this.releaseTimers) clearTimeout(t);
     this.releaseTimers.clear();
-    for (const turn of this.turns.values()) this.clearTurnTimers(turn);
     this.router.stop();
     // Bridge rule: a stopped server relays no verdicts. Pending cards resolve `cancelled` / dismissed.
     this.approvals.stop();
@@ -430,9 +385,7 @@ export class DevTailorServer {
     this.questionCards.clear();
     for (const c of this.clients.values()) c.res.end();
     this.clients.clear();
-    this.turns.clear();
-    this.processing.clear();
-    this.queues.clear();
+    this.reviewTargets.clear();
     const server = this.server;
     this.server = null;
     if (server) {
@@ -447,12 +400,10 @@ export class DevTailorServer {
   // ── Public API used by the plugin ────────────────────────────────────────
 
   /**
-   * Any browser tool call proves Claude is alive: refresh every in-flight turn's timers.
-   * Every call also emits `tool_status` events (running before, success/error/timeout after; see
+   * Every call emits `tool_status` events (running before, success/error/timeout after; see
    * DEVTAILOR.md 「工具调用事件」). The tool's own result and exceptions are passed through unchanged.
    */
   async runBrowserAction(action: BrowserActionName, params: Record<string, unknown> = {}, projectId = ""): Promise<BrowserActionResult> {
-    this.touchTurns(projectId);
     const requestId = `tool_${randomUUID()}`;
     const startedAt = Date.now();
     this.emitToolStatus({ projectId, toolName: action, requestId, toolStatus: "running" });
@@ -555,14 +506,6 @@ export class DevTailorServer {
     return this.clients.has(clientId);
   }
 
-  /** Is a turn of `projectId` in flight (started; queued reviews do not count)? */
-  hasActiveTurnFor(projectId: string): boolean {
-    for (const t of this.processing.values()) {
-      if (DevTailorServer.projectsCompatible(projectId, t.projectId)) return true;
-    }
-    return false;
-  }
-
   /** Is an SSE client of `projectId` connected? */
   hasClientFor(projectId: string): boolean {
     for (const clientId of this.clients.keys()) {
@@ -573,17 +516,17 @@ export class DevTailorServer {
 
   /**
    * Division rule of the permission relay (`routes/approval.ts` asks this): a permission request of
-   * `projectId` goes to the sidebar only when that project has an in-flight turn AND a connected SSE
-   * client. Otherwise the Hub's own IM approval flow is used, unchanged.
+   * `projectId` goes to the sidebar whenever that project has a compatible connected SSE client
+   * (no turn lifecycle any more). Otherwise the Hub's own IM approval flow is used, unchanged.
    */
   canApproveInSidebar(projectId: string): boolean {
-    return this.hasActiveTurnFor(projectId) && this.hasClientFor(projectId);
+    return this.hasClientFor(projectId);
   }
 
   /**
    * Sidebar approval card for one Claude Code permission request — port of the Bridge's
    * `WSServer#requestChannelPermission`. Resolves `'allow'` / `'deny'` only for an explicit click;
-   * `null` means "no verdict" (no compatible SSE client, 300s timeout, turn cancelled, server
+   * `null` means "no verdict" (no compatible SSE client, 300s timeout, /cancel, server
    * stopped) — nothing is relayed then, so the terminal's permission dialog stays in charge.
    *
    * Only ids / state / elapsed time are logged: `tool_name`, `description` and `input_preview` never
@@ -669,23 +612,31 @@ export class DevTailorServer {
   }
 
   /**
-   * Cancel every pending sidebar card of `projectId` (`/cancel`, a turn ending or a turn timeout):
+   * Cancel every pending sidebar card of `projectId` (`/cancel`); returns how many were cancelled:
    * the pending promise resolves `cancelled` / dismissed, nothing is relayed to the instance —
    * the same rule as the Bridge's `ApprovalRouter#cancel`. Another project's cards stay untouched.
    */
-  cancelCardsFor(projectId: string, reason: "cancelled" | "stopped" = "cancelled"): void {
+  cancelCardsFor(projectId: string, reason: "cancelled" | "stopped" = "cancelled"): number {
+    let count = 0;
     const belongs = (scope: CardScope) => scope.projectId === projectId || scope.projectId === "";
     for (const [approvalId, scope] of [...this.approvalCards]) {
       if (!belongs(scope)) continue;
       // Cancel first (it broadcasts `approval_resolved` while the scope is still known), then forget.
       const cancelled = this.approvals.cancel(approvalId, reason);
-      if (cancelled) this.approvalCards.delete(approvalId);
+      if (cancelled) {
+        this.approvalCards.delete(approvalId);
+        count++;
+      }
     }
     for (const [questionId, scope] of [...this.questionCards]) {
       if (!belongs(scope)) continue;
       const answered = this.questions.receiveAnswer({ questionId, answers: null });
-      if (answered) this.questionCards.delete(questionId);
+      if (answered) {
+        this.questionCards.delete(questionId);
+        count++;
+      }
     }
+    return count;
   }
 
   /** Relay a sidebar verdict to the hub-client instance that raised the request (never for timeout). */
@@ -699,15 +650,13 @@ export class DevTailorServer {
 
   /**
    * Client that receives a card: the active tab of that project, else the client of that project's
-   * in-flight turn (the turn initiator), else its first live SSE client. Never another project's.
+   * most recent review (if still connected), else its first live SSE client. Never another project's.
    */
   private cardTargetClient(projectId: string): string | null {
     const active = this.router.activeClientId;
     if (active && this.clients.has(active) && DevTailorServer.projectsCompatible(projectId, this.projectOf(active))) return active;
-    for (const turn of this.processing.values()) {
-      if (!DevTailorServer.projectsCompatible(projectId, turn.projectId)) continue;
-      if (this.clients.has(turn.clientId)) return turn.clientId;
-    }
+    const recent = this.latestTarget(undefined, projectId, (t) => this.clients.has(t.clientId));
+    if (recent) return recent.target.clientId;
     for (const [clientId, client] of this.clients) {
       if (client.res.destroyed) continue;
       if (DevTailorServer.projectsCompatible(projectId, this.projectOf(clientId))) return clientId;
@@ -797,181 +746,89 @@ export class DevTailorServer {
     }
   }
 
-  /** Most recent in-flight (started) turn for a client (or across all clients when omitted). */
-  latestTurnFor(clientId?: string, projectId?: string): string | null {
-    let best: Turn | null = null;
-    for (const t of this.turns.values()) {
-      if ((clientId === undefined || t.clientId === clientId) && DevTailorServer.projectsCompatible(projectId, t.projectId) && (!best || t.createdAt >= best.createdAt)) best = t;
+  /** Remember where a review's turn_id routes to (bounded: the oldest labels fall out). */
+  private rememberReview(turnId: string, target: ReviewTarget): void {
+    this.reviewTargets.set(turnId, target);
+    while (this.reviewTargets.size > MAX_REVIEW_TARGETS) {
+      const oldest = this.reviewTargets.keys().next().value;
+      if (oldest === undefined) break;
+      this.reviewTargets.delete(oldest);
     }
-    return best ? best.turnId : null;
+  }
+
+  /** Most recent review matching the filters (newest first), with its turn id. */
+  private latestTarget(
+    clientId?: string,
+    projectId?: string,
+    extra?: (t: ReviewTarget) => boolean,
+  ): { turnId: string; target: ReviewTarget } | null {
+    const entries = [...this.reviewTargets];
+    for (let i = entries.length - 1; i >= 0; i--) {
+      const [turnId, target] = entries[i];
+      if (clientId !== undefined && target.clientId !== clientId) continue;
+      if (!DevTailorServer.projectsCompatible(projectId, target.projectId)) continue;
+      if (extra && !extra(target)) continue;
+      return { turnId, target };
+    }
+    return null;
+  }
+
+  /** Turn id of the most recent review of a client (or across clients when omitted) / project. */
+  latestTurnFor(clientId?: string, projectId?: string): string | null {
+    return this.latestTarget(clientId, projectId)?.turnId ?? null;
   }
 
   /**
-   * Reply path (`reply` tool semantics, see DOM-Review docs/HANDOFF.md): stream `text` to the
-   * turn's client with a paragraph separator between segments (and persist it as the assistant
-   * message); `final` emits the single `done`. turn_id defaults to the latest in-flight turn.
-   * Never throws; returns an error result for unknown/finished turns, missing turns and empty calls.
-   * A disconnected tab does not fail the reply: it is still persisted and shows up on reconnect.
+   * Reply path (`reply` tool semantics): every call with text is ONE independent assistant message
+   * (persisted, then streamed whole as `stream` + appendAssistantDelta + displayMessage so the
+   * extension renders it as a new bubble). `turn_id` is only a routing label: explicit -> that
+   * review's client/project/session; omitted -> the project's most recent review. `final` is
+   * accepted and ignored (hub-client schema compat); no `done` is ever emitted.
+   * Never throws. A disconnected tab does not fail the reply: it is persisted and shows on reconnect.
    */
   handleReply(input: { turnId?: string; text?: string; final?: boolean; projectId?: string }): ReplyResult {
     const { text, final } = input;
     if ((text === undefined || text === null) && final === undefined) {
-      return { ok: false, error: "reply needs text and/or final" };
+      return { ok: false, error: "reply needs text" };
     }
-    this.touchTurns(input.projectId);
     const explicit = typeof input.turnId === "string" && input.turnId !== "";
-    const turnId = explicit ? input.turnId! : this.latestTurnFor(undefined, input.projectId);
-    if (!turnId) return { ok: false, error: "No active turn to reply to." };
-    const turn = this.turns.get(turnId);
-    if (!turn) return { ok: false, error: `Turn ${turnId} is not active (finished, cancelled, timed out or unknown). Do not reply to it.` };
-    if (!DevTailorServer.projectsCompatible(input.projectId, turn.projectId)) {
+    let turnId: string;
+    let target: ReviewTarget;
+    if (explicit) {
+      const found = this.reviewTargets.get(input.turnId!);
+      if (!found) return { ok: false, error: `Unknown turn_id ${input.turnId} (never seen or expired). Reply without turn_id to answer the latest review.` };
+      turnId = input.turnId!;
+      target = found;
+    } else {
+      const latest = this.latestTarget(undefined, input.projectId);
+      if (!latest) return { ok: false, error: "No review to reply to: the sidebar has not sent anything yet." };
+      turnId = latest.turnId;
+      target = latest.target;
+    }
+    if (!DevTailorServer.projectsCompatible(input.projectId, target.projectId)) {
       return { ok: false, error: `Turn ${turnId} belongs to another project. Do not reply to it.` };
     }
     if (typeof text === "string" && text) {
-      const delta = segmentSeparator(turn.tail) + text;
-      turn.tail = text;
-      if (!turn.assistant) turn.assistant = this.sessions.startAssistantMessage(turn.projectId, turn.sessionId);
-      this.sessions.appendAssistantDelta(turn.projectId, turn.sessionId, turn.assistant, delta);
-      this.sessions.trim(turn.projectId, turn.sessionId);
-      this.sendRuntimeEvent(turn.clientId, {
+      // The review's own session; fall back to the project's current one if it was deleted meanwhile.
+      const display = this.sessions.get(target.projectId, target.sessionId) ?? this.sessions.getOrCreate(target.projectId);
+      const assistant = this.sessions.startAssistantMessage(target.projectId, display.id);
+      this.sessions.appendAssistantDelta(target.projectId, display.id, assistant, text);
+      this.sessions.trim(target.projectId, display.id);
+      this.sendRuntimeEvent(target.clientId, {
         type: "stream",
         turnId,
-        sessionId: turn.sessionId,
-        delta,
+        sessionId: display.id,
+        delta: text,
         appendAssistantDelta: true,
-        displayMessage: turn.assistant,
-      }, turn.projectId);
-    }
-    if (final === true) {
-      this.releaseTurn(turn);
-      this.sendRuntimeEvent(turn.clientId, {
-        type: "done", turnId, sessionId: turn.sessionId, summary: "Done", reason: "end_turn",
-      }, turn.projectId);
-      this.startNext(turn.clientId);
+        displayMessage: assistant,
+      }, target.projectId);
     }
     return { ok: true, turnId };
   }
 
-  /** Back-compat boolean wrapper used by plugin.send(). */
-  reply(turnId: string, text: string, final = true): boolean {
-    return this.handleReply({ turnId, text, final }).ok;
-  }
-
-  /**
-   * Cancel the client's in-flight turn and drop its queue. Returns the cancelled turn id, or null
-   * (queue is cleared either way). Late replies for the turn are rejected afterwards.
-   */
-  cancelLatest(clientId: string): string | null {
-    this.queues.delete(clientId);
-    const turn = this.processing.get(clientId);
-    if (!turn) return null;
-    this.releaseTurn(turn);
-    this.sendRuntimeEvent(clientId, { type: "tool_status", tabId: clientId, sessionId: turn.sessionId, toolStatus: "canceled" }, turn.projectId);
-    this.sendRuntimeEvent(clientId, {
-      type: "done", turnId: turn.turnId, tabId: clientId, sessionId: turn.sessionId, summary: "Cancelled", reason: "cancelled",
-    }, turn.projectId);
-    this.startNext(clientId);
-    return turn.turnId;
-  }
-
-  // ── Turn lifecycle ───────────────────────────────────────────────────────
-
-  private clearTurnTimers(turn: Turn): void {
-    if (turn.timeoutTimer) clearTimeout(turn.timeoutTimer);
-    if (turn.noticeTimer) clearTimeout(turn.noticeTimer);
-    turn.timeoutTimer = null;
-    turn.noticeTimer = null;
-  }
-
-  /** Remove a turn from the in-flight sets (so later replies are rejected) and free the serial slot. */
-  private releaseTurn(turn: Turn): void {
-    this.clearTurnTimers(turn);
-    this.turns.delete(turn.turnId);
-    if (this.processing.get(turn.clientId) === turn) this.processing.delete(turn.clientId);
-    // A turn that ends (final reply, /cancel, timeout) can no longer act on an approval: its pending
-    // sidebar cards are cancelled, so the agent gets `cancelled` and never a late allow.
-    this.cancelCardsFor(turn.projectId, "cancelled");
-  }
-
-  private armTimeout(turn: Turn): void {
-    if (turn.timeoutTimer) clearTimeout(turn.timeoutTimer);
-    turn.timeoutTimer = setTimeout(() => this.onTurnTimeout(turn), this.replyTimeoutMs);
-    turn.timeoutTimer.unref();
-  }
-
-  /** Reply / browser tool call seen: every in-flight turn restarts its timeout and drops the wait hint. */
-  private touchTurns(projectId?: string): void {
-    for (const turn of this.turns.values()) {
-      if (!DevTailorServer.projectsCompatible(projectId, turn.projectId)) continue;
-      if (turn.noticeTimer) {
-        clearTimeout(turn.noticeTimer);
-        turn.noticeTimer = null;
-      }
-      this.armTimeout(turn);
-    }
-  }
-
-  private onTurnTimeout(turn: Turn): void {
-    if (this.turns.get(turn.turnId) !== turn) return;
-    this.log(`turn ${turn.turnId} timed out without final`);
-    this.releaseTurn(turn);
-    this.sendRuntimeEvent(turn.clientId, {
-      type: "error", turnId: turn.turnId, sessionId: turn.sessionId, message: REPLY_TIMEOUT_MESSAGE,
-    }, turn.projectId);
-    this.startNext(turn.clientId);
-  }
-
-  private onNoticeDelay(turn: Turn): void {
-    turn.noticeTimer = null;
-    if (this.turns.get(turn.turnId) !== turn || this.noticeSent) return;
-    this.noticeSent = true;
-    // Transient: no appendAssistantDelta / displayMessage, never persisted.
-    this.sendRuntimeEvent(turn.clientId, { type: "stream", turnId: turn.turnId, sessionId: turn.sessionId, delta: WAIT_NOTICE_TEXT }, turn.projectId);
-  }
-
-  /** Start the next queued review of a client (serial). Emits queue_status depth 0 when drained. */
-  private startNext(clientId: string): void {
-    if (this.processing.has(clientId)) return;
-    const queue = this.queues.get(clientId);
-    while (queue && queue.length > 0) {
-      const pending = queue.shift()!;
-      const projectId = pending.projectId;
-      if (!this.hasOnlineInstance(projectId)) {
-        // The Claude instance vanished while the review waited: tell the sidebar, do not hang.
-        this.sendRuntimeEvent(clientId, {
-          type: "error", turnId: pending.turnId, sessionId: pending.sessionId, message: NO_INSTANCE_MESSAGE,
-        }, projectId);
-        continue;
-      }
-      const display = this.sessions.get(projectId, pending.sessionId) ?? this.sessions.getOrCreate(projectId);
-      const turn: Turn = {
-        turnId: pending.turnId, clientId, projectId, sessionId: display.id, createdAt: Date.now(),
-        tail: null, assistant: null, timeoutTimer: null, noticeTimer: null,
-      };
-      this.processing.set(clientId, turn);
-      this.turns.set(turn.turnId, turn);
-      this.sendRuntimeEvent(clientId, { type: "queue_status", tabId: clientId, sessionId: display.id, queueDepth: queue.length }, projectId);
-      const userMessage = this.sessions.appendUserMessage(projectId, display.id, pending.payload);
-      this.sendRuntimeEvent(clientId, { type: "display_message", tabId: clientId, sessionId: display.id, displayMessage: userMessage }, projectId);
-      this.armTimeout(turn);
-      if (!this.noticeSent) {
-        turn.noticeTimer = setTimeout(() => this.onNoticeDelay(turn), this.noticeDelayMs);
-        turn.noticeTimer.unref();
-      }
-      try {
-        this.options.onReview?.({
-          turnId: turn.turnId, clientId, projectId, sessionId: display.id,
-          pageUrl: str(pending.payload.pageUrl), content: pending.content, meta: pending.meta,
-        });
-        return;
-      } catch (err) {
-        this.log(`onReview failed: ${err instanceof Error ? err.message : String(err)}`);
-        this.releaseTurn(turn);
-        this.sendRuntimeEvent(clientId, { type: "error", turnId: turn.turnId, sessionId: display.id, message: "Hub failed to accept the review" }, projectId);
-      }
-    }
-    this.queues.delete(clientId);
-    this.sendRuntimeEvent(clientId, { type: "queue_status", tabId: clientId, queueDepth: 0 }, this.clientProjects.get(clientId));
+  /** Back-compat boolean wrapper used by plugin.send() (`final` is ignored). */
+  reply(turnId: string, text: string, _final = true): boolean {
+    return this.handleReply({ turnId, text }).ok;
   }
 
   // ── Session state helpers ────────────────────────────────────────────────
@@ -984,24 +841,15 @@ export class DevTailorServer {
     if (clientId) this.clientProjects.set(clientId, projectId);
   }
 
-  private isClientProcessingSession(clientId: string, sessionId: string | null): boolean {
-    if (!sessionId) return false;
-    return this.processing.get(clientId)?.sessionId === sessionId;
+  private runtimeState(projectId: string): Record<string, unknown> {
+    return { activeSessionId: this.sessions.activeId(projectId) };
   }
 
-  private runtimeState(clientId: string, sessionId: string | null, projectId: string): Record<string, unknown> {
-    return {
-      activeSessionId: this.sessions.activeId(projectId),
-      isProcessing: sessionId ? this.isClientProcessingSession(clientId, sessionId) : this.processing.has(clientId),
-      processingSessionId: this.processing.get(clientId)?.sessionId ?? null,
-    };
-  }
-
-  /** stream / tool_status / done / error / queue_status / display_message: always carry session + processing state. */
+  /** stream / tool_status / error / display_message: always carry sessionId + activeSessionId. */
   private sendRuntimeEvent(clientId: string, msg: Record<string, unknown>, projectId?: string): void {
     const pid = projectId ?? this.projectOf(clientId);
     const sessionId = (typeof msg.sessionId === "string" && msg.sessionId) || this.sessions.activeId(pid);
-    this.send(clientId, { ...msg, sessionId, ...this.runtimeState(clientId, sessionId, pid) });
+    this.send(clientId, { ...msg, sessionId, ...this.runtimeState(pid) });
   }
 
   // ── Routing ──────────────────────────────────────────────────────────────
@@ -1087,7 +935,6 @@ export class DevTailorServer {
       this.sendJson(res, 200, { ok: true, protocolVersion: DEVTAILOR_PROTOCOL_VERSION });
       return;
     }
-    const clientId = url.searchParams.get("clientId") || "";
     // Session state follows the request's project (query / header / fallback), like the session routes.
     const projectId = this.resolveProjectId(req, url);
     const fallback = this.fallbackProject();
@@ -1098,8 +945,6 @@ export class DevTailorServer {
       hubInstanceId: this.instanceId,
       activeClientId: this.router.activeClientId,
       activeSessionId,
-      isProcessing: clientId ? this.isClientProcessingSession(clientId, activeSessionId) : false,
-      processingSessionId: clientId ? this.processing.get(clientId)?.sessionId ?? null : null,
       // Fallback project: the sidebar shows its name and whether a Claude instance took it over.
       projectId: fallback.projectId,
       projectName: fallback.projectName,
@@ -1296,34 +1141,24 @@ export class DevTailorServer {
         this.sendRuntimeEvent(clientId, { type: "error", message: NO_INSTANCE_MESSAGE, code: "no_claude_instance" }, projectId);
         return;
       }
-      const queue = this.queues.get(clientId) ?? [];
-      if (queue.length >= MAX_REVIEW_QUEUE_DEPTH) {
-        this.sendJson(res, 429, {
-          ok: false,
-          error: `Review queue full (max ${MAX_REVIEW_QUEUE_DEPTH}). Wait for current reviews to complete.`,
-          queueDepth: queue.length,
-          maxDepth: MAX_REVIEW_QUEUE_DEPTH,
-        });
-        return;
-      }
       const display = this.sessions.getOrCreate(projectId);
       const turnId = randomUUID().replace(/-/g, "").slice(0, 12);
-      const queueDepth = queue.length + 1;
-      const isProcessing = this.processing.has(clientId);
       // Full prompt + screenshots (written now, keyed by the turn id) + design spec paths.
       const { content, meta } = await this.reviewContent(msg.payload, turnId, projectId, clientId);
-      this.sendJson(res, 202, {
-        ok: true,
-        queued: isProcessing || queueDepth > 1,
-        queueDepth,
-        sessionId: display.id,
-        isProcessing,
-        turnId,
-      });
-      queue.push({ turnId, payload: msg.payload, projectId, sessionId: display.id, content, meta });
-      this.queues.set(clientId, queue);
-      this.sendRuntimeEvent(clientId, { type: "queue_status", tabId: clientId, sessionId: display.id, queueDepth: queue.length }, projectId);
-      this.startNext(clientId);
+      // Chat semantics: accepted = delivered. No queue, no serialization between reviews.
+      this.rememberReview(turnId, { clientId, projectId, sessionId: display.id });
+      const userMessage = this.sessions.appendUserMessage(projectId, display.id, msg.payload);
+      this.sendRuntimeEvent(clientId, { type: "display_message", tabId: clientId, sessionId: display.id, displayMessage: userMessage }, projectId);
+      try {
+        this.options.onReview?.({
+          turnId, clientId, projectId, sessionId: display.id,
+          pageUrl: str(msg.payload.pageUrl), content, meta,
+        });
+      } catch (err) {
+        this.log(`onReview failed: ${err instanceof Error ? err.message : String(err)}`);
+        this.sendRuntimeEvent(clientId, { type: "error", turnId, sessionId: display.id, message: "Hub failed to accept the review" }, projectId);
+      }
+      this.sendJson(res, 202, { ok: true, turnId, sessionId: display.id });
     } catch (err) {
       this.sendBodyError(res, err, "Invalid request body");
     }
@@ -1333,17 +1168,20 @@ export class DevTailorServer {
     try {
       const msg = (await this.readJson(req)) as { clientId?: string; tabId?: string; projectId?: string };
       const clientId = msg.clientId || msg.tabId || "default";
-      // Project of the turn being cancelled: the request's explicit project (body / query / header)
-      // wins, else the running turn's project, else the unified fallback
-      // (`resolveProjectId`); keeps routing to the instance that actually runs the turn.
-      const running = this.processing.get(clientId);
+      // Project: the request's explicit one (body / query / header), else the client's latest review's
+      // project, else the unified fallback (`resolveProjectId`); keeps routing to the right instance.
+      const latest = this.latestTarget(clientId);
       const cancelProject =
-        this.requestProjectId(req, url, msg) || running?.projectId || this.resolveProjectId(req, url, msg);
-      const turnId = this.cancelLatest(clientId);
-      if (!turnId) {
-        this.sendJson(res, 200, { ok: true, canceled: false, reason: "not_running" });
+        this.requestProjectId(req, url, msg) || latest?.target.projectId || this.resolveProjectId(req, url, msg);
+      const cardsCanceled = this.cancelCardsFor(cancelProject, "cancelled");
+      if (!latest && cardsCanceled === 0) {
+        this.sendJson(res, 200, { ok: true, canceled: false, reason: "nothing_to_cancel" });
         return;
       }
+      const turnId = latest?.turnId ?? "";
+      this.sendRuntimeEvent(clientId, {
+        type: "tool_status", tabId: clientId, sessionId: latest?.target.sessionId, toolStatus: "canceled",
+      }, cancelProject);
       this.sendJson(res, 200, { ok: true, canceled: true });
       try {
         this.options.onCancel?.({ turnId, clientId, projectId: cancelProject });
@@ -1363,15 +1201,10 @@ export class DevTailorServer {
       const clientId = msg.clientId || msg.tabId || "default";
       const projectId = this.resolveProjectId(req, url, msg);
       this.rememberProject(clientId, projectId);
-      if (this.processing.has(clientId)) {
-        this.sendJson(res, 409, { ok: false, error: "Cannot create a new session while a request is running" });
-        return;
-      }
       const current = this.sessions.current(projectId);
       const reused = Boolean(current && this.sessions.isEmpty(current));
       const display = current && reused ? current : this.sessions.create(projectId);
       this.sessions.setActive(projectId, display.id);
-      this.queues.delete(clientId);
       this.sendJson(res, 200, { ok: true, reset: true, reused, sessionId: display.id, sessionTitle: display.title });
       this.send(clientId, { type: "session_reset", tabId: clientId, reason: "user_requested", sessionId: display.id });
       this.send(clientId, { type: "session_info", tabId: clientId, sessionId: display.id, sessionTitle: display.title });
@@ -1398,8 +1231,6 @@ export class DevTailorServer {
       session: this.sessions.publicSession(display),
       messages: display.messages,
       activeSessionId: display.id,
-      isProcessing: this.isClientProcessingSession(clientId, display.id),
-      processingSessionId: this.processing.get(clientId)?.sessionId ?? null,
     });
   }
 
@@ -1433,8 +1264,6 @@ export class DevTailorServer {
         sessionId: next.id,
         sessionTitle: next.title,
         messages: next.messages,
-        isProcessing: this.isClientProcessingSession(clientId, next.id),
-        processingSessionId: this.processing.get(clientId)?.sessionId ?? null,
       });
       this.sendJson(res, 200, { ok: true, deleted: sessionId, activeSessionId: next.id, activeSessionTitle: next.title });
     } catch (err) {

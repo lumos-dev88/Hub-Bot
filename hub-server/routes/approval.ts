@@ -17,9 +17,8 @@ import type { DevTailorServer } from "../channels/devtailor/server.js";
  * DevTailor 分流判据（任务 D）。返回侧边栏审批卡的入口，或 null（= 走原有 IM 审批流程）。
  *
  * 走侧边栏必须同时满足：
- *  1. 请求所属实例（`instance.projectId`，见 instance-manager.ts 的 ready 处理）在 devtailor 通道里
- *     有一个进行中的 turn（`DevTailorServer#hasActiveTurnFor`）；
- *  2. 该项目有在线的 SSE client（`hasClientFor`）。
+ *  1. 请求所属实例有 `projectId`（见 instance-manager.ts 的 ready 处理）；
+ *  2. 该项目有兼容的在线 SSE client（`DevTailorServer#hasClientFor`）。
  * 任一不满足 -> 返回 null，调用方继续原有 IM 流程，行为完全不变。
  *
  * 只读：不注册 pending、不写 chat-history、不发任何 IM 通道。

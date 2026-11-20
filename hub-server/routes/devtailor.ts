@@ -2,7 +2,7 @@
  * Internal, token-authed API used by hub-client (same 9900 port, no new listener):
  *   GET  /devtailor/tools  -> browser tool descriptors (source of truth for hub-client's tool list)
  *   POST /devtailor/tool   -> run one browser tool ({name, arguments}) via the devtailor plugin
- *   POST /devtailor/reply  -> reply tool ({turn_id?, text?, final?})
+ *   POST /devtailor/reply  -> reply tool ({turn_id?, text?, final? (ignored)})
  * Tool calls do not depend on the turn's origin (browser or wechat). Responses are MCP-shaped
  * ({content:[{type:"text",text}], isError?}) so hub-client can return them unchanged.
  */
@@ -57,5 +57,5 @@ export async function handleDevTailorReply(req: Request): Promise<Response> {
   const final = typeof body.final === "boolean" ? body.final : undefined;
   const r = server.handleReply({ turnId, text, final, projectId: callerProject(req, body) });
   if (!r.ok) return errorResult(r.error);
-  return Response.json({ content: [{ type: "text", text: final === true ? `done (turn ${r.turnId})` : `sent (turn ${r.turnId})` }] });
+  return Response.json({ content: [{ type: "text", text: `sent (turn ${r.turnId})` }] });
 }

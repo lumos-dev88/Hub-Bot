@@ -62,15 +62,15 @@ FORGE_HUB_DIR=/tmp/devtailor-hub-e2e \
 
 | # | 操作 | 期望 |
 |---|---|---|
-| 1 | 侧边栏发一句话 | Claude 收到 `<channel ... hub_channel=devtailor kind=review turn_id=...>`；Claude 用 `reply` 回复，侧边栏流式显示，final 后结束 |
+| 1 | 侧边栏发一句话 | Claude 收到 `<channel ... hub_channel=devtailor kind=review turn_id=...>`；Claude 用 `reply` 回复，侧边栏每次 reply 显示为一条独立消息（无 done、无结束态）；可连发多条，不排队 |
 | 2 | 标记 2 个元素并发送 | Claude 收到元素 selector/outerHTML；这些内容不出现在微信/主历史 |
 | 3 | 让 Claude 调 `get_page_snapshot` / `click_page` | 在被接管的 tab 上执行并返回；未接管时返回 NO_ACTIVE_TAB |
-| 4 | 点「停止」 | 侧边栏 done(cancelled)；Claude 收到 kind=cancel |
+| 4 | 点「停止」 | 侧边栏收到 tool_status canceled，未决审批卡被取消；Claude 收到 kind=cancel |
 | 5 | 刷新页面 / 重启 Hub 后重开侧边栏 | 会话与消息从 `<E2E_DIR>/devtailor/sessions.db` 恢复 |
 | 6 | 新建会话 | 空白会话，旧会话仍在列表 |
 | 7 | 元素库：存元素、列出、删除 | 项目内隔离，Claude 的 `get_element_targets` 能读到 |
 | 8 | 关掉 Claude 会话后在侧边栏发消息 | 侧边栏显示“没有在线 Claude”，不静默丢失 |
-| 9 | 发送中看发送按钮状态 | done 后恢复可发送（注意：`done` 时 isProcessing 已是 false，与旧 Bridge 不同，确认扩展无异常） |
+| 9 | 发送按钮状态 | 发送后立即可继续发送（Hub 不再发 `done`/`isProcessing`/`queue_status`，确认扩展不依赖它们、不卡在“处理中”） |
 | 10 | 确认隔离 | `<E2E_DIR>/state/**/chat-history.jsonl` 里没有 devtailor 内容 |
 
 ## 5. 记录问题

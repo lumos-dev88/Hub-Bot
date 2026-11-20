@@ -10,7 +10,6 @@ import path from "node:path";
 
 import { createDevTailorPlugin, ensureDevTailorAllowlist, DEVTAILOR_SENDER_ID, CANCEL_CONTENT } from "./plugin.js";
 import type { DevTailorPlugin } from "./plugin.js";
-import { segmentSeparator } from "./server.js";
 import { nextOfType, openSse, rawRequest, sleep, TEST_EXTENSION_ORIGIN } from "./test-helpers.js";
 import type { SseStream } from "./test-helpers.js";
 import { handleDevTailorReply, handleDevTailorTool, handleDevTailorTools } from "../../routes/devtailor.js";
@@ -122,34 +121,27 @@ describe("devtailor reply / cancel / tools", () => {
     await plugin.stop();
   });
 
-  it("segmentSeparator keeps a blank line between segments", () => {
-    assert.strictEqual(segmentSeparator(null), "");
-    assert.strictEqual(segmentSeparator("a"), "\n\n");
-    assert.strictEqual(segmentSeparator("a\n"), "\n");
-    assert.strictEqual(segmentSeparator("a\n\n"), "");
-  });
-
-  it("multi-segment reply, final ends the turn once, later replies are errors", async () => {
+  it("every reply is an independent message; final is accepted and ignored; no done is ever sent", async () => {
     const t = await review("tab_r");
     assert.ok(!(await reply({ turn_id: t, text: "one" })).isError);
-    assert.ok(!(await reply({ text: "two" })).isError); // default = latest in-flight turn
+    assert.ok(!(await reply({ text: "two" })).isError); // default = latest review of the project
     const s1 = await nextOfType(sse, "stream");
     const s2 = await nextOfType(sse, "stream");
-    assert.deepStrictEqual([s1.delta, s2.delta], ["one", "\n\ntwo"]);
-    const fin = await reply({ turn_id: t, text: "", final: true });
+    assert.deepStrictEqual([s1.delta, s2.delta], ["one", "two"]); // no segment glue
+    assert.notStrictEqual(s1.displayMessage.id, s2.displayMessage.id);
+    const fin = await reply({ turn_id: t, text: "three", final: true });
     assert.ok(!fin.isError);
-    const done = await nextOfType(sse, "done");
-    assert.deepStrictEqual([done.type, done.reason, done.turnId], ["done", "end_turn", t]);
-    const again = await reply({ turn_id: t, text: "late" });
-    assert.strictEqual(again.isError, true);
-    assert.match(textOf(again), /not active/);
-    assert.strictEqual((await reply({ text: "x" })).isError, true); // no in-flight turn
-    assert.strictEqual((await reply({ turn_id: "nope", text: "x", final: true })).isError, true);
+    assert.match(textOf(fin), /sent/);
+    assert.strictEqual((await nextOfType(sse, "stream")).delta, "three");
+    assert.ok(!(await reply({ turn_id: t, text: "still fine" })).isError, "turn_id is only a routing label");
+    const bad = await reply({ turn_id: "nope", text: "x", final: true });
+    assert.strictEqual(bad.isError, true);
+    assert.match(textOf(bad), /Unknown turn_id/);
     assert.strictEqual((await reply({})).isError, true); // neither text nor final
     assert.strictEqual((await reply("not-an-object" as any)).isError, true);
   });
 
-  it("pushes kind=cancel on /cancel and the turn then rejects replies", async () => {
+  it("pushes kind=cancel on /cancel (tool_status canceled, no done) and replies keep working", async () => {
     const t = await review("tab_r");
     const res = await rawRequest(port, {
       method: "POST", path: "/cancel",
@@ -161,16 +153,14 @@ describe("devtailor reply / cancel / tools", () => {
     assert.deepStrictEqual(c.raw, { kind: "cancel", turn_id: t, page_url: "", client_id: "tab_r" });
     assert.strictEqual(c.content, CANCEL_CONTENT);
     assert.strictEqual(c.fromId, DEVTAILOR_SENDER_ID);
-    const evs: any[] = [await nextOfType(sse, "tool_status"), await nextOfType(sse, "done")];
-    assert.deepStrictEqual(evs.map((e) => e.type), ["tool_status", "done"]);
-    assert.strictEqual(evs[1].reason, "cancelled");
-    assert.strictEqual((await reply({ turn_id: t, text: "x" })).isError, true);
-    const again = await rawRequest(port, {
+    assert.strictEqual((await nextOfType(sse, "tool_status")).toolStatus, "canceled");
+    assert.ok(!(await reply({ turn_id: t, text: "x" })).isError);
+    const other = await rawRequest(port, {
       method: "POST", path: "/cancel",
       headers: { Host: `127.0.0.1:${port}`, Origin: TEST_EXTENSION_ORIGIN },
-      body: { clientId: "tab_r" },
+      body: { clientId: "tab_none", projectId: "elsewhere" },
     });
-    assert.deepStrictEqual(again.json(), { ok: true, canceled: false, reason: "not_running" });
+    assert.deepStrictEqual(other.json(), { ok: true, canceled: false, reason: "nothing_to_cancel" });
     assert.strictEqual(pushed.length, 2); // no extra cancel notification
   });
 

@@ -80,7 +80,7 @@ const call = (method: string, path: string, body?: unknown, extra: Record<string
   });
 
 /**
- * Opens a fresh SSE client (a turn of an already-busy client would queue instead of notifying)
+ * Opens a fresh SSE client (each review is pushed directly)
  * and posts one review. Returns the pushed review message and the accepted turn id.
  */
 async function review(

@@ -8,11 +8,11 @@
  * approval push would have sent.
  *
  * Covered here (end to end, through HTTP + `routes/approval.ts`):
- *  - in-flight turn + SSE client -> the request becomes a sidebar card, the IM channels get
- *    absolutely nothing, and the click is relayed back to the right hub-client instance;
- *  - no in-flight turn -> the Hub's own IM approval flow is used, unchanged (pending row + push);
+ *  - a compatible SSE client of the project (no turn needed) -> the request becomes a sidebar card,
+ *    the IM channels get absolutely nothing, and the click is relayed back to the right instance;
+ *  - no SSE client of the project -> the Hub's own IM approval flow is used, unchanged (pending row + push);
  *  - the 300s timeout (injected short) resolves to deny and relays nothing;
- *  - `/cancel` cancels the turn's pending cards (`approval_resolved` decision "cancelled");
+ *  - `/cancel` cancels the project's pending cards (`approval_resolved` decision "cancelled");
  *  - the Hub log carries no `tool_name` / `input_preview` text;
  *  - with two clients, only the initiating one gets `approval_request`, the other `approval_pending`;
  *  - `/approval-decision` & `/question-answer` keep the Bridge's status codes.
@@ -153,7 +153,7 @@ async function openClient(clientId: string): Promise<SseStream> {
   return sse;
 }
 
-/** Start a real turn of PROJECT (so `hasActiveTurnFor` is true and clientId owns it). */
+/** Start a real turn of PROJECT (its client becomes the card target). */
 async function startTurn(clientId = "tab-a"): Promise<string> {
   const r = await call("POST", "/review", {
     type: "review", clientId, projectId: PROJECT, payload: { pageUrl: "http://x/", userIntent: "go" },
@@ -249,36 +249,33 @@ describe("permission relay — division rule", () => {
     expect(JSON.parse(relays[0].content!)).toEqual({ request_id: "vwxyz", behavior: "deny" });
   });
 
-  it("without an in-flight turn the original IM flow runs unchanged", async () => {
-    // SSE client connected, but no turn in flight -> no sidebar card.
+  it("an SSE client without any review still gets the sidebar card (no turn needed); IM stays untouched", async () => {
     const sse = await openClient("tab-a");
     const seen = collect(sse);
 
-    const response = await permissionRequest("abcde");
-    expect(response.status).toBe(200);
-    expect(await response.json()).toEqual({ success: true, pushed: ["wechat"], failed: [] });
-
-    // Original behaviour: pending row + IM push, no sidebar card, no relayed verdict.
-    expect(pendingPermissions.size).toBe(1);
-    expect(imSends).toHaveLength(1);
-    expect(imSends[0].to).toBe("owner-1");
-    expect(imSends[0].content).toContain(`Claude wants to run ${TOOL_NAME}`);
-    expect(seen.filter((m) => m.type === "approval_request")).toEqual([]);
-    expect(relays).toEqual([]);
+    const pendingResponse = permissionRequest("abcde");
+    const card = await waitFor(() => seen.find((m) => m.type === "approval_request"), "approval_request");
+    expect((await call("POST", "/approval-decision", { approvalId: card.approvalId, decision: "approved" })).status).toBe(200);
+    expect(await (await pendingResponse).json()).toEqual({ success: true, pushed: ["devtailor"], failed: [] });
+    expect(pendingPermissions.size).toBe(0);
+    expect(imSends).toEqual([]);
   });
 
-  it("without an SSE client the original IM flow runs unchanged even with a turn in flight", async () => {
-    // The turn is started by a client that then disconnects: turn in flight, no client.
+  it("without an SSE client the original IM flow runs unchanged even after a review", async () => {
+    // The review was sent by a client that then disconnects: no client left for the project.
     const sse = await openClient("tab-a");
     await startTurn("tab-a");
     sse.close();
     await waitFor(() => (plugin.server!.hasClientFor(PROJECT) ? undefined : true), "client gone");
-    expect(plugin.server!.hasActiveTurnFor(PROJECT)).toBe(true);
+    expect(plugin.server!.canApproveInSidebar(PROJECT)).toBe(false);
 
     const response = await permissionRequest("abcde");
     expect(response.status).toBe(200);
     expect(await response.json()).toEqual({ success: true, pushed: ["wechat"], failed: [] });
+    expect(pendingPermissions.size).toBe(1);
     expect(imSends).toHaveLength(1);
+    expect(imSends[0].to).toBe("owner-1");
+    expect(imSends[0].content).toContain(`Claude wants to run ${TOOL_NAME}`);
     expect(relays).toEqual([]);
   });
 });
@@ -370,18 +367,20 @@ describe("permission relay — cards", () => {
     expect(late.json()).toEqual({ ok: false });
   });
 
-  it("ending a turn (final reply) cancels its pending card", async () => {
+  it("replying (even with final) does not cancel a pending card: there is no turn end any more", async () => {
     const sse = await openClient("tab-a");
     const seen = collect(sse);
     const turnId = await startTurn("tab-a");
     const pendingResponse = permissionRequest("abcde");
-    await waitFor(() => seen.find((m) => m.type === "approval_request"), "approval_request");
+    const card = await waitFor(() => seen.find((m) => m.type === "approval_request"), "approval_request");
 
     expect(plugin.server!.reply(turnId, "done", true)).toBe(true);
-    const resolved = await waitFor(() => seen.find((m) => m.type === "approval_resolved"), "approval_resolved");
-    expect(resolved.decision).toBe("cancelled");
+    await sleep(80);
+    expect(seen.filter((m) => m.type === "approval_resolved")).toEqual([]);
+    expect((await call("POST", "/approval-decision", { approvalId: card.approvalId, decision: "approved" })).status).toBe(200);
     await pendingResponse;
-    expect(relays).toEqual([]);
+    await waitFor(() => relays.find((r) => r.type === "permission_response"), "permission_response");
+    expect(JSON.parse(relays[0].content!)).toEqual({ request_id: "abcde", behavior: "allow" });
   });
 
   it("with two clients only the initiating one gets approval_request, the other approval_pending", async () => {

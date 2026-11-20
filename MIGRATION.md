@@ -17,20 +17,20 @@
 | /agent-status 守卫例外（Bearer 令牌，无 Origin） | ❌ | 不迁：hooks 上报的触发点不准确，改由 MCP 工具层 `tool_status` 事件替代（见「五、AI 状态」） |
 | 端口被占用不杀占用者 | ✅ | ChannelStartSkipError |
 
-## 二、会话与 turn
+## 二、会话与 review/reply（聊天式）
 
 | 项 | 状态 | 说明 |
 |---|---|---|
 | 展示会话、/new-session、/sessions*、/sessions/load=410 | ✅ | sessions.ts |
 | 会话持久化（SQLite，project_id） | ✅ | devtailor-store（bun:sqlite） |
-| /review 串行队列、queued/queueDepth | ✅ | |
-| reply 语义（段间空行、final、未知 turn） | ✅ | |
-| /cancel、kind=cancel、迟到回复丢弃 | ✅ | |
-| 10 分钟超时、30 秒无响应提示 | ✅ | |
+| /review 串行队列、queued/queueDepth | ⛔ 有意删除 | 发送即完成：202 `{ok, turnId, sessionId}`，每条直接推送，无 429 |
+| reply 语义 | 🟡 改 | 每次 reply = 一条独立 assistant 消息；`final` 接受但忽略；无 `done`；turn_id 仅路由标签（未知 → 错误） |
+| /cancel、kind=cancel | 🟡 改 | 取消该项目未决审批/提问卡 + `tool_status canceled` + kind=cancel；不再有 not_running / 迟到回复丢弃 |
+| 10 分钟超时、30 秒无响应提示 | ⛔ 有意删除 | 审批/提问卡 300s 超时不变 |
 | 无在线 Claude 时明确报错 | ✅ | 503 no_claude_instance |
 | 项目通道路由（projectId） | 🟡 | 服务端 ✅；**扩展尚未发 projectId**（任务 #2） |
 | SSE 断开 3s 宽限期 deactivate | ✅ | |
-| done 时 isProcessing 语义 | 🟡 | Hub 为 false，Bridge 为 true，需 e2e 确认扩展不依赖 |
+| done / isProcessing / queue_status 事件 | ⛔ 有意删除 | 需 e2e 确认扩展侧不依赖（扩展需适配） |
 
 ## 三、prompt 与输入
 
@@ -55,7 +55,7 @@
 | 项 | 状态 | 说明 |
 |---|---|---|
 | ApprovalRouter / QuestionRouter 传输层（/approval-decision、/question-answer） | ✅ | `channels/devtailor/approval-router.ts` / `question-router.ts`（事件契约与 Bridge 一致）+ `server.ts` 两个 POST 路由；原单测逐条迁移（approval-router.test.ts / question-router.test.ts） |
-| 权限转发 permission relay（Claude 权限请求 → 侧边栏卡片 → 裁决回传） | ✅ | 分流规则（`routes/approval.ts` 最小钩子 + `DevTailorServer#canApproveInSidebar`）：请求所属实例 `projectId` 的项目在 devtailor 里**有进行中 turn**（`hasActiveTurnFor`）**且有在线 SSE client**（`hasClientFor`）→ 只推该项目 SSE（发起 client `approval_request`、其余 `approval_pending`），不推 IM / 不写 pending / 不写 chat-history，裁决经 `sendPermissionVerdict` 回传到发起实例；任一不满足 → 完全走原 IM 流程不变。300s 无裁决：不回传、广播 approval_resolved(rejected, reason=timeout)，由终端弹窗接管（与 Bridge 一致，hub-client 收到 success 不会自动 deny）、turn 取消/结束时取消未决卡片。见 approval-wiring.test.ts |
+| 权限转发 permission relay（Claude 权限请求 → 侧边栏卡片 → 裁决回传） | ✅ | 分流规则（`routes/approval.ts` 最小钩子 + `DevTailorServer#canApproveInSidebar`）：请求所属实例 `projectId` 的项目在 devtailor 里**有兼容的在线 SSE client**（`hasClientFor`，不再要求进行中 turn）→ 只推该项目 SSE（发起 client `approval_request`、其余 `approval_pending`），不推 IM / 不写 pending / 不写 chat-history，裁决经 `sendPermissionVerdict` 回传到发起实例；没有 client → 完全走原 IM 流程不变。300s 无裁决：不回传、广播 approval_resolved(rejected, reason=timeout)，由终端弹窗接管（与 Bridge 一致，hub-client 收到 success 不会自动 deny）、`/cancel` 时取消未决卡片。见 approval-wiring.test.ts |
 | AI 状态（hooks 上报：AgentStatus 状态机、/agent-status、SSE agent_status、claude-plugin/hooks/report.cjs） | ✅ | 由 MCP 工具层 `tool_status` 事件替代（`runBrowserAction` → running / success / error / timeout，见 DEVTAILOR.md「工具调用事件」与 tool-status.test.ts）；原 hooks 方案已放弃。**hooks 不迁**（原因同上：触发点不准） |
 | Claude 插件：skills/devtailor-browser、commands/status.md | ✅ | `skills/devtailor-browser/SKILL.md` 已按 Hub 形态重写（`<channel source="hub" hub_channel="devtailor">`、`mcp__hub__*` 前缀、截图落 Hub 数据目录），`scripts/install-devtailor-skill.sh` 把它符号链接到 `~/.claude/skills/`。**插件形态不迁**：hub-client 已由 `forge-hub install` 注册为用户级 MCP server `hub`（`~/.claude.json` 的 `mcpServers.hub`），再叠 plugin 会让同一 hub-client 双连接；**commands/status.md 也不迁**，内容并入 skill 末尾「排查连接」小节 |
 | scripts/claude-devtailor.sh 启动脚本 | ✅ | 改为 `claude --dangerously-load-development-channels server:hub "$@"`（不再用 plugin 条目），另加 Hub 存活 / 34781 占用者 / MCP 注册 / skill 检查，`export DEVTAILOR_PROJECT_DIR`；见 DEVTAILOR.md「启动入口」与 tests/launch.test.ts |

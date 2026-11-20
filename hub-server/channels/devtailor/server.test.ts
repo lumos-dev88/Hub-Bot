@@ -32,7 +32,7 @@ describe("devtailor server", () => {
     sse.close();
   });
 
-  it("/review is accepted, forwarded to the Hub, and reply() streams then sends one done", async () => {
+  it("/review is accepted, forwarded to the Hub, and each reply() is one independent stream message (no done)", async () => {
     const sse = await openSse(port, "tab_r");
     await sse.next(); // connected
     assert.strictEqual((await post("/review", { type: "review", clientId: "tab_r" })).status, 400);
@@ -54,10 +54,14 @@ describe("devtailor server", () => {
 
     assert.strictEqual(server.latestTurnFor("tab_r"), turnId);
     assert.strictEqual(server.reply(turnId, "hello", false), true);
-    assert.deepStrictEqual(pick(await nextOf(sse, "stream"), ["type", "delta", "turnId"]), { type: "stream", delta: "hello", turnId });
-    assert.strictEqual(server.reply(turnId, "", true), true);
-    assert.strictEqual((await nextOf(sse, "done")).type, "done");
-    assert.strictEqual(server.reply(turnId, "late", true), false, "finished turn rejects replies");
+    const a = await nextOf(sse, "stream");
+    assert.deepStrictEqual(pick(a, ["type", "delta", "turnId", "appendAssistantDelta"]), { type: "stream", delta: "hello", turnId, appendAssistantDelta: true });
+    assert.strictEqual(server.reply(turnId, "again", true), true, "final is ignored; the turn_id stays a routing label");
+    const b = await nextOf(sse, "stream");
+    assert.strictEqual(b.delta, "again");
+    assert.notStrictEqual(a.displayMessage.id, b.displayMessage.id, "each reply is its own assistant message");
+    assert.strictEqual(server.reply("ffffffffffff", "x"), false, "unknown turn_id is an error");
+    assert.strictEqual(server.handleReply({ turnId: "ffffffffffff", text: "x" }).ok, false);
     sse.close();
   });
 

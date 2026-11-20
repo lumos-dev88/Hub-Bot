@@ -163,11 +163,11 @@ describe("X-DevTailor-Project header", () => {
     assert.strictEqual(viaPayload.status, 202);
     assert.strictEqual(pushed[0].targetInstanceId, "forge-A");
 
-    // query beats the header on a GET route
+    // query beats the header on a GET route (no "running" lock any more: /new-session always works)
     await call("POST", "/new-session", { clientId: "tab_b" }, "projA");
     const queried = (await call("GET", "/sessions?projectId=projA", undefined, "projB")).json();
-    assert.strictEqual(queried.sessions.length, 1);
-    assert.notStrictEqual(queried.sessions[0].sessionId, viaBody.sessionId);
+    assert.strictEqual(queried.sessions.length, 2);
+    assert.ok(queried.sessions.every((x: any) => x.sessionId !== viaBody.sessionId));
   });
 
   it("without the header a request uses the fallback project", async () => {

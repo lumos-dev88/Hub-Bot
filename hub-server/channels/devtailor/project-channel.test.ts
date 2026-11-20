@@ -150,7 +150,7 @@ describe("project channel routing", () => {
     assert.strictEqual(rb.status, 202);
     assert.strictEqual(pushed.length, 1);
     assert.strictEqual(pushed[0].targetInstanceId, "forge-B");
-    // another review (queued behind first on same tab) then cancel goes to B as well
+    // another review (pushed right away, no queue) then cancel goes to B as well
     const c = await call("POST", "/cancel", { clientId: "tab_a" });
     assert.strictEqual(c.json().canceled, true);
     assert.strictEqual(pushed[1].raw.kind, "cancel");

@@ -85,8 +85,6 @@ export interface DevTailorPluginOptions {
   hasOnlineInstance?: (projectId?: string) => boolean;
   /** Test hook: how a project maps to a Claude instance. Default: projects.ts rules. */
   resolveInstance?: (projectId?: string) => ResolvedInstance | null;
-  replyTimeoutMs?: number;
-  noticeDelayMs?: number;
   activeClientGraceMs?: number;
   browserActionTimeoutMs?: number;
   /** Sidebar approval card timeout (no decision -> deny). Default 300_000 (the Bridge constant). */
@@ -143,8 +141,6 @@ export function createDevTailorPlugin(opts: DevTailorPluginOptions = {}): DevTai
         fallbackProject: () => fallbackDevTailorProject(resolveInstance),
         // Kept explicit: the fallback project follows the injected resolver in tests.
         defaultProjectId: () => resolveInstance(undefined)?.projectId ?? "",
-        replyTimeoutMs: opts.replyTimeoutMs,
-        noticeDelayMs: opts.noticeDelayMs,
         port: opts.port ?? (Number(process.env.DEVTAILOR_PORT) || DEFAULT_DEVTAILOR_PORT),
         activeClientGraceMs: opts.activeClientGraceMs,
         browserActionTimeoutMs: opts.browserActionTimeoutMs,
@@ -208,8 +204,8 @@ export function createDevTailorPlugin(opts: DevTailorPluginOptions = {}): DevTai
     },
 
     /**
-     * hub_reply path. `to` = sender_id (client_id). turn_id comes from raw.turn_id,
-     * else the client's latest in-flight turn. `raw.final === false` keeps the turn open.
+     * hub_reply path. `to` = sender_id (client_id). turn_id (a routing label) comes from raw.turn_id,
+     * else the client's latest review. Each call is one independent assistant message.
      */
     async send(params: SendParams): Promise<SendResult> {
       if (!server) return { success: false, error: "devtailor server not running" };
@@ -219,10 +215,9 @@ export function createDevTailorPlugin(opts: DevTailorPluginOptions = {}): DevTai
       const turnId = typeof rawTurn === "string" && rawTurn
         ? rawTurn
         : params.to === DEVTAILOR_SENDER_ID ? server.latestTurnFor() : server.latestTurnFor(params.to);
-      if (!turnId) return { success: false, error: "no active turn for this client" };
-      const final = params.raw?.final !== false;
-      const ok = server.reply(turnId, params.content, final);
-      return ok ? { success: true } : { success: false, error: "turn is not active or client disconnected" };
+      if (!turnId) return { success: false, error: "no review to reply to for this client" };
+      const ok = server.reply(turnId, params.content);
+      return ok ? { success: true } : { success: false, error: "unknown turn_id (never seen or expired)" };
     },
 
     async stop(): Promise<void> {

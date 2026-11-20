@@ -54,10 +54,11 @@ describe("devtailor plugin", () => {
 
       const sent = await plugin.send({ to: "tab_p", content: "answer", type: "text" });
       assert.deepStrictEqual(sent, { success: true });
-      const types: string[] = [];
-      for (let i = 0; i < 2; i++) types.push((await nextOfType(sse, "stream", "done")).type);
-      assert.deepStrictEqual(types, ["stream", "done"]);
-      assert.strictEqual((await plugin.send({ to: "tab_p", content: "x", type: "text" })).success, false);
+      assert.strictEqual((await nextOfType(sse, "stream", "done")).type, "stream");
+      // No lifecycle: a second reply is another independent message, never an error.
+      assert.deepStrictEqual(await plugin.send({ to: "tab_p", content: "more", type: "text" }), { success: true });
+      assert.strictEqual((await nextOfType(sse, "stream", "done")).delta, "more");
+      assert.strictEqual((await plugin.send({ to: "nobody", content: "x", type: "text" })).success, false);
       assert.strictEqual((await plugin.send({ to: "tab_p", content: "x", type: "file" })).success, false);
       sse.close();
     } finally {

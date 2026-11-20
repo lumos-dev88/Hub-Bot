@@ -88,8 +88,8 @@ async function startServer(opts: Partial<DevTailorServerOptions> = {}): Promise<
 /** Frames the contract allows on a tool_status event (plus the runtime fields sendRuntimeEvent adds). */
 const ALLOWED_KEYS = new Set([
   "type", "tabId", "sessionId", "toolName", "requestId", "toolStatus", "errorCode", "durationMs",
-  // sendRuntimeEvent enrichment (session/processing state, phase 3)
-  "activeSessionId", "isProcessing", "processingSessionId",
+  // sendRuntimeEvent enrichment (session state)
+  "activeSessionId",
 ]);
 
 function assertContract(ev: Record<string, any>): void {
@@ -341,6 +341,6 @@ describe("tool_status: 元素库本地工具与隔离", () => {
     assert.strictEqual(canceled.toolName, undefined);
     assert.strictEqual(canceled.requestId, undefined);
     assert.strictEqual(canceled.durationMs, undefined);
-    assert.ok(frames.some((f) => f.type === "done" && f.reason === "cancelled"));
+    assert.ok(!frames.some((f) => f.type === "done"), "no done event any more");
   });
 });
