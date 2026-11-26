@@ -226,11 +226,8 @@ export function handleWsMessage(ws: ServerWebSocket<WsData>, raw: string | Buffe
         saveIdentity(instanceId, { isChannel: instance.isChannel });
       }
       if (instance) {
-        const pid = typeof msg.projectId === "string" ? msg.projectId.slice(0, 64) : "";
-        if (pid) {
-          instance.projectId = pid;
-          instance.projectName = typeof msg.projectName === "string" ? msg.projectName.slice(0, 200) : undefined;
-        }
+        // `projectName` is display-only. Legacy clients may still send `projectId`; it is ignored.
+        instance.projectName = typeof msg.projectName === "string" ? msg.projectName.slice(0, 200) : undefined;
         instance.lastActiveAt = Date.now();
       }
       // Only apply ready values if Hub doesn't already have a saved value

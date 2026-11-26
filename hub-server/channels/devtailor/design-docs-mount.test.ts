@@ -7,8 +7,8 @@
  * Host/Origin the guard looks at can be set freely.
  *
  * Route behaviour under test: upload / list / enable-disable / delete, the
- * 256KB + 10-per-project limits, illegal names and path-traversal ids, project
- * isolation (body > query > header > default), and "only reachable after the
+ * 256KB + 10-doc limits, illegal names and path-traversal ids, legacy
+ * `projectId` being ignored (one global library), and "only reachable after the
  * guard".
  *
  * Run: bun test hub-server/channels/devtailor/design-docs-mount.test.ts
@@ -28,7 +28,6 @@ import type { DesignDocs } from "./design-docs.js";
 import { MAX_DESIGN_DOC_BYTES, MAX_DESIGN_DOCS, designProjectSegment } from "./design-docs.js";
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
-const DEFAULT_PROJECT = "proj-default";
 
 let dataDir: string;
 let store: SessionStore;
@@ -47,15 +46,14 @@ const call = (method: string, path: string, body?: unknown, extra: Record<string
 const post = (path: string, body: unknown, extra: Record<string, string> = {}) => call("POST", path, body, extra);
 const list = async (query = ""): Promise<any> => (await call("GET", `/design-docs${query}`)).json();
 
-/** `<realpath(dataDir)>/design/<segment>` — the folder one project writes into. */
-const projectDir = (projectId = DEFAULT_PROJECT) =>
-  join(realpathSync(dataDir), "design", designProjectSegment(projectId));
+/** `<realpath(dataDir)>/design/_` — the single global folder. */
+const projectDir = () => join(realpathSync(dataDir), "design", designProjectSegment());
 
 beforeEach(async () => {
   dataDir = await mkdtemp(join(tmpdir(), "devtailor-design-mount-"));
   store = new SessionStore(join(dataDir, "sessions.db"), { wal: false });
   logs = [];
-  server = new DevTailorServer({ port: 0, store, log: (m) => logs.push(m), defaultProjectId: () => DEFAULT_PROJECT });
+  server = new DevTailorServer({ port: 0, store, log: (m) => logs.push(m) });
   docs = mountDesignDocs(server, { dataDir, store, log: (m) => logs.push(m) });
   port = await server.start();
 });
@@ -67,7 +65,7 @@ afterEach(async () => {
 });
 
 describe("design docs routes", () => {
-  it("adds, lists, toggles and deletes docs; files live under design/<project>/<uuid>.md", async () => {
+  it("adds, lists, toggles and deletes docs; files live under design/_/<uuid>.md", async () => {
     expect((await list()).docs).toEqual([]);
     expect((await list()).enabledPaths).toEqual([]);
 
@@ -85,7 +83,7 @@ describe("design docs routes", () => {
     expect(readdirSync(dir)).toEqual([`${idA}.md`]);
     expect(readFileSync(join(dir, `${idA}.md`), "utf8")).toBe("# A\n主色 #123456");
     // the traversal-looking name created nothing outside the design dir
-    expect(readdirSync(join(realpathSync(dataDir), "design"))).toEqual([designProjectSegment(DEFAULT_PROJECT)]);
+    expect(readdirSync(join(realpathSync(dataDir), "design"))).toEqual([designProjectSegment()]);
     expect(existsSync(join(realpathSync(dataDir), "evil.md"))).toBe(false);
 
     const b = await post("/design-docs", { name: "B.md", content: "# B" });
@@ -115,12 +113,12 @@ describe("design docs routes", () => {
   it("hands the enabled files to the agent as absolute paths, and only the enabled ones", async () => {
     const a = (await post("/design-docs", { name: "A.md", content: "# A" })).json().doc;
     const b = (await post("/design-docs", { name: "B.md", content: "# B" })).json().doc;
-    expect(docs.getEnabledDesignDocPaths(DEFAULT_PROJECT)).toEqual([
+    expect(docs.getEnabledDesignDocPaths()).toEqual([
       join(projectDir(), `${a.id}.md`),
       join(projectDir(), `${b.id}.md`),
     ]);
     await post("/design-docs/toggle", { id: a.id, enabled: false });
-    expect(docs.getEnabledDesignDocPaths(DEFAULT_PROJECT)).toEqual([join(projectDir(), `${b.id}.md`)]);
+    expect(docs.getEnabledDesignDocPaths()).toEqual([join(projectDir(), `${b.id}.md`)]);
     // and the same paths the GET route reports
     expect((await list()).enabledPaths).toEqual([join(projectDir(), `${b.id}.md`)]);
   });
@@ -167,7 +165,7 @@ describe("design docs routes", () => {
     expect(bad.json()).toMatchObject({ ok: false, code: "invalid_body", error: "Invalid JSON" });
 
     // A settings store that throws is not a DesignDocsError → 500 with the Bridge's code.
-    const broken = new DevTailorServer({ port: 0, defaultProjectId: () => "p" });
+    const broken = new DevTailorServer({ port: 0 });
     mountDesignDocs(broken, {
       dataDir,
       store: {
@@ -198,56 +196,37 @@ describe("design docs routes", () => {
     }
   });
 
-  it("caps the number of docs per project", async () => {
+  it("caps the number of docs in the global library", async () => {
     for (let i = 0; i < MAX_DESIGN_DOCS; i++) {
       expect((await post("/design-docs", { name: `d${i}.md`, content: `# ${i}` })).status).toBe(200);
     }
     const over = await post("/design-docs", { name: "extra.md", content: "# x" });
     expect(over.status).toBe(409);
     expect(over.json().code).toBe("design_doc_limit");
-    // the limit is per project: another project still accepts an upload
-    expect((await post("/design-docs?projectId=other", { name: "extra.md", content: "# x" })).status).toBe(200);
+    // Legacy project ids share the global limit.
+    expect((await post("/design-docs?projectId=other", { name: "extra.md", content: "# x" })).status).toBe(409);
   });
 
-  it("isolates projects (body > query > header > default) and never crosses them", async () => {
+  it("ignores legacy project identifiers and exposes one global library", async () => {
     const a = (await post("/design-docs", { name: "A.md", content: "# A", projectId: "proj-a" })).json().doc;
-    const viaPayload = (await post("/design-docs", { name: "P.md", content: "# P", payload: { projectId: "proj-a" } })).json().doc;
-    const viaQuery = (await post("/design-docs?projectId=proj-b", { name: "Q.md", content: "# Q" })).json().doc;
-    const viaHeader = (await post("/design-docs", { name: "H.md", content: "# H" }, { "X-DevTailor-Project": "proj-b" })).json()
-      .doc;
-    const viaDefault = (await post("/design-docs", { name: "D.md", content: "# D" })).json().doc;
-
-    expect((await list("?projectId=proj-a")).docs.map((d: any) => d.id)).toEqual([a.id, viaPayload.id]);
-    expect((await list("?projectId=proj-b")).docs.map((d: any) => d.id)).toEqual([viaQuery.id, viaHeader.id]);
-    expect((await list()).docs.map((d: any) => d.id)).toEqual([viaDefault.id]);
-    const viaHeaderGet = await call("GET", "/design-docs", undefined, { "X-DevTailor-Project": "proj-b" });
-    expect(viaHeaderGet.json().docs.map((d: any) => d.id)).toEqual([viaQuery.id, viaHeader.id]);
-    // body beats query for writes
-    const both = await post("/design-docs?projectId=proj-b", { name: "X.md", content: "# X", projectId: "proj-a" });
-    expect((await list("?projectId=proj-a")).docs.some((d: any) => d.id === both.json().doc.id)).toBe(true);
-
-    // Files are in separate folders, and paths never leak across projects.
-    expect(existsSync(join(projectDir("proj-a"), `${a.id}.md`))).toBe(true);
-    expect(existsSync(join(projectDir("proj-b"), `${a.id}.md`))).toBe(false);
-    const pathsA = docs.getEnabledDesignDocPaths("proj-a");
-    expect(pathsA.every((p) => p.startsWith(projectDir("proj-a")))).toBe(true);
-    expect(docs.getEnabledDesignDocPaths("proj-b").includes(pathsA[0])).toBe(false);
-
-    // Another project cannot toggle, delete or even see the doc.
-    expect((await post("/design-docs/toggle", { id: a.id, enabled: false, projectId: "proj-b" })).status).toBe(404);
-    expect((await post("/design-docs/delete", { id: a.id, projectId: "proj-b" })).json().code).toBe(
-      "design_doc_not_found",
-    );
-    expect(existsSync(join(projectDir("proj-a"), `${a.id}.md`))).toBe(true);
-    expect((await post("/design-docs/delete", { id: a.id, projectId: "proj-a" })).status).toBe(200);
-    expect(existsSync(join(projectDir("proj-a"), `${a.id}.md`))).toBe(false);
+    const b = (await post("/design-docs?projectId=proj-b", { name: "B.md", content: "# B" })).json().doc;
+    const expected = [a.id, b.id];
+    expect((await list("?projectId=proj-a")).docs.map((d: any) => d.id)).toEqual(expected);
+    expect((await list("?projectId=proj-b")).docs.map((d: any) => d.id)).toEqual(expected);
+    const viaHeader = await call("GET", "/design-docs", undefined, { "X-DevTailor-Project": "proj-c" });
+    expect(viaHeader.json().docs.map((d: any) => d.id)).toEqual(expected);
+    expect(projectDir()).toBe(projectDir());
+    expect(existsSync(join(projectDir(), `${a.id}.md`))).toBe(true);
+    expect((await post("/design-docs/toggle", { id: a.id, enabled: false, projectId: "other" })).status).toBe(200);
+    expect((await post("/design-docs/delete", { id: a.id, projectId: "other" })).status).toBe(200);
+    expect(existsSync(join(projectDir(), `${a.id}.md`))).toBe(false);
   });
 
-  it("keeps a hostile project id inside the design root", async () => {
+  it("keeps a hostile legacy project id inside the design root", async () => {
     const evil = "../../../../tmp/evil";
     const doc = (await post("/design-docs", { name: "E.md", content: "# E", projectId: evil })).json().doc;
     expect(doc.id).toMatch(UUID_RE);
-    const file = join(projectDir(evil), `${doc.id}.md`);
+    const file = join(projectDir(), `${doc.id}.md`);
     expect(file.startsWith(join(realpathSync(dataDir), "design"))).toBe(true);
     expect(readFileSync(file, "utf8")).toBe("# E");
     // every folder created is a single safe segment directly under design/
@@ -303,7 +282,7 @@ describe("design docs routes", () => {
     await post("/design-docs", { name: "A.md", content: "# A" });
     const key = "design_docs";
     const stored = store.getSetting<Record<string, any[]>>(key)!;
-    const segment = designProjectSegment(DEFAULT_PROJECT);
+    const segment = designProjectSegment();
     store.setSetting(key, {
       ...stored,
       [segment]: [...stored[segment], { id: "../../etc/passwd", name: "bad", enabled: true, size: 1, updatedAt: 1 }],

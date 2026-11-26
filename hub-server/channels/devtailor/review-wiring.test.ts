@@ -60,7 +60,7 @@ beforeEach(async () => {
   dataDir = await mkdtemp(join(tmpdir(), "devtailor-review-wiring-"));
   const h = mockHub();
   pushed = h.pushed;
-  plugin = createDevTailorPlugin({ port: 0, dataDir, hasOnlineInstance: () => true });
+  plugin = createDevTailorPlugin({ port: 0, dataDir, resolveInstance: () => ({ instanceId: "inst-test" }) });
   await plugin.start(h.hub);
   port = plugin.server!.listeningPort;
 });
@@ -104,9 +104,8 @@ async function review(
 }
 
 const imagesDir = () => join(dataDir, "images");
-/** `<realpath(dataDir)>/design/<segment>`: design-docs resolves its root through realpath. */
-const designDir = (projectId: string) =>
-  join(realpathSync(dataDir), "design", designProjectSegment(projectId));
+/** `<realpath(dataDir)>/design/_`: the one global design folder. */
+const designDir = () => join(realpathSync(dataDir), "design", designProjectSegment());
 
 describe("/review content wiring", () => {
   it("hands Claude the full prompt: marked elements with selector and outerHTML", async () => {
@@ -193,7 +192,7 @@ describe("/review content wiring", () => {
     });
     expect(created.status).toBe(200);
     const docId = created.json().doc.id;
-    const file = join(designDir(projectId), `${docId}.md`);
+    const file = join(designDir(), `${docId}.md`);
 
     const enabled = await review({ pageUrl: "http://x/", userIntent: "按设计规范改", items: [] }, projectId);
     expect(enabled.message.content).toContain("## Design Spec");
@@ -209,16 +208,16 @@ describe("/review content wiring", () => {
     expect(disabled.message.content).not.toContain(file);
   });
 
-  it("never leaks another project's design spec into the prompt", async () => {
+  it("includes the global design library regardless of legacy project ids", async () => {
     const mine = await call("POST", "/design-docs", { projectId: "proj-mine", name: "M.md", content: "# Mine" });
     const other = await call("POST", "/design-docs", { projectId: "proj-other", name: "O.md", content: "# Other" });
-    const myFile = join(designDir("proj-mine"), `${mine.json().doc.id}.md`);
-    const otherFile = join(designDir("proj-other"), `${other.json().doc.id}.md`);
+    const myFile = join(designDir(), `${mine.json().doc.id}.md`);
+    const otherFile = join(designDir(), `${other.json().doc.id}.md`);
 
     const { message } = await review({ pageUrl: "http://x/", userIntent: "hi", items: [] }, "proj-mine");
     expect(message.content).toContain(myFile);
-    expect(message.content).not.toContain(otherFile);
-    expect(message.content).not.toContain(designDir("proj-other"));
+    expect(message.content).toContain(otherFile);
+    expect(designDir()).toBe(designDir());
   });
 
   it("works with only a sentence: no items -> the 'no elements' hint instead of a section", async () => {
@@ -243,9 +242,9 @@ describe("/design-docs routes on the real server", () => {
 
     const listed = await call("GET", "/design-docs?projectId=proj-route");
     expect(listed.json().docs.map((d: any) => d.id)).toEqual([added.json().doc.id]);
-    expect(listed.json().enabledPaths).toEqual([join(designDir("proj-route"), `${added.json().doc.id}.md`)]);
+    expect(listed.json().enabledPaths).toEqual([join(designDir(), `${added.json().doc.id}.md`)]);
     // the very same instance the prompt builder reads
-    expect(plugin.designDocs!.getEnabledDesignDocPaths("proj-route")).toEqual(listed.json().enabledPaths);
+    expect(plugin.designDocs!.getEnabledDesignDocPaths()).toEqual(listed.json().enabledPaths);
 
     // a page Origin is refused by the guard (nothing about design docs is public)
     const denied = await rawRequest(port, {

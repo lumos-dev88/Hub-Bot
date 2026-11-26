@@ -16,22 +16,20 @@ import type { DevTailorServer } from "../channels/devtailor/server.js";
 /**
  * DevTailor 分流判据（任务 D）。返回侧边栏审批卡的入口，或 null（= 走原有 IM 审批流程）。
  *
- * 走侧边栏必须同时满足：
- *  1. 请求所属实例有 `projectId`（见 instance-manager.ts 的 ready 处理）；
- *  2. 该项目有兼容的在线 SSE client（`DevTailorServer#hasClientFor`）。
+ * 走侧边栏必须同时满足（`DevTailorServer#canApproveInSidebar`）：
+ *  1. 发起请求的实例订阅了 `devtailor`（只走微信等 IM 审批的实例不满足）；
+ *  2. 某个当前在线的 SSE client 最近一次 review 实际投递给了该实例。
  * 任一不满足 -> 返回 null，调用方继续原有 IM 流程，行为完全不变。
  *
  * 只读：不注册 pending、不写 chat-history、不发任何 IM 通道。
  */
 function approveInDevTailorSidebar(
   instanceId: string,
-): { server: DevTailorServer; projectId: string; startedAt: number } | null {
-  if (isLocked()) return null;
-  const projectId = getInstances().get(instanceId)?.projectId ?? "";
-  if (!projectId) return null;
+): { server: DevTailorServer; instanceId: string; startedAt: number } | null {
+  if (isLocked() || !getInstances().has(instanceId)) return null;
   const server = getActiveDevTailorPlugin()?.server;
-  if (!server || !server.canApproveInSidebar(projectId)) return null;
-  return { server, projectId, startedAt: Date.now() };
+  if (!server || !server.canApproveInSidebar(instanceId)) return null;
+  return { server, instanceId, startedAt: Date.now() };
 }
 
 export async function handlePermissionRequest(req: Request): Promise<Response> {
@@ -66,19 +64,19 @@ export async function handlePermissionRequest(req: Request): Promise<Response> {
     return Response.json({ success: false, error: "hub locked, remote approval disabled" }, { status: 503 });
   }
 
-  // ── DevTailor 分流：有进行中的 turn + 在线 SSE client 时走侧边栏审批卡，不推 IM ──────
-  // 判据只看请求所属实例的项目（instance.projectId，与 routes/devtailor.ts 的 callerProject 同一来源）。
-  // 两个条件缺一：完全走下面的原有 IM 流程，行为不变（不注册 pending、不写 chat-history）。
+  // ── DevTailor 分流：发起实例订阅 devtailor，且有在线 SSE client 的最近一次 review 实际投递给了
+  // 它时，走侧边栏审批卡，不推 IM。两个条件缺一：完全走下面的原有 IM 流程，行为不变（不注册
+  // pending、不写 chat-history）。
   const sidebar = approveInDevTailorSidebar(body.instance);
   if (sidebar) {
     // tool_name / description / input_preview 只进卡片，不进 Hub 日志。
-    log(`[devtailor] permission_request ${body.request_id} → 侧边栏审批卡 (project=${sidebar.projectId || "-"})`);
+    log(`[devtailor] permission_request ${body.request_id} → 侧边栏审批卡 (instance=${sidebar.instanceId})`);
     const verdict = await sidebar.server.requestPermission({
       requestId: body.request_id,
       toolName: body.tool_name,
       description: body.description,
       inputPreview: body.input_preview,
-      projectId: sidebar.projectId,
+      instanceId: sidebar.instanceId,
     });
     log(
       `[devtailor] permission_request ${body.request_id} 裁决 ${verdict ?? "no-verdict"} ` +

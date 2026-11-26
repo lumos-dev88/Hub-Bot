@@ -25,7 +25,7 @@ interface Harness {
   dir: string;
   sse: (clientId: string) => Promise<SseStream>;
   call: (method: string, p: string, body?: unknown) => Promise<{ status: number; json: any }>;
-  review: (clientId: string, intent?: string, projectId?: string) => Promise<{ status: number; json: any }>;
+  review: (clientId: string, intent?: string) => Promise<{ status: number; json: any }>;
 }
 
 const cleanups: Array<() => Promise<void> | void> = [];
@@ -42,7 +42,7 @@ async function startServer(opts: Partial<DevTailorServerOptions> = {}, dir?: str
   const server = new DevTailorServer({
     port: 0,
     store,
-    hasOnlineInstance: () => online.value,
+    resolveInstance: (instanceId) => online.value ? { instanceId: instanceId || "inst-test" } : null,
     onReview: (r) => { reviews.push(r); },
     onCancel: (c) => { cancels.push(c.turnId); },
     ...opts,
@@ -67,21 +67,21 @@ async function startServer(opts: Partial<DevTailorServerOptions> = {}, dir?: str
       await s.next(); // connected
       return s;
     },
-    review: (clientId, intent = "hi", projectId) =>
-      call("POST", "/review", { type: "review", clientId, projectId, payload: { pageUrl: "http://x/", userIntent: intent } }),
+    review: (clientId, intent = "hi") =>
+      call("POST", "/review", { type: "review", clientId, payload: { pageUrl: "http://x/", userIntent: intent } }),
   };
 }
 
 describe("devtailor display sessions", () => {
-  it("creates, lists, reuses empty, deletes and scopes by project; /sessions/load stays 410", async () => {
+  it("creates, lists, reuses empty, deletes globally; /sessions/load stays 410", async () => {
     const h = await startServer();
     await h.sse("tab_a");
     const first = (await h.call("POST", "/new-session", { clientId: "tab_a" })).json;
     assert.strictEqual(first.ok, true);
     assert.strictEqual(first.reused, false); // nothing yet: a new one is created
     assert.strictEqual((await h.call("POST", "/new-session", { clientId: "tab_a" })).json.sessionId, first.sessionId); // empty one is reused
-    const other = (await h.call("POST", "/new-session", { clientId: "tab_a", projectId: "p2" })).json;
-    assert.notStrictEqual(other.sessionId, first.sessionId);
+    const other = (await h.call("POST", "/new-session", { clientId: "tab_a" })).json;
+    assert.strictEqual(other.sessionId, first.sessionId);
 
     await h.review("tab_a", "hello world");
     h.server.handleReply({ text: "ok" });
@@ -96,10 +96,9 @@ describe("devtailor display sessions", () => {
     const withMsgs = list.sessions.find((s: any) => s.sessionId === first.sessionId);
     assert.strictEqual(withMsgs.title, "hello world");
     assert.strictEqual(withMsgs.messageCount, 2);
-    assert.deepStrictEqual((await h.call("GET", "/sessions?projectId=p2")).json.sessions.map((s: any) => s.sessionId), [other.sessionId]);
+    assert.deepStrictEqual((await h.call("GET", "/sessions")).json.sessions.map((s: any) => s.sessionId).sort(), [first.sessionId, third.sessionId].sort());
 
     assert.strictEqual((await h.call("POST", "/sessions/load", { sessionId: first.sessionId })).status, 410);
-    assert.strictEqual((await h.call("POST", "/sessions/delete", { clientId: "tab_a", sessionId: other.sessionId })).status, 404); // other project
     assert.strictEqual((await h.call("POST", "/sessions/delete", {})).status, 400);
 
     const del = (await h.call("POST", "/sessions/delete", { clientId: "tab_a", sessionId: third.sessionId })).json;
@@ -116,7 +115,7 @@ describe("devtailor display sessions", () => {
     const sse = await h.sse("tab_a");
     const r = await h.review("tab_a", "persist me");
     assert.strictEqual(r.status, 202);
-    assert.deepStrictEqual(Object.keys(r.json).sort(), ["ok", "sessionId", "turnId"]);
+    assert.deepStrictEqual(Object.keys(r.json).sort(), ["ok", "referencesAccepted", "sessionId", "turnId"]);
     const dm = await nextOfType(sse, "display_message");
     assert.strictEqual(dm.displayMessage.content, "persist me");
     assert.strictEqual(dm.displayMessage.role, "user");
@@ -141,13 +140,36 @@ describe("devtailor display sessions", () => {
     const rs = [await h.review("tab_a", "first"), await h.review("tab_a", "second"), await h.review("tab_a", "third")];
     for (const r of rs) {
       assert.strictEqual(r.status, 202);
-      assert.deepStrictEqual(Object.keys(r.json).sort(), ["ok", "sessionId", "turnId"]);
+      assert.deepStrictEqual(Object.keys(r.json).sort(), ["ok", "referencesAccepted", "sessionId", "turnId"]);
     }
     assert.deepStrictEqual(h.reviews.map((r) => r.turnId), rs.map((r) => r.json.turnId));
     assert.strictEqual(new Set(rs.map((r) => r.json.turnId)).size, 3);
     const dms: any[] = [];
     while (dms.length < 3) dms.push(await nextOfType(sse, "display_message"));
     assert.deepStrictEqual(dms.map((d) => d.displayMessage.content), ["first", "second", "third"]);
+  });
+
+  it("acknowledges the references it accepted, so the extension can clear exactly those", async () => {
+    const h = await startServer();
+    const sse = await h.sse("tab_a");
+    const ref = { id: "r1", url: "https://example.com/a", selector: ".card", note: "照这个", styles: {}, html: "<div/>" };
+    const sent = await h.call("POST", "/review", {
+      type: "review", clientId: "tab_a",
+      payload: { pageUrl: "http://x/", references: [ref, { ...ref, id: "r2" }] },
+    });
+    assert.strictEqual(sent.status, 202);
+    assert.strictEqual(sent.json.referencesAccepted, 2);
+    assert.ok(h.reviews[0].content.includes("## Reference Elements (2 total)"));
+    const dm = await nextOfType(sse, "display_message");
+    assert.strictEqual(dm.displayMessage.content, "发送 2 个参考");
+
+    // A malformed entry is not acknowledged: the extension keeps it pending instead of losing it.
+    const partial = await h.call("POST", "/review", {
+      type: "review", clientId: "tab_a", payload: { pageUrl: "http://x/", references: [ref, {}] },
+    });
+    assert.strictEqual(partial.json.referencesAccepted, 1);
+    const none = await h.review("tab_a", "just text");
+    assert.strictEqual(none.json.referencesAccepted, 0);
   });
 
   it("each reply is an independent assistant message routed by turn_id (explicit, or the latest review)", async () => {
@@ -209,7 +231,7 @@ describe("devtailor display sessions", () => {
     assert.strictEqual((await h.review("tab_a", "three")).status, 202);
     assert.strictEqual(h.reviews.length, 3);
     assert.deepStrictEqual(
-      (await h.call("POST", "/cancel", { clientId: "tab_zz", projectId: "other" })).json,
+      (await h.call("POST", "/cancel", { clientId: "tab_zz" })).json,
       { ok: true, canceled: false, reason: "nothing_to_cancel" },
     );
     assert.strictEqual(h.cancels.length, 1);

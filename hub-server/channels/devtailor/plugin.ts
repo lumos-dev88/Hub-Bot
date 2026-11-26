@@ -8,15 +8,15 @@ import path from "node:path";
 import { ChannelStartSkipError } from "../../types.js";
 import { getHubDir, isLocked } from "../../config.js";
 import { getInstances, touchInstance } from "../../instance-manager.js";
-import { sendPermissionVerdict } from "../../approval.js";
 import { filterBySubscription } from "../../resolve.js";
+import { sendPermissionVerdict } from "../../approval.js";
 import { SessionStore } from "../../devtailor-store/session-store.js";
 import type { AllowEntry, Allowlist, ChannelPlugin, HubAPI, InboundMessage, SendParams, SendResult } from "../../types.js";
 import { DEFAULT_DEVTAILOR_PORT, DevTailorServer } from "./server.js";
 import type { DevTailorServerOptions } from "./server.js";
 import { createBrowserTools } from "./browser-tools.js";
 import { setActiveDevTailorPlugin } from "./runtime.js";
-import { fallbackDevTailorProject, listDevTailorProjects, resolveDevTailorInstance } from "./projects.js";
+import { listDevTailorInstances, resolveDevTailorInstance } from "./projects.js";
 import type { ResolvedInstance } from "./projects.js";
 import { mountElementRoutes } from "./element-mount.js";
 import { mountDesignDocs } from "./design-docs-mount.js";
@@ -72,19 +72,35 @@ function inbound(
 }
 
 /** Is any Claude instance online and subscribed to devtailor (and the Hub not locked)? */
-export function hasOnlineDevTailorInstance(projectId?: string): boolean {
+export function hasOnlineDevTailorInstance(instanceId?: string): boolean {
   if (isLocked()) return false;
-  if (projectId) return resolveDevTailorInstance(projectId) !== null;
-  return filterBySubscription([...getInstances().keys()], "devtailor", false).length > 0;
+  return resolveDevTailorInstance(instanceId) !== null;
+}
+
+/**
+ * Subscription gate used by the permission relay (`DevTailorServer#canApproveInSidebar`): only an
+ * instance that subscribes to `devtailor` may be diverted to a sidebar card. An instance that only
+ * listens to IM channels (wechat / telegram / …) keeps the original IM approval flow.
+ *
+ * Tests inject their own predicate through `DevTailorPluginOptions.isSubscribed`.
+ */
+function subscribedToDevTailor(instanceId: string): boolean {
+  if (!instanceId || isLocked()) return false;
+  const inst = getInstances().get(instanceId);
+  // Same semantics as `filterBySubscription`: tool-only instances never count, `channels`
+  // undefined means "all channels".
+  if (inst?.isChannel === false) return false;
+  return filterBySubscription([instanceId], "devtailor", false).length > 0;
 }
 
 export interface DevTailorPluginOptions {
   port?: number;
   /** Directory of sessions.db; default <FORGE_HUB_DIR>/devtailor. */
   dataDir?: string;
-  hasOnlineInstance?: (projectId?: string) => boolean;
-  /** Test hook: how a project maps to a Claude instance. Default: projects.ts rules. */
-  resolveInstance?: (projectId?: string) => ResolvedInstance | null;
+  /** Test hook: explicit instance selection, or newest when omitted. */
+  resolveInstance?: (instanceId?: string) => ResolvedInstance | null;
+  /** Test hook: which instances subscribe to devtailor. Default: Hub roster + filterBySubscription. */
+  isSubscribed?: (instanceId: string) => boolean;
   activeClientGraceMs?: number;
   browserActionTimeoutMs?: number;
   /** Sidebar approval card timeout (no decision -> deny). Default 300_000 (the Bridge constant). */
@@ -99,7 +115,7 @@ export interface DevTailorPlugin extends ChannelPlugin {
   /** Design-spec library mounted on the server (null before start / after stop). */
   readonly designDocs: DesignDocs | null;
   /** Browser tools bound to the router; hub-client can expose these as MCP tools later. */
-  browserTools(opts?: { projectId?: string }): ReturnType<typeof createBrowserTools>;
+  browserTools(): ReturnType<typeof createBrowserTools>;
 }
 
 export function createDevTailorPlugin(opts: DevTailorPluginOptions = {}): DevTailorPlugin {
@@ -126,21 +142,18 @@ export function createDevTailorPlugin(opts: DevTailorPluginOptions = {}): DevTai
       const dataDir = opts.dataDir ?? path.join(getHubDir(), "devtailor");
       store = new SessionStore(path.join(dataDir, "sessions.db"), { log: (m) => hub.log(m) });
       const resolveInstance = opts.resolveInstance ?? resolveDevTailorInstance;
-      // Strict routing (no instance for the project -> the review is not accepted) unless a test overrides hasOnlineInstance.
-      const strict = !opts.hasOnlineInstance;
-      const target = (projectId: string): string | undefined => {
-        const r = resolveInstance(projectId || undefined);
-        if (!r && strict) throw new Error("no_claude_instance");
-        if (r) touchInstance(r.instanceId);
-        return r?.instanceId;
+      const target = (instanceId: string): string | undefined => {
+        const r = resolveInstance(instanceId || undefined);
+        if (!r) throw new Error("no_claude_instance");
+        touchInstance(r.instanceId);
+        return r.instanceId;
       };
+      const isSubscribed = opts.isSubscribed ?? subscribedToDevTailor;
       const serverOpts: DevTailorServerOptions = {
         store,
-        hasOnlineInstance: opts.hasOnlineInstance ?? ((projectId) => !isLocked() && resolveInstance(projectId || undefined) !== null),
-        listProjects: listDevTailorProjects,
-        fallbackProject: () => fallbackDevTailorProject(resolveInstance),
-        // Kept explicit: the fallback project follows the injected resolver in tests.
-        defaultProjectId: () => resolveInstance(undefined)?.projectId ?? "",
+        listInstances: listDevTailorInstances,
+        resolveInstance: (instanceId) => !isLocked() ? resolveInstance(instanceId) : null,
+        isSubscribed: (instanceId) => !isLocked() && isSubscribed(instanceId),
         port: opts.port ?? (Number(process.env.DEVTAILOR_PORT) || DEFAULT_DEVTAILOR_PORT),
         activeClientGraceMs: opts.activeClientGraceMs,
         browserActionTimeoutMs: opts.browserActionTimeoutMs,
@@ -150,17 +163,16 @@ export function createDevTailorPlugin(opts: DevTailorPluginOptions = {}): DevTai
         imagesDir: path.join(dataDir, "images"),
         log: (m) => hub.log(m),
         onReview: (review) => {
-          hub.pushMessage(inbound("review", review.turnId, review.clientId, review.pageUrl, review.content, target(review.projectId), review.meta));
+          hub.pushMessage(inbound("review", review.turnId, review.clientId, review.pageUrl, review.content, target(review.instanceId), review.meta));
         },
-        onCancel: ({ turnId, clientId, projectId }) => {
-          hub.pushMessage(inbound("cancel", turnId, clientId, "", CANCEL_CONTENT, target(projectId)));
+        onCancel: ({ turnId, clientId, instanceId }) => {
+          hub.pushMessage(inbound("cancel", turnId, clientId, "", CANCEL_CONTENT, target(instanceId)));
         },
-        // Sidebar approval verdict -> the hub-client instance of that project (the same
+        // Sidebar approval verdict -> the hub-client instance that raised it (the same
         // `permission_response` relay the IM approval uses; see hub-server/approval.ts).
-        onPermissionVerdict: ({ requestId, behavior, projectId }) => {
-          const instanceId = resolveInstance(projectId || undefined)?.instanceId;
-          if (!instanceId) {
-            hub.log(`[approval] ${requestId} ${behavior} dropped: no instance for project ${projectId || "-"}`);
+        onPermissionVerdict: ({ requestId, behavior, instanceId }) => {
+          if (!resolveInstance(instanceId)) {
+            hub.log(`[approval] ${requestId} ${behavior} dropped: instance ${instanceId || "-"} offline`);
             return;
           }
           const delivery = sendPermissionVerdict(instanceId, requestId, behavior, {
@@ -175,7 +187,7 @@ export function createDevTailorPlugin(opts: DevTailorPluginOptions = {}): DevTai
       };
       const s = new DevTailorServer(serverOpts);
       mountElementRoutes(s);
-      // Design specs (DESIGN.md): files in <dataDir>/design/<project>/<uuid>.md, metadata in the
+      // Design specs (DESIGN.md): files in <dataDir>/design/_/<uuid>.md, metadata in the
       // session store. Mounted right where the element routes are; the returned instance feeds
       // the /review prompt (`server.designDocPaths`). Its lifetime is the plugin's.
       const docs = mountDesignDocs(s, { dataDir, store: s.store, log: (m) => hub.log(m) });
@@ -238,11 +250,11 @@ export function createDevTailorPlugin(opts: DevTailorPluginOptions = {}): DevTai
       return to === DEVTAILOR_SENDER_ID || !!server?.hasClient(to);
     },
 
-    browserTools(toolOpts) {
+    browserTools() {
       return createBrowserTools({
         run: (action, params) => {
           if (!server) return Promise.resolve({ requestId: "", ok: false, error: { code: "NO_ACTIVE_TAB", message: "devtailor channel not running" } });
-          return server.runBrowserAction(action, params, toolOpts?.projectId ?? "");
+          return server.runBrowserAction(action, params);
         },
       });
     },

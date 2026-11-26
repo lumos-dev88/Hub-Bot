@@ -35,7 +35,7 @@ describe('BrowserActionRouter', () => {
   // 2) sendToClient returns false → NO_ACTIVE_TAB
   it('run() returns NO_ACTIVE_TAB when sendToClient returns false', async () => {
     const router = makeRouter({ sendToClient: () => false });
-    router.activate('client-1', null, null);
+    router.activate('client-1');
     const result = await router.run('take_visible_screenshot');
     assert.equal(result.ok, false);
     assert.equal(result.error?.code, 'NO_ACTIVE_TAB');
@@ -50,7 +50,7 @@ describe('BrowserActionRouter', () => {
         return true;
       },
     });
-    router.activate('client-1', 'proj-1', 'sess-1');
+    router.activate('client-1');
 
     const promise = router.run('get_page_snapshot');
 
@@ -73,7 +73,7 @@ describe('BrowserActionRouter', () => {
   it('receiveResult() returns false for unknown requestId and logs a warning', () => {
     const warnings: string[] = [];
     const router = makeRouter({ log: m => warnings.push(m) });
-    router.activate('client-1', null, null);
+    router.activate('client-1');
 
     try {
       const received = router.receiveResult({
@@ -100,7 +100,7 @@ describe('BrowserActionRouter', () => {
       },
       log: m => warnings.push(m),
     });
-    router.activate('client-1', null, null);
+    router.activate('client-1');
 
     const promise = router.run('get_page_snapshot');
     assert.ok(capturedEvent);
@@ -130,7 +130,7 @@ describe('BrowserActionRouter', () => {
       },
       timeoutMs: 60000, // long timeout so it won't fire naturally
     });
-    router.activate('client-1', null, null);
+    router.activate('client-1');
 
     const p1 = router.run('take_visible_screenshot');
     const p2 = router.run('reload_page');
@@ -161,7 +161,7 @@ describe('BrowserActionRouter', () => {
       },
       localHandler,
     });
-    router.activate('client-1', null, null);
+    router.activate('client-1');
 
     const result = await router.run('get_element_targets', { sel: '#foo' });
     assert.equal(result.ok, true);
@@ -175,7 +175,7 @@ describe('BrowserActionRouter', () => {
     const router = makeRouter();
     assert.equal(router.activeClientId, null);
 
-    router.activate('client-A', 'proj-1', 'sess-1');
+    router.activate('client-A');
     assert.equal(router.activeClientId, 'client-A');
 
     // Deactivate a different client should be a no-op
@@ -198,7 +198,7 @@ describe('BrowserActionRouter', () => {
       sendToClient: () => true,
       timeoutMs: 50, // very short
     });
-    router.activate('client-1', null, null);
+    router.activate('client-1');
 
     const result = await router.run('take_visible_screenshot');
     assert.equal(result.ok, false);

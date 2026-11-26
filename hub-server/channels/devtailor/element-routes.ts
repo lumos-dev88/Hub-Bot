@@ -4,16 +4,15 @@
  * ~line 569 route table / ~1219 handlers) to a framework-free Web
  * `Request`/`Response` handler.
  *
- * The handler is a pure function of (request, url, store, projectId): it does
- * not own a listener, so `server.ts` (or anything else) can mount it without
- * any new lifecycle. Paths it does not own resolve to `null`, which lets the
- * caller fall through to its own 404.
+ * The handler is a pure function of (request, url, store): it does not own a
+ * listener, so `server.ts` (or anything else) can mount it without any new
+ * lifecycle. Paths it does not own resolve to `null`, which lets the caller
+ * fall through to its own 404.
  *
  * Behaviour differences vs. the Node original are only these:
  *   - the in-memory `elementTargets` Map is gone; the store is the single
  *     source of truth (the original kept both and could drift);
- *   - element targets are always scoped to `projectId`, so two projects can
- *     hold independent libraries and never see each other's targets;
+ *   - there is one global library (the retired project dimension is gone);
  *   - GET `/element-targets` deliberately does not filter by page URL (the
  *     original did not either) so an agent can reuse targets across pages.
  *
@@ -32,15 +31,13 @@ const ELEMENT_TARGETS_PATH = '/element-targets';
 const ELEMENT_TARGETS_PREFIX = '/element-targets/';
 
 /**
- * The subset of `SessionStore` these routes need. Signatures mirror
- * `hub-server/devtailor-store/session-store.ts` exactly (`projectId` last) so a
- * `SessionStore` instance can be passed straight in — the store owns
- * persistence and the `''` → default-project fallback.
+ * The subset of `SessionStore` these routes need. A `SessionStore` instance can
+ * be passed straight in — the store owns persistence (global scope).
  */
 export interface ElementTargetStore {
-  saveElementTarget(target: StoredElementTarget, projectId?: string): void;
-  deleteElementTarget(targetId: string, projectId?: string): void;
-  listElementTargets(projectId?: string): StoredElementTarget[];
+  saveElementTarget(target: StoredElementTarget): void;
+  deleteElementTarget(targetId: string): void;
+  listElementTargets(): StoredElementTarget[];
 }
 
 /**
@@ -79,9 +76,9 @@ async function readJsonBody(req: Request): Promise<unknown> {
   }
 }
 
-/** GET /element-targets — full library of the project, newest first. */
-function handleList(store: ElementTargetStore, projectId: string): Response {
-  const targets = [...store.listElementTargets(projectId)]
+/** GET /element-targets — the full global library, newest first. */
+function handleList(store: ElementTargetStore): Response {
+  const targets = [...store.listElementTargets()]
     .sort((a, b) => b.updatedAt - a.updatedAt)
     .map(target => publicElementTarget(target));
   return json(200, { ok: true, targets });
@@ -91,7 +88,6 @@ function handleList(store: ElementTargetStore, projectId: string): Response {
 async function handleSave(
   req: Request,
   store: ElementTargetStore,
-  projectId: string,
 ): Promise<Response> {
   try {
     // Same tolerance as the original: anything that is not an object is read as
@@ -114,19 +110,18 @@ async function handleSave(
 
     const now = Date.now();
     const id = String(body.id || body.targetId || `target_${randomUUID()}`);
-    const previous = store.listElementTargets(projectId).find(target => target.id === id);
+    const previous = store.listElementTargets().find(target => target.id === id);
     const target: StoredElementTarget = {
       id,
       name,
       description: String(body.description || ''),
       pagePattern: String(body.pagePattern || ''),
       pageUrl: String(body.pageUrl || ''),
-      projectId,
       payload: { ...body, id, targetId: id, name },
       createdAt: previous?.createdAt || now,
       updatedAt: now,
     };
-    store.saveElementTarget(target, projectId);
+    store.saveElementTarget(target);
     return json(200, { ok: true, target: publicElementTarget(target) });
   } catch (err) {
     const message = err instanceof Error && err.message ? err.message : 'Invalid element target payload';
@@ -137,7 +132,6 @@ async function handleSave(
 /** DELETE /element-targets/:id — idempotent (deleting a missing id is still ok). */
 function handleDelete(
   store: ElementTargetStore,
-  projectId: string,
   rawId: string,
 ): Response {
   let id: string;
@@ -148,7 +142,7 @@ function handleDelete(
   }
   if (!id) return json(400, { ok: false, error: 'Missing element target id' });
   try {
-    store.deleteElementTarget(id, projectId);
+    store.deleteElementTarget(id);
   } catch (err) {
     const message = err instanceof Error && err.message ? err.message : 'Delete failed';
     return json(500, { ok: false, error: message });
@@ -157,7 +151,7 @@ function handleDelete(
 }
 
 /**
- * Handle `/element-targets` requests for one project.
+ * Handle `/element-targets` requests against the global library.
  *
  * @returns the response, or `null` when the method+path pair is not ours
  *          (the caller should keep routing / answer 404 itself).
@@ -166,18 +160,17 @@ export async function handleElementTargets(
   req: Request,
   url: URL,
   store: ElementTargetStore,
-  projectId: string,
 ): Promise<Response | null> {
   const { pathname } = url;
 
   if (pathname === ELEMENT_TARGETS_PATH) {
-    if (req.method === 'GET') return handleList(store, projectId);
-    if (req.method === 'POST') return handleSave(req, store, projectId);
+    if (req.method === 'GET') return handleList(store);
+    if (req.method === 'POST') return handleSave(req, store);
     return null;
   }
 
   if (req.method === 'DELETE' && pathname.startsWith(ELEMENT_TARGETS_PREFIX)) {
-    return handleDelete(store, projectId, pathname.slice(ELEMENT_TARGETS_PREFIX.length));
+    return handleDelete(store, pathname.slice(ELEMENT_TARGETS_PREFIX.length));
   }
 
   return null;

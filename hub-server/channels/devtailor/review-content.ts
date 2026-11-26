@@ -11,9 +11,9 @@
 
 import { randomUUID } from "node:crypto";
 
-import { buildPrompt } from "./prompt-builder.js";
+import { buildPrompt, usableReferences } from "./prompt-builder.js";
 import type { ReviewPromptPayload } from "./prompt-builder.js";
-import { saveInboundImages } from "./inbound-images.js";
+import { saveInboundImage, saveInboundImages } from "./inbound-images.js";
 
 /** Notification method of the bridge (Claude Code channel notifications). */
 export const CHANNEL_NOTIFICATION_METHOD = "notifications/claude/channel";
@@ -37,6 +37,11 @@ export interface ReviewContent {
   content: string;
   /** Notification meta: string values, keys restricted to `[A-Za-z0-9_]`. */
   meta: Record<string, string>;
+  /**
+   * How many reference elements were rendered into the prompt. The extension only drops its pending
+   * references when this equals the number it sent, so a reference is never silently lost.
+   */
+  referencesAccepted: number;
 }
 
 /** Same shape as the bridge's `randomUUID().replace(/-/g, '').slice(0, 12)`. */
@@ -70,7 +75,21 @@ export async function buildReviewContent(
   const paths = saved.paths;
   const skipped = saved.notes;
 
-  let content = buildPrompt(payload, { designDocPaths: options.designDocPaths ?? [] })
+  // Reference screenshots are written under their own name so they can never collide with the
+  // page screenshots of the same turn. A reference without an image still goes into the prompt.
+  const references = usableReferences(payload);
+  const referenceImagePaths: Array<string | null> = [];
+  for (let i = 0; i < references.length; i++) {
+    const shot = references[i]?.screenshot;
+    if (!shot) { referenceImagePaths.push(null); continue; }
+    const refSaved = await saveInboundImage(options.imagesDir, `${options.turnId}-ref-${i + 1}`, shot);
+    referenceImagePaths.push(refSaved.ok ? refSaved.path : null);
+  }
+
+  let content = buildPrompt(payload, {
+    designDocPaths: options.designDocPaths ?? [],
+    referenceImagePaths,
+  })
     .map((block) => block.text)
     .join("\n");
   if (images.length > 0) {
@@ -89,7 +108,8 @@ export async function buildReviewContent(
     has_images: paths.length > 0 ? "true" : "false",
     image_count: String(paths.length),
     ...(paths.length > 0 ? { image_paths: paths.join(",") } : {}),
+    reference_count: String(references.length),
   });
 
-  return { content, meta };
+  return { content, meta, referencesAccepted: references.length };
 }

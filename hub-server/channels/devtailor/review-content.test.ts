@@ -99,6 +99,7 @@ describe("review-content", () => {
       "image_count",
       "kind",
       "page_url",
+      "reference_count",
       "turn_id",
     ]);
     const withImages = await build({ ...REVIEW_PAYLOAD, screenshots: [TINY_PNG_DATA_URL] });
@@ -109,6 +110,7 @@ describe("review-content", () => {
       "image_paths",
       "kind",
       "page_url",
+      "reference_count",
       "turn_id",
     ]);
     assert.strictEqual(withImages.meta.client_id, "", "client id defaults to '' like the bridge");
@@ -243,5 +245,79 @@ describe("review-content", () => {
     const id = newTurnId();
     assert.match(id, /^[a-f0-9]{12}$/);
     assert.notStrictEqual(newTurnId(), newTurnId());
+  });
+
+  describe("reference elements", () => {
+    const REF = {
+      id: "ref-1",
+      url: "https://example.com/pricing",
+      title: "Pricing",
+      selector: ".plan-card",
+      note: "照这个卡片的圆角和阴影",
+      styles: { borderRadius: "12px", boxShadow: "0 2px 8px rgba(0,0,0,.2)" },
+      html: '<div class="plan-card">Pro</div>',
+    };
+
+    it("renders a look-don't-change section separate from the marked elements", async () => {
+      const { content, referencesAccepted } = await build({ ...REVIEW_PAYLOAD, references: [REF] });
+      assert.strictEqual(referencesAccepted, 1);
+      assert.ok(content.includes("## Reference Elements (1 total)"));
+      assert.ok(content.includes("LOOK, DO NOT CHANGE"));
+      assert.ok(content.includes("https://example.com/pricing"));
+      assert.ok(content.includes("照这个卡片的圆角和阴影"));
+      assert.ok(content.includes("borderRadius: 12px"));
+      // The reference is never counted or listed as a marked element.
+      assert.ok(content.includes("## Marked Elements (1 total)"));
+      assert.ok(!content.includes("### 1 `.plan-card`"));
+    });
+
+    it("writes reference screenshots under their own name, never over the page screenshots", async () => {
+      const { content, meta, referencesAccepted } = await build({
+        ...REVIEW_PAYLOAD,
+        screenshots: [TINY_PNG_DATA_URL],
+        references: [{ ...REF, screenshot: TINY_PNG_DATA_URL }],
+      });
+      assert.strictEqual(referencesAccepted, 1);
+      const files = (await readdir(imagesDir)).sort();
+      assert.deepStrictEqual(files, [`${TURN_ID}-1.png`, `${TURN_ID}-ref-1.png`]);
+      assert.ok(content.includes(path.join(imagesDir, `${TURN_ID}-ref-1.png`)));
+      // Page screenshot accounting is untouched by the reference image.
+      assert.strictEqual(meta.image_count, "1");
+      assert.strictEqual(meta.reference_count, "1");
+    });
+
+    it("keeps a reference whose screenshot cannot be saved, without an image line", async () => {
+      const { content, referencesAccepted } = await build({
+        ...REVIEW_PAYLOAD,
+        references: [{ ...REF, screenshot: "not-an-image !!" }],
+      });
+      assert.strictEqual(referencesAccepted, 1);
+      assert.ok(content.includes("## Reference Elements (1 total)"));
+      assert.ok(!content.includes("- **Screenshot**:"));
+    });
+
+    it("counts only usable references, so a malformed one is not acknowledged as accepted", async () => {
+      const { referencesAccepted, meta } = await build({
+        ...REVIEW_PAYLOAD,
+        references: [REF, null, "nope", {}, 42],
+      });
+      assert.strictEqual(referencesAccepted, 1);
+      assert.strictEqual(meta.reference_count, "1");
+    });
+
+    it("adds no reference section when there are none", async () => {
+      const plain = await build(REVIEW_PAYLOAD);
+      assert.strictEqual(plain.referencesAccepted, 0);
+      assert.ok(!plain.content.includes("## Reference Elements"));
+      const empty = await build({ ...REVIEW_PAYLOAD, references: [] });
+      assert.ok(!empty.content.includes("## Reference Elements"));
+    });
+
+    it("supports a review that carries references only", async () => {
+      const { content, referencesAccepted } = await build({ pageUrl: "http://localhost:3000/", references: [REF] });
+      assert.strictEqual(referencesAccepted, 1);
+      assert.ok(content.includes("No elements were marked"));
+      assert.ok(content.includes("## Reference Elements (1 total)"));
+    });
   });
 });

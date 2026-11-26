@@ -12,11 +12,8 @@
  *   body parse failure        → 400 { ok:false, code:"invalid_body", error:<reason> }
  *   unexpected failure        → 500 { ok:false, code:"design_doc_error", error:"Design docs operation failed" }
  *
- * projectId: request body (`projectId` / `payload.projectId`) > query `projectId` >
- * header `X-DevTailor-Project` > the server's default project — the same order
- * `element-mount.ts` uses. Documents and metadata of two projects are fully
- * separate; the project id is normalised into a folder-name segment by
- * `designProjectSegment`, so it can never escape the design directory.
+ * Legacy `projectId` (body `projectId` / `payload.projectId`, query, header
+ * `X-DevTailor-Project`) is accepted and ignored: there is one global library.
  *
  * Registered routes run after the guard, so these endpoints are only reachable
  * for requests carrying a valid extension Origin / client header.
@@ -29,50 +26,12 @@ import { DesignDocs, DesignDocsError } from "./design-docs.js";
 const MAX_BODY_BYTES = 12 * 1024 * 1024;
 
 export interface DesignDocsMountOptions {
-  /** Root data directory; files land in `<dataDir>/design/<project>/<uuid>.md`. */
+  /** Root data directory; files land in `<dataDir>/design/_/<uuid>.md`. */
   dataDir: string;
   /** Settings store holding the `design_docs` metadata key (the session store). */
   store: DevTailorRouteContext["store"];
   /** Injected logger (hub.log). Defaults to the route context's own `ctx.log`. */
   log?: (msg: string) => void;
-}
-
-function firstString(...candidates: unknown[]): string {
-  for (const v of candidates) if (typeof v === "string" && v) return v;
-  return "";
-}
-
-interface ParsedBody {
-  body: Record<string, unknown>;
-  projectId: string;
-}
-
-/** Body → `{ body, projectId }`; a non-object body is read as `{}` (Bridge behaviour). */
-async function readBody(ctx: DevTailorRouteContext): Promise<ParsedBody> {
-  let value: unknown;
-  try {
-    value = await ctx.readJson(MAX_BODY_BYTES);
-  } catch (err) {
-    // Bridge: `throw new BridgeError(400, 'invalid_body', err?.message || 'Invalid request body')`.
-    const message = err instanceof Error && err.message ? err.message : "Invalid request body";
-    throw new DesignDocsError(400, "invalid_body", message);
-  }
-  if (!value || typeof value !== "object" || Array.isArray(value)) return { body: {}, projectId: "" };
-  const body = value as Record<string, unknown>;
-  const payload =
-    body.payload && typeof body.payload === "object" && !Array.isArray(body.payload)
-      ? (body.payload as Record<string, unknown>)
-      : {};
-  return { body, projectId: firstString(body.projectId, payload.projectId) };
-}
-
-/** projectId from body > query > header > the server's default project. */
-function resolveProjectId(ctx: DevTailorRouteContext, fromBody: string, fallback: string): string {
-  const header = ctx.req.headers["x-devtailor-project"];
-  return (
-    firstString(fromBody, ctx.url.searchParams.get("projectId"), Array.isArray(header) ? header[0] : header) ||
-    fallback
-  );
 }
 
 /** Maps a thrown error to the Bridge's JSON error body (Bridge: `BridgeError` → 500 fallback). */
@@ -98,11 +57,25 @@ function sendResult(ctx: DevTailorRouteContext, log: (msg: string) => void, run:
   ctx.sendJson(200, body);
 }
 
+/** Body → `{ ok: true }`; a non-object body is read as `{}` (Bridge behaviour). */
+async function readBody(ctx: DevTailorRouteContext): Promise<Record<string, unknown>> {
+  let value: unknown;
+  try {
+    value = await ctx.readJson(MAX_BODY_BYTES);
+  } catch (err) {
+    // Bridge: `throw new BridgeError(400, 'invalid_body', err?.message || 'Invalid request body')`.
+    const message = err instanceof Error && err.message ? err.message : "Invalid request body";
+    throw new DesignDocsError(400, "invalid_body", message);
+  }
+  if (!value || typeof value !== "object" || Array.isArray(value)) return {};
+  return value as Record<string, unknown>;
+}
+
 /**
  * Mounts GET/POST `/design-docs` and POST `/design-docs/toggle|delete`.
  *
  * Returns the mounted `DesignDocs` instance: the prompt builder asks it for
- * `getEnabledDesignDocPaths(projectId)`.
+ * `getEnabledDesignDocPaths()`.
  */
 export function mountDesignDocs(server: DevTailorServer, opts: DesignDocsMountOptions): DesignDocs {
   // Storage and route events go to the injected logger. Without one, the
@@ -116,51 +89,49 @@ export function mountDesignDocs(server: DevTailorServer, opts: DesignDocsMountOp
     return log;
   };
 
-  /** Shared POST plumbing: parse (invalid_body on failure), resolve project, run, answer. */
+  /** Shared POST plumbing: parse (invalid_body on failure), run, answer. */
   async function post(
     ctx: DevTailorRouteContext,
-    action: (body: Record<string, unknown>, projectId: string) => unknown,
+    action: (body: Record<string, unknown>) => unknown,
   ): Promise<void> {
-    let parsed: ParsedBody;
+    let body: Record<string, unknown>;
     try {
-      parsed = await readBody(ctx);
+      body = await readBody(ctx);
     } catch (err) {
       sendError(ctx, logWith(ctx), err);
       return;
     }
-    const projectId = resolveProjectId(ctx, parsed.projectId, server.defaultProjectId());
-    sendResult(ctx, logWith(ctx), () => action(parsed.body, projectId));
+    sendResult(ctx, logWith(ctx), () => action(body));
   }
 
   server.registerRoute("GET /design-docs", (ctx) => {
-    const projectId = resolveProjectId(ctx, "", server.defaultProjectId());
     sendResult(ctx, logWith(ctx), () => ({
       ok: true,
-      docs: docs.list(projectId),
-      enabledPaths: docs.enabledPaths(projectId),
+      docs: docs.list(),
+      enabledPaths: docs.enabledPaths(),
     }));
   });
 
   server.registerRoute("POST /design-docs", (ctx) =>
-    post(ctx, (body, projectId) => ({
+    post(ctx, (body) => ({
       ok: true,
-      doc: docs.add(projectId, body.name, body.content),
-      docs: docs.list(projectId),
+      doc: docs.add(body.name, body.content),
+      docs: docs.list(),
     })),
   );
 
   server.registerRoute("POST /design-docs/toggle", (ctx) =>
-    post(ctx, (body, projectId) => ({
+    post(ctx, (body) => ({
       ok: true,
-      doc: docs.toggle(projectId, body.id, body.enabled),
-      docs: docs.list(projectId),
+      doc: docs.toggle(body.id, body.enabled),
+      docs: docs.list(),
     })),
   );
 
   server.registerRoute("POST /design-docs/delete", (ctx) =>
-    post(ctx, (body, projectId) => {
-      docs.remove(projectId, body.id);
-      return { ok: true, deleted: body.id, docs: docs.list(projectId) };
+    post(ctx, (body) => {
+      docs.remove(body.id);
+      return { ok: true, deleted: body.id, docs: docs.list() };
     }),
   );
 

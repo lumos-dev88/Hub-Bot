@@ -27,7 +27,6 @@ export type LocalActionHandler = (
 export class BrowserActionRouter {
   private context: BrowserContextState = {
     activeClientId: null,
-    activeProjectId: null,
     activeSessionId: null,
     lastSeenAt: 0,
   };
@@ -46,11 +45,10 @@ export class BrowserActionRouter {
     this.localHandler = handler;
   }
 
-  activate(clientId: string, projectId: string | null, sessionId: string | null): void {
+  activate(clientId: string): void {
     this.context = {
       activeClientId: clientId,
-      activeProjectId: projectId,
-      activeSessionId: sessionId,
+      activeSessionId: null,
       lastSeenAt: Date.now(),
     };
   }
@@ -61,10 +59,6 @@ export class BrowserActionRouter {
       this.context.activeSessionId = null;
       this.context.lastSeenAt = Date.now();
     }
-  }
-
-  get activeProjectId(): string | null {
-    return this.context.activeProjectId;
   }
 
   get activeClientId(): string | null {

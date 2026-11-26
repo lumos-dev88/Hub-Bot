@@ -14,8 +14,6 @@ import { SessionStore } from '../../devtailor-store/session-store.js';
 import { handleElementTargets } from './element-routes.js';
 
 const BASE = 'http://127.0.0.1:34781';
-const PROJECT_A = 'project-a';
-const PROJECT_B = 'project-b';
 
 let store: SessionStore;
 
@@ -45,10 +43,9 @@ async function call(
   method: string,
   path: string,
   body?: unknown,
-  projectId = PROJECT_A,
 ): Promise<{ status: number; json: any } | null> {
   const { req, url } = request(method, path, body);
-  const res = await handleElementTargets(req, url, store, projectId);
+  const res = await handleElementTargets(req, url, store);
   if (res === null) return null;
   return { status: res.status, json: await res.json() };
 }
@@ -112,7 +109,7 @@ describe('handleElementTargets', () => {
     expect((await call('GET', '/element-targets'))!.json.targets).toHaveLength(1);
   });
 
-  it('lists every target of the project even when page urls differ', async () => {
+  it('lists every target even when page urls differ', async () => {
     await call('POST', '/element-targets', { ...SAMPLE_TARGET, id: 'a1', pageUrl: 'http://example.com/a' });
     await call('POST', '/element-targets', { ...SAMPLE_TARGET, id: 'a2', pageUrl: 'http://example.com/b' });
 
@@ -120,19 +117,15 @@ describe('handleElementTargets', () => {
     expect(listed!.json.targets.map((t: any) => t.id).sort()).toEqual(['a1', 'a2']);
   });
 
-  it('isolates element targets per project in both directions', async () => {
-    await call('POST', '/element-targets', { ...SAMPLE_TARGET, id: 'a1' }, PROJECT_A);
-    await call('POST', '/element-targets', { ...SAMPLE_TARGET, id: 'b1' }, PROJECT_B);
+  it('uses one global element library', async () => {
+    await call('POST', '/element-targets', { ...SAMPLE_TARGET, id: 'a1' });
+    await call('POST', '/element-targets', { ...SAMPLE_TARGET, id: 'b1' });
 
-    const listA = await call('GET', '/element-targets', undefined, PROJECT_A);
-    const listB = await call('GET', '/element-targets', undefined, PROJECT_B);
-    expect(listA!.json.targets.map((t: any) => t.id)).toEqual(['a1']);
-    expect(listB!.json.targets.map((t: any) => t.id)).toEqual(['b1']);
+    const listed = await call('GET', '/element-targets');
+    expect(listed!.json.targets.map((t: any) => t.id).sort()).toEqual(['a1', 'b1']);
 
-    // Deleting in project B must not touch project A's library.
-    expect((await call('DELETE', '/element-targets/a1', undefined, PROJECT_B))!.json.deleted).toBe('a1');
-    expect((await call('GET', '/element-targets', undefined, PROJECT_A))!.json.targets).toHaveLength(1);
-    expect((await call('GET', '/element-targets', undefined, PROJECT_B))!.json.targets).toHaveLength(1);
+    expect((await call('DELETE', '/element-targets/a1'))!.json.deleted).toBe('a1');
+    expect((await call('GET', '/element-targets'))!.json.targets.map((t: any) => t.id)).toEqual(['b1']);
   });
 
   it('rejects invalid bodies with 400', async () => {

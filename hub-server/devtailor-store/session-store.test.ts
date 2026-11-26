@@ -601,122 +601,6 @@ describe('SessionStore', () => {
     });
   });
 
-  // -------------------------------------------------------------------------
-  // project_id isolation (new)
-  // -------------------------------------------------------------------------
-  describe('project isolation', () => {
-    it('keeps sessions of different projectIds invisible to each other', () => {
-      store.createSession(
-        newSession({ id: 'dt_pa_1', clientId: 'tab_shared', title: 'A 会话', createdAt: 100, updatedAt: 100 }),
-        'proj-a',
-      );
-      store.createSession(
-        newSession({ id: 'dt_pb_1', clientId: 'tab_shared', title: 'B 会话', createdAt: 200, updatedAt: 200 }),
-        'proj-b',
-      );
-
-      expect(store.listSessions('tab_shared', 'claude', 'proj-a').map(s => s.id)).toEqual(['dt_pa_1']);
-      expect(store.listSessions('tab_shared', 'claude', 'proj-b').map(s => s.id)).toEqual(['dt_pb_1']);
-      // Default (unscoped) project must not see either of them.
-      expect(store.listSessions('tab_shared')).toEqual([]);
-
-      // Direct lookups are scoped too.
-      expect(store.getSession('dt_pa_1', 'proj-b')).toBeNull();
-      expect(store.getSession('dt_pa_1', 'proj-a')!.title).toBe('A 会话');
-
-      // Messages added through the wrong project do not leak into the session.
-      store.addMessage('dt_pa_1', { id: 'm_cross', role: 'user', type: 'text', content: 'x', timestamp: 1 }, 'proj-b');
-      expect(store.getSession('dt_pa_1', 'proj-a')!.messages.length).toBe(0);
-      store.addMessage('dt_pa_1', { id: 'm_own', role: 'user', type: 'text', content: 'y', timestamp: 2 }, 'proj-a');
-      expect(store.getSession('dt_pa_1', 'proj-a')!.messages.length).toBe(1);
-
-      // listAllSessions is project-scoped as well.
-      expect(store.listAllSessions('claude', 'proj-a').map(s => s.id)).toEqual(['dt_pa_1']);
-      expect(store.listAllSessions('claude', 'proj-b').map(s => s.id)).toEqual(['dt_pb_1']);
-
-      // Deleting through the wrong project is a no-op.
-      store.deleteSession('dt_pa_1', 'proj-b');
-      expect(store.getSession('dt_pa_1', 'proj-a')).not.toBeNull();
-
-      // loadAllSessions is project-scoped.
-      expect(store.loadAllSessions('tab_shared', 'claude', 'proj-b').length).toBe(1);
-      expect(store.loadAllSessions('tab_shared', 'claude', 'proj-a')[0].messages[0].id).toBe('m_own');
-    });
-
-    it('keeps element targets of different projectIds invisible to each other', () => {
-      store.saveElementTarget(
-        {
-          id: 'target_a',
-          name: 'A Button',
-          pagePattern: 'http://a.test/',
-          payload: { selector: '#a' },
-          createdAt: 1,
-          updatedAt: 1,
-        },
-        'proj-a',
-      );
-      store.saveElementTarget(
-        {
-          id: 'target_b',
-          name: 'B Button',
-          pagePattern: 'http://b.test/',
-          payload: { selector: '#b' },
-          createdAt: 2,
-          updatedAt: 2,
-        },
-        'proj-b',
-      );
-
-      expect(store.listElementTargets('proj-a').map(t => t.id)).toEqual(['target_a']);
-      expect(store.listElementTargets('proj-b').map(t => t.id)).toEqual(['target_b']);
-      expect(store.listElementTargets()).toEqual([]);
-
-      // `id` is still the table primary key, so reusing an id across projects
-      // fails closed instead of silently moving the target.
-      expect(() =>
-        store.saveElementTarget(
-          { id: 'target_a', name: 'A Button (hijack)', payload: {}, createdAt: 3, updatedAt: 3 },
-          'proj-b',
-        ),
-      ).toThrow();
-
-      // Deleting through the wrong project is a no-op.
-      store.deleteElementTarget('target_a', 'proj-b');
-      expect(store.listElementTargets('proj-a').map(t => t.name)).toEqual(['A Button']);
-      expect(store.listElementTargets('proj-b').map(t => t.name)).toEqual(['B Button']);
-
-      // Deleting in the owning project works.
-      store.deleteElementTarget('target_a', 'proj-a');
-      expect(store.listElementTargets('proj-a')).toEqual([]);
-      expect(store.listElementTargets('proj-b').length).toBe(1);
-    });
-
-    it('rejects reusing a session id across projects (id remains the table primary key)', () => {
-      store.createSession(newSession({ id: 'dt_dup', clientId: 'tab_dup' }), 'proj-a');
-      // Fail closed instead of silently overwriting / stealing the row.
-      expect(() => store.createSession(newSession({ id: 'dt_dup', clientId: 'tab_dup' }), 'proj-b')).toThrow();
-      expect(store.getSession('dt_dup', 'proj-a')).not.toBeNull();
-      expect(store.getSession('dt_dup', 'proj-b')).toBeNull();
-      store.deleteSession('dt_dup', 'proj-a');
-    });
-
-    it('images are resolved through the session project', () => {
-      const dir = makeTmpDir('devtailor-store-img-');
-      const local = new SessionStore({ dbPath: join(dir, 'sessions.db'), log: () => {} });
-      try {
-        local.createSession(newSession({ id: 'dt_img_a', clientId: 'tab_img' }), 'proj-a');
-        local.createSession(newSession({ id: 'dt_img_b', clientId: 'tab_img' }), 'proj-b');
-        local.saveImage('dt_img_a', 'img_a', 'data:image/png;base64,AAA', 'proj-a');
-        local.saveImage('dt_img_b', 'img_b', 'data:image/png;base64,BBB', 'proj-b');
-        expect(local.getImages('dt_img_a', 'proj-a').map(i => i.id)).toEqual(['img_a']);
-        expect(local.getImages('dt_img_a', 'proj-b')).toEqual([]);
-        expect(local.getImages('dt_img_b', 'proj-b').map(i => i.id)).toEqual(['img_b']);
-      } finally {
-        local.close();
-        rmSync(dir, { recursive: true, force: true });
-      }
-    });
-  });
 
   // -------------------------------------------------------------------------
   // Legacy → current schema migration incl. project_id (new)
@@ -770,12 +654,12 @@ describe('SessionStore', () => {
         expect(sessions.length).toBe(1);
         expect(sessions[0].id).toBe('dt_old');
         expect(sessions[0].projectId).toBe('');
-        expect(migrated.listAllSessions('claude', 'proj-a')).toEqual([]);
+        expect(migrated.listAllSessions('claude').map(s => s.id)).toEqual(['dt_old']);
 
         const targets = migrated.listElementTargets();
         expect(targets.length).toBe(1);
         expect(targets[0].payload).toEqual({ selector: '#old' });
-        expect(migrated.listElementTargets('proj-a')).toEqual([]);
+        expect(migrated.listElementTargets().map(t => t.id)).toEqual(['target_old']);
 
         // The migration is reported through the injected logger.
         expect(logs).toContain('[Store] Added sessions.project_id');
@@ -850,9 +734,8 @@ describe('SessionStore', () => {
     it('accepts a bare ":memory:" path string', () => {
       const mem = new SessionStore(':memory:');
       try {
-        mem.createSession(newSession({ id: 'dt_str', clientId: 'tab_str', projectId: 'proj-str' }));
-        expect(mem.getSession('dt_str', 'proj-str')!.projectId).toBe('proj-str');
-        expect(mem.getSession('dt_str')).toBeNull();
+        mem.createSession(newSession({ id: 'dt_str', clientId: 'tab_str' }));
+        expect(mem.getSession('dt_str')?.id).toBe('dt_str');
       } finally {
         mem.close();
       }
@@ -861,14 +744,14 @@ describe('SessionStore', () => {
     it('persists through a file DB across reopen (no manual export/落盘)', async () => {
       const dir = makeTmpDir('devtailor-store-persist-');
       const first = new SessionStore({ dbPath: join(dir, 'sessions.db'), log: () => {} });
-      first.createSession(newSession({ id: 'dt_persist', clientId: 'tab_p' }), 'proj-p');
-      first.addMessage('dt_persist', { id: 'm_p', role: 'user', type: 'text', content: '存下来', timestamp: 42 }, 'proj-p');
+      first.createSession(newSession({ id: 'dt_persist', clientId: 'tab_p' }));
+      first.addMessage('dt_persist', { id: 'm_p', role: 'user', type: 'text', content: '存下来', timestamp: 42 });
       first.setSetting('k', { ok: true });
       first.close();
 
       const second = new SessionStore({ dbPath: join(dir, 'sessions.db'), log: () => {} });
       try {
-        const session = second.getSession('dt_persist', 'proj-p');
+        const session = second.getSession('dt_persist');
         expect(session!.messages[0].content).toBe('存下来');
         expect(second.getSetting('k')).toEqual({ ok: true });
       } finally {

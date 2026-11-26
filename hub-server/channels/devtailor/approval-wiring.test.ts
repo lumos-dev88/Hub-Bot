@@ -8,9 +8,11 @@
  * approval push would have sent.
  *
  * Covered here (end to end, through HTTP + `routes/approval.ts`):
- *  - a compatible SSE client of the project (no turn needed) -> the request becomes a sidebar card,
- *    the IM channels get absolutely nothing, and the click is relayed back to the right instance;
- *  - no SSE client of the project -> the Hub's own IM approval flow is used, unchanged (pending row + push);
+ *  - an instance that subscribes to devtailor + an online SSE client whose last review really went
+ *    to that instance -> the request becomes a sidebar card, the IM channels get absolutely nothing,
+ *    and the click is relayed back to the right instance;
+ *  - every other combination (unsubscribed instance, subscribed but no matching review, offline
+ *    client) -> the Hub's own IM approval flow is used, unchanged (pending row + push);
  *  - the 300s timeout (injected short) resolves to deny and relays nothing;
  *  - `/cancel` cancels the project's pending cards (`approval_resolved` decision "cancelled");
  *  - the Hub log carries no `tool_name` / `input_preview` text;
@@ -39,7 +41,6 @@ import { handlePermissionRequest } from "../../routes/approval.js";
 import { saveChannelState } from "../../state.js";
 import type { ConnectedInstance, HubAPI, InboundMessage } from "../../types.js";
 
-const PROJECT = "proj1";
 const TOOL_NAME = "Bash";
 const INPUT_PREVIEW = "npm run build --secret-flag";
 const DESCRIPTION = "执行 shell 命令";
@@ -74,12 +75,14 @@ function mockHub() {
   return hub;
 }
 
-function addInstance(id: string, projectId: string): void {
+interface InstanceOptions { channels?: string[] }
+
+function addInstance(id: string, opts: InstanceOptions = {}): void {
   const inst = {
     id,
     connectedAt: new Date().toISOString(),
     isChannel: true,
-    projectId,
+    channels: opts.channels,
     projectName: "project-one",
     ws: {} as ConnectedInstance["ws"],
     send(event: { type: string; channel?: string; content?: string }) {
@@ -120,7 +123,8 @@ beforeEach(async () => {
     },
   });
 
-  addInstance("inst-1", PROJECT);
+  addInstance("inst-1");
+  addInstance("inst-im", { channels: ["wechat"] });
   dataDir = await mkdtemp(join(tmpdir(), "devtailor-approval-wiring-"));
   plugin = createDevTailorPlugin({ port: 0, dataDir });
   await plugin.start(mockHub());
@@ -147,22 +151,23 @@ const call = (method: string, path: string, body?: unknown, extra: Record<string
   });
 
 async function openClient(clientId: string): Promise<SseStream> {
-  const sse = await openSse(port, clientId, { Origin: TEST_EXTENSION_ORIGIN, "X-DevTailor-Project": PROJECT });
+  const sse = await openSse(port, clientId, { Origin: TEST_EXTENSION_ORIGIN });
   await sse.next(); // connected
   streams.push(sse);
   return sse;
 }
 
-/** Start a real turn of PROJECT (its client becomes the card target). */
-async function startTurn(clientId = "tab-a"): Promise<string> {
+/** Start a real review turn (its client becomes the card target; routed to `instanceId`). */
+async function startTurn(clientId = "tab-a", instanceId = "inst-1"): Promise<string> {
   const r = await call("POST", "/review", {
-    type: "review", clientId, projectId: PROJECT, payload: { pageUrl: "http://x/", userIntent: "go" },
+    type: "review", clientId, instanceId, payload: { pageUrl: "http://x/", userIntent: "go" },
   });
   expect(r.status).toBe(202);
   return r.json().turnId as string;
 }
 
-const permissionRequest = (requestId = "abcde") =>
+/** POST /permission-request for `instance`. */
+const permissionRequestFor = (instance: string, requestId = "abcde") =>
   handlePermissionRequest(new Request("http://127.0.0.1:9900/permission-request", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -171,9 +176,11 @@ const permissionRequest = (requestId = "abcde") =>
       tool_name: TOOL_NAME,
       description: DESCRIPTION,
       input_preview: INPUT_PREVIEW,
-      instance: "inst-1",
+      instance,
     }),
   }));
+
+const permissionRequest = (requestId = "abcde") => permissionRequestFor("inst-1", requestId);
 
 /** Wait until `predicate` returns a value (SSE frames arrive asynchronously). */
 async function waitFor<T>(predicate: () => T | undefined, what: string, timeoutMs = 3000): Promise<T> {
@@ -249,9 +256,39 @@ describe("permission relay — division rule", () => {
     expect(JSON.parse(relays[0].content!)).toEqual({ request_id: "vwxyz", behavior: "deny" });
   });
 
-  it("an SSE client without any review still gets the sidebar card (no turn needed); IM stays untouched", async () => {
+  it("a review delivered to another instance does not divert this instance's request", async () => {
+    // inst-im is subscribed to wechat only; even with an online sidebar client it keeps IM approval.
+    const sse = await openClient("tab-im");
+    const seen = collect(sse);
+    await startTurn("tab-im", "inst-1");
+
+    const response = await permissionRequestFor("inst-im", "abcde");
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({ success: true, pushed: ["wechat"], failed: [] });
+    expect(imSends).toHaveLength(1);
+    expect(pendingPermissions.size).toBe(1);
+    expect(seen.filter((m) => m.type === "approval_request")).toEqual([]);
+    expect(relays).toEqual([]);
+  });
+
+  it("a subscribed instance whose sidebar never received its reviews keeps the IM flow", async () => {
+    // Online client exists, but its latest review went to inst-1 while the request comes from
+    // inst-im (subscribed to devtailor as well): no matching delivery -> IM.
+    addInstance("inst-im-dt");
+    const sse = await openClient("tab-x");
+    await startTurn("tab-x", "inst-1");
+    expect(plugin.server!.canApproveInSidebar("inst-im-dt")).toBe(false);
+
+    const response = await permissionRequestFor("inst-im-dt", "abcde");
+    expect(await response.json()).toEqual({ success: true, pushed: ["wechat"], failed: [] });
+    expect(pendingPermissions.size).toBe(1);
+    expect(relays).toEqual([]);
+  });
+
+  it("an SSE client whose latest review really reached the instance gets the sidebar card", async () => {
     const sse = await openClient("tab-a");
     const seen = collect(sse);
+    await startTurn("tab-a");
 
     const pendingResponse = permissionRequest("abcde");
     const card = await waitFor(() => seen.find((m) => m.type === "approval_request"), "approval_request");
@@ -261,13 +298,13 @@ describe("permission relay — division rule", () => {
     expect(imSends).toEqual([]);
   });
 
-  it("without an SSE client the original IM flow runs unchanged even after a review", async () => {
-    // The review was sent by a client that then disconnects: no client left for the project.
+  it("without an online SSE client the original IM flow runs unchanged even after a review", async () => {
+    // The review was sent by a client that then disconnects: nobody left to receive the card.
     const sse = await openClient("tab-a");
     await startTurn("tab-a");
     sse.close();
-    await waitFor(() => (plugin.server!.hasClientFor(PROJECT) ? undefined : true), "client gone");
-    expect(plugin.server!.canApproveInSidebar(PROJECT)).toBe(false);
+    await waitFor(() => (plugin.server!.hasClient("tab-a") ? undefined : true), "client gone");
+    expect(plugin.server!.canApproveInSidebar("inst-1")).toBe(false);
 
     const response = await permissionRequest("abcde");
     expect(response.status).toBe(200);
@@ -285,10 +322,10 @@ describe("permission relay — cards", () => {
     // Migrated from the Bridge's `permission relay: WSServer.requestChannelPermission`
     // "returns null when no browser client is connected (terminal dialog takes over)".
     const verdict = await plugin.server!.requestPermission({
-      requestId: "abcde", toolName: TOOL_NAME, description: DESCRIPTION, inputPreview: "ls", projectId: PROJECT,
+      requestId: "abcde", toolName: TOOL_NAME, description: DESCRIPTION, inputPreview: "ls", instanceId: "inst-1",
     });
     expect(verdict).toBeNull();
-    expect(plugin.server!.hasClientFor(PROJECT)).toBe(false);
+    expect(plugin.server!.canApproveInSidebar("inst-1")).toBe(false);
     expect(imSends).toEqual([]);
     expect(relays).toEqual([]);
   });
@@ -300,7 +337,7 @@ describe("permission relay — cards", () => {
     await startTurn("tab-a");
 
     const pending = plugin.server!.requestPermission({
-      requestId: "abcde", toolName: TOOL_NAME, description: DESCRIPTION, inputPreview: "/p/a.txt", projectId: PROJECT,
+      requestId: "abcde", toolName: TOOL_NAME, description: DESCRIPTION, inputPreview: "/p/a.txt", instanceId: "inst-1",
     });
     await waitFor(() => seen.find((m) => m.type === "approval_request"), "approval_request");
     await plugin.stop();
@@ -346,7 +383,7 @@ describe("permission relay — cards", () => {
     const pendingResponse = permissionRequest("abcde");
     const card = await waitFor(() => seen.find((m) => m.type === "approval_request"), "approval_request");
 
-    const cancel = await call("POST", "/cancel", { clientId: "tab-a", projectId: PROJECT });
+    const cancel = await call("POST", "/cancel", { clientId: "tab-a" });
     expect(cancel.status).toBe(200);
 
     const resolved = await waitFor(
@@ -405,11 +442,11 @@ describe("permission relay — cards", () => {
     await waitFor(() => seenB.find((m) => m.type === "approval_resolved"), "approval_resolved on tab-b");
   });
 
-  it("a card never reaches a client of another project (no global broadcast)", async () => {
+  it("legacy project headers do not hide global pending/resolved card state", async () => {
     const a = await openClient("tab-a");
     const seenA = collect(a);
     // A tab of a different project, connected to the same server.
-    const other = await openSse(port, "tab-other", { Origin: TEST_EXTENSION_ORIGIN, "X-DevTailor-Project": "proj2" });
+    const other = await openSse(port, "tab-other", { Origin: TEST_EXTENSION_ORIGIN });
     await other.next();
     streams.push(other);
     const seenOther = collect(other);
@@ -419,8 +456,9 @@ describe("permission relay — cards", () => {
     const card = await waitFor(() => seenA.find((m) => m.type === "approval_request"), "approval_request");
     await call("POST", "/approval-decision", { approvalId: card.approvalId, decision: "approved" });
     await pendingResponse;
-    await sleep(60);
-    expect(seenOther.filter((m) => m.type.startsWith("approval"))).toEqual([]);
+    await waitFor(() => seenOther.find((m) => m.type === "approval_pending"), "global approval_pending");
+    await waitFor(() => seenOther.find((m) => m.type === "approval_resolved"), "global approval_resolved");
+    expect(seenOther.some((m) => m.type === "approval_request")).toBe(false);
   });
 
   it("/activate re-sends the cards still awaiting an answer (Bridge resendPending)", async () => {
@@ -433,7 +471,7 @@ describe("permission relay — cards", () => {
     // A second tab joins and is activated: it gets the pending card again.
     const b = await openClient("tab-b");
     const seenB = collect(b);
-    expect((await call("POST", "/activate", { clientId: "tab-b", projectId: PROJECT })).status).toBe(200);
+    expect((await call("POST", "/activate", { clientId: "tab-b" })).status).toBe(200);
     const resent = await waitFor(() => seenB.find((m) => m.type === "approval_request"), "resent approval_request");
     expect(resent.approvalId).toBe(card.approvalId);
     expect(resent.toolName).toBe(TOOL_NAME);
@@ -519,7 +557,7 @@ describe("card routes — Bridge status codes", () => {
     await startTurn("tab-a");
     const pending = plugin.server!.requestQuestion({
       toolCallId: "tc-1",
-      projectId: PROJECT,
+      instanceId: "inst-1",
       questions: [{ question: "Which framework?", options: [{ label: "React" }, { label: "Vue" }] }],
     });
     const card = await waitFor(() => seen.find((m) => m.type === "question_request"), "question_request");

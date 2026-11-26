@@ -10,7 +10,7 @@
 #
 # 它做四件事：
 #   1. 检查环境：claude 在 PATH、Hub 活着、devtailor 通道占着端口、MCP server `hub` 已注册；
-#   2. 把当前目录的 realpath 交给 hub-client（DEVTAILOR_PROJECT_DIR），让 Hub 按项目精确路由；
+#   2. 把当前目录的 realpath 交给 hub-client，仅用于实例选择界面的可辨认名称；
 #   3. 起会话时带上 --dangerously-load-development-channels server:hub（否则侧边栏消息被丢弃）；
 #   4. exec claude，参数原样透传（--resume / --model 等都不被吞掉）。
 #
@@ -113,29 +113,12 @@ check_claude_cli() {
   fi
 }
 
-# ── 2. 项目身份：projectId = sha256(realpath(dir)) 前 12 位（与 hub-client 同一算法） ──
+# ── 2. 工作目录名称（只用于实例选择 UI） ───────────────────────────────────
 
 resolve_project_identity() {
   PWD_REAL="$(pwd -P)"
   PROJECT_NAME="$(basename "$PWD_REAL")"
   [ -n "$PROJECT_NAME" ] || PROJECT_NAME="$PWD_REAL"
-  PROJECT_ID="$(hash_first_12 "$PWD_REAL")" ||
-    die "算不出 projectId：需要 shasum 或 sha256sum（macOS 自带 shasum）。"
-}
-
-# sha256(字符串字节) 的前 12 位十六进制。注意用 printf '%s' 不加换行，
-# 与 hub-client 的 createHash("sha256").update(realpath).digest("hex").slice(0,12) 完全一致。
-hash_first_12() {
-  local input="$1" hex
-  if have shasum; then
-    hex="$(printf '%s' "$input" | shasum -a 256 | awk '{print $1}')"
-  elif have sha256sum; then
-    hex="$(printf '%s' "$input" | sha256sum | awk '{print $1}')"
-  else
-    return 1
-  fi
-  [ "${#hex}" -ge 12 ] || return 1
-  printf '%s' "${hex:0:12}"
 }
 
 # ── 3. Hub 活着 ────────────────────────────────────────────────────────────
@@ -287,7 +270,7 @@ main() {
   fi
 
   resolve_project_identity
-  info "project=${PROJECT_NAME} id=${PROJECT_ID}"
+  info "instance name=${PROJECT_NAME}"
 
   if skipping hub; then
     info "跳过 Hub 健康检查（CLAUDE_DEVTAILOR_SKIP_CHECKS=$(skipped_list)）"
@@ -309,7 +292,7 @@ main() {
 
   check_skill
 
-  # 让 hub-client 精确上报本项目（它按 DEVTAILOR_PROJECT_DIR → CLAUDE_PROJECT_DIR → cwd 取目录）。
+  # 让 hub-client 上报可辨认的工作目录名；不用于路由或数据隔离。
   export DEVTAILOR_PROJECT_DIR="$PWD_REAL"
   # 保险：MCP 协议协商保持 legacy，channel 注册不受新协商流程影响（见 docs 里 channel 握手兼容说明）。
   export MCP_PROTOCOL_NEGOTIATION=legacy

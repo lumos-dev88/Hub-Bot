@@ -54,7 +54,7 @@ describe("devtailor allowlist (fixed sender)", () => {
 
   it("review is not blocked by hub's allowlist check and keeps meta; @text does not break routing", async () => {
     const { hub, pushed } = realStateHub();
-    const plugin = createDevTailorPlugin({ port: 0, hasOnlineInstance: () => true });
+    const plugin = createDevTailorPlugin({ port: 0, resolveInstance: () => ({ instanceId: "inst-test" }) });
     await plugin.start(hub); // creates the allowlist
     const port = plugin.server!.listeningPort;
     try {
@@ -78,10 +78,10 @@ describe("devtailor allowlist (fixed sender)", () => {
         { kind: "review", turn_id: res.json().turnId, page_url: "http://x/", client_id: "tab_a" },
       );
       assert.strictEqual(m.raw.has_images, "false");
-      const inst = new Map([["i1", { tag: "x" } as any]]);
+      const inst = new Map([["inst-test", { tag: "x", isChannel: true } as any]]);
       const routed = route(m, inst, {} as any);
       assert.strictEqual(routed.failure, undefined);
-      assert.deepStrictEqual(routed.targets, ["i1"]);
+      assert.deepStrictEqual(routed.targets, ["inst-test"]);
       sse.close();
     } finally {
       await plugin.stop();
@@ -110,7 +110,7 @@ describe("devtailor reply / cancel / tools", () => {
   beforeEach(async () => {
     pushed = [];
     const hub = { pushMessage: (m: InboundMessage) => pushed.push(m), getState: () => null, setState: () => {}, log: () => {}, logError: () => {}, reportReady: () => {}, reportFailed: () => {} } as unknown as HubAPI;
-    plugin = createDevTailorPlugin({ port: 0, hasOnlineInstance: () => true, activeClientGraceMs: 50, browserActionTimeoutMs: 1000 });
+    plugin = createDevTailorPlugin({ port: 0, resolveInstance: () => ({ instanceId: "inst-test" }), activeClientGraceMs: 50, browserActionTimeoutMs: 1000 });
     await plugin.start(hub);
     port = plugin.server!.listeningPort;
     sse = await openSse(port, "tab_r");

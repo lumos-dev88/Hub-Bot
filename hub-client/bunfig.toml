@@ -1,0 +1,3 @@
+# bun 只读取当前目录的 bunfig.toml：在子目录跑测试也必须隔离 FORGE_HUB_DIR。
+[test]
+preload = ["../test-setup.ts"]

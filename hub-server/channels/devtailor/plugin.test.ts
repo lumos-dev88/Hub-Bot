@@ -26,7 +26,7 @@ function mockHub() {
 describe("devtailor plugin", () => {
   it("pushes /review as an InboundMessage and replies through send()", async () => {
     const { hub, pushed, ready } = mockHub();
-    const plugin = createDevTailorPlugin({ port: 0, hasOnlineInstance: () => true });
+    const plugin = createDevTailorPlugin({ port: 0, resolveInstance: () => ({ instanceId: "inst-test" }) });
     await plugin.start(hub);
     assert.strictEqual(ready(), 1);
     const port = plugin.server!.listeningPort;

@@ -39,7 +39,6 @@ export interface BrowserActionResult {
 
 export interface BrowserContextState {
   activeClientId: string | null;
-  activeProjectId: string | null;
   activeSessionId: string | null;
   lastSeenAt: number;
 }

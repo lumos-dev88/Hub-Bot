@@ -1,14 +1,14 @@
 /**
  * Display-session manager on top of the devtailor SessionStore (bun:sqlite).
- * Ported from Bridge `ws-server.ts` display-session helpers. Sessions are project-scoped
- * (`projectId`, '' = default project); the active session is tracked per project in memory and
- * falls back to the most recently updated stored session after a restart.
+ * Ported from Bridge `ws-server.ts` display-session helpers. Sessions are global
+ * (one shared scope); the active session is tracked in memory and falls back to the
+ * most recently updated stored session after a restart.
  */
 
 import { randomUUID } from "node:crypto";
 import type { SessionStore, StoredMessage, StoredSession } from "../../devtailor-store/session-store.js";
 
-/** Bridge keeps one project-wide session list; the store's client_id column carries this scope. */
+/** Bridge keeps one session list; the store's client_id column carries this scope. */
 export const PROJECT_SESSION_SCOPE = "project";
 export const NEW_SESSION_TITLE = "新会话";
 
@@ -17,78 +17,70 @@ export interface ReviewPayloadLike {
   items?: unknown;
   screenshot?: unknown;
   screenshots?: unknown;
+  references?: unknown;
 }
 
 export class DisplaySessions {
-  private active = new Map<string, string>();
+  private activeSessionId: string | null = null;
 
   constructor(readonly store: SessionStore) {}
 
-  private pid(projectId: string | undefined): string {
-    return projectId || "";
-  }
-
-  /** Active session of the project, or the latest stored one; null when the project has none. */
-  current(projectId: string): StoredSession | null {
-    const pid = this.pid(projectId);
-    const activeId = this.active.get(pid);
-    if (activeId) {
-      const s = this.store.getSession(activeId, pid);
+  /** The active session, or the latest stored one; null when there is none. */
+  current(): StoredSession | null {
+    if (this.activeSessionId) {
+      const s = this.store.getSession(this.activeSessionId);
       if (s) return s;
+      this.activeSessionId = null;
     }
-    const latest = this.store.listAllSessions(undefined, pid)[0];
+    const latest = this.store.listAllSessions()[0];
     if (!latest) return null;
-    this.active.set(pid, latest.id);
-    return this.store.getSession(latest.id, pid);
+    this.activeSessionId = latest.id;
+    return this.store.getSession(latest.id);
   }
 
-  getOrCreate(projectId: string): StoredSession {
-    return this.current(projectId) ?? this.create(projectId);
+  getOrCreate(): StoredSession {
+    return this.current() ?? this.create();
   }
 
-  get(projectId: string, sessionId: string): StoredSession | null {
-    return this.store.getSession(sessionId, this.pid(projectId));
+  get(sessionId: string): StoredSession | null {
+    return this.store.getSession(sessionId);
   }
 
-  create(projectId: string): StoredSession {
-    const pid = this.pid(projectId);
+  create(): StoredSession {
     const now = Date.now();
     const session: StoredSession = {
       id: `dt_${randomUUID()}`,
       clientId: PROJECT_SESSION_SCOPE,
-      projectId: pid,
       title: NEW_SESSION_TITLE,
       agentSessionId: null,
       messages: [],
       createdAt: now,
       updatedAt: now,
     };
-    this.store.createSession(session, pid);
-    this.active.set(pid, session.id);
+    this.store.createSession(session);
+    this.activeSessionId = session.id;
     return session;
   }
 
-  setActive(projectId: string, sessionId: string): void {
-    this.active.set(this.pid(projectId), sessionId);
+  setActive(sessionId: string): void {
+    this.activeSessionId = sessionId;
   }
 
   /** Cheap lookup (no message load) for per-event enrichment; falls back to current(). */
-  activeId(projectId: string): string | null {
-    return this.active.get(this.pid(projectId)) ?? this.current(projectId)?.id ?? null;
+  activeId(): string | null {
+    return this.activeSessionId ?? this.current()?.id ?? null;
   }
 
-  list(projectId: string): StoredSession[] {
-    const pid = this.pid(projectId);
+  list(): StoredSession[] {
     return this.store
-      .listAllSessions(undefined, pid)
-      .map((s) => this.store.getSession(s.id, pid))
+      .listAllSessions()
+      .map((s) => this.store.getSession(s.id))
       .filter((s): s is StoredSession => s !== null);
   }
 
-  delete(projectId: string, sessionId: string): void {
-    const pid = this.pid(projectId);
-    this.store.deleteSession(sessionId, pid);
-    if (this.active.get(pid) === sessionId) this.active.delete(pid);
+  delete(sessionId: string): void {
+    this.store.deleteSession(sessionId);
+    if (this.activeSessionId === sessionId) this.activeSessionId = null;
   }
 
   isEmpty(session: StoredSession): boolean {
@@ -108,17 +100,19 @@ export class DisplaySessions {
   }
 
   /** Persist the user's message (and title from the first one). */
-  appendUserMessage(projectId: string, sessionId: string, payload: ReviewPayloadLike): StoredMessage {
-    const pid = this.pid(projectId);
+  appendUserMessage(sessionId: string, payload: ReviewPayloadLike): StoredMessage {
     const images: unknown[] = Array.isArray(payload.screenshots)
       ? payload.screenshots
       : payload.screenshot
         ? [payload.screenshot]
         : [];
     const itemCount = Array.isArray(payload.items) ? payload.items.length : 0;
+    const referenceCount = Array.isArray(payload.references) ? payload.references.length : 0;
     const content =
       (typeof payload.userIntent === "string" && payload.userIntent) ||
-      (images.length ? `发送 ${images.length} 张图片` : `发送 ${itemCount} 个标记`);
+      (images.length ? `发送 ${images.length} 张图片`
+        : itemCount ? `发送 ${itemCount} 个标记`
+        : `发送 ${referenceCount} 个参考`);
     const msg: StoredMessage = {
       id: `msg_${Date.now()}_${randomUUID()}`,
       role: "user",
@@ -126,21 +120,22 @@ export class DisplaySessions {
       content,
       images,
       image: images[0] ?? null,
+      ...(referenceCount > 0 ? { referenceCount } : {}),
       timestamp: Date.now(),
     };
-    this.store.addMessage(sessionId, msg, pid);
-    const session = this.store.getSession(sessionId, pid);
+    this.store.addMessage(sessionId, msg);
+    const session = this.store.getSession(sessionId);
     if (session && (!session.title || session.title === NEW_SESSION_TITLE)) {
       session.title = content.slice(0, 30) || NEW_SESSION_TITLE;
       session.updatedAt = Date.now();
-      this.store.updateSession(session, pid);
+      this.store.updateSession(session);
     }
-    this.store.trimMessages(sessionId, pid);
+    this.store.trimMessages(sessionId);
     return msg;
   }
 
   /** Create the assistant stream message for a turn (content filled by appendAssistantDelta). */
-  startAssistantMessage(projectId: string, sessionId: string): StoredMessage {
+  startAssistantMessage(sessionId: string): StoredMessage {
     const msg: StoredMessage = {
       id: `msg_${Date.now()}_${randomUUID()}`,
       role: "assistant",
@@ -148,21 +143,19 @@ export class DisplaySessions {
       content: "",
       timestamp: Date.now(),
     };
-    this.store.addMessage(sessionId, msg, this.pid(projectId));
+    this.store.addMessage(sessionId, msg);
     return msg;
   }
 
   /** Append to (and persist) the turn's assistant message. */
-  appendAssistantDelta(projectId: string, sessionId: string, msg: StoredMessage, delta: string): StoredMessage {
-    const pid = this.pid(projectId);
+  appendAssistantDelta(sessionId: string, msg: StoredMessage, delta: string): StoredMessage {
     msg.content += delta;
     msg.timestamp = Date.now();
-    this.store.updateMessage(sessionId, msg, pid);
+    this.store.updateMessage(sessionId, msg);
     return msg;
   }
 
-  trim(projectId: string, sessionId: string): void {
-    this.store.trimMessages(sessionId, this.pid(projectId));
+  trim(sessionId: string): void {
+    this.store.trimMessages(sessionId);
   }
 }
-

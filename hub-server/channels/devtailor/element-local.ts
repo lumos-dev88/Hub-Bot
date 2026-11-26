@@ -2,7 +2,7 @@
  * Local (no taken-over tab) handlers for the three element-library MCP tools
  * (get_element_targets / save_element_target / delete_element_target), ported from
  * Bridge `ws-server.ts#handleLocalBrowserAction`. The store is the single source of truth and
- * everything is scoped to `projectId`.
+ * holds one global library.
  */
 
 import { randomUUID } from "node:crypto";
@@ -23,7 +23,6 @@ export function runLocalElementAction(
   store: ElementTargetStore,
   action: BrowserActionName,
   params: Record<string, unknown>,
-  projectId: string,
   callerRequestId?: string,
 ): BrowserActionResult {
   const requestId = callerRequestId || `local_${randomUUID()}`;
@@ -31,7 +30,7 @@ export function runLocalElementAction(
   try {
     switch (action) {
       case "get_element_targets": {
-        const targets = [...store.listElementTargets(projectId)]
+        const targets = [...store.listElementTargets()]
           .sort((a, b) => b.updatedAt - a.updatedAt)
           .map((t) => publicElementTarget(t));
         return { requestId, ok: true, result: { targets } };
@@ -47,32 +46,31 @@ export function runLocalElementAction(
         }
         const now = Date.now();
         const id = String(params.id || params.targetId || `target_${randomUUID()}`);
-        const previous = store.listElementTargets(projectId).find((t) => t.id === id);
+        const previous = store.listElementTargets().find((t) => t.id === id);
         const target: StoredElementTarget = {
           id,
           name,
           description: String(params.description || ""),
           pagePattern: String(params.pagePattern || ""),
           pageUrl: String(params.pageUrl || ""),
-          projectId,
           payload: { ...params, id, targetId: id, name },
           createdAt: previous?.createdAt || now,
           updatedAt: now,
         };
-        store.saveElementTarget(target, projectId);
+        store.saveElementTarget(target);
         return { requestId, ok: true, result: { target: publicElementTarget(target) } };
       }
       case "delete_element_target": {
         const targetId = String(params.targetId || "").trim();
         const targetName = String(params.targetName || "").trim().toLowerCase();
         if (!targetId && !targetName) return fail("INVALID_PARAMS", "Missing targetId or targetName");
-        const all = store.listElementTargets(projectId);
+        const all = store.listElementTargets();
         let deletedId = targetId;
         if (!targetId) deletedId = all.find((t) => String(t.name || "").trim().toLowerCase() === targetName)?.id ?? "";
         if (!deletedId || !all.some((t) => t.id === deletedId)) {
           return fail("NOT_FOUND", `Element target not found: ${targetId || targetName}`);
         }
-        store.deleteElementTarget(deletedId, projectId);
+        store.deleteElementTarget(deletedId);
         return { requestId, ok: true, result: { deleted: deletedId } };
       }
       default:

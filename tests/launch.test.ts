@@ -5,7 +5,6 @@
  * 需要 bash（macOS/Linux 自带）。
  */
 import { describe, expect, it } from "bun:test";
-import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -16,11 +15,6 @@ const INSTALL_SKILL = path.join(REPO_ROOT, "scripts", "install-devtailor-skill.s
 
 function tmpdir(prefix: string): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
-}
-
-/** createHash("sha256").update(realpath).digest("hex").slice(0, 12) —— 与 hub-client 同算法 */
-function expectedProjectId(realpath: string): string {
-  return createHash("sha256").update(realpath).digest("hex").slice(0, 12);
 }
 
 async function run(
@@ -58,13 +52,13 @@ describe("claude-devtailor.sh", () => {
     expect(code).toBe(0);
     expect(stdout).toContain("--dangerously-load-development-channels server:hub");
     expect(stdout).toContain(`DEVTAILOR_PROJECT_DIR=${real}`);
-    // 项目身份行是诊断信息，走 stderr（stdout 留给 dry-run 的计划 / 真跑时的 claude）
-    expect(stderr).toContain(`project=${path.basename(real)} id=${expectedProjectId(real)}`);
+    // 实例名是诊断信息，走 stderr（stdout 留给 dry-run 的计划 / 真跑时的 claude）
+    expect(stderr).toContain(`instance name=${path.basename(real)}`);
     // plugin 形态已废弃：参数里不能出现
     expect(stdout).not.toContain("--plugin-dir");
   });
 
-  it("符号链接目录用 realpath 算 projectId，并在打印的 cd 里用 realpath", async () => {
+  it("符号链接目录用 realpath 解析实例名，并在打印的 cd 里用 realpath", async () => {
     const base = tmpdir("dt-launch-link-");
     const realDir = path.join(base, "real-project");
     fs.mkdirSync(realDir);
@@ -77,8 +71,7 @@ describe("claude-devtailor.sh", () => {
 
     expect(code).toBe(0);
     expect(stdout).toContain(`DEVTAILOR_PROJECT_DIR=${real}`);
-    expect(stderr).toContain(`id=${expectedProjectId(real)}`);
-    expect(stderr).not.toContain(`id=${expectedProjectId(linkDir)}`);
+    expect(stderr).toContain(`instance name=${path.basename(real)}`);
   });
 
   it("用户参数原样透传，且一定出现在 channel flag 之后", async () => {

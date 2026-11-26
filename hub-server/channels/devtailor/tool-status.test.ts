@@ -28,8 +28,8 @@ interface Harness {
   port: number;
   logs: string[];
   reviews: DevTailorReview[];
-  call: (method: string, p: string, body?: unknown, project?: string) => Promise<{ status: number; json: any }>;
-  sse: (clientId: string, project?: string) => Promise<SseStream>;
+  call: (method: string, p: string, body?: unknown) => Promise<{ status: number; json: any }>;
+  sse: (clientId: string) => Promise<SseStream>;
 }
 
 const cleanups: Array<() => Promise<void> | void> = [];
@@ -45,7 +45,7 @@ async function startServer(opts: Partial<DevTailorServerOptions> = {}): Promise<
   const server = new DevTailorServer({
     port: 0,
     store,
-    hasOnlineInstance: () => true,
+    resolveInstance: () => ({ instanceId: "inst-test" }),
     onReview: (r) => { reviews.push(r); },
     log: (m) => { logs.push(m); },
     ...opts,
@@ -58,14 +58,13 @@ async function startServer(opts: Partial<DevTailorServerOptions> = {}): Promise<
     store.close();
     fs.rmSync(dir, { recursive: true, force: true });
   });
-  const call = async (method: string, p: string, body?: unknown, project?: string) => {
+  const call = async (method: string, p: string, body?: unknown) => {
     const r = await rawRequest(port, {
       method,
       path: p,
       headers: {
         Host: `127.0.0.1:${port}`,
         Origin: TEST_EXTENSION_ORIGIN,
-        ...(project ? { "X-DevTailor-Project": project } : {}),
       },
       body,
     });
@@ -73,10 +72,9 @@ async function startServer(opts: Partial<DevTailorServerOptions> = {}): Promise<
   };
   return {
     server, port, logs, reviews, call,
-    sse: async (clientId, project) => {
+    sse: async (clientId) => {
       const s = await openSse(port, clientId, {
         Origin: TEST_EXTENSION_ORIGIN,
-        ...(project ? { "X-DevTailor-Project": project } : {}),
       } as Record<string, string>);
       streams.push(s);
       await s.next(); // connected
@@ -112,7 +110,7 @@ describe("tool_status: 一次浏览器工具调用的开始与结束", () => {
     await h.call("POST", "/activate", { clientId: "tab_a" });
     await nextOfType(sse, "active_client");
 
-    const pending = h.server.runBrowserAction("get_page_snapshot", { scope: "#main" }, "");
+    const pending = h.server.runBrowserAction("get_page_snapshot", { scope: "#main" });
     const running = await nextOfType(sse, "tool_status");
     assertContract(running);
     assert.strictEqual(running.toolStatus, "running");
@@ -145,7 +143,7 @@ describe("tool_status: 一次浏览器工具调用的开始与结束", () => {
     const h = await startServer();
     const sse = await h.sse("tab_e");
 
-    const pending = h.server.runBrowserAction("reload_page", {}, "");
+    const pending = h.server.runBrowserAction("reload_page");
     const running = await nextOfType(sse, "tool_status");
     assert.strictEqual(running.toolStatus, "running");
     const ended = await nextOfType(sse, "tool_status");
@@ -166,7 +164,7 @@ describe("tool_status: 一次浏览器工具调用的开始与结束", () => {
     await h.call("POST", "/activate", { clientId: "tab_t" });
     await nextOfType(sse, "active_client");
 
-    const pending = h.server.runBrowserAction("wait_for_selector", { selector: "#never" }, "");
+    const pending = h.server.runBrowserAction("wait_for_selector", { selector: "#never" });
     const running = await nextOfType(sse, "tool_status");
     const action = await nextOfType(sse, "browser_action");
     assert.strictEqual(action.requestId, running.requestId);
@@ -187,7 +185,7 @@ describe("tool_status: 一次浏览器工具调用的开始与结束", () => {
     await h.call("POST", "/activate", { clientId: "tab_f" });
     await nextOfType(sse, "active_client");
 
-    const pending = h.server.runBrowserAction("click_page", { selector: "#missing" }, "");
+    const pending = h.server.runBrowserAction("click_page", { selector: "#missing" });
     const running = await nextOfType(sse, "tool_status");
     const action = await nextOfType(sse, "browser_action");
     await h.call("POST", "/browser-action-result", {
@@ -204,19 +202,20 @@ describe("tool_status: 一次浏览器工具调用的开始与结束", () => {
     assert.strictEqual((await pending).error?.code, "ELEMENT_NOT_FOUND");
   });
 
-  it("PROJECT_MISMATCH 分支同样发 running + error", async () => {
+  it("a legacy project id does not block a browser action on the active tab", async () => {
     const h = await startServer();
-    const sse = await h.sse("tab_m", "projA");
-    await h.call("POST", "/activate", { clientId: "tab_m", projectId: "projA" }, "projA");
+    const sse = await h.sse("tab_m");
+    await h.call("POST", "/activate", { clientId: "tab_m" });
     await nextOfType(sse, "active_client");
 
-    const pending = h.server.runBrowserAction("reload_page", {}, "projB");
+    const pending = h.server.runBrowserAction("reload_page", {});
     const running = await nextOfType(sse, "tool_status");
+    const action = await nextOfType(sse, "browser_action");
+    await h.call("POST", "/browser-action-result", { requestId: action.requestId, ok: true, result: {} });
     const ended = await nextOfType(sse, "tool_status");
-    assert.strictEqual(ended.toolStatus, "error");
-    assert.strictEqual(ended.errorCode, "PROJECT_MISMATCH");
+    assert.strictEqual(ended.toolStatus, "success");
     assert.strictEqual(ended.requestId, running.requestId);
-    assert.strictEqual((await pending).error?.code, "PROJECT_MISMATCH");
+    assert.strictEqual((await pending).ok, true);
   });
 });
 
@@ -226,7 +225,7 @@ describe("tool_status: 元素库本地工具与隔离", () => {
     const sse = await h.sse("tab_l");
     const created = (await h.call("POST", "/new-session", { clientId: "tab_l" })).json;
 
-    const saved = await h.server.runBrowserAction("save_element_target", { name: "submit", selector: "#go" }, "");
+    const saved = await h.server.runBrowserAction("save_element_target", { name: "submit", selector: "#go" });
     const events: any[] = [await nextOfType(sse, "tool_status"), await nextOfType(sse, "tool_status")];
     assert.deepStrictEqual(events.map((e) => e.toolStatus), ["running", "success"]);
     for (const ev of events) assertContract(ev);
@@ -238,7 +237,7 @@ describe("tool_status: 元素库本地工具与隔离", () => {
     assert.strictEqual(saved.ok, true);
 
     // 本地失败（缺 locator）也算 error，并带错误码
-    const failed = await h.server.runBrowserAction("save_element_target", { name: "no-locator" }, "");
+    const failed = await h.server.runBrowserAction("save_element_target", { name: "no-locator" });
     const failedEvents: any[] = [await nextOfType(sse, "tool_status"), await nextOfType(sse, "tool_status")];
     assert.deepStrictEqual(failedEvents.map((e) => e.toolStatus), ["running", "error"]);
     assert.strictEqual(failedEvents[1].errorCode, "INVALID_PARAMS");
@@ -251,7 +250,7 @@ describe("tool_status: 元素库本地工具与隔离", () => {
     await h.call("POST", "/activate", { clientId: "tab_p" });
     await nextOfType(sse, "active_client");
 
-    const pending = h.server.runBrowserAction("fill_text", { selector: "#secret", text: "SECRET_VALUE_ABC" }, "");
+    const pending = h.server.runBrowserAction("fill_text", { selector: "#secret", text: "SECRET_VALUE_ABC" });
     const frames: any[] = [];
     const running = await nextOfType(sse, "tool_status");
     frames.push(running);
@@ -269,28 +268,28 @@ describe("tool_status: 元素库本地工具与隔离", () => {
 
   it("没有任何 SSE client：不发事件，工具结果不受影响（不抛错）", async () => {
     const h = await startServer();
-    const missingTab = await h.server.runBrowserAction("reload_page", {}, "");
+    const missingTab = await h.server.runBrowserAction("reload_page");
     assert.strictEqual(missingTab.ok, false);
     assert.strictEqual(missingTab.error?.code, "NO_ACTIVE_TAB");
-    const local = await h.server.runBrowserAction("get_element_targets", {}, "");
+    const local = await h.server.runBrowserAction("get_element_targets");
     assert.strictEqual(local.ok, true);
     assert.ok(!h.logs.some((l) => l.includes("tool_status")), "no emit error expected without clients");
   });
 
-  it("没有活动 client 时只发给该 project 兼容的 SSE client", async () => {
+  it("没有活动 client 时向所有全局 SSE client 发状态", async () => {
     const h = await startServer();
-    const a = await h.sse("tab_a", "projA");
-    const b = await h.sse("tab_b", "projB");
+    const a = await h.sse("tab_a");
+    const b = await h.sse("tab_b");
     const aFrames: any[] = [];
     const bFrames: any[] = [];
     a.onMessage((m) => aFrames.push(m));
     b.onMessage((m) => bFrames.push(m));
 
-    await h.server.runBrowserAction("reload_page", {}, "projA");
+    await h.server.runBrowserAction("reload_page");
     await sleep(80);
     assert.deepStrictEqual(aFrames.map((f) => f.toolStatus).filter(Boolean), ["running", "error"]);
     assert.strictEqual(aFrames.filter((f) => f.type === "tool_status").length, 2);
-    assert.strictEqual(bFrames.filter((f) => f.type === "tool_status").length, 0, "projB client must not see projA's events");
+    assert.strictEqual(bFrames.filter((f) => f.type === "tool_status").length, 2);
   });
 
   it("emit 抛异常（send 抛错）时工具结果仍原样返回", async () => {
@@ -308,7 +307,7 @@ describe("tool_status: 元素库本地工具与隔离", () => {
       return originalWrite(chunk, ...rest);
     };
 
-    const pending = h.server.runBrowserAction("reload_page", {}, "");
+    const pending = h.server.runBrowserAction("reload_page");
     const action = await nextOfType(sse, "browser_action"); // running 的写入抛错被吞掉，动作仍能下发
     await h.call("POST", "/browser-action-result", { requestId: action.requestId, ok: true, result: { reloaded: true } });
     const result = await pending;

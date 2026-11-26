@@ -29,10 +29,9 @@ async function readBody(req: Request): Promise<Record<string, unknown> | null> {
   }
 }
 
-/** Caller identity from hub-client: body.projectId + X-Hub-Instance header (marks the instance as recently active). */
-function callerProject(req: Request, body: Record<string, unknown>): string {
+/** Mark the calling hub-client instance as recently active. */
+function touchCaller(req: Request): void {
   touchInstance(req.headers.get("x-hub-instance"));
-  return typeof body.projectId === "string" ? body.projectId : "";
 }
 
 export async function handleDevTailorTool(req: Request): Promise<Response> {
@@ -41,7 +40,8 @@ export async function handleDevTailorTool(req: Request): Promise<Response> {
   if (!plugin) return errorResult("devtailor channel not running");
   const body = await readBody(req);
   if (!body || typeof body.name !== "string") return errorResult("missing tool name", 400);
-  const result = await plugin.browserTools({ projectId: callerProject(req, body) }).call(body.name, body.arguments);
+  touchCaller(req);
+  const result = await plugin.browserTools().call(body.name, body.arguments);
   return Response.json(result);
 }
 
@@ -55,7 +55,8 @@ export async function handleDevTailorReply(req: Request): Promise<Response> {
   const turnId = typeof body.turn_id === "string" ? body.turn_id : undefined;
   const text = typeof body.text === "string" ? body.text : undefined;
   const final = typeof body.final === "boolean" ? body.final : undefined;
-  const r = server.handleReply({ turnId, text, final, projectId: callerProject(req, body) });
+  touchCaller(req);
+  const r = server.handleReply({ turnId, text, final });
   if (!r.ok) return errorResult(r.error);
   return Response.json({ content: [{ type: "text", text: `sent (turn ${r.turnId})` }] });
 }

@@ -14,10 +14,10 @@
  *                    payload_json, created_at, updated_at
  *   settings:        key, value_json, updated_at
  *
- * `project_id` scopes display sessions and element targets. It defaults to `''`
- * (the "default"/unscoped project) so callers written against the previous
- * single-project schema keep working unchanged, and old databases are migrated
- * in place at startup (`ALTER TABLE ... ADD COLUMN project_id`).
+ * The `project_id` column is kept for schema compatibility but every value is
+ * fixed to `''` (the single global scope); it no longer takes part in any query
+ * filter the caller can influence. Databases written by the retired per-project
+ * version are collapsed into that global scope at startup.
  *
  * Images are stored as files inside an `images/` folder when an images
  * directory is configured; the DB keeps the filename reference and the full
@@ -25,8 +25,9 @@
  */
 
 import { Database } from 'bun:sqlite';
-import { existsSync, mkdirSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
+import { copyFileSync, cpSync, existsSync, mkdirSync, readdirSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
+import { randomUUID } from 'node:crypto';
 
 import type { LogFn, StoredElementTarget, StoredMessage, StoredSession } from './types';
 
@@ -106,6 +107,12 @@ export class SessionStore {
     }
 
     this.schema();
+    try {
+      this.migrateProjectDataToGlobal();
+    } catch (err) {
+      this.db.close();
+      throw err;
+    }
     this.purgeLegacyRuntimeData();
   }
 
@@ -267,6 +274,154 @@ export class SessionStore {
   }
 
   /**
+   * Idempotently collapse the retired project dimension into the global scope.
+   *
+   * Contract:
+   *  - the DB and the `design/` tree are backed up first; any backup failure aborts construction
+   *    before a single byte of source data changes;
+   *  - a corrupt `design_docs` setting is NEVER overwritten and NO design directory is deleted
+   *    (only logged) — overwriting it with an empty list would lose the project metadata for good;
+   *  - merged documents keep exactly one enabled state: the scope whose `enabledAt` (falling back
+   *    to `updatedAt`) is newest stays enabled, every other copy is disabled. No document is lost;
+   *  - ids colliding across ANY two scopes are resolved before a single file is copied, and each
+   *    file is copied to its document's FINAL id, so no copy overwrites another document's content;
+   *  - a source file is deleted only after its copy under `design/_/` is confirmed to exist;
+   *    files that no metadata entry mentions are left untouched.
+   */
+  private migrateProjectDataToGlobal(): void {
+    if (this.dbPath === ':memory:') {
+      this.db.exec(`UPDATE sessions SET project_id = ''; UPDATE element_targets SET project_id = ''`);
+      return;
+    }
+    const designRoot = join(dirname(this.dbPath), 'design');
+    const settingsRow = this.db.query(`SELECT value_json FROM settings WHERE key = 'design_docs'`).get() as { value_json: string } | null;
+
+    // A malformed setting is left completely alone: don't rewrite it, don't touch any directory.
+    let design: Record<string, any[]> | null = null;
+    try {
+      const parsed = settingsRow ? JSON.parse(settingsRow.value_json) : {};
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) design = parsed as Record<string, any[]>;
+    } catch (err) {
+      this.log?.(
+        `[Store] design_docs 设置不是合法 JSON，已跳过设计规范迁移（不修改设置、不删除任何目录）: ` +
+          `${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+
+    const projectRows = (this.db.query(`SELECT 1 AS found FROM sessions WHERE project_id <> '' UNION ALL SELECT 1 FROM element_targets WHERE project_id <> '' LIMIT 1`).get() as { found: number } | null) !== null;
+    const projectDocs = !!design && Object.keys(design).some(key => key !== '_' && Array.isArray(design[key]) && design[key].length > 0);
+    const projectDirs = existsSync(designRoot) && readdirSync(designRoot).some(name => name !== '_' && statSync(join(designRoot, name)).isDirectory());
+    if (!projectRows && !projectDocs && !projectDirs) return;
+
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+    const dbBackup = `${this.dbPath}.bak-${stamp}`;
+    const quote = dbBackup.replaceAll("'", "''");
+    // Backups happen before any mutation. Any failure aborts construction and leaves source data intact.
+    this.db.exec(`VACUUM INTO '${quote}'`);
+    if (existsSync(designRoot)) cpSync(designRoot, `${designRoot}.bak-${stamp}`, { recursive: true, errorOnExist: true });
+
+    // Resolve ids first: the copy plan needs each document's FINAL id, and the setting must agree
+    // with the file names on disk.
+    const merged = design ? this.mergeDesignDocs(design) : null;
+
+    const transaction = this.db.transaction(() => {
+      this.db.exec(`UPDATE sessions SET project_id = ''; UPDATE element_targets SET project_id = ''`);
+      // Only rewrite the setting when it parsed: a corrupt value keeps its bytes (and its dirs).
+      if (settingsRow && merged) {
+        this.db.run(`UPDATE settings SET value_json = ?, updated_at = ? WHERE key = 'design_docs'`, [JSON.stringify({ _: merged.map(entry => entry.doc) }), Date.now()]);
+      }
+    });
+    transaction();
+
+    if (merged) {
+      // Copy every documented file into design/_/ under its final id, then delete the sources only
+      // once all copies are verified. Undocumented ("orphan") files are never touched.
+      const globalDir = join(designRoot, '_');
+      mkdirSync(globalDir, { recursive: true, mode: 0o700 });
+      const pending: Array<{ source: string; segment: string }> = [];
+      const copied: string[] = [];
+      for (const { doc, sourceSegment, sourceId } of merged) {
+        // Documents listed under `_` already live in the destination folder under their own id.
+        if (sourceSegment === '_') continue;
+        const source = join(designRoot, sourceSegment, `${sourceId}.md`);
+        if (!existsSync(source)) continue;
+        const dest = join(globalDir, `${doc.id}.md`);
+        try {
+          copyFileSync(source, dest);
+        } catch (err) {
+          this.log?.(`[Store] 设计规范文件复制失败，保留源文件 ${source}: ${err instanceof Error ? err.message : String(err)}`);
+          continue;
+        }
+        pending.push({ source, segment: sourceSegment });
+        if (existsSync(dest)) copied.push(source);
+      }
+      for (const source of copied) {
+        try {
+          rmSync(source, { force: true });
+        } catch (err) {
+          this.log?.(`[Store] 设计规范源文件删除失败（副本已存在，保留源文件） ${source}: ${err instanceof Error ? err.message : String(err)}`);
+        }
+      }
+      // Remove the now-empty source directories; one that still holds undocumented files stays.
+      for (const segment of new Set(pending.map(entry => entry.segment))) {
+        const sourceDir = join(designRoot, segment);
+        try {
+          if (existsSync(sourceDir) && readdirSync(sourceDir).length === 0) rmSync(sourceDir, { recursive: true, force: true });
+        } catch { /* best-effort */ }
+      }
+    }
+
+    this.log?.(`[Store] Migrated project-scoped DevTailor data to global scope; backup=${dbBackup}`);
+  }
+
+  /**
+   * Merge every scope's metadata into one global list, returning each document together with the
+   * scope and id its file still lives under (the copy plan). Ids colliding across ANY two scopes —
+   * including two project scopes — keep the newer metadata on the original id and give the older
+   * copy a fresh uuid, so every document ends up with its own id AND its own file.
+   * Exactly one document stays enabled: the one whose `enabledAt` (fallback `updatedAt`) is newest.
+   */
+  private mergeDesignDocs(design: Record<string, any[]>): Array<{ doc: any; sourceSegment: string; sourceId: string }> {
+    const entries: Array<{ doc: any; sourceSegment: string; sourceId: string }> = [];
+    const byId = new Map<string, any>();
+    const add = (raw: any, segment: string) => {
+      if (!raw || typeof raw.id !== 'string') return;
+      const doc = { ...raw };
+      const sourceId = doc.id;
+      const existing = byId.get(sourceId);
+      if (existing) {
+        // Same id in two scopes: the newer metadata keeps the id, the older copy gets a fresh uuid
+        // so its file survives under a name of its own.
+        if ((doc.updatedAt ?? 0) <= (existing.updatedAt ?? 0)) doc.id = randomUUID();
+        else existing.id = randomUUID();
+      }
+      byId.set(doc.id, doc);
+      entries.push({ doc, sourceSegment: segment, sourceId });
+    };
+
+    for (const raw of Array.isArray(design._) ? design._ : []) add(raw, '_');
+    for (const [segment, docs] of Object.entries(design)) {
+      if (segment === '_' || !Array.isArray(docs)) continue;
+      for (const raw of docs) add(raw, segment);
+    }
+
+    const stampOf = (doc: any): number =>
+      Number.isFinite(doc?.enabledAt) ? doc.enabledAt : (Number.isFinite(doc?.updatedAt) ? doc.updatedAt : 0);
+    // Exactly one enabled document survives the merge: the newest `enabledAt` (fallback
+    // `updatedAt`) wins; every other enabled copy is switched off without losing its file.
+    let winner: any = null;
+    for (const { doc } of entries) {
+      if (doc.enabled !== true) continue;
+      if (!winner || stampOf(doc) >= stampOf(winner)) winner = doc;
+    }
+    for (const { doc } of entries) {
+      doc.enabled = doc === winner;
+      if (doc.enabled) doc.enabledAt = stampOf(doc);
+    }
+    return entries;
+  }
+
+  /**
    * The bridge no longer owns an AI runtime. Drop leftovers from older versions:
    * the plaintext model_config setting (contains an API key), the Scream home
    * directory (credentials) and the runtime session memory file.
@@ -311,14 +466,14 @@ export class SessionStore {
   // Session CRUD
   // ---------------------------------------------------------------------------
 
-  createSession(session: StoredSession, projectId: string = session.projectId ?? ''): void {
+  createSession(session: StoredSession): void {
     this.db.run(
       `INSERT INTO sessions (id, client_id, project_id, agent_key, title, agent_session_id, created_at, updated_at)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         session.id,
         session.clientId,
-        projectId || SessionStore.DEFAULT_PROJECT_ID,
+        SessionStore.DEFAULT_PROJECT_ID,
         session.agentKey || SessionStore.DEFAULT_AGENT_KEY,
         session.title,
         session.agentSessionId,
@@ -328,7 +483,7 @@ export class SessionStore {
     );
   }
 
-  updateSession(session: StoredSession, projectId: string = session.projectId ?? ''): void {
+  updateSession(session: StoredSession): void {
     this.db.run(
       `UPDATE sessions SET agent_key = ?, title = ?, agent_session_id = ?, updated_at = ?
        WHERE id = ? AND project_id = ?`,
@@ -338,14 +493,13 @@ export class SessionStore {
         session.agentSessionId,
         session.updatedAt,
         session.id,
-        projectId || SessionStore.DEFAULT_PROJECT_ID,
+        SessionStore.DEFAULT_PROJECT_ID,
       ],
     );
   }
 
-  deleteSession(sessionId: string, projectId: string = ''): void {
-    const pid = projectId || SessionStore.DEFAULT_PROJECT_ID;
-    if (!this.sessionBelongsToProject(sessionId, pid)) return;
+  deleteSession(sessionId: string): void {
+    if (!this.sessionExists(sessionId)) return;
 
     // Delete image files first
     if (this.imagesDir) {
@@ -359,7 +513,7 @@ export class SessionStore {
     }
     this.db.run(`DELETE FROM messages WHERE session_id = ?`, [sessionId]);
     this.db.run(`DELETE FROM images WHERE session_id = ?`, [sessionId]);
-    this.db.run(`DELETE FROM sessions WHERE id = ? AND project_id = ?`, [sessionId, pid]);
+    this.db.run(`DELETE FROM sessions WHERE id = ?`, [sessionId]);
   }
 
   // ---------------------------------------------------------------------------
@@ -367,12 +521,9 @@ export class SessionStore {
   // ---------------------------------------------------------------------------
 
   /** Insert a new message and update session timestamp. */
-  addMessage(sessionId: string, msg: StoredMessage, projectId: string = ''): void {
-    const pid = projectId || SessionStore.DEFAULT_PROJECT_ID;
-    if (!this.sessionBelongsToProject(sessionId, pid)) {
-      // Session lives in another project (or does not exist): never leak a
-      // message across projects.
-      this.log?.(`[Store] addMessage: session ${sessionId} not in project "${pid}"`);
+  addMessage(sessionId: string, msg: StoredMessage): void {
+    if (!this.sessionExists(sessionId)) {
+      this.log?.(`[Store] addMessage: session ${sessionId} does not exist; ignored`);
       return;
     }
     this.db.run(
@@ -388,27 +539,25 @@ export class SessionStore {
         JSON.stringify(this.extraFields(msg)),
       ],
     );
-    this.touchSession(sessionId, msg.timestamp, projectId);
+    this.touchSession(sessionId, msg.timestamp);
   }
 
   /** Update an existing message (e.g. stream append, tool update). */
-  updateMessage(sessionId: string, msg: StoredMessage, projectId: string = ''): void {
-    const pid = projectId || SessionStore.DEFAULT_PROJECT_ID;
-    if (!this.sessionBelongsToProject(sessionId, pid)) {
-      this.log?.(`[Store] updateMessage: session ${sessionId} not in project "${pid}"`);
+  updateMessage(sessionId: string, msg: StoredMessage): void {
+    if (!this.sessionExists(sessionId)) {
+      this.log?.(`[Store] updateMessage: session ${sessionId} does not exist; ignored`);
       return;
     }
     this.db.run(
       `UPDATE messages SET content = ?, extra = ?, timestamp = ? WHERE id = ? AND session_id = ?`,
       [msg.content, JSON.stringify(this.extraFields(msg)), msg.timestamp, msg.id, sessionId],
     );
-    this.touchSession(sessionId, msg.timestamp, projectId);
+    this.touchSession(sessionId, msg.timestamp);
   }
 
   /** Keep only the latest `MESSAGE_LIMIT` messages per session. */
-  trimMessages(sessionId: string, projectId: string = ''): void {
-    const pid = projectId || SessionStore.DEFAULT_PROJECT_ID;
-    if (!this.sessionBelongsToProject(sessionId, pid)) return;
+  trimMessages(sessionId: string): void {
+    if (!this.sessionExists(sessionId)) return;
     this.db.run(
       `DELETE FROM messages WHERE session_id = ?
          AND id NOT IN (
@@ -428,18 +577,18 @@ export class SessionStore {
     return extra;
   }
 
-  private touchSession(sessionId: string, timestamp: number, projectId: string): void {
+  private touchSession(sessionId: string, timestamp: number): void {
     this.db.run(`UPDATE sessions SET updated_at = ? WHERE id = ? AND project_id = ?`, [
       timestamp,
       sessionId,
-      projectId || SessionStore.DEFAULT_PROJECT_ID,
+      SessionStore.DEFAULT_PROJECT_ID,
     ]);
   }
 
-  private sessionBelongsToProject(sessionId: string, projectId: string): boolean {
+  private sessionExists(sessionId: string): boolean {
     const row = this.db
       .query(`SELECT 1 AS ok FROM sessions WHERE id = ? AND project_id = ?`)
-      .get(sessionId, projectId) as { ok: number } | null;
+      .get(sessionId, SessionStore.DEFAULT_PROJECT_ID) as { ok: number } | null;
     return row !== null;
   }
   // ---------------------------------------------------------------------------
@@ -448,13 +597,11 @@ export class SessionStore {
 
   /**
    * Store an image data URL (as a file when an images dir is configured) and
-   * keep the reference in the DB. Images are reached through their session, so
-   * they are implicitly project-scoped by `getImages()`'s join.
+   * keep the reference in the DB. Images are reached through their session.
    */
-  saveImage(sessionId: string, id: string, dataUrl: string, projectId: string = ''): string {
-    const pid = projectId || SessionStore.DEFAULT_PROJECT_ID;
-    if (!this.sessionBelongsToProject(sessionId, pid)) {
-      this.log?.(`[Store] saveImage: session ${sessionId} not in project "${pid}"`);
+  saveImage(sessionId: string, id: string, dataUrl: string): string {
+    if (!this.sessionExists(sessionId)) {
+      this.log?.(`[Store] saveImage: session ${sessionId} does not exist`);
     }
 
     const filename = `${id}.dat`;
@@ -470,8 +617,8 @@ export class SessionStore {
     return filename;
   }
 
-  /** Get all image data URLs for a session of the given project. */
-  getImages(sessionId: string, projectId: string = ''): Array<{ id: string; dataUrl: string }> {
+  /** Get all image data URLs for a session. */
+  getImages(sessionId: string): Array<{ id: string; dataUrl: string }> {
     return this.db
       .query(
         `SELECT i.id AS id, i.data_url AS dataUrl
@@ -480,7 +627,7 @@ export class SessionStore {
           WHERE i.session_id = ? AND s.project_id = ?
           ORDER BY i.created_at ASC`,
       )
-      .all(sessionId, projectId || SessionStore.DEFAULT_PROJECT_ID) as Array<{
+      .all(sessionId, SessionStore.DEFAULT_PROJECT_ID) as Array<{
       id: string;
       dataUrl: string;
     }>;
@@ -496,26 +643,17 @@ export class SessionStore {
   // Element target operations
   // ---------------------------------------------------------------------------
 
-  saveElementTarget(target: StoredElementTarget, projectId: string = target.projectId ?? ''): void {
-    const pid = projectId || SessionStore.DEFAULT_PROJECT_ID;
+  saveElementTarget(target: StoredElementTarget): void {
+    const pid = SessionStore.DEFAULT_PROJECT_ID;
     // `id` stays the primary key (same as the original schema), so a target id
-    // already owned by another project must not be silently stolen.
-    const owner = this.db
-      .query(`SELECT project_id FROM element_targets WHERE id = ?`)
-      .get(target.id) as { project_id: string } | null;
-    if (owner && owner.project_id !== pid) {
-      throw new Error(
-        `element target ${target.id} already exists in project "${owner.project_id}" (requested "${pid}")`,
-      );
-    }
-
+    // from a retired project scope must still land in the global scope.
     this.db.run(
       `INSERT OR REPLACE INTO element_targets
          (id, project_id, name, description, page_pattern, page_url, payload_json, created_at, updated_at)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         target.id,
-        projectId || SessionStore.DEFAULT_PROJECT_ID,
+        SessionStore.DEFAULT_PROJECT_ID,
         target.name,
         target.description || '',
         target.pagePattern || '',
@@ -527,14 +665,14 @@ export class SessionStore {
     );
   }
 
-  deleteElementTarget(targetId: string, projectId: string = ''): void {
+  deleteElementTarget(targetId: string): void {
     this.db.run(`DELETE FROM element_targets WHERE id = ? AND project_id = ?`, [
       targetId,
-      projectId || SessionStore.DEFAULT_PROJECT_ID,
+      SessionStore.DEFAULT_PROJECT_ID,
     ]);
   }
 
-  listElementTargets(projectId: string = ''): StoredElementTarget[] {
+  listElementTargets(): StoredElementTarget[] {
     const rows = this.db
       .query(
         `SELECT id, name, description, page_pattern, page_url, payload_json, created_at, updated_at
@@ -542,7 +680,7 @@ export class SessionStore {
           WHERE project_id = ?
           ORDER BY updated_at DESC`,
       )
-      .all(projectId || SessionStore.DEFAULT_PROJECT_ID) as Array<{
+      .all(SessionStore.DEFAULT_PROJECT_ID) as Array<{
       id: string;
       name: string;
       description: string;
@@ -566,7 +704,7 @@ export class SessionStore {
         description: row.description,
         pagePattern: row.page_pattern,
         pageUrl: row.page_url,
-        projectId: projectId || SessionStore.DEFAULT_PROJECT_ID,
+        projectId: SessionStore.DEFAULT_PROJECT_ID,
         payload,
         createdAt: row.created_at,
         updatedAt: row.updated_at,
@@ -606,7 +744,6 @@ export class SessionStore {
   listSessions(
     clientId: string,
     agentKey: string = SessionStore.DEFAULT_AGENT_KEY,
-    projectId: string = '',
   ): StoredSession[] {
     const rows = this.db
       .query(
@@ -615,14 +752,13 @@ export class SessionStore {
           WHERE client_id = ? AND agent_key = ? AND project_id = ?
           ORDER BY updated_at DESC`,
       )
-      .all(clientId, agentKey, projectId || SessionStore.DEFAULT_PROJECT_ID) as SessionRow[];
+      .all(clientId, agentKey, SessionStore.DEFAULT_PROJECT_ID) as SessionRow[];
     return rows.map(row => this.rowToSession(row));
   }
 
   /** List all sessions across all clients (without messages). */
   listAllSessions(
     agentKey: string = SessionStore.DEFAULT_AGENT_KEY,
-    projectId: string = '',
   ): StoredSession[] {
     const rows = this.db
       .query(
@@ -631,18 +767,18 @@ export class SessionStore {
           WHERE agent_key = ? AND project_id = ?
           ORDER BY updated_at DESC`,
       )
-      .all(agentKey, projectId || SessionStore.DEFAULT_PROJECT_ID) as SessionRow[];
+      .all(agentKey, SessionStore.DEFAULT_PROJECT_ID) as SessionRow[];
     return rows.map(row => this.rowToSession(row));
   }
 
   /** Get a single session with all messages. */
-  getSession(sessionId: string, projectId: string = ''): StoredSession | null {
+  getSession(sessionId: string): StoredSession | null {
     const row = this.db
       .query(
         `SELECT id, client_id, project_id, agent_key, title, agent_session_id, created_at, updated_at
            FROM sessions WHERE id = ? AND project_id = ?`,
       )
-      .get(sessionId, projectId || SessionStore.DEFAULT_PROJECT_ID) as SessionRow | null;
+      .get(sessionId, SessionStore.DEFAULT_PROJECT_ID) as SessionRow | null;
     if (!row) return null;
 
     const session = this.rowToSession(row);
@@ -684,12 +820,10 @@ export class SessionStore {
   loadAllSessions(
     clientId: string,
     agentKey: string = SessionStore.DEFAULT_AGENT_KEY,
-    projectId: string = '',
   ): StoredSession[] {
-    const pid = projectId || SessionStore.DEFAULT_PROJECT_ID;
-    const sessions = this.listSessions(clientId, agentKey, pid);
+    const sessions = this.listSessions(clientId, agentKey);
     for (const session of sessions) {
-      const full = this.getSession(session.id, pid);
+      const full = this.getSession(session.id);
       if (full) session.messages = full.messages;
     }
     return sessions;

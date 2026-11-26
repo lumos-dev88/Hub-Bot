@@ -33,6 +33,22 @@ export interface ReviewItem {
   } | null;
 }
 
+/**
+ * One reference element, picked on a DIFFERENT page than the one being changed. It is context to
+ * look at, never a target: the prompt says so explicitly and it is never mixed into `items`.
+ */
+export interface ReviewReference {
+  id: string;
+  url: string;
+  title: string;
+  selector: string;
+  note: string;
+  styles: Record<string, string>;
+  html: string;
+  /** Data URL; written to disk by `review-content.ts`, never inlined into the prompt. */
+  screenshot?: string;
+}
+
 export interface ReviewPayload {
   type: "review";
   payload: {
@@ -41,6 +57,7 @@ export interface ReviewPayload {
     items: ReviewItem[];
     screenshots?: string[];
     screenshot: string | null;
+    references?: ReviewReference[];
   };
 }
 
@@ -59,6 +76,11 @@ export type ReviewPromptPayload = Partial<ReviewPayload["payload"]>;
 export interface BuildPromptOptions {
   /** Absolute paths of enabled DESIGN.md files, in enable order (later wins). */
   designDocPaths?: string[];
+  /**
+   * Saved screenshot path per reference, index-aligned with `usableReferences(payload)`
+   * (`null`/missing = no image for that reference).
+   */
+  referenceImagePaths?: Array<string | null>;
 }
 
 function str(value: unknown): string {
@@ -68,6 +90,20 @@ function str(value: unknown): string {
 function num(value: unknown): number {
   const n = typeof value === "number" ? value : Number(value);
   return Number.isFinite(n) ? n : 0;
+}
+
+/** A reference is usable when it is an object carrying at least one describable field. */
+export function isUsableReference(value: unknown): value is Partial<ReviewReference> {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const ref = value as Record<string, unknown>;
+  return ["url", "selector", "note", "html"].some((key) => typeof ref[key] === "string" && ref[key] !== "")
+    || (!!ref.styles && typeof ref.styles === "object");
+}
+
+/** The references actually rendered into the prompt, in payload order. */
+export function usableReferences(payload: ReviewPromptPayload): Array<Partial<ReviewReference>> {
+  const list = Array.isArray(payload.references) ? payload.references : [];
+  return list.filter(isUsableReference);
 }
 
 export function buildPrompt(payload: ReviewPromptPayload, options: BuildPromptOptions = {}): PromptContentBlock[] {
@@ -113,6 +149,33 @@ export function buildPrompt(payload: ReviewPromptPayload, options: BuildPromptOp
     }
   } else {
     text += `## Marked Elements\nNo elements were marked. Use the user's request as the primary context.\n\n`;
+  }
+
+  const references = usableReferences(payload);
+  if (references.length > 0) {
+    text += `## Reference Elements (${references.length} total) — LOOK, DO NOT CHANGE\n`;
+    text +=
+      "These were picked on OTHER pages as examples of how something should look or behave. " +
+      "They are read-only context: do not edit those pages, their files or their selectors, and do not " +
+      "treat them as targets. Only the marked elements above (and the user's request) are to be changed.\n\n";
+    for (let i = 0; i < references.length; i++) {
+      const ref = references[i];
+      text += `### Reference ${i + 1} \`${str(ref.selector)}\`\n`;
+      if (ref.url) text += `- **Source page**: ${str(ref.url)}\n`;
+      if (ref.title) text += `- **Page title**: ${str(ref.title)}\n`;
+      if (ref.note) text += `- **User note**: ${str(ref.note)}\n`;
+      if (ref.styles && typeof ref.styles === "object") {
+        const styles = Object.entries(ref.styles)
+          .filter(([, v]) => typeof v === "string" && v && v !== "none" && v !== "normal" && v !== "0px")
+          .map(([k, v]) => `  - ${k}: ${v}`)
+          .join("\n");
+        if (styles) text += `- **Computed Styles**:\n${styles}\n`;
+      }
+      if (ref.html) text += `- **DOM Structure**:\n\`\`\`html\n${str(ref.html)}\n\`\`\`\n`;
+      const image = options.referenceImagePaths?.[i];
+      if (image) text += `- **Screenshot**: ${image}\n`;
+      text += "\n";
+    }
   }
 
   const designPaths = (options.designDocPaths ?? []).filter((p): p is string => typeof p === "string" && p !== "");
