@@ -45,7 +45,7 @@ const attachmentAdapter = new CompositeAttachmentAdapter([
 
 const DEFAULT_SUGGESTIONS = [
   { title: "检查当前作用域", label: "确认模型与已选文件夹", prompt: "介绍一下你当前的模型、连续会话状态和允许编辑的文件夹范围" },
-  { title: "跨 Bot 协同探测", label: "查看同沙箱其他 Agent Bot", prompt: "调用 list_peer_bots 看看当前沙箱还有哪些专职 Bot 可以协同" },
+  { title: "团队组织与任务看板", label: "查看三层团队与待办任务", prompt: "调用 get_org_chart 查看当前三层团队组织架构、汇报关系与任务看板状态" },
 ];
 
 function toToolCallPart(tool: BotMessageToolCall | BotLiveToolItem) {
@@ -316,7 +316,7 @@ export function BotAssistantChat({
                       className="inline-flex items-center gap-1 text-sky-400 hover:underline"
                     >
                       <ArrowRightLeft className="size-3" />
-                      <span>协同其他 Bot</span>
+                      <span>蜂群邮箱 &amp; 黑板</span>
                     </button>
                   )}
                 </div>

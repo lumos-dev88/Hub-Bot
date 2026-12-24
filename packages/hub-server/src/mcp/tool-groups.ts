@@ -884,104 +884,15 @@ const HUB_SWARM_MAILBOX_GROUP: BotToolGroup = {
 
 const HUB_COLLAB_GROUP: BotToolGroup = {
   id: "hub-collab",
-  label: "单沙箱跨 Bot 协同与黑板",
+  label: "跨 Bot 共享黑板",
   alwaysEnabled: true,
-  listTools: () => [
-    LIST_PEER_BOTS_TOOL,
-    COLLABORATE_WITH_BOT_TOOL,
-    BLACKBOARD_READ_TOOL,
-    BLACKBOARD_WRITE_TOOL,
-  ],
+  listTools: () => [BLACKBOARD_READ_TOOL, BLACKBOARD_WRITE_TOOL],
   async callTool(ctx, name, args) {
-    if (
-      name !== "list_peer_bots" &&
-      name !== "collaborate_with_bot" &&
-      name !== "blackboard_read" &&
-      name !== "blackboard_write"
-    ) {
+    if (name !== "blackboard_read" && name !== "blackboard_write") {
       return null;
     }
 
     const lockedCheck = ctx.isHubLocked ?? isLocked;
-
-    if (name === "list_peer_bots") {
-      const views = ctx.manager.listBotViews();
-      const peers = views.filter((v) => v.bot.id !== ctx.botId);
-      if (peers.length === 0) {
-        return {
-          content: [{ type: "text", text: "当前 Hub 内暂无其他 Agent Bot。" }],
-        };
-      }
-      const payload = peers.map((v) => ({
-        botId: v.bot.id,
-        name: v.bot.name,
-        description: v.bot.description || "(未填写职责说明)",
-        framework: v.bot.framework,
-        enabled: v.bot.enabled,
-        status: v.runtime.status,
-        activeTurns: v.runtime.activeTurns,
-        selectedDirs: v.selectedDirs,
-        lockedWriteDirs: v.runtime.lockedWriteDirs ?? [],
-      }));
-      return {
-        content: [{ type: "text", text: JSON.stringify({ peers: payload }, null, 2) }],
-      };
-    }
-
-    if (name === "collaborate_with_bot") {
-      if (lockedCheck()) {
-        return { isError: true, content: [{ type: "text", text: "Hub 已锁定，禁止跨 Bot 协同调用" }] };
-      }
-      const rawTarget = typeof args.toBotId === "string" ? args.toBotId.trim() : "";
-      const goal = typeof args.goal === "string" ? args.goal.trim() : "";
-      if (!rawTarget || !goal) {
-        return { isError: true, content: [{ type: "text", text: "toBotId 与 goal 不能为空" }] };
-      }
-      const modeRaw = typeof args.mode === "string" ? args.mode.trim() : "consult";
-      if (modeRaw !== "consult" && modeRaw !== "delegate_edit") {
-        return {
-          isError: true,
-          content: [{ type: "text", text: `不支持的协同模式: ${modeRaw}（仅支持 consult 或 delegate_edit）` }],
-        };
-      }
-      const allBots = ctx.manager.store.listBots();
-      const targetBot =
-        allBots.find((b) => b.id === rawTarget) ??
-        allBots.find((b) => b.name.toLowerCase() === rawTarget.toLowerCase());
-      if (!targetBot) {
-        return {
-          isError: true,
-          content: [{ type: "text", text: `未找到目标 Agent Bot: ${rawTarget}（可先调用 list_peer_bots 查看）` }],
-        };
-      }
-      const scopedDirs = Array.isArray(args.scopedDirs)
-        ? args.scopedDirs.filter((d): d is string => typeof d === "string" && d.trim().length > 0)
-        : undefined;
-      const acceptance = typeof args.acceptance === "string" ? args.acceptance : undefined;
-      try {
-        const res = await ctx.manager.collaborateWithBot({
-          fromBotId: ctx.botId,
-          toBotId: targetBot.id,
-          mode: modeRaw,
-          goal,
-          scopedDirs,
-          acceptance,
-        });
-        return {
-          content: [
-            {
-              type: "text",
-              text: JSON.stringify(res, null, 2),
-            },
-          ],
-        };
-      } catch (err) {
-        return {
-          isError: true,
-          content: [{ type: "text", text: `跨 Bot 协同失败: ${err instanceof Error ? err.message : String(err)}` }],
-        };
-      }
-    }
 
     if (name === "blackboard_read") {
       const key = typeof args.key === "string" ? args.key.trim() : "";

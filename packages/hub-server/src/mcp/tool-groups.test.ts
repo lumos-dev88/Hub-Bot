@@ -5,7 +5,7 @@ import path from "node:path";
 import { handleBotMcpRequest } from "./mcp-endpoint.js";
 import { BotRuntimeManager, type BrowserToolsProvider } from "../bots/manager.js";
 import { BotStore } from "../bots/store.js";
-import { callToolForBot, summarizeBotToolGroups } from "./tool-groups.js";
+import { callToolForBot, listToolsForBot, summarizeBotToolGroups } from "./tool-groups.js";
 import { extractInboundContent } from "../channels/wechat/runner.js";
 
 const tempDirs: string[] = [];
@@ -75,8 +75,6 @@ describe("Bot MCP tool groups (auto-mounted by channel binding)", () => {
       "send_channel_reply",
       "restart_hub",
       "get_chat_history",
-      "list_peer_bots",
-      "collaborate_with_bot",
       "blackboard_read",
       "blackboard_write",
       "send_message",
@@ -108,8 +106,6 @@ describe("Bot MCP tool groups (auto-mounted by channel binding)", () => {
       "send_channel_reply",
       "restart_hub",
       "get_chat_history",
-      "list_peer_bots",
-      "collaborate_with_bot",
       "blackboard_read",
       "blackboard_write",
       "send_message",
@@ -127,7 +123,7 @@ describe("Bot MCP tool groups (auto-mounted by channel binding)", () => {
       restartHandler: () => ({ accepted: false, message: "noop" }),
     });
     expect(summaryBound.find((g) => g.id === "hub-core")).toMatchObject({ enabled: true, toolCount: 3 });
-    expect(summaryBound.find((g) => g.id === "hub-collab")).toMatchObject({ enabled: true, toolCount: 4 });
+    expect(summaryBound.find((g) => g.id === "hub-collab")).toMatchObject({ enabled: true, toolCount: 2 });
     expect(summaryBound.find((g) => g.id === "hub-swarm")).toMatchObject({ enabled: true, toolCount: 5 });
     expect(summaryBound.find((g) => g.id === "devtailor")).toMatchObject({ enabled: true, toolCount: 2 });
 
@@ -150,8 +146,6 @@ describe("Bot MCP tool groups (auto-mounted by channel binding)", () => {
       "send_channel_reply",
       "restart_hub",
       "get_chat_history",
-      "list_peer_bots",
-      "collaborate_with_bot",
       "blackboard_read",
       "blackboard_write",
       "send_message",
@@ -394,13 +388,13 @@ describe("Bot MCP tool groups (auto-mounted by channel binding)", () => {
     await manager.stopAll();
   });
 
-  it("supports single-sandbox peer Bot collaboration (consult, delegate_edit lease inheritance, cycle guard, and blackboard)", async () => {
+  it("retires synchronous collaborate_with_bot/list_peer_bots from MCP tools while keeping blackboard & runtime lease safety", async () => {
     const dir = makeTempDir("hub-collab-tools-");
     const repoDir = makeTempDir("hub-collab-repo-");
     const store = new BotStore(dir);
 
     let simulateReverseCycle = false;
-    const manager = new BotRuntimeManager({
+    const manager: BotRuntimeManager = new BotRuntimeManager({
       store,
       createAdapter: (bot) => ({
         framework: "custom",
@@ -408,48 +402,36 @@ describe("Bot MCP tool groups (auto-mounted by channel binding)", () => {
         stop: async () => {},
         interrupt: async () => {},
         health: () => ({ ok: true, status: "running", sessionId: `sid-${bot.id}` }),
-        sendPrompt: async (input) => {
+        sendPrompt: async (input): Promise<{ finalText: string; sessionId?: string }> => {
           if (bot.name === "前端 Agent") {
-            const collabRes = await callToolForBot(
-              {
-                botId: bot.id,
-                manager,
-                restartHandler: () => ({ accepted: false, message: "noop" }),
-                isHubLocked: () => false,
-              },
-              "collaborate_with_bot",
-              {
-                toBotId: "后端 Agent",
-                mode: "delegate_edit",
-                goal: "请在共享目录补充 workspace API 类型定义",
-                scopedDirs: [repoDir],
-              },
-            );
+            const collabRes = await manager.collaborateWithBot({
+              fromBotId: bot.id,
+              toBotId: store.findBotByIdOrName("后端 Agent")!.id,
+              mode: "delegate_edit",
+              goal: "请在共享目录补充 workspace API 类型定义",
+              scopedDirs: [repoDir],
+            });
             return {
-              finalText: `前端汇总 -> ${collabRes?.content[0]?.text ?? ""}`,
+              finalText: `前端汇总 -> ${collabRes.reply}`,
               sessionId: `sid-${bot.id}`,
             };
           }
           if (bot.name === "后端 Agent") {
             if (simulateReverseCycle) {
-              const cycleRes = await callToolForBot(
-                {
-                  botId: bot.id,
-                  manager,
-                  restartHandler: () => ({ accepted: false, message: "noop" }),
-                  isHubLocked: () => false,
-                },
-                "collaborate_with_bot",
-                {
-                  toBotId: "前端 Agent",
+              try {
+                await manager.collaborateWithBot({
+                  fromBotId: bot.id,
+                  toBotId: store.findBotByIdOrName("前端 Agent")!.id,
                   mode: "consult",
                   goal: "反向同步循环调用测试",
-                },
-              );
-              return {
-                finalText: `cycleErr=${String(cycleRes?.isError)}|${cycleRes?.content[0]?.text ?? ""}`,
-                sessionId: `sid-${bot.id}`,
-              };
+                });
+                return { finalText: "unexpected-ok", sessionId: `sid-${bot.id}` };
+              } catch (err) {
+                return {
+                  finalText: `cycleErr=true|${err instanceof Error ? err.message : String(err)}`,
+                  sessionId: `sid-${bot.id}`,
+                };
+              }
             }
             return {
               finalText: `后端已完成修改 (ro=${String(input.readOnlyScope)}, dirs=${(input.editableDirs ?? []).join(",")})`,
@@ -484,10 +466,15 @@ describe("Bot MCP tool groups (auto-mounted by channel binding)", () => {
         isHubLocked: () => false,
       };
 
-      // 1. Peer discovery
-      const peersRes = await callToolForBot(feCtx, "list_peer_bots", {});
-      expect(peersRes?.content[0]?.text).toContain("后端 Agent");
-      expect(peersRes?.content[0]?.text).toContain("负责 Hub-Server 存储与契约");
+      // 1. MCP tools/list exposes async mailbox/org-chart + blackboard, and does NOT expose blocking collaborate_with_bot / list_peer_bots
+      const toolNames = listToolsForBot(feCtx).map((t) => t.name);
+      expect(toolNames).toContain("get_org_chart");
+      expect(toolNames).toContain("send_message");
+      expect(toolNames).toContain("blackboard_write");
+      expect(toolNames).toContain("blackboard_read");
+      expect(toolNames).not.toContain("collaborate_with_bot");
+      expect(toolNames).not.toContain("list_peer_bots");
+      expect(await callToolForBot(feCtx, "collaborate_with_bot", { toBotId: be.bot.id, goal: "x" })).toBeNull();
 
       // 2. Blackboard write + read
       const bbWrite = await callToolForBot(feCtx, "blackboard_write", {
