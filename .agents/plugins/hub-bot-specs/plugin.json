@@ -1,0 +1,12 @@
+{
+  "name": "hub-bot-specs",
+  "displayName": "Hub-Bot Specs",
+  "version": "0.3.0",
+  "description": "Hub-Bot 项目规范与运维 Skills 包：涵盖统一 HTTP API 信封与结构化 JSONL 日志、多 Bot 串行架构与 Adapter MCP 挂载、四大免公网渠道与 CLI 运维规范。",
+  "repository": "https://github.com/lumos-dev88/Hub-Bot",
+  "suggestedPrompts": [
+    "按照 hub-bot-api-logging 规范新增或审计一个 HTTP API 接口与日志",
+    "按照 hub-bot-architecture 检查 Adapter MCP 挂载与多项目会话隔离",
+    "使用 hub-bot-channels-ops 排查微信 / 钉钉 / 飞书 / DevTailor 渠道或运行 doctor"
+  ]
+}

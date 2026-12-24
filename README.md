@@ -51,10 +51,7 @@ hub-bot/
 │   ├── hub-server/              # @hub-bot/server — 控制面、BotRuntimeManager、Adapters、四大渠道与 MCP 端点
 │   ├── hub-web/                 # @hub-bot/web    — React 19 + Vite + Tailwind v4 多 Bot 实时管理控制台
 │   └── hub-cli/                 # @hub-bot/cli    — `hub-bot` 运维诊断、平滑迁移与系统服务部署 CLI
-└── docs/
-    ├── api.md                   # 统一 HTTP API 信封、错误码、SSE/WS/MCP 协议与结构化日志规范
-    ├── architecture.md          # 控制面架构、串行队列、Adapter 契约、动态 MCP 与磁盘布局详解
-    └── channels.md              # 微信 / 钉钉 / 飞书 / DevTailor 四大渠道完整接入指南
+└── .agents/plugins/hub-bot-specs/ # 项目工程规范 Skills 包（Rules + API/日志、架构、四大渠道运维 Skills）
 ```
 
 ---
@@ -126,8 +123,11 @@ bun run cli install
 
 ---
 
-## 进阶文档
+## 项目规范 Skills 包 (`.agents/plugins/hub-bot-specs`)
 
-- [HTTP API 与结构化日志规范 (`docs/api.md`)](./docs/api.md) — 统一 `ApiEnvelope<T>` 契约、`X-Request-Id`、`ApiErrorCode` 映射表、全部 REST / SSE / WebSocket / MCP 端点及 `LogRecord` JSONL 规范。
-- [系统架构详解 (`docs/architecture.md`)](./docs/architecture.md) — 控制面协议、`BotRuntimeManager` 串行队列、三种 `BotAgentAdapter`、`/mcp/bots/:botId` 动态工具组挂载与磁盘布局。
-- [四大渠道接入指南 (`docs/channels.md`)](./docs/channels.md) — 微信扫码、钉钉 Stream 机器人创建、飞书长连接企业自建应用配置、DevTailor 局域网配对全流程。
+本项目的架构契约、API 与日志规范、四大渠道接入与运维手册统一封装为项目级 Skills 包（位于 `.agents/plugins/hub-bot-specs/`，由 Agent 按需渐进加载，不再维护散落文档文件）：
+
+- `rules/AGENTS.md` — 常驻核心工程红线（三包边界、测试沙箱隔离、安全红线与 Skills 路由）。
+- `skills/hub-bot-api-logging` — 统一 `ApiEnvelope<T>`、`X-Request-Id`、`AppError` 错误码、SSE/WS/MCP 协议与 `LogRecord` JSONL 结构化日志规范。
+- `skills/hub-bot-architecture` — `BotRuntimeManager` FIFO 串行调度、多项目热切换、三种 `BotAgentAdapter` 真探活与 MCP 自动挂载、`0700/0600` 磁盘布局。
+- `skills/hub-bot-channels-ops` — 微信 / 钉钉 Stream / 飞书长连接 / DevTailor 局域网配对接入指南与 `hub-bot` CLI 运维排障手册。
