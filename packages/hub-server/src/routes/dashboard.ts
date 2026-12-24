@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
 import { getHubDir } from "../core/config.js";
+import { apiError, apiErrorFromUnknown, apiOk, optionalString, parseJsonObject, resolveRequestId } from "../core/http.js";
 
 const DASHBOARD_AUTH_COOKIE = "hub_bot_dashboard";
 
@@ -96,25 +97,45 @@ export function serveDashboardStaticOrSpa(url: URL): Response | null {
   return null;
 }
 
-export async function handleDashboardAuth(req: Request, apiToken: string): Promise<Response> {
+export async function handleDashboardAuth(
+  req: Request,
+  apiToken: string,
+  requestId: string = resolveRequestId(req),
+): Promise<Response> {
   if (!apiToken) {
-    return Response.json(
-      { success: true, auth_required: false },
+    return apiOk(
+      requestId,
+      { authenticated: true, authRequired: false },
       { headers: { "Set-Cookie": `${DASHBOARD_AUTH_COOKIE}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0` } },
     );
   }
-  const body = (await req.json()) as { token?: string };
-  if (!body.token) return Response.json({ success: false, error: "缺少 token" }, { status: 400 });
-  if (body.token !== apiToken) return Response.json({ success: false, error: "token 不正确" }, { status: 401 });
-  return Response.json(
-    { success: true, auth_required: false },
-    { headers: { "Set-Cookie": `${DASHBOARD_AUTH_COOKIE}=${dashboardAuthDigest(apiToken)}; Path=/; HttpOnly; SameSite=Strict` } },
-  );
+  try {
+    const body = await parseJsonObject(req);
+    const token = (optionalString(body, "token") ?? "").trim();
+    if (!token) {
+      return apiError(requestId, 400, "VALIDATION_ERROR", "缺少 API Token", { field: "token" });
+    }
+    if (token !== apiToken) {
+      return apiError(requestId, 401, "UNAUTHORIZED", "API Token 不正确");
+    }
+    return apiOk(
+      requestId,
+      { authenticated: true, authRequired: false },
+      {
+        headers: {
+          "Set-Cookie": `${DASHBOARD_AUTH_COOKIE}=${dashboardAuthDigest(apiToken)}; Path=/; HttpOnly; SameSite=Strict`,
+        },
+      },
+    );
+  } catch (err) {
+    return apiErrorFromUnknown(requestId, err);
+  }
 }
 
-export function handleDashboardLogout(): Response {
-  return Response.json(
-    { success: true },
+export function handleDashboardLogout(requestId = "req_logout"): Response {
+  return apiOk(
+    requestId,
+    { authenticated: false },
     { headers: { "Set-Cookie": `${DASHBOARD_AUTH_COOKIE}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0` } },
   );
 }

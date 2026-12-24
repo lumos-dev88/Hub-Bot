@@ -70,6 +70,132 @@ export interface CliBotView {
   channels?: CliBotChannelSummary[];
 }
 
+export type ApiErrorCode =
+  | "UNAUTHORIZED"
+  | "INVALID_JSON"
+  | "VALIDATION_ERROR"
+  | "BOT_NOT_FOUND"
+  | "PROJECT_NOT_FOUND"
+  | "TOKEN_NOT_FOUND"
+  | "CHANNEL_NOT_SUPPORTED"
+  | "ROUTE_NOT_FOUND"
+  | "CONFLICT"
+  | "HUB_LOCKED"
+  | "BOT_PAUSED"
+  | "ADAPTER_ERROR"
+  | "INTERNAL_ERROR"
+  | (string & {});
+
+export interface ApiErrorDetail {
+  code: ApiErrorCode;
+  message: string;
+  details?: unknown;
+}
+
+export interface ApiSuccessEnvelope<T> {
+  ok: true;
+  data: T;
+  requestId: string;
+}
+
+export interface ApiErrorEnvelope {
+  ok: false;
+  error: ApiErrorDetail;
+  requestId: string;
+}
+
+export type ApiEnvelope<T> = ApiSuccessEnvelope<T> | ApiErrorEnvelope;
+
+export function formatApiErrorDetail(
+  error: { code?: unknown; message?: unknown },
+  requestId?: unknown,
+): string {
+  const code =
+    typeof error.code === "string" && error.code.trim()
+      ? error.code.trim()
+      : "UNKNOWN_ERROR";
+  const message =
+    typeof error.message === "string" && error.message.trim()
+      ? error.message.trim()
+      : "请求失败";
+  const reqId =
+    typeof requestId === "string" && requestId.trim() ? requestId.trim() : "";
+  return reqId ? `[${code}] ${message} (requestId=${reqId})` : `[${code}] ${message}`;
+}
+
+export type ParsedEnvelopeResult<T> =
+  | {
+      kind: "ok";
+      data: T;
+      requestId: string;
+    }
+  | {
+      kind: "api_error";
+      code: string;
+      message: string;
+      details?: unknown;
+      requestId?: string;
+      formatted: string;
+    }
+  | {
+      kind: "invalid";
+      reason: string;
+    };
+
+export function parseApiEnvelope<T>(status: number, body: string): ParsedEnvelopeResult<T> {
+  let raw: unknown;
+  try {
+    raw = JSON.parse(body);
+  } catch (err) {
+    if (status !== 200) {
+      return { kind: "invalid", reason: `HTTP ${status}` };
+    }
+    return {
+      kind: "invalid",
+      reason: `invalid JSON: ${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
+
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return {
+      kind: "invalid",
+      reason: status !== 200 ? `HTTP ${status}` : "response is not a JSON object",
+    };
+  }
+
+  const obj = raw as Record<string, unknown>;
+  const requestId = typeof obj.requestId === "string" ? obj.requestId : undefined;
+
+  if (obj.ok === false && obj.error && typeof obj.error === "object") {
+    const errObj = obj.error as Record<string, unknown>;
+    const code = typeof errObj.code === "string" && errObj.code ? errObj.code : "UNKNOWN_ERROR";
+    const message =
+      typeof errObj.message === "string" && errObj.message ? errObj.message : `HTTP ${status}`;
+    return {
+      kind: "api_error",
+      code,
+      message,
+      details: errObj.details,
+      requestId,
+      formatted: formatApiErrorDetail({ code, message }, requestId),
+    };
+  }
+
+  if (status < 200 || status >= 300) {
+    return { kind: "invalid", reason: `HTTP ${status}` };
+  }
+
+  if (obj.ok === true && obj.data !== undefined && obj.data !== null) {
+    return {
+      kind: "ok",
+      data: obj.data as T,
+      requestId: requestId ?? "",
+    };
+  }
+
+  return { kind: "invalid", reason: "invalid API envelope (missing ok/data)" };
+}
+
 export type HealthParseResult =
   | {
       kind: "online";
@@ -77,6 +203,7 @@ export type HealthParseResult =
       version: string;
       uptime: number;
       locked: boolean;
+      requestId?: string;
     }
   | {
       kind: "invalid";
@@ -87,79 +214,164 @@ export type BotsParseResult =
   | {
       kind: "ok";
       bots: CliBotView[];
+      requestId?: string;
     }
   | {
       kind: "unauthorized";
+      reason?: string;
     }
   | {
       kind: "invalid";
       reason: string;
     };
 
-export function parseHealthResponse(status: number, body: string): HealthParseResult {
-  if (status !== 200) {
-    return { kind: "invalid", reason: `HTTP ${status}` };
-  }
-  try {
-    const data = JSON.parse(body) as {
-      ok?: unknown;
-      name?: unknown;
-      version?: unknown;
-      uptime?: unknown;
-      locked?: unknown;
-    };
-    if (typeof data.version === "string" && typeof data.uptime === "number") {
-      return {
-        kind: "online",
-        name: typeof data.name === "string" && data.name ? data.name : "hub-bot",
-        version: data.version,
-        uptime: data.uptime,
-        locked: data.locked === true,
-      };
+export interface HubStatusData {
+  hub: {
+    name: string;
+    version: string;
+    pid: number;
+    hubDir: string;
+    uptime: number;
+    memoryMb: number;
+    startedAt: string;
+    locked: boolean;
+    lock?: unknown;
+  };
+  bots: {
+    total: number;
+    running: number;
+    items: CliBotView[];
+  };
+}
+
+export type StatusParseResult =
+  | {
+      kind: "ok";
+      data: HubStatusData;
+      requestId?: string;
     }
-    return { kind: "invalid", reason: "missing version/uptime in /health response" };
-  } catch (err) {
+  | {
+      kind: "unauthorized";
+      reason?: string;
+    }
+  | {
+      kind: "invalid";
+      reason: string;
+    };
+
+function normalizeBotViews(rawBots: CliBotView[]): CliBotView[] {
+  return rawBots.map((view) => ({
+    ...view,
+    channels: Array.isArray(view.channels)
+      ? view.channels.filter((ch): ch is CliBotChannelSummary =>
+          Boolean(ch && SUPPORTED_CHANNELS.includes(ch.type)),
+        )
+      : [],
+  }));
+}
+
+export function parseHealthResponse(status: number, body: string): HealthParseResult {
+  const envRes = parseApiEnvelope<{
+    name?: unknown;
+    version?: unknown;
+    uptime?: unknown;
+    locked?: unknown;
+  }>(status, body);
+
+  if (envRes.kind === "api_error") {
+    return { kind: "invalid", reason: envRes.formatted };
+  }
+  if (envRes.kind === "invalid") {
+    return { kind: "invalid", reason: envRes.reason };
+  }
+
+  const data = envRes.data;
+  if (data && typeof data === "object" && typeof data.version === "string" && typeof data.uptime === "number") {
     return {
-      kind: "invalid",
-      reason: `invalid JSON: ${err instanceof Error ? err.message : String(err)}`,
+      kind: "online",
+      name: typeof data.name === "string" && data.name ? data.name : "hub-bot",
+      version: data.version,
+      uptime: data.uptime,
+      locked: data.locked === true,
+      ...(envRes.requestId ? { requestId: envRes.requestId } : {}),
     };
   }
+  return { kind: "invalid", reason: "missing version/uptime in /health response" };
 }
 
 export function parseBotsResponse(status: number, body: string): BotsParseResult {
+  const envRes = parseApiEnvelope<{ bots?: unknown }>(status, body);
+
+  if (envRes.kind === "api_error") {
+    if (status === 401 || status === 403 || envRes.code === "UNAUTHORIZED") {
+      return { kind: "unauthorized", reason: envRes.formatted };
+    }
+    return { kind: "invalid", reason: envRes.formatted };
+  }
+
   if (status === 401 || status === 403) {
     return { kind: "unauthorized" };
   }
-  if (status !== 200) {
-    return { kind: "invalid", reason: `HTTP ${status}` };
+
+  if (envRes.kind === "invalid") {
+    return { kind: "invalid", reason: envRes.reason };
   }
-  try {
-    const data = JSON.parse(body) as {
-      success?: unknown;
-      error?: unknown;
-      bots?: unknown;
-    };
-    if (data.error === "unauthorized") {
-      return { kind: "unauthorized" };
-    }
-    if (!Array.isArray(data.bots)) {
-      return { kind: "invalid", reason: "missing bots array in /api/bots response" };
-    }
-    const normalized = (data.bots as CliBotView[]).map((view) => ({
-      ...view,
-      channels: Array.isArray(view.channels)
-        ? view.channels.filter((ch): ch is CliBotChannelSummary =>
-            Boolean(ch && SUPPORTED_CHANNELS.includes(ch.type)),
-          )
-        : [],
-    }));
-    return { kind: "ok", bots: normalized };
-  } catch (err) {
-    return {
-      kind: "invalid",
-      reason: `invalid JSON: ${err instanceof Error ? err.message : String(err)}`,
-    };
+
+  const data = envRes.data;
+  if (!data || typeof data !== "object" || !Array.isArray(data.bots)) {
+    return { kind: "invalid", reason: "missing data.bots array in /api/bots response" };
   }
+
+  return {
+    kind: "ok",
+    bots: normalizeBotViews(data.bots as CliBotView[]),
+    ...(envRes.requestId ? { requestId: envRes.requestId } : {}),
+  };
+}
+
+export function parseStatusResponse(status: number, body: string): StatusParseResult {
+  const envRes = parseApiEnvelope<HubStatusData>(status, body);
+
+  if (envRes.kind === "api_error") {
+    if (status === 401 || status === 403 || envRes.code === "UNAUTHORIZED") {
+      return { kind: "unauthorized", reason: envRes.formatted };
+    }
+    return { kind: "invalid", reason: envRes.formatted };
+  }
+
+  if (status === 401 || status === 403) {
+    return { kind: "unauthorized" };
+  }
+
+  if (envRes.kind === "invalid") {
+    return { kind: "invalid", reason: envRes.reason };
+  }
+
+  const data = envRes.data;
+  if (
+    !data ||
+    typeof data !== "object" ||
+    !data.hub ||
+    typeof data.hub !== "object" ||
+    !data.bots ||
+    typeof data.bots !== "object" ||
+    !Array.isArray(data.bots.items)
+  ) {
+    return { kind: "invalid", reason: "missing data.hub/bots in /api/status response" };
+  }
+
+  return {
+    kind: "ok",
+    data: {
+      hub: data.hub,
+      bots: {
+        total: data.bots.total,
+        running: data.bots.running,
+        items: normalizeBotViews(data.bots.items),
+      },
+    },
+    ...(envRes.requestId ? { requestId: envRes.requestId } : {}),
+  };
 }
 
 export type FetchLike = (
@@ -560,8 +772,9 @@ export function formatHubProbeReport(
       }
     }
   } else if (report.botsResult.kind === "unauthorized") {
+    const authDetail = report.botsResult.reason ?? "HTTP 401";
     lines.push(
-      `Bot 列表:  ⚠️ 未授权 (HTTP 401) — 请检查 ${path.join(report.dirInfo.hubDir, "api-token")} 或环境变量 HUB_BOT_API_TOKEN`,
+      `Bot 列表:  ⚠️ 未授权 (${authDetail}) — 请检查 ${path.join(report.dirInfo.hubDir, "api-token")} 或环境变量 HUB_BOT_API_TOKEN`,
     );
   } else if (report.botsResult.kind === "invalid") {
     lines.push(`Bot 列表:  ✗ 获取失败 (${report.botsResult.reason})`);
@@ -685,6 +898,14 @@ export async function setHubLockState(
       timeoutMs: opts.timeoutMs ?? 2500,
       fetchImpl: opts.fetchImpl,
     });
+    const envRes = parseApiEnvelope<{ locked?: unknown }>(res.status, res.body);
+    if (envRes.kind === "api_error") {
+      return {
+        ok: false,
+        status: res.status,
+        error: envRes.formatted,
+      };
+    }
     if (res.status === 401 || res.status === 403) {
       return {
         ok: false,
@@ -692,22 +913,21 @@ export async function setHubLockState(
         error: "鉴权失败 (HTTP 401)：请确认 api-token 或环境变量 HUB_BOT_API_TOKEN 正确",
       };
     }
-    if (res.status !== 200) {
+    if (envRes.kind === "invalid") {
       return {
         ok: false,
         status: res.status,
-        error: `HTTP ${res.status}: ${res.body.slice(0, 200)}`,
+        error:
+          res.status !== 200
+            ? `HTTP ${res.status}: ${res.body.slice(0, 200)}`
+            : envRes.reason,
       };
     }
-    const parsed = JSON.parse(res.body) as {
-      success?: boolean;
-      locked?: boolean;
-      error?: string;
-    };
-    if (parsed.success === false) {
-      return { ok: false, status: res.status, error: parsed.error ?? "操作失败" };
-    }
-    return { ok: true, locked: typeof parsed.locked === "boolean" ? parsed.locked : lock };
+    const locked =
+      envRes.data && typeof envRes.data === "object" && typeof envRes.data.locked === "boolean"
+        ? envRes.data.locked
+        : lock;
+    return { ok: true, locked };
   } catch (err) {
     return {
       ok: false,

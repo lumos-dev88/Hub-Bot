@@ -21,6 +21,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { resolveBotsRootDir, resolveHubDir } from "../core/env.js";
+import { AppError } from "../core/http.js";
 import type {
   BotChannelType,
   BotDraftInput,
@@ -37,6 +38,7 @@ import type {
 export { resolveHubDir };
 
 const VALID_BOT_ID = /^[a-zA-Z0-9_-]{1,64}$/;
+const VALID_FRAMEWORKS = new Set(["antigravity", "claude-code", "codex", "custom"]);
 const PAIR_CODE_TTL_MS = 5 * 60 * 1000;
 
 export function sha256Hex(value: string): string {
@@ -104,7 +106,7 @@ export class BotStore {
 
   private assertBotId(botId: string): void {
     if (!VALID_BOT_ID.test(botId)) {
-      throw new Error(`invalid botId: ${botId}`);
+      throw AppError.badRequest(`非法的 Bot ID: ${botId}`, "VALIDATION_ERROR", { field: "botId" });
     }
   }
 
@@ -137,8 +139,13 @@ export class BotStore {
   }
 
   createBot(input: BotDraftInput): BotRecord {
-    const name = input.name.trim();
-    if (!name) throw new Error("Bot 名称不能为空");
+    const name = (input.name ?? "").trim();
+    if (!name) throw AppError.badRequest("Bot 名称不能为空", "VALIDATION_ERROR", { field: "name" });
+    if (!VALID_FRAMEWORKS.has(input.framework)) {
+      throw AppError.badRequest(`不支持的 Agent 框架: ${String(input.framework)}`, "VALIDATION_ERROR", {
+        field: "framework",
+      });
+    }
 
     const now = new Date().toISOString();
     const id = `bot-${Date.now().toString(36)}-${crypto.randomBytes(3).toString("hex")}`;
@@ -164,11 +171,16 @@ export class BotStore {
   updateBot(botId: string, patch: Partial<BotDraftInput>): BotRecord {
     const all = this.listBots();
     const idx = all.findIndex((b) => b.id === botId);
-    if (idx === -1) throw new Error(`Bot 不存在: ${botId}`);
+    if (idx === -1) throw AppError.notFound("BOT_NOT_FOUND", `Bot 不存在: ${botId}`);
 
     const current = all[idx];
     const nextName = patch.name !== undefined ? patch.name.trim() : current.name;
-    if (!nextName) throw new Error("Bot 名称不能为空");
+    if (!nextName) throw AppError.badRequest("Bot 名称不能为空", "VALIDATION_ERROR", { field: "name" });
+    if (patch.framework !== undefined && !VALID_FRAMEWORKS.has(patch.framework)) {
+      throw AppError.badRequest(`不支持的 Agent 框架: ${String(patch.framework)}`, "VALIDATION_ERROR", {
+        field: "framework",
+      });
+    }
 
     const updated: BotRecord = {
       ...current,
@@ -253,9 +265,9 @@ export class BotStore {
     botId: string,
     input: { name?: string; workingDir: string; activate?: boolean },
   ): { project: BotProjectRecord; activeProjectId: string; projects: BotProjectRecord[] } {
-    if (!this.getBot(botId)) throw new Error(`Bot 不存在: ${botId}`);
-    const workingDir = input.workingDir.trim();
-    if (!workingDir) throw new Error("项目目录不能为空");
+    if (!this.getBot(botId)) throw AppError.notFound("BOT_NOT_FOUND", `Bot 不存在: ${botId}`);
+    const workingDir = (input.workingDir ?? "").trim();
+    if (!workingDir) throw AppError.badRequest("项目目录不能为空", "VALIDATION_ERROR", { field: "workingDir" });
     const state = this.getProjectsState(botId);
     const now = new Date().toISOString();
     const project: BotProjectRecord = {
@@ -277,13 +289,13 @@ export class BotStore {
     projectId: string,
     patch: { name?: string; workingDir?: string },
   ): { project: BotProjectRecord; activeProjectId: string; projects: BotProjectRecord[]; dirChanged: boolean } {
-    if (!this.getBot(botId)) throw new Error(`Bot 不存在: ${botId}`);
+    if (!this.getBot(botId)) throw AppError.notFound("BOT_NOT_FOUND", `Bot 不存在: ${botId}`);
     const state = this.getProjectsState(botId);
     const idx = state.projects.findIndex((p) => p.id === projectId);
-    if (idx === -1) throw new Error(`项目不存在: ${projectId}`);
+    if (idx === -1) throw AppError.notFound("PROJECT_NOT_FOUND", `项目不存在: ${projectId}`);
     const prev = state.projects[idx];
     const nextDir = patch.workingDir !== undefined ? patch.workingDir.trim() : prev.workingDir;
-    if (!nextDir) throw new Error("项目目录不能为空");
+    if (!nextDir) throw AppError.badRequest("项目目录不能为空", "VALIDATION_ERROR", { field: "workingDir" });
     const dirChanged = nextDir !== prev.workingDir;
     const updated: BotProjectRecord = {
       ...prev,
@@ -303,14 +315,14 @@ export class BotStore {
     botId: string,
     projectId: string,
   ): { activeProjectId: string; projects: BotProjectRecord[]; activeChanged: boolean } {
-    if (!this.getBot(botId)) throw new Error(`Bot 不存在: ${botId}`);
+    if (!this.getBot(botId)) throw AppError.notFound("BOT_NOT_FOUND", `Bot 不存在: ${botId}`);
     const state = this.getProjectsState(botId);
     if (state.projects.length <= 1) {
-      throw new Error("至少保留一个项目");
+      throw AppError.conflict("CONFLICT", "至少保留一个项目");
     }
     const nextProjects = state.projects.filter((p) => p.id !== projectId);
     if (nextProjects.length === state.projects.length) {
-      throw new Error(`项目不存在: ${projectId}`);
+      throw AppError.notFound("PROJECT_NOT_FOUND", `项目不存在: ${projectId}`);
     }
     const activeChanged = state.activeProjectId === projectId;
     const activeProjectId = activeChanged ? nextProjects[0].id : state.activeProjectId;
@@ -330,10 +342,10 @@ export class BotStore {
     botId: string,
     projectId: string,
   ): { project: BotProjectRecord; activeProjectId: string; projects: BotProjectRecord[] } {
-    if (!this.getBot(botId)) throw new Error(`Bot 不存在: ${botId}`);
+    if (!this.getBot(botId)) throw AppError.notFound("BOT_NOT_FOUND", `Bot 不存在: ${botId}`);
     const state = this.getProjectsState(botId);
     const target = state.projects.find((p) => p.id === projectId);
-    if (!target) throw new Error(`项目不存在: ${projectId}`);
+    if (!target) throw AppError.notFound("PROJECT_NOT_FOUND", `项目不存在: ${projectId}`);
     const nextState = { activeProjectId: target.id, projects: state.projects };
     this.saveProjectsState(botId, nextState);
     return { project: target, ...nextState };
@@ -522,10 +534,10 @@ export class BotStore {
     botId: string,
     input: { clientId: string; clientSecret: string; robotCode?: string; allowlist?: string[] },
   ): DingTalkBotCredentials {
-    const clientId = input.clientId.trim();
-    const clientSecret = input.clientSecret.trim();
+    const clientId = (input.clientId ?? "").trim();
+    const clientSecret = (input.clientSecret ?? "").trim();
     if (!clientId || !clientSecret) {
-      throw new Error("钉钉 Client ID 与 Client Secret 不能为空");
+      throw AppError.badRequest("钉钉 Client ID 与 Client Secret 不能为空", "VALIDATION_ERROR");
     }
     const record: DingTalkBotCredentials = {
       clientId,
@@ -556,10 +568,10 @@ export class BotStore {
     botId: string,
     input: { appId: string; appSecret: string; domain?: "feishu" | "lark"; allowlist?: string[] },
   ): FeishuBotCredentials {
-    const appId = input.appId.trim();
-    const appSecret = input.appSecret.trim();
+    const appId = (input.appId ?? "").trim();
+    const appSecret = (input.appSecret ?? "").trim();
     if (!appId || !appSecret) {
-      throw new Error("飞书 App ID 与 App Secret 不能为空");
+      throw AppError.badRequest("飞书 App ID 与 App Secret 不能为空", "VALIDATION_ERROR");
     }
     const record: FeishuBotCredentials = {
       appId,
@@ -585,7 +597,7 @@ export class BotStore {
   // ── DevTailor LAN Pairing Codes & Hashed botTokens ────────────────────────
 
   generateDevTailorPairCode(botId: string, port = 34781, hostOverride?: string): ActivePairCode {
-    if (!this.getBot(botId)) throw new Error(`Bot 不存在: ${botId}`);
+    if (!this.getBot(botId)) throw AppError.notFound("BOT_NOT_FOUND", `Bot 不存在: ${botId}`);
     this.pruneExpiredPairCodes();
     for (const [oldCode, existing] of this.pairCodes.entries()) {
       if (existing.botId === botId) this.pairCodes.delete(oldCode);

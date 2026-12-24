@@ -6,7 +6,7 @@
  */
 
 import type { Subprocess } from "bun";
-import { resolveExecutable, resolveWorkingDir, sealChildEnv } from "./acp-adapter.js";
+import { resolveWorkingDir, sealChildEnv, verifyExecutable } from "./acp-adapter.js";
 import type {
   AdapterHealth,
   AdapterStartContext,
@@ -16,6 +16,39 @@ import type {
   PromptResult,
 } from "../bots/types.js";
 
+interface CodexStreamItem {
+  id?: string;
+  type?: string;
+  text?: string;
+  summary?: string;
+  server?: string;
+  tool?: string;
+  command?: string;
+  status?: string;
+  error?: unknown;
+  exit_code?: number | null;
+}
+
+interface CodexLineCallbacks {
+  onMessage: (text: string) => void;
+  onThought?: (text: string) => void;
+  onToolStart?: (toolId: string, name: string) => void;
+  onToolEnd?: (toolId: string, ok: boolean) => void;
+}
+
+function resolveCodexToolName(item: CodexStreamItem): string {
+  if (typeof item.server === "string" && item.server && typeof item.tool === "string" && item.tool) {
+    return `${item.server}/${item.tool}`;
+  }
+  if (typeof item.tool === "string" && item.tool) {
+    return item.tool;
+  }
+  if (typeof item.command === "string" && item.command) {
+    return item.command;
+  }
+  return item.type || "tool";
+}
+
 export class CodexAdapter implements BotAgentAdapter {
   readonly framework = "codex" as const;
   private ctx: AdapterStartContext | null = null;
@@ -24,9 +57,10 @@ export class CodexAdapter implements BotAgentAdapter {
   private lastError: string | undefined;
   private activeProc: Subprocess<"ignore", "pipe", "pipe"> | null = null;
   private readonly command: string;
+  private resolvedCommand: string | undefined;
 
   constructor(commandOverride?: string) {
-    this.command = commandOverride || resolveExecutable("codex");
+    this.command = commandOverride || "codex";
   }
 
   health(): AdapterHealth {
@@ -59,9 +93,17 @@ export class CodexAdapter implements BotAgentAdapter {
   async start(ctx: AdapterStartContext): Promise<void> {
     this.ctx = ctx;
     this.sessionId = ctx.resumeSessionId;
+    const checked = verifyExecutable(this.command);
+    if (!checked.ok) {
+      this.status = "error";
+      this.lastError = checked.error;
+      ctx.logError(checked.error);
+      throw new Error(checked.error);
+    }
+    this.resolvedCommand = checked.resolvedPath;
     this.lastError = undefined;
     this.status = "running";
-    ctx.log(`[codex] ready (cmd=${this.command}, resume=${this.sessionId ?? "new"})`);
+    ctx.log(`[codex] ready (cmd=${this.resolvedCommand}, resume=${this.sessionId ?? "new"})`);
   }
 
   async sendPrompt(
@@ -84,11 +126,33 @@ export class CodexAdapter implements BotAgentAdapter {
     if (this.ctx.config.approvalMode === "auto") {
       args.push("--full-auto");
     }
+
+    const extraEnv: Record<string, string> = {};
+    if (this.ctx.mcpServers && this.ctx.mcpServers.length > 0) {
+      for (let i = 0; i < this.ctx.mcpServers.length; i++) {
+        const srv = this.ctx.mcpServers[i];
+        const safeName = srv.name.replace(/[^a-zA-Z0-9_]/g, "_") || `mcp_${i}`;
+        args.push("-c", `mcp_servers.${safeName}.url=${JSON.stringify(srv.url)}`);
+
+        const authHeader = (srv.headers ?? []).find(
+          (h) => h.name.toLowerCase() === "authorization" && /^Bearer\s+/i.test(h.value),
+        );
+        if (authHeader) {
+          const bearerToken = authHeader.value.replace(/^Bearer\s+/i, "").trim();
+          if (bearerToken) {
+            const envVarName = `HUB_BOT_MCP_TOKEN_${i}`;
+            extraEnv[envVarName] = bearerToken;
+            args.push("-c", `mcp_servers.${safeName}.bearer_token_env_var=${JSON.stringify(envVarName)}`);
+          }
+        }
+      }
+    }
+
     args.push(input.text);
 
-    const proc = Bun.spawn([this.command, ...args], {
+    const proc = Bun.spawn([this.resolvedCommand || this.command, ...args], {
       cwd,
-      env: sealChildEnv(),
+      env: sealChildEnv(extraEnv),
       stdin: "ignore",
       stdout: "pipe",
       stderr: "pipe",
@@ -97,6 +161,25 @@ export class CodexAdapter implements BotAgentAdapter {
 
     let finalText = "";
     let stderrText = "";
+    const startedTools = new Set<string>();
+
+    const callbacks: CodexLineCallbacks = {
+      onMessage: (text) => {
+        finalText = finalText ? `${finalText}\n${text}` : text;
+        onEvent?.({ type: "delta", text });
+      },
+      onThought: (thought) => {
+        onEvent?.({ type: "reasoning_delta", text: thought });
+      },
+      onToolStart: (toolId, name) => {
+        if (startedTools.has(toolId)) return;
+        startedTools.add(toolId);
+        onEvent?.({ type: "tool_start", toolId, name });
+      },
+      onToolEnd: (toolId, ok) => {
+        onEvent?.({ type: "tool_end", toolId, ok });
+      },
+    };
 
     const stderrDone = new Response(proc.stderr)
       .text()
@@ -114,29 +197,11 @@ export class CodexAdapter implements BotAgentAdapter {
         const lines = buf.split("\n");
         buf = lines.pop() ?? "";
         for (const line of lines) {
-          this.parseLine(
-            line,
-            (text) => {
-              finalText = finalText ? `${finalText}\n${text}` : text;
-              onEvent?.({ type: "delta", text });
-            },
-            (thought) => {
-              onEvent?.({ type: "reasoning_delta", text: thought });
-            },
-          );
+          this.parseLine(line, callbacks);
         }
       }
       if (buf.trim()) {
-        this.parseLine(
-          buf,
-          (text) => {
-            finalText = finalText ? `${finalText}\n${text}` : text;
-            onEvent?.({ type: "delta", text });
-          },
-          (thought) => {
-            onEvent?.({ type: "reasoning_delta", text: thought });
-          },
-        );
+        this.parseLine(buf, callbacks);
       }
 
       const code = await proc.exited;
@@ -157,7 +222,7 @@ export class CodexAdapter implements BotAgentAdapter {
     }
   }
 
-  private parseLine(line: string, onMessage: (text: string) => void, onThought?: (text: string) => void): void {
+  private parseLine(line: string, cb: CodexLineCallbacks): void {
     const trimmed = line.trim();
     if (!trimmed) return;
     let obj: Record<string, unknown>;
@@ -173,13 +238,32 @@ export class CodexAdapter implements BotAgentAdapter {
       this.sessionId = obj.session_id;
     }
 
-    if (obj.type === "item.completed") {
-      const item = obj.item as { type?: string; text?: string; summary?: string } | undefined;
+    if (obj.type === "item.started") {
+      const item = obj.item as CodexStreamItem | undefined;
+      if (
+        (item?.type === "mcp_tool_call" || item?.type === "command_execution") &&
+        typeof item.id === "string" &&
+        item.id
+      ) {
+        cb.onToolStart?.(item.id, resolveCodexToolName(item));
+      }
+    } else if (obj.type === "item.completed") {
+      const item = obj.item as CodexStreamItem | undefined;
       if (item?.type === "reasoning") {
         const thought = typeof item.text === "string" ? item.text : typeof item.summary === "string" ? item.summary : "";
-        if (thought.trim()) onThought?.(thought.trim());
+        if (thought.trim()) cb.onThought?.(thought.trim());
       } else if (item?.type === "agent_message" && typeof item.text === "string" && item.text.trim()) {
-        onMessage(item.text.trim());
+        cb.onMessage(item.text.trim());
+      } else if (
+        (item?.type === "mcp_tool_call" || item?.type === "command_execution") &&
+        typeof item.id === "string" &&
+        item.id
+      ) {
+        const ok =
+          item.status !== "failed" &&
+          !item.error &&
+          (item.exit_code === undefined || item.exit_code === null || item.exit_code === 0);
+        cb.onToolEnd?.(item.id, ok);
       }
     }
   }

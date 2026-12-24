@@ -79,7 +79,9 @@ export function BotSidebar({ bots, selectedBotId, hubVersion, onSelect, onCreate
                   className={`size-1.5 rounded-full ${
                     bot.status === "running"
                       ? "bg-emerald-400 shadow-[0_0_7px_rgba(74,222,128,.5)]"
-                      : "bg-[var(--text-4)]"
+                      : bot.status === "error"
+                        ? "bg-red-400 shadow-[0_0_7px_rgba(248,113,113,.5)]"
+                        : "bg-[var(--text-4)]"
                   }`}
                 />
               </div>

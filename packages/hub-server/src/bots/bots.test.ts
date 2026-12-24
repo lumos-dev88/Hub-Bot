@@ -425,8 +425,14 @@ describe("routes/bots.ts + WechatQrManager", () => {
         manager,
       );
       expect(createRes?.status).toBe(201);
-      const createdJson = (await createRes!.json()) as { bot: { bot: { id: string } } };
-      const botId = createdJson.bot.bot.id;
+      expect(createRes?.headers.get("X-Request-Id")).toBeTruthy();
+      const createdJson = (await createRes!.json()) as {
+        ok: boolean;
+        requestId: string;
+        data: { bot: { bot: { id: string } } };
+      };
+      expect(createdJson.ok).toBe(true);
+      const botId = createdJson.data.bot.bot.id;
 
       // Start WeChat QR
       const qrRes = await handleBotRoutes(
@@ -434,21 +440,22 @@ describe("routes/bots.ts + WechatQrManager", () => {
         `/bots/${botId}/channels/wechat/qr`,
         manager,
       );
-      const qrJson = (await qrRes!.json()) as { qrSessionId: string; qrUrl: string };
-      expect(qrJson.qrUrl).toBe("https://wx.test/qr/1");
+      const qrJson = (await qrRes!.json()) as { ok: boolean; data: { qrSessionId: string; qrUrl: string } };
+      expect(qrJson.ok).toBe(true);
+      expect(qrJson.data.qrUrl).toBe("https://wx.test/qr/1");
 
       // Poll 1: scanned
       const poll1 = await handleBotRoutes(
-        new Request(`http://127.0.0.1:9900/bots/${botId}/channels/wechat/qr/${qrJson.qrSessionId}`),
-        `/bots/${botId}/channels/wechat/qr/${qrJson.qrSessionId}`,
+        new Request(`http://127.0.0.1:9900/bots/${botId}/channels/wechat/qr/${qrJson.data.qrSessionId}`),
+        `/bots/${botId}/channels/wechat/qr/${qrJson.data.qrSessionId}`,
         manager,
       );
-      expect(((await poll1!.json()) as { status: string }).status).toBe("scanned");
+      expect(((await poll1!.json()) as { data: { status: string } }).data.status).toBe("scanned");
 
       // Poll 2: confirmed -> saves account, never leaks bot_token in bot view
       const poll2 = await handleBotRoutes(
-        new Request(`http://127.0.0.1:9900/bots/${botId}/channels/wechat/qr/${qrJson.qrSessionId}`),
-        `/bots/${botId}/channels/wechat/qr/${qrJson.qrSessionId}`,
+        new Request(`http://127.0.0.1:9900/bots/${botId}/channels/wechat/qr/${qrJson.data.qrSessionId}`),
+        `/bots/${botId}/channels/wechat/qr/${qrJson.data.qrSessionId}`,
         manager,
       );
       const poll2Text = await poll2!.text();
@@ -461,8 +468,9 @@ describe("routes/bots.ts + WechatQrManager", () => {
         `/bots/${botId}/channels/devtailor/pair-code`,
         manager,
       );
-      const dtJson = (await dtRes!.json()) as { connectCode: string };
-      expect(dtJson.connectCode).toMatch(/^dt:\/\/.+:34781#\d{6}$/);
+      const dtJson = (await dtRes!.json()) as { ok: boolean; data: { connectCode: string } };
+      expect(dtJson.ok).toBe(true);
+      expect(dtJson.data.connectCode).toMatch(/^dt:\/\/.+:34781#\d{6}$/);
 
       // Bind DingTalk Stream credentials + allowlist (never leaks clientSecret)
       const dingRes = await handleBotRoutes(
@@ -524,8 +532,12 @@ describe("routes/bots.ts + WechatQrManager", () => {
         `/bots/${botId}/messages`,
         manager,
       );
-      const msgsJson = (await msgsRes!.json()) as { messages: Array<{ role: string; text: string }> };
-      expect(msgsJson.messages.map((m) => `${m.role}:${m.text}`)).toEqual(["user:你好", "bot:在的"]);
+      const msgsJson = (await msgsRes!.json()) as {
+        ok: boolean;
+        data: { messages: Array<{ role: string; text: string }> };
+      };
+      expect(msgsJson.ok).toBe(true);
+      expect(msgsJson.data.messages.map((m) => `${m.role}:${m.text}`)).toEqual(["user:你好", "bot:在的"]);
     } finally {
       await manager.stopAll();
     }

@@ -1,15 +1,70 @@
 /**
- * Hub-Bot Web — Core Authentication & Health API
+ * Hub-Bot Web — Core Authentication, Health & Unified HTTP Envelope Unwrapper
  */
 
 export const HUB_AUTH_EVENT = "hub-auth-state";
 
+export interface ApiErrorDetail {
+  code: string;
+  message: string;
+  details?: unknown;
+}
+
+export interface ApiSuccessEnvelope<T> {
+  ok: true;
+  data: T;
+  requestId: string;
+}
+
+export interface ApiErrorEnvelope {
+  ok: false;
+  error: ApiErrorDetail;
+  requestId: string;
+}
+
+export type ApiEnvelope<T> = ApiSuccessEnvelope<T> | ApiErrorEnvelope;
+
+export interface HubApiClientErrorInit {
+  status: number;
+  code: string;
+  message: string;
+  requestId?: string;
+  details?: unknown;
+}
+
+export class HubApiClientError extends Error {
+  readonly status: number;
+  readonly code: string;
+  readonly requestId: string;
+  readonly details?: unknown;
+
+  constructor(init: HubApiClientErrorInit) {
+    super(init.message);
+    this.name = "HubApiClientError";
+    this.status = init.status;
+    this.code = init.code;
+    this.requestId = init.requestId ?? "";
+    if (init.details !== undefined) {
+      this.details = init.details;
+    }
+    Object.setPrototypeOf(this, new.target.prototype);
+  }
+}
+
 export interface HubHealthInfo {
-  ok: boolean;
   name: string;
   version: string;
   uptime: number;
   locked: boolean;
+}
+
+export interface DashboardAuthData {
+  authenticated: true;
+  authRequired: boolean;
+}
+
+export interface DashboardLogoutData {
+  authenticated: false;
 }
 
 let dashboardBearerToken = "";
@@ -42,13 +97,118 @@ export function credentialsMode(): RequestCredentials {
   return "same-origin";
 }
 
+function getAuthEventTarget(): EventTarget | undefined {
+  if (typeof window !== "undefined" && typeof window.dispatchEvent === "function") {
+    return window;
+  }
+  if (typeof globalThis !== "undefined" && typeof globalThis.dispatchEvent === "function") {
+    return globalThis;
+  }
+  return undefined;
+}
+
 export function emitAuthState(required: boolean, message?: string): void {
-  if (typeof window === "undefined") return;
-  window.dispatchEvent(
+  const target = getAuthEventTarget();
+  if (!target) return;
+  target.dispatchEvent(
     new CustomEvent(HUB_AUTH_EVENT, {
       detail: { required, message },
     }),
   );
+}
+
+/**
+ * Unwraps the unified Hub-Bot HTTP `ApiEnvelope<T>`:
+ *   - Success: `{ ok: true, data: T, requestId: string }` -> returns `data`
+ *   - Failure: `{ ok: false, error: { code, message, details? }, requestId }` -> throws `HubApiClientError`
+ *   - Automatically dispatches `HUB_AUTH_EVENT` (`{ required: true, message }`) on HTTP 401 or `code === "UNAUTHORIZED"`.
+ */
+export async function unwrapApiResponse<T>(res: Response): Promise<T> {
+  const headerRequestId =
+    res.headers.get("X-Request-Id")?.trim() || res.headers.get("x-request-id")?.trim() || "";
+
+  let rawText = "";
+  try {
+    rawText = await res.text();
+  } catch {
+    rawText = "";
+  }
+
+  let parsed: unknown;
+  let jsonValid = false;
+  if (rawText.trim()) {
+    try {
+      parsed = JSON.parse(rawText);
+      jsonValid = true;
+    } catch {
+      jsonValid = false;
+    }
+  }
+
+  if (!jsonValid || !parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    const code = res.status === 401 ? "UNAUTHORIZED" : "INVALID_RESPONSE";
+    const snippet = rawText.trim().slice(0, 160);
+    const message = snippet
+      ? `HTTP ${res.status}: ${snippet}`
+      : `HTTP ${res.status}${res.statusText ? ` ${res.statusText}` : ""}`;
+    if (res.status === 401) {
+      emitAuthState(true, message);
+    }
+    throw new HubApiClientError({
+      status: res.status,
+      code,
+      message,
+      requestId: headerRequestId,
+    });
+  }
+
+  const record = parsed as Record<string, unknown>;
+  const requestId =
+    typeof record.requestId === "string" && record.requestId.trim()
+      ? record.requestId.trim()
+      : headerRequestId;
+
+  if (!res.ok || record.ok !== true || !("data" in record)) {
+    const errField = record.error;
+    const errObj =
+      errField && typeof errField === "object" && !Array.isArray(errField)
+        ? (errField as Record<string, unknown>)
+        : undefined;
+
+    const code =
+      typeof errObj?.code === "string" && errObj.code.trim()
+        ? errObj.code.trim()
+        : res.status === 401
+          ? "UNAUTHORIZED"
+          : record.ok === true && !("data" in record)
+            ? "INVALID_ENVELOPE"
+            : `HTTP_${res.status}`;
+
+    const message =
+      typeof errObj?.message === "string" && errObj.message.trim()
+        ? errObj.message
+        : typeof errField === "string" && errField.trim()
+          ? errField
+          : !res.ok
+            ? `HTTP ${res.status}${res.statusText ? ` ${res.statusText}` : ""}`
+            : "响应格式不符合 ApiEnvelope 规范";
+
+    const details = errObj?.details;
+
+    if (res.status === 401 || code === "UNAUTHORIZED") {
+      emitAuthState(true, message);
+    }
+
+    throw new HubApiClientError({
+      status: res.status,
+      code,
+      message,
+      requestId,
+      ...(details !== undefined ? { details } : {}),
+    });
+  }
+
+  return record.data as T;
 }
 
 export async function fetchHealth(): Promise<HubHealthInfo | null> {
@@ -57,14 +217,8 @@ export async function fetchHealth(): Promise<HubHealthInfo | null> {
       credentials: credentialsMode(),
       headers: authHeaders(),
     });
-    if (res.status === 401) {
-      emitAuthState(true);
-      return null;
-    }
-    if (!res.ok) return null;
-    const data = (await res.json()) as Partial<HubHealthInfo>;
+    const data = await unwrapApiResponse<HubHealthInfo>(res);
     return {
-      ok: Boolean(data.ok ?? true),
       name: typeof data.name === "string" ? data.name : "hub-bot",
       version: typeof data.version === "string" ? data.version : "0.2.0",
       uptime: typeof data.uptime === "number" ? data.uptime : 0,
@@ -75,7 +229,9 @@ export async function fetchHealth(): Promise<HubHealthInfo | null> {
   }
 }
 
-export async function authenticateDashboard(token: string): Promise<{ success: boolean; error?: string }> {
+export async function authenticateDashboard(
+  token: string,
+): Promise<{ success: boolean; authRequired?: boolean; error?: string }> {
   try {
     const res = await fetch(apiUrl("/dashboard-auth"), {
       method: "POST",
@@ -83,15 +239,22 @@ export async function authenticateDashboard(token: string): Promise<{ success: b
       credentials: credentialsMode(),
       body: JSON.stringify({ token }),
     });
-    if (res.ok) {
+    const data = await unwrapApiResponse<DashboardAuthData>(res);
+    if (data.authenticated) {
       emitAuthState(false);
-      return { success: true };
+      return { success: true, authRequired: data.authRequired };
     }
-    const data = (await res.json().catch(() => ({}))) as { error?: unknown };
-    const error = typeof data.error === "string" ? data.error : "认证失败";
+    const error = "认证失败";
     emitAuthState(true, error);
     return { success: false, error };
-  } catch {
+  } catch (err) {
+    if (err instanceof HubApiClientError) {
+      const error = err.message || "认证失败";
+      if (err.status !== 401 && err.code !== "UNAUTHORIZED") {
+        emitAuthState(true, error);
+      }
+      return { success: false, error };
+    }
     const error = "认证请求失败";
     emitAuthState(true, error);
     return { success: false, error };
@@ -105,8 +268,9 @@ export async function logoutDashboard(): Promise<boolean> {
       headers: authHeaders(),
       credentials: credentialsMode(),
     });
+    const data = await unwrapApiResponse<DashboardLogoutData>(res);
     setDashboardBearerToken("");
-    return res.ok;
+    return data.authenticated === false;
   } catch {
     setDashboardBearerToken("");
     return false;

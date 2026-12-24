@@ -3,11 +3,13 @@
  */
 
 import {
+  HubApiClientError,
   apiUrl,
   authHeaders,
   credentialsMode,
   emitAuthState,
   getDashboardBearerToken,
+  unwrapApiResponse,
 } from "@/lib/auth-api";
 import type {
   AgentFrameworkId,
@@ -19,6 +21,7 @@ import type {
   BotProject,
 } from "./catalog";
 
+export { HubApiClientError, unwrapApiResponse } from "@/lib/auth-api";
 export type { BotChannelType } from "./catalog";
 
 export interface DevTailorDeviceSummary {
@@ -82,6 +85,20 @@ export interface BrowseDirsResponse {
   dirs: BrowseDirEntry[];
 }
 
+export interface BotProjectsResponse {
+  activeProjectId: string;
+  projects: ServerBotProject[];
+}
+
+export interface DeleteBotResponse {
+  deleted: true;
+  botId: string;
+}
+
+export interface InterruptBotResponse {
+  interrupted: boolean;
+}
+
 export interface BotApiDraft {
   name: string;
   description?: string;
@@ -102,7 +119,7 @@ export interface WechatQrPollResponse {
   accountId?: string;
   userId?: string;
   error?: string;
-  bot?: ServerBotView;
+  bot: ServerBotView | null;
 }
 
 export interface DingTalkBindInput {
@@ -134,6 +151,26 @@ export interface ServerBotMessage {
   tools?: ServerBotMessageToolCall[];
 }
 
+export type ServerLogLevel = "debug" | "info" | "warn" | "error";
+
+export interface ServerLogRecord {
+  ts: string;
+  level: ServerLogLevel;
+  module: string;
+  msg: string;
+  requestId?: string;
+  botId?: string;
+  projectId?: string;
+  channel?: string;
+  turnId?: string;
+  [key: string]: unknown;
+}
+
+export interface FetchBotLogsOptions {
+  level?: ServerLogLevel;
+  limit?: number;
+}
+
 export interface DevTailorPairCodeResponse {
   code: string;
   connectCode: string;
@@ -143,31 +180,17 @@ export interface DevTailorPairCodeResponse {
 }
 
 async function botFetch<T>(path: string, init?: RequestInit): Promise<T> {
+  const hasBody = init?.body !== undefined;
   const res = await fetch(apiUrl(path), {
     ...init,
     credentials: credentialsMode(),
     headers: {
-      "Content-Type": "application/json",
+      ...(hasBody ? { "Content-Type": "application/json" } : {}),
       ...authHeaders(),
       ...(init?.headers ?? {}),
     },
   });
-  if (res.status === 401) {
-    emitAuthState(true);
-  }
-  const text = await res.text();
-  let data: Record<string, unknown>;
-  try {
-    data = JSON.parse(text) as Record<string, unknown>;
-  } catch {
-    throw new Error(`HTTP ${res.status}: ${text.slice(0, 120)}`);
-  }
-  if (!res.ok || data.success === false) {
-    const err = new Error(String(data.error || `HTTP ${res.status}`)) as Error & { status?: number };
-    err.status = res.status;
-    throw err;
-  }
-  return data as unknown as T;
+  return await unwrapApiResponse<T>(res);
 }
 
 export async function fetchServerBots(): Promise<{ supported: boolean; bots: ServerBotView[] }> {
@@ -176,22 +199,17 @@ export async function fetchServerBots(): Promise<{ supported: boolean; bots: Ser
       credentials: credentialsMode(),
       headers: authHeaders(),
     });
-    if (res.status === 401) {
-      emitAuthState(true);
-      return { supported: false, bots: [] };
-    }
-    if (res.status === 404) {
-      return { supported: false, bots: [] };
-    }
-    if (!res.ok) {
-      throw new Error(`HTTP ${res.status}`);
-    }
+    const data = await unwrapApiResponse<{ bots: ServerBotView[] }>(res);
     emitAuthState(false);
-    const data = (await res.json()) as { success?: boolean; bots?: ServerBotView[] };
-    return { supported: true, bots: data.bots ?? [] };
+    return { supported: true, bots: data.bots };
   } catch {
     return { supported: false, bots: [] };
   }
+}
+
+export async function apiGetBot(botId: string): Promise<ServerBotView> {
+  const data = await botFetch<{ bot: ServerBotView }>(`/bots/${encodeURIComponent(botId)}`);
+  return data.bot;
 }
 
 export async function apiCreateBot(draft: BotApiDraft): Promise<ServerBotView> {
@@ -210,8 +228,10 @@ export async function apiUpdateBot(botId: string, patch: Partial<BotApiDraft>): 
   return data.bot;
 }
 
-export async function apiDeleteBot(botId: string): Promise<void> {
-  await botFetch(`/bots/${encodeURIComponent(botId)}`, { method: "DELETE" });
+export async function apiDeleteBot(botId: string): Promise<DeleteBotResponse> {
+  return await botFetch<DeleteBotResponse>(`/bots/${encodeURIComponent(botId)}`, {
+    method: "DELETE",
+  });
 }
 
 export async function apiStartBot(botId: string): Promise<ServerBotView> {
@@ -235,15 +255,36 @@ export async function apiFetchBotMessages(
 ): Promise<ServerBotMessage[]> {
   const params = new URLSearchParams({ limit: String(limit) });
   if (projectId) params.set("projectId", projectId);
-  const data = await botFetch<{ messages?: ServerBotMessage[] }>(
+  const data = await botFetch<{ messages: ServerBotMessage[] }>(
     `/bots/${encodeURIComponent(botId)}/messages?${params.toString()}`,
   );
-  return data.messages ?? [];
+  return data.messages;
+}
+
+export async function apiFetchBotLogs(
+  botId: string,
+  opts?: FetchBotLogsOptions,
+): Promise<ServerLogRecord[]> {
+  const params = new URLSearchParams();
+  if (opts?.level) params.set("level", opts.level);
+  if (opts?.limit !== undefined) params.set("limit", String(opts.limit));
+  const qs = params.toString();
+  const suffix = qs ? `?${qs}` : "";
+  const data = await botFetch<{ logs: ServerLogRecord[] }>(
+    `/bots/${encodeURIComponent(botId)}/logs${suffix}`,
+  );
+  return data.logs;
 }
 
 export async function apiBrowseDirs(dirPath?: string): Promise<BrowseDirsResponse> {
   const qs = dirPath ? `?path=${encodeURIComponent(dirPath)}` : "";
   return await botFetch<BrowseDirsResponse>(`/bots/fs/browse${qs}`);
+}
+
+export async function apiFetchBotProjects(botId: string): Promise<BotProjectsResponse> {
+  return await botFetch<BotProjectsResponse>(
+    `/bots/${encodeURIComponent(botId)}/projects`,
+  );
 }
 
 export async function apiAddBotProject(
@@ -254,6 +295,18 @@ export async function apiAddBotProject(
     method: "POST",
     body: JSON.stringify(input),
   });
+  return data.bot;
+}
+
+export async function apiUpdateBotProject(
+  botId: string,
+  projectId: string,
+  patch: { name?: string; workingDir?: string },
+): Promise<ServerBotView> {
+  const data = await botFetch<{ bot: ServerBotView }>(
+    `/bots/${encodeURIComponent(botId)}/projects/${encodeURIComponent(projectId)}`,
+    { method: "PATCH", body: JSON.stringify(patch) },
+  );
   return data.bot;
 }
 
@@ -296,9 +349,16 @@ export async function apiStreamBotMessage(
     signal,
   });
 
-  if (!res.ok || !res.body) {
-    const errText = await res.text().catch(() => "");
-    throw new Error(errText || `HTTP ${res.status}`);
+  if (!res.ok) {
+    await unwrapApiResponse<never>(res);
+  }
+  if (!res.body) {
+    throw new HubApiClientError({
+      status: res.status,
+      code: "INVALID_RESPONSE",
+      message: "Empty stream body",
+      requestId: res.headers.get("X-Request-Id")?.trim() ?? "",
+    });
   }
 
   const reader = res.body.getReader();
@@ -326,8 +386,11 @@ export async function apiStreamBotMessage(
   }
 }
 
-export async function apiInterruptBot(botId: string): Promise<void> {
-  await botFetch(`/bots/${encodeURIComponent(botId)}/interrupt`, { method: "POST" });
+export async function apiInterruptBot(botId: string): Promise<InterruptBotResponse> {
+  return await botFetch<InterruptBotResponse>(
+    `/bots/${encodeURIComponent(botId)}/interrupt`,
+    { method: "POST" },
+  );
 }
 
 export interface BotWsToolCall {

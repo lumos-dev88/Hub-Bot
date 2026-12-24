@@ -8,6 +8,7 @@ import {
   formatHubProbeReport,
   parseBotsResponse,
   parseHealthResponse,
+  parseStatusResponse,
   probeHubStatus,
   setHubLockState,
   type FetchLike,
@@ -88,11 +89,15 @@ describe("env resolution & fallback", () => {
   });
 });
 
-describe("doctor & status parsing", () => {
-  test("parses /health and /api/bots responses including four supported channels", () => {
+describe("doctor & status parsing (Unified ApiEnvelope)", () => {
+  test("parses /health, /api/status, and /api/bots envelopes including four supported channels and error codes", () => {
     const health = parseHealthResponse(
       200,
-      JSON.stringify({ ok: true, name: "hub-bot", version: "0.3.0", uptime: 365, locked: false }),
+      JSON.stringify({
+        ok: true,
+        data: { name: "hub-bot", version: "0.3.0", uptime: 365, locked: false },
+        requestId: "req_test_1",
+      }),
     );
     expect(health).toEqual({
       kind: "online",
@@ -100,49 +105,131 @@ describe("doctor & status parsing", () => {
       version: "0.3.0",
       uptime: 365,
       locked: false,
+      requestId: "req_test_1",
     });
 
-    expect(parseBotsResponse(401, JSON.stringify({ error: "unauthorized" }))).toEqual({
+    const healthErr = parseHealthResponse(
+      500,
+      JSON.stringify({
+        ok: false,
+        error: { code: "INTERNAL_ERROR", message: "进程初始化异常" },
+        requestId: "req_err_1",
+      }),
+    );
+    expect(healthErr).toEqual({
+      kind: "invalid",
+      reason: "[INTERNAL_ERROR] 进程初始化异常 (requestId=req_err_1)",
+    });
+
+    expect(
+      parseBotsResponse(
+        401,
+        JSON.stringify({
+          ok: false,
+          error: { code: "UNAUTHORIZED", message: "未授权访问，请提供有效的 API Token" },
+          requestId: "req_err_1",
+        }),
+      ),
+    ).toEqual({
       kind: "unauthorized",
+      reason: "[UNAUTHORIZED] 未授权访问，请提供有效的 API Token (requestId=req_err_1)",
     });
 
-    const botsPayload = {
-      success: true,
-      bots: [
+    const botsServerError = parseBotsResponse(
+      500,
+      JSON.stringify({
+        ok: false,
+        error: { code: "INTERNAL_ERROR", message: "读取 BotStore 失败" },
+        requestId: "req_err_1",
+      }),
+    );
+    expect(botsServerError).toEqual({
+      kind: "invalid",
+      reason: "[INTERNAL_ERROR] 读取 BotStore 失败 (requestId=req_err_1)",
+    });
+
+    const sampleBotView = {
+      bot: {
+        id: "bot-alpha",
+        name: "前端助手",
+        framework: "antigravity",
+        enabled: true,
+      },
+      runtime: {
+        status: "running" as const,
+        activeTurns: 0,
+      },
+      activeProjectId: "proj-1",
+      projects: [{ id: "proj-1", name: "hub-web", workingDir: "/workspace/hub-web" }],
+      channels: [
+        { type: "wechat", configured: true, connected: true, status: "online", summary: "已登录" },
         {
-          bot: {
-            id: "bot-alpha",
-            name: "前端助手",
-            framework: "antigravity",
-            enabled: true,
-          },
-          runtime: {
-            status: "running",
-            activeTurns: 0,
-          },
-          activeProjectId: "proj-1",
-          projects: [
-            { id: "proj-1", name: "hub-web", workingDir: "/workspace/hub-web" },
-          ],
-          channels: [
-            { type: "wechat", configured: true, connected: true, status: "online", summary: "已登录" },
-            { type: "dingtalk", configured: true, connected: true, status: "online", summary: "Stream 在线" },
-            { type: "feishu", configured: true, connected: false, status: "offline", summary: "离线" },
-            { type: "devtailor", configured: true, connected: true, status: "online", summary: "1 台设备" },
-          ],
+          type: "dingtalk",
+          configured: true,
+          connected: true,
+          status: "online",
+          summary: "Stream 在线",
+        },
+        { type: "feishu", configured: true, connected: false, status: "offline", summary: "离线" },
+        {
+          type: "devtailor",
+          configured: true,
+          connected: true,
+          status: "online",
+          summary: "1 台设备",
         },
       ],
+    };
+
+    const botsPayload = {
+      ok: true,
+      data: {
+        bots: [sampleBotView],
+      },
+      requestId: "req_test_1",
     };
 
     const parsedBots = parseBotsResponse(200, JSON.stringify(botsPayload));
     expect(parsedBots.kind).toBe("ok");
     if (parsedBots.kind === "ok") {
+      expect(parsedBots.requestId).toBe("req_test_1");
       const table = formatBotsTable(parsedBots.bots);
       expect(table).toContain("bot-alpha");
       expect(table).toContain("前端助手");
       expect(table).toContain("antigravity");
       expect(table).toContain("/workspace/hub-web");
       expect(table).toContain("微信, 钉钉, DevTailor, 飞书(离线)");
+    }
+
+    const parsedStatus = parseStatusResponse(
+      200,
+      JSON.stringify({
+        ok: true,
+        data: {
+          hub: {
+            name: "hub-bot",
+            version: "0.3.0",
+            pid: 12345,
+            hubDir: "/tmp/hub-test",
+            uptime: 180,
+            memoryMb: 64,
+            startedAt: "2026-12-24T04:00:00.000Z",
+            locked: false,
+            lock: null,
+          },
+          bots: {
+            total: 1,
+            running: 1,
+            items: [sampleBotView],
+          },
+        },
+        requestId: "req_test_1",
+      }),
+    );
+    expect(parsedStatus.kind).toBe("ok");
+    if (parsedStatus.kind === "ok") {
+      expect(parsedStatus.data.hub.pid).toBe(12345);
+      expect(parsedStatus.data.bots.running).toBe(1);
     }
   });
 
@@ -159,7 +246,11 @@ describe("doctor & status parsing", () => {
       seenHeaders.push(headers);
       if (url.endsWith("/health")) {
         return new Response(
-          JSON.stringify({ ok: true, name: "hub-bot", version: "0.3.0", uptime: 120, locked: true }),
+          JSON.stringify({
+            ok: true,
+            data: { name: "hub-bot", version: "0.3.0", uptime: 120, locked: true },
+            requestId: "req_test_1",
+          }),
           { status: 200 },
         );
       }
@@ -167,24 +258,46 @@ describe("doctor & status parsing", () => {
         expect(headers.Authorization).toBe("Bearer tok_test_abc");
         return new Response(
           JSON.stringify({
-            success: true,
-            bots: [
-              {
-                bot: { id: "bot-1", name: "主力研发", framework: "claude-code", enabled: true },
-                runtime: { status: "running" },
-                activeProjectId: "default",
-                projects: [{ id: "default", name: "hub", workingDir: "/repo/hub" }],
-                channels: [
-                  { type: "wechat", configured: true, connected: true, status: "online", summary: "ok" },
-                  { type: "devtailor", configured: true, connected: true, status: "online", summary: "ok" },
-                ],
-              },
-            ],
+            ok: true,
+            data: {
+              bots: [
+                {
+                  bot: { id: "bot-1", name: "主力研发", framework: "claude-code", enabled: true },
+                  runtime: { status: "running" },
+                  activeProjectId: "default",
+                  projects: [{ id: "default", name: "hub", workingDir: "/repo/hub" }],
+                  channels: [
+                    {
+                      type: "wechat",
+                      configured: true,
+                      connected: true,
+                      status: "online",
+                      summary: "ok",
+                    },
+                    {
+                      type: "devtailor",
+                      configured: true,
+                      connected: true,
+                      status: "online",
+                      summary: "ok",
+                    },
+                  ],
+                },
+              ],
+            },
+            requestId: "req_test_1",
           }),
           { status: 200 },
         );
       }
-      return new Response("not found", { status: 404 });
+      return new Response(
+        JSON.stringify({
+          ok: false,
+          error: { code: "ROUTE_NOT_FOUND", message: "未找到路由" },
+          requestId: "req_err_1",
+        }),
+        { status: 404 },
+      );
     };
 
     const report = await probeHubStatus({
@@ -415,8 +528,8 @@ describe("service unit renderers & isolated install/sync/uninstall", () => {
   });
 });
 
-describe("CLI argument routing & lock/unlock commands", () => {
-  test("parses subcommands and flags accurately", () => {
+describe("CLI argument routing, lock/unlock, and structured logs command", () => {
+  test("parses subcommands and flags accurately including logs options", () => {
     expect(parseCliArgs(["migrate", "--dry-run", "--from", "/a", "--to=/b"])).toMatchObject({
       command: "migrate",
       dryRun: true,
@@ -428,10 +541,30 @@ describe("CLI argument routing & lock/unlock commands", () => {
       json: true,
       url: "http://127.0.0.1:9900",
     });
+    expect(
+      parseCliArgs([
+        "logs",
+        "--bot",
+        "bot-1",
+        "--level",
+        "warn",
+        "--module=wechat",
+        "--limit",
+        "25",
+        "--json",
+      ]),
+    ).toMatchObject({
+      command: "logs",
+      bot: "bot-1",
+      level: "warn",
+      module: "wechat",
+      limit: "25",
+      json: true,
+    });
     expect(parseCliArgs(["bogus"]).unknownCommand).toBe("bogus");
   });
 
-  test("routes lock, unlock, bots, status, and unknown subcommands via runCli", async () => {
+  test("routes lock, unlock, bots, status, and surfaces formatted [error.code] errors via runCli", async () => {
     const fakeHubDir = path.join(sandboxRoot, "hub-dir");
     fs.mkdirSync(fakeHubDir, { recursive: true, mode: 0o700 });
     fs.writeFileSync(path.join(fakeHubDir, "api-token"), "cli-token", { mode: 0o600 });
@@ -442,22 +575,42 @@ describe("CLI argument routing & lock/unlock commands", () => {
       const method = init?.method ?? "GET";
       if (method === "POST" && url.endsWith("/api/lock")) {
         lockedState = true;
-        return new Response(JSON.stringify({ success: true, locked: true }), { status: 200 });
+        return new Response(
+          JSON.stringify({ ok: true, data: { locked: true }, requestId: "req_test_1" }),
+          { status: 200 },
+        );
       }
       if (method === "POST" && url.endsWith("/api/unlock")) {
         lockedState = false;
-        return new Response(JSON.stringify({ success: true, locked: false }), { status: 200 });
+        return new Response(
+          JSON.stringify({ ok: true, data: { locked: false }, requestId: "req_test_1" }),
+          { status: 200 },
+        );
       }
       if (url.endsWith("/health")) {
         return new Response(
-          JSON.stringify({ ok: true, name: "hub-bot", version: "0.3.0", uptime: 42, locked: lockedState }),
+          JSON.stringify({
+            ok: true,
+            data: { name: "hub-bot", version: "0.3.0", uptime: 42, locked: lockedState },
+            requestId: "req_test_1",
+          }),
           { status: 200 },
         );
       }
       if (url.endsWith("/api/bots")) {
-        return new Response(JSON.stringify({ success: true, bots: [] }), { status: 200 });
+        return new Response(
+          JSON.stringify({ ok: true, data: { bots: [] }, requestId: "req_test_1" }),
+          { status: 200 },
+        );
       }
-      return new Response("not found", { status: 404 });
+      return new Response(
+        JSON.stringify({
+          ok: false,
+          error: { code: "ROUTE_NOT_FOUND", message: "未找到路由" },
+          requestId: "req_err_1",
+        }),
+        { status: 404 },
+      );
     };
 
     const logs: string[] = [];
@@ -487,11 +640,209 @@ describe("CLI argument routing & lock/unlock commands", () => {
     expect(await runCli(["unknown-cmd"], deps)).toBe(1);
     expect(errs.at(-1)).toContain("未知子命令");
 
-    // Direct setHubLockState handles 401 cleanly
+    // Direct setHubLockState formats standard ApiErrorEnvelope with code & requestId
     const unauthorizedRes = await setHubLockState(true, {
       dirOverride: fakeHubDir,
-      fetchImpl: async () => new Response('{"error":"unauthorized"}', { status: 401 }),
+      fetchImpl: async () =>
+        new Response(
+          JSON.stringify({
+            ok: false,
+            error: { code: "UNAUTHORIZED", message: "Token 无效或已过期" },
+            requestId: "req_err_1",
+          }),
+          { status: 401 },
+        ),
     });
     expect(unauthorizedRes.ok).toBe(false);
+    if (!unauthorizedRes.ok) {
+      expect(unauthorizedRes.error).toBe("[UNAUTHORIZED] Token 无效或已过期 (requestId=req_err_1)");
+    }
+  });
+
+  test("hub-bot logs queries online GET /api/logs with filters in readable and --json modes", async () => {
+    const fakeHubDir = path.join(sandboxRoot, "hub-logs-online");
+    fs.mkdirSync(fakeHubDir, { recursive: true, mode: 0o700 });
+    fs.writeFileSync(path.join(fakeHubDir, "api-token"), "logs-token-xyz", { mode: 0o600 });
+
+    const requestedUrls: string[] = [];
+    const sampleRecords = [
+      {
+        ts: "2026-12-24T04:40:10.123Z",
+        level: "warn" as const,
+        module: "wechat",
+        botId: "bot-alpha",
+        channel: "wechat",
+        requestId: "req_wx_1",
+        msg: "iLink 长轮询超时，准备重试",
+      },
+      {
+        ts: "2026-12-24T04:41:02.456Z",
+        level: "error" as const,
+        module: "wechat",
+        botId: "bot-alpha",
+        channel: "wechat",
+        turnId: "turn_9",
+        durationMs: 1520,
+        msg: "媒体上传失败",
+      },
+    ];
+
+    const mockFetch: FetchLike = async (input, init) => {
+      const url = String(input);
+      requestedUrls.push(url);
+      const headers = (init?.headers ?? {}) as Record<string, string>;
+      expect(headers.Authorization).toBe("Bearer logs-token-xyz");
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          data: { logs: sampleRecords },
+          requestId: "req_test_1",
+        }),
+        { status: 200 },
+      );
+    };
+
+    const outLines: string[] = [];
+    const errLines: string[] = [];
+    const deps = {
+      env: { HUB_BOT_DIR: fakeHubDir, HUB_BOT_URL: "http://127.0.0.1:9900" },
+      fetchImpl: mockFetch,
+      stdout: (m: string) => outLines.push(m),
+      stderr: (m: string) => errLines.push(m),
+    };
+
+    const codeReadable = await runCli(
+      ["logs", "--bot", "bot-alpha", "--level", "warn", "--module", "wechat", "--limit", "20"],
+      deps,
+    );
+    expect(codeReadable).toBe(0);
+    expect(errLines).toEqual([]);
+    expect(requestedUrls[0]).toBe(
+      "http://127.0.0.1:9900/api/logs?botId=bot-alpha&level=warn&module=wechat&limit=20",
+    );
+    expect(outLines.at(-1)).toContain(
+      "[2026-12-24 04:40:10] WARN  [wechat] (bot=bot-alpha ch=wechat req=req_wx_1) iLink 长轮询超时，准备重试",
+    );
+    expect(outLines.at(-1)).toContain(
+      "[2026-12-24 04:41:02] ERROR [wechat] (bot=bot-alpha ch=wechat turn=turn_9 1520ms) 媒体上传失败",
+    );
+
+    // --json outputs strict JSON Lines
+    outLines.length = 0;
+    const codeJson = await runCli(["logs", "--bot", "bot-alpha", "--json"], deps);
+    expect(codeJson).toBe(0);
+    const jsonLines = outLines.at(-1)!.split("\n");
+    expect(jsonLines.length).toBe(2);
+    expect(JSON.parse(jsonLines[0]).requestId).toBe("req_wx_1");
+    expect(JSON.parse(jsonLines[1]).turnId).toBe("turn_9");
+
+    // Online API error surfaces [error.code] message (requestId=...)
+    const codeApiErr = await runCli(["logs"], {
+      ...deps,
+      fetchImpl: async () =>
+        new Response(
+          JSON.stringify({
+            ok: false,
+            error: { code: "UNAUTHORIZED", message: "未授权访问日志接口" },
+            requestId: "req_err_1",
+          }),
+          { status: 401 },
+        ),
+    });
+    expect(codeApiErr).toBe(1);
+    expect(errLines.at(-1)).toContain(
+      "[UNAUTHORIZED] 未授权访问日志接口 (requestId=req_err_1)",
+    );
+  });
+
+  test("hub-bot logs automatically falls back to local <HUB_DIR>/hub.log JSONL when Hub is offline", async () => {
+    const fakeHubDir = path.join(sandboxRoot, "hub-logs-offline");
+    fs.mkdirSync(fakeHubDir, { recursive: true, mode: 0o700 });
+
+    const rawLogLines = [
+      "legacy non-json line should be ignored safely",
+      JSON.stringify({
+        ts: "2026-12-24T05:00:01.000Z",
+        level: "debug",
+        module: "http",
+        botId: "bot-1",
+        requestId: "req_1",
+        msg: "debug 详情不应出现在 warn 过滤结果",
+      }),
+      JSON.stringify({
+        ts: "2026-12-24T05:00:02.000Z",
+        level: "info",
+        module: "bots",
+        botId: "bot-1",
+        msg: "Bot 启动完成",
+      }),
+      JSON.stringify({
+        ts: "2026-12-24T05:00:03.000Z",
+        level: "warn",
+        module: "bots",
+        botId: "bot-2",
+        msg: "另一个 Bot 的警告",
+      }),
+      JSON.stringify({
+        ts: "2026-12-24T05:00:04.000Z",
+        level: "warn",
+        module: "bots",
+        botId: "bot-1",
+        channel: "dingtalk",
+        requestId: "req_2",
+        msg: "钉钉心跳延迟较高",
+      }),
+      JSON.stringify({
+        ts: "2026-12-24T05:00:05.000Z",
+        level: "error",
+        module: "bots",
+        botId: "bot-1",
+        channel: "dingtalk",
+        requestId: "req_3",
+        msg: "Adapter 响应超时",
+      }),
+    ];
+    fs.writeFileSync(path.join(fakeHubDir, "hub.log"), `${rawLogLines.join("\n")}\n`, {
+      mode: 0o600,
+    });
+
+    const offlineFetch: FetchLike = async () => {
+      throw new Error("connect ECONNREFUSED 127.0.0.1:9900");
+    };
+
+    const outLines: string[] = [];
+    const errLines: string[] = [];
+    const deps = {
+      env: { HUB_BOT_DIR: fakeHubDir, HUB_BOT_URL: "http://127.0.0.1:9900" },
+      fetchImpl: offlineFetch,
+      stdout: (m: string) => outLines.push(m),
+      stderr: (m: string) => errLines.push(m),
+    };
+
+    // Filter by bot-1 + level >= warn + module=bots + limit=1 -> returns only the last matching error line
+    expect(
+      await runCli(
+        ["logs", "--bot", "bot-1", "--level", "warn", "--module", "bots", "--limit", "1"],
+        deps,
+      ),
+    ).toBe(0);
+    expect(errLines).toEqual([]);
+    expect(outLines).toEqual([
+      "[2026-12-24 05:00:05] ERROR [bots] (bot=bot-1 ch=dingtalk req=req_3) Adapter 响应超时",
+    ]);
+
+    // Filter by bot-1 + level >= warn without limit=1 in --json mode -> returns both warn & error JSONL lines
+    outLines.length = 0;
+    expect(
+      await runCli(["logs", "--bot", "bot-1", "--level", "warn", "--json"], deps),
+    ).toBe(0);
+    const parsedJsonl = outLines[0].split("\n").map((line) => JSON.parse(line));
+    expect(parsedJsonl.map((r) => r.requestId)).toEqual(["req_2", "req_3"]);
+
+    // Invalid --level or --limit rejected cleanly
+    expect(await runCli(["logs", "--level", "trace"], deps)).toBe(1);
+    expect(errLines.at(-1)).toContain("无效的日志级别");
+    expect(await runCli(["logs", "--limit", "0"], deps)).toBe(1);
+    expect(errLines.at(-1)).toContain("无效的 --limit 参数");
   });
 });

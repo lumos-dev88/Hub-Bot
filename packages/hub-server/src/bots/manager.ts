@@ -7,8 +7,10 @@
  */
 
 import crypto from "node:crypto";
-import { isLocked, log as defaultLog, logError as defaultLogError, readAuthToken } from "../core/config.js";
+import { isLocked, readAuthToken } from "../core/config.js";
 import { resolveHubPort } from "../core/env.js";
+import { AppError } from "../core/http.js";
+import { createLogger, type LogContext, type Logger } from "../core/logger.js";
 import { resolveAsr } from "../services/asr.js";
 import { AcpAdapter, antigravityAcpSpec } from "../adapters/acp-adapter.js";
 import { ClaudeAdapter } from "../adapters/claude-adapter.js";
@@ -146,8 +148,9 @@ export class BotRuntimeManager {
   private readonly executedPostRestartJobs = new Set<string>();
   private readonly createAdapter: AdapterFactory;
   private readonly runnerFactories: ChannelRunnerFactories;
-  private readonly log: (msg: string) => void;
-  private readonly logError: (msg: string) => void;
+  private readonly baseLogger: Logger;
+  private readonly customLog?: (msg: string) => void;
+  private readonly customLogError?: (msg: string) => void;
   private devtailorGateway: ManagedDevTailorGateway | null = null;
   private customBrowserTools: BrowserToolsProvider | null = null;
   private shuttingDown = false;
@@ -166,8 +169,25 @@ export class BotRuntimeManager {
     this.createAdapter = opts?.createAdapter ?? defaultAdapterFactory;
     this.runnerFactories = opts?.runnerFactories ?? {};
     this.customBrowserTools = opts?.browserTools ?? null;
-    this.log = opts?.log ?? defaultLog;
-    this.logError = opts?.logError ?? defaultLogError;
+    this.baseLogger = createLogger({ module: "bots" });
+    this.customLog = opts?.log;
+    this.customLogError = opts?.logError;
+  }
+
+  private logInfo(msg: string, ctx?: LogContext): void {
+    if (this.customLog) {
+      this.customLog(msg);
+      return;
+    }
+    this.baseLogger.info(msg, ctx);
+  }
+
+  private logErr(msg: string, ctx?: LogContext): void {
+    if (this.customLogError) {
+      this.customLogError(msg);
+      return;
+    }
+    this.baseLogger.error(msg, ctx);
   }
 
   private getOrCreateSlot(botId: string): BotSlot {
@@ -209,7 +229,7 @@ export class BotRuntimeManager {
       port: opts?.port,
       host: opts?.host,
       isLocked: () => isLocked(),
-      log: (m: string) => this.log(`[devtailor] ${m}`),
+      log: (m: string) => this.logInfo(m, { module: "devtailor", channel: "devtailor" }),
       exchangePairCode: (code: string, deviceLabel?: string) => {
         const exchanged = this.store.exchangeDevTailorPairCode(code, deviceLabel);
         if (!exchanged) return null;
@@ -298,8 +318,8 @@ export class BotRuntimeManager {
         if (isLocked()) return;
         await this.dispatchPrompt(botId, text, "wechat", senderId, undefined, replySink);
       },
-      this.log,
-      this.logError,
+      (m) => this.logInfo(m, { module: "wechat", botId, channel: "wechat" }),
+      (m) => this.logErr(m, { module: "wechat", botId, channel: "wechat" }),
     );
   }
 
@@ -316,8 +336,8 @@ export class BotRuntimeManager {
         if (isLocked()) return;
         await this.dispatchPrompt(botId, text, "dingtalk", senderId, undefined, replySink);
       },
-      log: this.log,
-      logError: this.logError,
+      log: (m) => this.logInfo(m, { module: "dingtalk", botId, channel: "dingtalk" }),
+      logError: (m) => this.logErr(m, { module: "dingtalk", botId, channel: "dingtalk" }),
     });
   }
 
@@ -335,8 +355,8 @@ export class BotRuntimeManager {
         if (isLocked()) return;
         await this.dispatchPrompt(botId, text, "feishu", senderId, undefined, replySink);
       },
-      log: this.log,
-      logError: this.logError,
+      log: (m) => this.logInfo(m, { module: "feishu", botId, channel: "feishu" }),
+      logError: (m) => this.logErr(m, { module: "feishu", botId, channel: "feishu" }),
     });
   }
 
@@ -346,12 +366,12 @@ export class BotRuntimeManager {
     for (const bot of this.store.listBots()) {
       if (bot.enabled) {
         await this.startBot(bot.id).catch((err) => {
-          this.logError(`启动 Bot ${bot.id} (${bot.name}) 失败: ${String(err)}`);
+          this.logErr(`启动 Bot ${bot.id} (${bot.name}) 失败: ${String(err)}`, { botId: bot.id });
         });
       }
     }
     void this.runPendingPostRestartHook().catch((err) => {
-      this.logError(`执行重启后自动续跑钩子失败: ${String(err)}`);
+      this.logErr(`执行重启后自动续跑钩子失败: ${String(err)}`);
     });
   }
 
@@ -414,7 +434,9 @@ export class BotRuntimeManager {
         return true;
       } catch (err) {
         lastErr = err;
-        this.logError(`重启后续跑钩子第 ${attempt}/${maxAttempts} 次执行异常 (bot=${hook.botId}): ${String(err)}`);
+        this.logErr(`重启后续跑钩子第 ${attempt}/${maxAttempts} 次执行异常 (bot=${hook.botId}): ${String(err)}`, {
+          botId: hook.botId,
+        });
         if (attempt < maxAttempts) {
           await new Promise((r) => setTimeout(r, retryDelayMs));
         }
@@ -429,7 +451,7 @@ export class BotRuntimeManager {
 
   async startBot(botId: string): Promise<BotRuntimeView> {
     const bot = this.store.getBot(botId);
-    if (!bot) throw new Error(`Bot 不存在: ${botId}`);
+    if (!bot) throw AppError.notFound("BOT_NOT_FOUND", `Bot 不存在: ${botId}`);
 
     if (!bot.enabled) {
       this.store.updateBot(botId, { enabled: true });
@@ -450,14 +472,22 @@ export class BotRuntimeManager {
           config: bot.frameworkConfig,
           resumeSessionId: this.store.getSavedSessionId(bot.id, activeProject.id),
           mcpServers: buildBotMcpServers(bot.id, this.store.hubDir),
-          log: this.log,
-          logError: this.logError,
+          log: (m) => this.logInfo(m, { module: "adapter", botId: bot.id, framework: bot.framework }),
+          logError: (m) => this.logErr(m, { module: "adapter", botId: bot.id, framework: bot.framework }),
         });
         const sid = slot.adapter.health().sessionId;
         if (sid) this.store.saveSessionId(bot.id, sid, activeProject.id);
+        this.logInfo(`Bot Agent 已启动 (${bot.framework})`, {
+          botId: bot.id,
+          framework: bot.framework,
+          projectId: activeProject.id,
+        });
       } catch (err) {
-        slot.lastError = String(err);
-        this.logError(`Bot ${bot.id} Agent 启动失败: ${slot.lastError}`);
+        slot.lastError = err instanceof Error ? err.message : String(err);
+        this.logErr(`Bot ${bot.id} Agent 启动失败: ${slot.lastError}`, {
+          botId: bot.id,
+          framework: bot.framework,
+        });
       }
     }
 
@@ -470,14 +500,14 @@ export class BotRuntimeManager {
     if (this.store.getDingTalkCredentials(botId)) {
       if (!slot.dingtalk) slot.dingtalk = this.buildDingTalkRunner(botId);
       await Promise.resolve(slot.dingtalk.start()).catch((err) => {
-        this.logError(`Bot ${botId} 钉钉 Runner 启动失败: ${String(err)}`);
+        this.logErr(`Bot ${botId} 钉钉 Runner 启动失败: ${String(err)}`, { botId, channel: "dingtalk" });
       });
     }
 
     if (this.store.getFeishuCredentials(botId)) {
       if (!slot.feishu) slot.feishu = this.buildFeishuRunner(botId);
       await Promise.resolve(slot.feishu.start()).catch((err) => {
-        this.logError(`Bot ${botId} 飞书 Runner 启动失败: ${String(err)}`);
+        this.logErr(`Bot ${botId} 飞书 Runner 启动失败: ${String(err)}`, { botId, channel: "feishu" });
       });
     }
 
@@ -504,9 +534,12 @@ export class BotRuntimeManager {
       }
       if (slot.adapter) {
         await slot.adapter.stop().catch((err) => {
-          this.logError(`停止 Bot ${botId} Agent 失败: ${String(err)}`);
+          this.logErr(`停止 Bot ${botId} Agent 失败: ${String(err)}`, { botId });
         });
         slot.adapter = null;
+      }
+      if (bot) {
+        this.logInfo(`Bot 已停止`, { botId });
       }
     }
 
@@ -546,9 +579,10 @@ export class BotRuntimeManager {
 
   async createBot(input: BotDraftInput): Promise<BotRuntimeView> {
     const record = this.store.createBot(input);
+    this.logInfo(`创建 Bot: ${record.name}`, { botId: record.id, framework: record.framework });
     if (record.enabled) {
       await this.startBot(record.id).catch((err) => {
-        this.logError(`新建 Bot ${record.id} 自动启动失败: ${String(err)}`);
+        this.logErr(`新建 Bot ${record.id} 自动启动失败: ${String(err)}`, { botId: record.id });
       });
     }
     return this.getBotView(record.id)!;
@@ -556,7 +590,7 @@ export class BotRuntimeManager {
 
   async updateBot(botId: string, patch: Partial<BotDraftInput>): Promise<BotRuntimeView> {
     const before = this.store.getBot(botId);
-    if (!before) throw new Error(`Bot 不存在: ${botId}`);
+    if (!before) throw AppError.notFound("BOT_NOT_FOUND", `Bot 不存在: ${botId}`);
     const updated = this.store.updateBot(botId, patch);
 
     const frameworkChanged =
@@ -575,16 +609,17 @@ export class BotRuntimeManager {
       if (onlyModelChanged && afterModel?.trim() && slot?.adapter?.health().ok && slot.adapter.setModel) {
         try {
           await slot.adapter.setModel(afterModel.trim());
+          this.logInfo(`Bot 热切换模型至 ${afterModel.trim()}`, { botId });
           return this.getBotView(botId)!;
         } catch (err) {
-          this.logError(`Bot ${botId} 热切换模型失败，回落重启: ${String(err)}`);
+          this.logErr(`Bot ${botId} 热切换模型失败，回落重启: ${String(err)}`, { botId });
         }
       }
 
       await this.stopBot(botId, false);
       if (updated.enabled) {
         await this.startBot(botId).catch((err) => {
-          this.logError(`重启 Bot ${botId} 失败: ${String(err)}`);
+          this.logErr(`重启 Bot ${botId} 失败: ${String(err)}`, { botId });
         });
       }
     }
@@ -620,7 +655,7 @@ export class BotRuntimeManager {
     await this.stopBot(botId, false);
     if (bot.enabled) {
       await this.startBot(botId).catch((err) => {
-        this.logError(`切换项目重启 Bot ${botId} 失败: ${String(err)}`);
+        this.logErr(`切换项目重启 Bot ${botId} 失败: ${String(err)}`, { botId });
       });
     }
   }
@@ -799,8 +834,8 @@ export class BotRuntimeManager {
     },
   ): Promise<PromptResult> {
     const bot = this.store.getBot(botId);
-    if (!bot) return Promise.reject(new Error(`Bot 不存在: ${botId}`));
-    if (!bot.enabled) return Promise.reject(new Error(`Bot「${bot.name}」当前已暂停，请先启动`));
+    if (!bot) return Promise.reject(AppError.notFound("BOT_NOT_FOUND", `Bot 不存在: ${botId}`));
+    if (!bot.enabled) return Promise.reject(AppError.conflict("BOT_PAUSED", `Bot「${bot.name}」当前已暂停，请先启动`));
 
     const isInternal = Boolean(options?.internal);
     const statusLabel = options?.statusLabel;
@@ -825,10 +860,12 @@ export class BotRuntimeManager {
 
       const activeProject = this.store.getActiveProject(botId);
       const projectId = activeProject.id;
+      const turnStartedAt = Date.now();
       slot.activeTurns++;
+      const turnId = `m-${Date.now().toString(36)}-${crypto.randomBytes(3).toString("hex")}`;
       const turn: ActiveChannelTurn = {
         channel,
-        botMessageId: `m-${Date.now().toString(36)}-${crypto.randomBytes(3).toString("hex")}`,
+        botMessageId: turnId,
         sink: channelReplySink,
         toolReplied: false,
         ...(isInternal ? { internal: true } : {}),
@@ -921,7 +958,7 @@ export class BotRuntimeManager {
           slot.adapter = this.createAdapter(bot);
         }
         if (!slot.adapter) {
-          throw new Error(`框架 ${bot.framework} 的运行时适配器尚未配置可执行命令`);
+          throw new AppError(502, "ADAPTER_ERROR", `框架 ${bot.framework} 的运行时适配器尚未配置可执行命令`);
         }
         if (!slot.adapter.health().ok) {
           await slot.adapter.start({
@@ -930,15 +967,31 @@ export class BotRuntimeManager {
             config: bot.frameworkConfig,
             resumeSessionId: this.store.getSavedSessionId(bot.id, projectId),
             mcpServers: buildBotMcpServers(bot.id, this.store.hubDir),
-            log: this.log,
-            logError: this.logError,
+            log: (m) => this.logInfo(m, { module: "adapter", botId: bot.id, framework: bot.framework }),
+            logError: (m) => this.logErr(m, { module: "adapter", botId: bot.id, framework: bot.framework }),
           });
           const sid = slot.adapter.health().sessionId;
           if (sid) this.store.saveSessionId(bot.id, sid, projectId);
         }
+        this.logInfo(`开始处理对话轮次`, {
+          botId,
+          projectId,
+          channel,
+          turnId,
+          sender,
+          internal: isInternal,
+        });
         const res = await slot.adapter.sendPrompt({ text: promptText, channel, sender }, handleEvent);
         flushPendingTools("done");
         if (res.sessionId) this.store.saveSessionId(bot.id, res.sessionId, projectId);
+        this.logInfo(`对话轮次完成`, {
+          botId,
+          projectId,
+          channel,
+          turnId,
+          durationMs: Date.now() - turnStartedAt,
+          toolCount: turn.tools.length,
+        });
 
         const finalText = res.finalText?.trim() ? res.finalText : turn.tools.length > 0 ? "" : "(空回复)";
         const botMessage = this.store.appendMessage(
@@ -983,7 +1036,14 @@ export class BotRuntimeManager {
           return { finalText, sessionId: slot.adapter?.health().sessionId };
         }
         flushPendingTools("error");
-        slot.lastError = errText;
+        slot.lastError = err instanceof Error ? err.message : errText;
+        this.logErr(`对话轮次执行失败: ${slot.lastError}`, {
+          botId,
+          projectId,
+          channel,
+          turnId,
+          durationMs: Date.now() - turnStartedAt,
+        });
         this.emitBotEvent(botId, { type: "error", botId, code: "BOT_ERROR", message: slot.lastError });
         const botMessage = this.store.appendMessage(botId, {
           role: "bot",
@@ -1012,7 +1072,7 @@ export class BotRuntimeManager {
 
   async deliverToolReply(botId: string, text: string): Promise<{ delivered: boolean; note: string }> {
     const bot = this.store.getBot(botId);
-    if (!bot) throw new Error(`Bot 不存在: ${botId}`);
+    if (!bot) throw AppError.notFound("BOT_NOT_FOUND", `Bot 不存在: ${botId}`);
     const slot = this.slots.get(botId);
     const turn = slot?.activeTurn;
 
@@ -1094,7 +1154,7 @@ export class BotRuntimeManager {
     const slot = this.slots.get(botId);
     const runner = channel === "wechat" ? slot?.wechat : channel === "dingtalk" ? slot?.dingtalk : slot?.feishu;
     if (!runner || !runner.sendFile) {
-      throw new Error(`当前 Bot 的 ${channel} 渠道未运行或不支持文件发送`);
+      throw AppError.conflict("CONFLICT", `当前 Bot 的 ${channel} 渠道未运行或不支持文件发送`);
     }
     await runner.sendFile(filePath, to);
   }
@@ -1128,13 +1188,13 @@ export class BotRuntimeManager {
   // ── Per-Bot Channel Binding: WeChat QR, DingTalk, Feishu, DevTailor ───────
 
   async startWechatQr(botId: string): Promise<WechatQrSession> {
-    if (!this.store.getBot(botId)) throw new Error(`Bot 不存在: ${botId}`);
+    if (!this.store.getBot(botId)) throw AppError.notFound("BOT_NOT_FOUND", `Bot 不存在: ${botId}`);
     return await this.wechatQr.createQr(botId);
   }
 
   async pollWechatQr(botId: string, qrSessionId: string): Promise<WechatQrStatusResult> {
     const bot = this.store.getBot(botId);
-    if (!bot) throw new Error(`Bot 不存在: ${botId}`);
+    if (!bot) throw AppError.notFound("BOT_NOT_FOUND", `Bot 不存在: ${botId}`);
     return await this.wechatQr.pollStatus(botId, qrSessionId, async (account) => {
       this.store.saveWechatAccount(botId, account);
       const slot = this.getOrCreateSlot(botId);
@@ -1152,7 +1212,7 @@ export class BotRuntimeManager {
     input: { clientId: string; clientSecret: string; robotCode?: string; allowlist?: string[] },
   ): Promise<BotRuntimeView> {
     const bot = this.store.getBot(botId);
-    if (!bot) throw new Error(`Bot 不存在: ${botId}`);
+    if (!bot) throw AppError.notFound("BOT_NOT_FOUND", `Bot 不存在: ${botId}`);
     this.store.saveDingTalkCredentials(botId, input);
     const slot = this.getOrCreateSlot(botId);
     if (slot.dingtalk) {
@@ -1162,7 +1222,7 @@ export class BotRuntimeManager {
     if (bot.enabled) {
       slot.dingtalk = this.buildDingTalkRunner(botId);
       await Promise.resolve(slot.dingtalk.start()).catch((err) => {
-        this.logError(`Bot ${botId} 钉钉启动失败: ${String(err)}`);
+        this.logErr(`Bot ${botId} 钉钉启动失败: ${String(err)}`, { botId, channel: "dingtalk" });
       });
     }
     return this.getBotView(botId)!;
@@ -1173,7 +1233,7 @@ export class BotRuntimeManager {
     input: { appId: string; appSecret: string; domain?: "feishu" | "lark"; allowlist?: string[] },
   ): Promise<BotRuntimeView> {
     const bot = this.store.getBot(botId);
-    if (!bot) throw new Error(`Bot 不存在: ${botId}`);
+    if (!bot) throw AppError.notFound("BOT_NOT_FOUND", `Bot 不存在: ${botId}`);
     this.store.saveFeishuCredentials(botId, input);
     const slot = this.getOrCreateSlot(botId);
     if (slot.feishu) {
@@ -1183,7 +1243,7 @@ export class BotRuntimeManager {
     if (bot.enabled) {
       slot.feishu = this.buildFeishuRunner(botId);
       await Promise.resolve(slot.feishu.start()).catch((err) => {
-        this.logError(`Bot ${botId} 飞书启动失败: ${String(err)}`);
+        this.logErr(`Bot ${botId} 飞书启动失败: ${String(err)}`, { botId, channel: "feishu" });
       });
     }
     return this.getBotView(botId)!;
@@ -1194,7 +1254,7 @@ export class BotRuntimeManager {
     channel: Exclude<BotChannelType, "devtailor">,
     allowlist: string[],
   ): BotRuntimeView {
-    if (!this.store.getBot(botId)) throw new Error(`Bot 不存在: ${botId}`);
+    if (!this.store.getBot(botId)) throw AppError.notFound("BOT_NOT_FOUND", `Bot 不存在: ${botId}`);
     this.store.setChannelAllowlist(botId, channel, allowlist);
     return this.getBotView(botId)!;
   }
@@ -1204,7 +1264,7 @@ export class BotRuntimeManager {
   }
 
   async unbindChannel(botId: string, type: BotChannelType): Promise<BotRuntimeView> {
-    if (!this.store.getBot(botId)) throw new Error(`Bot 不存在: ${botId}`);
+    if (!this.store.getBot(botId)) throw AppError.notFound("BOT_NOT_FOUND", `Bot 不存在: ${botId}`);
     const slot = this.slots.get(botId);
     if (type === "wechat" && slot?.wechat) {
       slot.wechat.stop();

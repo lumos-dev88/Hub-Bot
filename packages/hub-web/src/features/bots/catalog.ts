@@ -174,7 +174,9 @@ export interface BotConfig {
   framework: AgentFrameworkId;
   frameworkConfig: BotFrameworkConfig;
   channels: BotChannelType[];
-  status: "running" | "paused";
+  status: "running" | "paused" | "error";
+  enabled?: boolean;
+  lastError?: string;
   avatarSeed: number;
   avatarShape: string;
   createdAt: string;

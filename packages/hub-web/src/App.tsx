@@ -161,7 +161,7 @@ export default function App() {
     );
   }
 
-  const runningBotCount = serverViews.filter((v) => v.bot.enabled).length;
+  const runningBotCount = serverViews.filter((v) => v.runtime.status === "running").length;
   const activeChannelSummary = bindTarget
     ? serverViews.find((v) => v.bot.id === bindTarget.bot.id)?.channels.find((c) => c.type === bindTarget.channelType)
     : undefined;

@@ -52,6 +52,7 @@ hub-bot/
 │   ├── hub-web/                 # @hub-bot/web    — React 19 + Vite + Tailwind v4 多 Bot 实时管理控制台
 │   └── hub-cli/                 # @hub-bot/cli    — `hub-bot` 运维诊断、平滑迁移与系统服务部署 CLI
 └── docs/
+    ├── api.md                   # 统一 HTTP API 信封、错误码、SSE/WS/MCP 协议与结构化日志规范
     ├── architecture.md          # 控制面架构、串行队列、Adapter 契约、动态 MCP 与磁盘布局详解
     └── channels.md              # 微信 / 钉钉 / 飞书 / DevTailor 四大渠道完整接入指南
 ```
@@ -102,6 +103,7 @@ bun run cli install
 | `hub-bot status` | 探测 `/health` 与 `/api/bots`，展示 Hub 在线状态、锁定状态、数据目录（含兼容回退提示）及各 Bot 状态 |
 | `hub-bot doctor` | 完整体检：检查 Bun 环境、`0700`/`0600` 目录与凭证权限、守护进程单元、Hub 连通性及全部 Bot 渠道健康度 |
 | `hub-bot bots` | 以对齐表格打印所有已配置 Bot（ID、名称、框架、当前活跃项目目录、运行态、已上线渠道） |
+| `hub-bot logs [--bot <id>] [--level <lvl>] [--module <mod>] [--limit <N>] [--json]` | 查询结构化日志：优先请求在线 `GET /api/logs`，Hub 离线时自动回退过滤本地 `<HUB_BOT_DIR>/hub.log` JSONL；`--json` 输出原始 JSON Lines 便于 `jq` 处理 |
 | `hub-bot lock` | 调用 `POST /api/lock` 紧急锁定 Hub（立即拦截出站消息发送与外部渠道转发） |
 | `hub-bot unlock` | 调用 `POST /api/unlock` 解除 Hub 锁定状态 |
 | `hub-bot migrate [--dry-run]` | 非破坏性地将 `~/.forge-hub` 有效资产（`api-token`、`hub-config.json`、`state/bots/`、`devtailor/`、`sendable/`）复制至 `~/.hub-bot` |
@@ -118,11 +120,14 @@ bun run cli install
 | `HUB_BOT_PORT` | `9900` | Hub HTTP / WebSocket 控制面监听端口 |
 | `HUB_BOT_URL` | `http://127.0.0.1:9900` | CLI 访问 Hub 控制面的基础 URL |
 | `HUB_BOT_API_TOKEN` | 读取 `<HUB_BOT_DIR>/api-token` | 控制面 Bearer 鉴权 Token 覆盖 |
+| `HUB_BOT_LOG_LEVEL` | `info` | 全局最低结构化日志级别（`debug` / `info` / `warn` / `error`） |
+| `HUB_BOT_LOG_FORMAT` | `pretty` | 服务端 `stderr` 输出格式（设 `json` 输出原始 JSON Lines；`hub.log` 恒为 JSONL） |
 | `DEVTAILOR_PORT` | `34781` | DevTailor 浏览器扩展局域网网关端口 |
 
 ---
 
 ## 进阶文档
 
+- [HTTP API 与结构化日志规范 (`docs/api.md`)](./docs/api.md) — 统一 `ApiEnvelope<T>` 契约、`X-Request-Id`、`ApiErrorCode` 映射表、全部 REST / SSE / WebSocket / MCP 端点及 `LogRecord` JSONL 规范。
 - [系统架构详解 (`docs/architecture.md`)](./docs/architecture.md) — 控制面协议、`BotRuntimeManager` 串行队列、三种 `BotAgentAdapter`、`/mcp/bots/:botId` 动态工具组挂载与磁盘布局。
 - [四大渠道接入指南 (`docs/channels.md`)](./docs/channels.md) — 微信扫码、钉钉 Stream 机器人创建、飞书长连接企业自建应用配置、DevTailor 局域网配对全流程。

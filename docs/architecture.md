@@ -10,7 +10,7 @@
 flowchart TB
   subgraph Clients["交互入口与外部渠道（免公网 IP）"]
     WebUI["Web 控制台 (@hub-bot/web)<br/>HTTP REST + WebSocket /ws?bot=:id"]
-    CLI["运维 CLI (@hub-bot/cli)<br/>hub-bot status / doctor / bots / lock"]
+    CLI["运维 CLI (@hub-bot/cli)<br/>hub-bot status / doctor / bots / logs / lock"]
     WX["微信 iLink<br/>Per-Bot 扫码长轮询"]
     DT_IM["钉钉机器人<br/>Per-Bot Stream WebSocket"]
     FS_IM["飞书自建应用<br/>Per-Bot SDK 长连接"]
@@ -54,13 +54,15 @@ flowchart TB
 ## 2. Hub-Bot 控制面与实时事件协议
 
 ### 2.1 HTTP 控制面与鉴权模型
-`hub-server` 默认仅绑定本机回环地址 `127.0.0.1:9900`（可通过 `HUB_BOT_HOST` / `HUB_BOT_PORT` 配置），核心路由分为四层：
+`hub-server` 默认仅绑定本机回环地址 `127.0.0.1:9900`（可通过 `HUB_BOT_HOST` / `HUB_BOT_PORT` 配置）。所有 REST 接口统一遵循 [`docs/api.md`](./api.md) 定义的 `ApiEnvelope<T>`（`{ ok: true, data, requestId }` / `{ ok: false, error: { code, message, details? }, requestId }`）与 `X-Request-Id` 链路追踪规范，核心路由分为四层：
 
 1. **探活端点（公开只读）**：
-   - `GET /health`：返回 `{ ok: true, name: "hub-bot", version, uptime, locked }`，不暴露任何 Bot 列表、项目路径或渠道凭证。
-2. **全局控制端点（需鉴权）**：
+   - `GET /health`：返回 `data: { name: "hub-bot", version, uptime, locked }`，不暴露任何 Bot 列表、项目路径或渠道凭证。
+2. **全局状态、日志与锁控制端点（需鉴权）**：
+   - `GET /api/status`：返回 Hub 进程指标、锁状态及全部 Bot 运行时视图。
+   - `GET /api/logs`（及 `GET /api/bots/:botId/logs`）：按 `botId`、`level`、`module`、`requestId`、`limit` 检索内存环形缓冲区与 `hub.log` JSONL 结构化日志。
    - `POST /api/lock` / `POST /api/unlock`：全局紧急断路器。锁定后立即阻断所有外部入站消息路由与主动出站外发工具。
-   - `POST /api/dashboard-auth` / `POST /api/dashboard-logout`：校验 `api-token` 并签发 HttpOnly 会话 Cookie。
+   - `POST /api/dashboard-auth` / `POST /api/dashboard-logout`：校验 `api-token` 并签发 `hub_bot_dashboard` HttpOnly 会话 Cookie。
 3. **Multi-Bot 资源管理端点（需鉴权）**：
    - `GET /api/bots`、`POST /api/bots`、`GET /api/bots/:botId`、`PATCH /api/bots/:botId`、`DELETE /api/bots/:botId`
    - `POST /api/bots/:botId/start`、`POST /api/bots/:botId/stop`、`POST /api/bots/:botId/interrupt`
@@ -152,7 +154,7 @@ flowchart LR
 ├── hub-config.json                              # [0600] 全局服务配置（host / port 等，支持热加载）
 ├── lock.json                                    # [0600] 全局紧急锁定状态持久化
 ├── hub.pid                                      # 当前守护进程 PID
-├── hub.log / hub-stderr.log                     # 标准输出与错误日志
+├── hub.log (.1~.3) / hub-stderr.log             # [0600] 结构化 JSONL 日志（1MB×3 自动轮转）与标准错误流
 ├── package/                                     # [0700] `hub-bot install/sync` 部署的三包运行时快照
 │   ├── package.json
 │   └── packages/

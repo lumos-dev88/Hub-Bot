@@ -4,8 +4,10 @@
 
 import type { Server } from "bun";
 import type { HubServerConfig, WsBotSocketData } from "./bots/types.js";
-import { isLocked, log, readAuthToken, redactSensitive, setLocked, setUnlocked } from "./core/config.js";
-import { handleHealth, handleStatus } from "./routes/health.js";
+import { isLocked, readAuthToken, setLocked, setUnlocked } from "./core/config.js";
+import { apiError, apiErrorFromUnknown, apiOk, resolveRequestId } from "./core/http.js";
+import { createLogger } from "./core/logger.js";
+import { handleHealth, handleLogs, handleStatus } from "./routes/health.js";
 import { handleBotRoutes, handleBotWsClose, handleBotWsMessage, handleBotWsOpen } from "./routes/bots.js";
 import { getBotManager, type BotRuntimeManager } from "./bots/manager.js";
 import { handleBotMcpRequest } from "./mcp/mcp-endpoint.js";
@@ -16,6 +18,8 @@ import {
   isDashboardStaticRequest,
   serveDashboardStaticOrSpa,
 } from "./routes/dashboard.js";
+
+const httpLogger = createLogger({ module: "http" });
 
 function normalizeApiPath(pathname: string): string {
   if (pathname === "/api" || pathname === "/api/") return "/";
@@ -46,19 +50,47 @@ export function startHttpServer(
     },
 
     async fetch(req, srv) {
+      const requestId = resolveRequestId(req);
+      const startedMs = performance.now();
       const url = new URL(req.url);
       const routePath = normalizeApiPath(url.pathname);
+      const isStaticAsset = isDashboardStaticRequest(req, url);
+
+      const finish = (res: Response, skipAccessLog = false): Response => {
+        if (!res.headers.has("X-Request-Id")) {
+          res.headers.set("X-Request-Id", requestId);
+        }
+        if (!skipAccessLog) {
+          const durationMs = Math.round((performance.now() - startedMs) * 100) / 100;
+          const meta = {
+            requestId,
+            method: req.method,
+            path: url.pathname,
+            status: res.status,
+            durationMs,
+          };
+          if (res.status >= 500) {
+            httpLogger.error(`${req.method} ${url.pathname}`, meta);
+          } else if (res.status >= 400) {
+            httpLogger.warn(`${req.method} ${url.pathname}`, meta);
+          } else if (isStaticAsset || routePath === "/health") {
+            httpLogger.debug(`${req.method} ${url.pathname}`, meta);
+          } else {
+            httpLogger.info(`${req.method} ${url.pathname}`, meta);
+          }
+        }
+        return res;
+      };
 
       // ── Auth ────────────────────────────────────────────────────────────
       const apiToken = readAuthToken();
       const isWsUpgrade = req.method === "GET" && routePath === "/ws";
       const isPublicHealthCheck = req.method === "GET" && routePath === "/health";
-      const isDashboardStatic = isDashboardStaticRequest(req, url);
       const isDashboardAuthReq = req.method === "POST" && routePath === "/dashboard-auth";
       const isDashboardLogoutReq = req.method === "POST" && routePath === "/dashboard-logout";
       const hasDashboardCookie = hasDashboardSession(req, apiToken);
 
-      if (apiToken && !isPublicHealthCheck && !isDashboardStatic && !isDashboardAuthReq && !isDashboardLogoutReq) {
+      if (apiToken && !isPublicHealthCheck && !isStaticAsset && !isDashboardAuthReq && !isDashboardLogoutReq) {
         let providedToken = "";
         if (isWsUpgrade) {
           providedToken = url.searchParams.get("token") ?? "";
@@ -68,7 +100,7 @@ export function startHttpServer(
         }
         const hasBearerToken = providedToken === apiToken;
         if (!hasBearerToken && !hasDashboardCookie) {
-          return Response.json({ success: false, error: "unauthorized" }, { status: 401 });
+          return finish(apiError(requestId, 401, "UNAUTHORIZED", "未授权访问，请提供有效的 API Token"));
         }
       }
 
@@ -76,55 +108,69 @@ export function startHttpServer(
       try {
         // Per-Bot WebSocket (`/ws?bot=<botId>`)
         if (isWsUpgrade) {
-          const botId = url.searchParams.get("bot");
+          const botId = url.searchParams.get("bot")?.trim();
           if (!botId) {
-            return Response.json({ success: false, error: "missing bot parameter" }, { status: 400 });
+            return finish(apiError(requestId, 400, "VALIDATION_ERROR", "缺少 bot 查询参数", { field: "bot" }));
           }
           if (!manager.getBotView(botId)) {
-            return Response.json({ success: false, error: "bot_not_found" }, { status: 404 });
+            return finish(apiError(requestId, 404, "BOT_NOT_FOUND", `Bot 不存在: ${botId}`));
           }
           const ok = srv.upgrade(req, { data: { botId } });
-          if (ok) return undefined as unknown as Response;
-          return new Response("WebSocket upgrade failed", { status: 500 });
+          if (ok) {
+            httpLogger.info(`WebSocket upgraded`, { requestId, botId, path: url.pathname });
+            return undefined as unknown as Response;
+          }
+          return finish(apiError(requestId, 500, "INTERNAL_ERROR", "WebSocket 升级失败"));
         }
 
-        // Health & Status
-        if (req.method === "GET" && routePath === "/health") return handleHealth();
-        if (req.method === "GET" && routePath === "/status") return handleStatus();
+        // Health, Status & Logs
+        if (req.method === "GET" && routePath === "/health") return finish(handleHealth(requestId));
+        if (req.method === "GET" && routePath === "/status") return finish(handleStatus(requestId, manager));
+        if (req.method === "GET" && routePath === "/logs") return finish(handleLogs(url, requestId));
 
         // Dashboard Auth
-        if (isDashboardAuthReq) return await handleDashboardAuth(req, apiToken);
-        if (isDashboardLogoutReq) return handleDashboardLogout();
+        if (isDashboardAuthReq) return finish(await handleDashboardAuth(req, apiToken, requestId));
+        if (isDashboardLogoutReq) return finish(handleDashboardLogout(requestId));
 
         // Global Emergency Lock Switch
         if (req.method === "POST" && routePath === "/lock") {
           if (!isLocked()) setLocked("api");
-          return Response.json({ success: true, locked: true });
+          return finish(apiOk(requestId, { locked: true }));
         }
         if (req.method === "POST" && routePath === "/unlock") {
           if (isLocked()) setUnlocked();
-          return Response.json({ success: true, locked: false });
+          return finish(apiOk(requestId, { locked: false }));
         }
 
         // Multi-Bot Streamable HTTP MCP Endpoint & CRUD Routes
         const botMcpRes = await handleBotMcpRequest(req, routePath, manager);
-        if (botMcpRes) return botMcpRes;
-        const botRes = await handleBotRoutes(req, routePath, manager);
-        if (botRes) return botRes;
+        if (botMcpRes) return finish(botMcpRes);
 
-        // Dashboard static assets / SPA fallback
-        if (req.method === "GET") {
+        const botRes = await handleBotRoutes(req, routePath, manager, requestId);
+        if (botRes) return finish(botRes);
+
+        // Dashboard static assets / SPA fallback (never swallow /api/* or /mcp/* routes)
+        if (req.method === "GET" && !url.pathname.startsWith("/api/") && !url.pathname.startsWith("/mcp/")) {
           const staticResponse = serveDashboardStaticOrSpa(url);
-          if (staticResponse) return staticResponse;
+          if (staticResponse) return finish(staticResponse, true);
         }
 
-        return new Response("not found", { status: 404 });
+        return finish(apiError(requestId, 404, "ROUTE_NOT_FOUND", `未找到接口: ${req.method} ${url.pathname}`));
       } catch (err) {
-        return Response.json({ success: false, error: redactSensitive(String(err)) }, { status: 500 });
+        httpLogger.error("Unhandled HTTP exception", {
+          requestId,
+          method: req.method,
+          path: url.pathname,
+          err,
+        });
+        return finish(apiErrorFromUnknown(requestId, err));
       }
     },
   });
 
-  log(`HTTP server 启动: ${config.host}:${server.port}`);
+  httpLogger.info(`HTTP server 启动: ${config.host}:${server.port}`, {
+    host: config.host,
+    port: server.port,
+  });
   return server;
 }

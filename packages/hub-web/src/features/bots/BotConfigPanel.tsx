@@ -73,12 +73,18 @@ export function BotConfigPanel({
               <div className="mt-0.5 text-xs text-[var(--text-3)]">{bot.description}</div>
             </div>
             <Badge
-              className={bot.status === "running" ? "border-emerald-500/20 text-emerald-300" : ""}
+              className={
+                bot.status === "running"
+                  ? "border-emerald-500/20 text-emerald-300"
+                  : bot.status === "error"
+                    ? "border-red-500/30 bg-red-500/10 text-red-300"
+                    : ""
+              }
             >
-              {bot.status === "running" ? "运行中" : "已暂停"}
+              {bot.status === "running" ? "运行中" : bot.status === "error" ? "启动异常" : "已暂停"}
             </Badge>
             <Button variant="outline" onClick={onToggleStatus}>
-              {bot.status === "running" ? "暂停" : "启动"}
+              {bot.status === "paused" ? "启动" : "暂停"}
             </Button>
             <Button variant="ghost" size="icon" onClick={onEdit} title="编辑 Bot">
               <Settings className="size-4" />
@@ -87,6 +93,13 @@ export function BotConfigPanel({
               <Trash2 className="size-4" />
             </Button>
           </CardHeader>
+          {bot.lastError && bot.status === "error" && (
+            <CardContent className="pt-0 pb-4 px-4">
+              <div className="rounded-lg border border-red-500/25 bg-red-500/10 px-3 py-2 font-mono text-xs text-red-300">
+                启动异常：{bot.lastError}
+              </div>
+            </CardContent>
+          )}
         </Card>
 
         <Card>

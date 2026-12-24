@@ -144,7 +144,9 @@ export function deriveBotsFromViews(
     channels: v.channels
       .filter((c) => c.configured && isBotChannelType(c.type))
       .map((c) => c.type),
-    status: v.bot.enabled ? "running" : "paused",
+    status: !v.bot.enabled ? "paused" : v.runtime.status === "error" ? "error" : "running",
+    enabled: v.bot.enabled,
+    ...(v.runtime.lastError ? { lastError: v.runtime.lastError } : {}),
     avatarSeed: v.bot.avatarSeed,
     avatarShape: v.bot.avatarShape,
     createdAt: v.bot.createdAt,

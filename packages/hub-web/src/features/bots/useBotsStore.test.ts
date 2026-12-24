@@ -75,17 +75,23 @@ describe("useBotsStore", () => {
     useBotsStore.getState().reset();
   });
 
-  test("resolves effective selected bot id and derives BotConfig views", () => {
-    const views = [makeServerView("b1", true), makeServerView("b2", false)];
+  test("resolves effective selected bot id and derives BotConfig views including runtime error state", () => {
+    const errView = makeServerView("b3", true);
+    errView.runtime.status = "error";
+    errView.runtime.lastError = '未找到可执行命令 "__missing_cli__"';
+
+    const views = [makeServerView("b1", true), makeServerView("b2", false), errView];
     expect(resolveSelectedBotId(null, views)).toBe("b1");
     expect(resolveSelectedBotId("missing", views)).toBe("b1");
     expect(resolveSelectedBotId("b2", views)).toBe("b2");
 
     const bots = deriveBotsFromViews(views, {});
-    expect(bots).toHaveLength(2);
+    expect(bots).toHaveLength(3);
     expect(bots[0].status).toBe("running");
     expect(bots[0].channels).toEqual(["wechat", "dingtalk", "devtailor"]);
     expect(bots[1].status).toBe("paused");
+    expect(bots[2].status).toBe("error");
+    expect(bots[2].lastError).toContain("__missing_cli__");
 
     const channelsMap = deriveChannelsByBot(views);
     expect(channelsMap.b1.map((c) => c.type)).toEqual([

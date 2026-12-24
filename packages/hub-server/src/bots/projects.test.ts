@@ -116,10 +116,14 @@ for await (const chunk of Bun.stdin.stream()) {
         manager,
       );
       expect(addRes!.status).toBe(201);
-      const addJson = (await addRes!.json()) as { bot: { activeProjectId: string; projects: Array<{ id: string; name: string }> } };
-      const projBId = addJson.bot.activeProjectId;
+      const addJson = (await addRes!.json()) as {
+        ok: boolean;
+        data: { bot: { activeProjectId: string; projects: Array<{ id: string; name: string }> } };
+      };
+      expect(addJson.ok).toBe(true);
+      const projBId = addJson.data.bot.activeProjectId;
       expect(projBId).not.toBe("default");
-      expect(addJson.bot.projects.length).toBe(2);
+      expect(addJson.data.bot.projects.length).toBe(2);
       // Must NOT respawn agy acp process!
       expect(spawnCount).toBe(1);
 
@@ -160,8 +164,12 @@ for await (const chunk of Bun.stdin.stream()) {
         manager,
       );
       expect(browseRes!.status).toBe(200);
-      const browseJson = (await browseRes!.json()) as { dirs: Array<{ name: string; isGitRepo: boolean }> };
-      const foundB = browseJson.dirs.find((d) => d.name === path.basename(projBDir));
+      const browseJson = (await browseRes!.json()) as {
+        ok: boolean;
+        data: { dirs: Array<{ name: string; isGitRepo: boolean }> };
+      };
+      expect(browseJson.ok).toBe(true);
+      const foundB = browseJson.data.dirs.find((d) => d.name === path.basename(projBDir));
       expect(foundB?.isGitRepo).toBe(true);
     } finally {
       await manager.stopAll();

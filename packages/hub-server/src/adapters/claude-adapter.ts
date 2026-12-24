@@ -6,7 +6,10 @@
  */
 
 import type { Subprocess } from "bun";
-import { resolveExecutable, resolveWorkingDir, sealChildEnv } from "./acp-adapter.js";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { resolveWorkingDir, sealChildEnv, verifyExecutable } from "./acp-adapter.js";
 import type {
   AdapterHealth,
   AdapterStartContext,
@@ -16,6 +19,14 @@ import type {
   PromptResult,
 } from "../bots/types.js";
 
+interface ClaudeLineCallbacks {
+  onDelta: (text: string) => void;
+  onResult: (text: string) => void;
+  onThought?: (text: string) => void;
+  onToolStart?: (toolId: string, name: string) => void;
+  onToolEnd?: (toolId: string, ok: boolean) => void;
+}
+
 export class ClaudeAdapter implements BotAgentAdapter {
   readonly framework = "claude-code" as const;
   private ctx: AdapterStartContext | null = null;
@@ -24,9 +35,10 @@ export class ClaudeAdapter implements BotAgentAdapter {
   private lastError: string | undefined;
   private activeProc: Subprocess<"ignore", "pipe", "pipe"> | null = null;
   private readonly command: string;
+  private resolvedCommand: string | undefined;
 
   constructor(commandOverride?: string) {
-    this.command = commandOverride || resolveExecutable("claude");
+    this.command = commandOverride || "claude";
   }
 
   health(): AdapterHealth {
@@ -59,9 +71,17 @@ export class ClaudeAdapter implements BotAgentAdapter {
   async start(ctx: AdapterStartContext): Promise<void> {
     this.ctx = ctx;
     this.sessionId = ctx.resumeSessionId;
+    const checked = verifyExecutable(this.command);
+    if (!checked.ok) {
+      this.status = "error";
+      this.lastError = checked.error;
+      ctx.logError(checked.error);
+      throw new Error(checked.error);
+    }
+    this.resolvedCommand = checked.resolvedPath;
     this.lastError = undefined;
     this.status = "running";
-    ctx.log(`[claude] ready (cmd=${this.command}, resume=${this.sessionId ?? "new"})`);
+    ctx.log(`[claude] ready (cmd=${this.resolvedCommand}, resume=${this.sessionId ?? "new"})`);
   }
 
   async sendPrompt(
@@ -73,76 +93,116 @@ export class ClaudeAdapter implements BotAgentAdapter {
     }
 
     const cwd = resolveWorkingDir(this.ctx.workingDir || this.ctx.config.workingDir);
-    const args = ["-p", "--output-format", "stream-json", "--verbose"];
-    if (this.sessionId) {
-      args.push("--resume", this.sessionId);
-    }
-    if (this.ctx.config.model?.trim()) {
-      args.push("--model", this.ctx.config.model.trim());
-    }
-    if (this.ctx.config.skipPermissions) {
-      args.push("--dangerously-skip-permissions");
-    }
-    args.push(input.text);
-
-    const proc = Bun.spawn([this.command, ...args], {
-      cwd,
-      env: sealChildEnv(),
-      stdin: "ignore",
-      stdout: "pipe",
-      stderr: "pipe",
-    });
-    this.activeProc = proc;
-
-    let finalText = "";
-    let streamedText = "";
-    let stderrText = "";
-
-    const stderrDone = new Response(proc.stderr)
-      .text()
-      .then((t) => {
-        stderrText = t.trim();
-      })
-      .catch(() => {});
-
-    const decoder = new TextDecoder();
-    let buf = "";
+    let mcpTmpDir: string | null = null;
+    let proc: Subprocess<"ignore", "pipe", "pipe"> | null = null;
 
     try {
+      let mcpConfigPath: string | null = null;
+      if (this.ctx.mcpServers && this.ctx.mcpServers.length > 0) {
+        mcpTmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "hub-bot-claude-mcp-"));
+        fs.chmodSync(mcpTmpDir, 0o700);
+        const mcpServersRecord: Record<
+          string,
+          { type: "http"; url: string; headers?: Record<string, string> }
+        > = {};
+        for (const srv of this.ctx.mcpServers) {
+          const headers: Record<string, string> = {};
+          for (const h of srv.headers ?? []) {
+            if (h.name) {
+              headers[h.name] = h.value;
+            }
+          }
+          mcpServersRecord[srv.name] = {
+            type: "http",
+            url: srv.url,
+            ...(Object.keys(headers).length > 0 ? { headers } : {}),
+          };
+        }
+        mcpConfigPath = path.join(mcpTmpDir, "mcp-config.json");
+        fs.writeFileSync(
+          mcpConfigPath,
+          JSON.stringify({ mcpServers: mcpServersRecord }, null, 2),
+          { encoding: "utf8", mode: 0o600 },
+        );
+        fs.chmodSync(mcpConfigPath, 0o600);
+      }
+
+      // Place `--mcp-config <file>` before `--output-format` because `--mcp-config <configs...>`
+      // is variadic in Claude CLI and would otherwise consume the trailing positional prompt.
+      const args = ["-p"];
+      if (mcpConfigPath) {
+        args.push("--mcp-config", mcpConfigPath);
+      }
+      args.push("--output-format", "stream-json", "--verbose");
+      if (this.sessionId) {
+        args.push("--resume", this.sessionId);
+      }
+      if (this.ctx.config.model?.trim()) {
+        args.push("--model", this.ctx.config.model.trim());
+      }
+      if (this.ctx.config.skipPermissions) {
+        args.push("--dangerously-skip-permissions");
+      }
+      args.push(input.text);
+
+      proc = Bun.spawn([this.resolvedCommand || this.command, ...args], {
+        cwd,
+        env: sealChildEnv(),
+        stdin: "ignore",
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      this.activeProc = proc;
+
+      let finalText = "";
+      let streamedText = "";
+      let stderrText = "";
+      const startedTools = new Set<string>();
+      const openTools = new Set<string>();
+
+      const callbacks: ClaudeLineCallbacks = {
+        onDelta: (delta) => {
+          streamedText += delta;
+          onEvent?.({ type: "delta", text: delta });
+        },
+        onResult: (res) => {
+          finalText = res;
+        },
+        onThought: (thought) => {
+          onEvent?.({ type: "reasoning_delta", text: thought });
+        },
+        onToolStart: (toolId, name) => {
+          if (startedTools.has(toolId)) return;
+          startedTools.add(toolId);
+          openTools.add(toolId);
+          onEvent?.({ type: "tool_start", toolId, name });
+        },
+        onToolEnd: (toolId, ok) => {
+          openTools.delete(toolId);
+          onEvent?.({ type: "tool_end", toolId, ok });
+        },
+      };
+
+      const stderrDone = new Response(proc.stderr)
+        .text()
+        .then((t) => {
+          stderrText = t.trim();
+        })
+        .catch(() => {});
+
+      const decoder = new TextDecoder();
+      let buf = "";
+
       for await (const chunk of proc.stdout) {
         buf += decoder.decode(chunk, { stream: true });
         const lines = buf.split("\n");
         buf = lines.pop() ?? "";
         for (const line of lines) {
-          this.parseLine(
-            line,
-            (delta) => {
-              streamedText += delta;
-              onEvent?.({ type: "delta", text: delta });
-            },
-            (res) => {
-              finalText = res;
-            },
-            (thought) => {
-              onEvent?.({ type: "reasoning_delta", text: thought });
-            },
-          );
+          this.parseLine(line, callbacks);
         }
       }
       if (buf.trim()) {
-        this.parseLine(
-          buf,
-          (delta) => {
-            streamedText += delta;
-            onEvent?.({ type: "delta", text: delta });
-          },
-          (res) => {
-            finalText = res;
-          },
-          (thought) => {
-            onEvent?.({ type: "reasoning_delta", text: thought });
-          },
-        );
+        this.parseLine(buf, callbacks);
       }
 
       const code = await proc.exited;
@@ -154,21 +214,26 @@ export class ClaudeAdapter implements BotAgentAdapter {
         throw new Error(msg);
       }
 
+      for (const openToolId of openTools) {
+        onEvent?.({ type: "tool_end", toolId: openToolId, ok: true });
+      }
+      openTools.clear();
+
       const resolvedText = (finalText || streamedText).trim();
       this.lastError = undefined;
       onEvent?.({ type: "done", finalText: resolvedText, sessionId: this.sessionId });
       return { finalText: resolvedText, sessionId: this.sessionId, stopReason: "end_turn" };
     } finally {
-      if (this.activeProc === proc) this.activeProc = null;
+      if (proc && this.activeProc === proc) {
+        this.activeProc = null;
+      }
+      if (mcpTmpDir) {
+        fs.rmSync(mcpTmpDir, { recursive: true, force: true });
+      }
     }
   }
 
-  private parseLine(
-    line: string,
-    onDelta: (text: string) => void,
-    onResult: (text: string) => void,
-    onThought?: (text: string) => void,
-  ): void {
+  private parseLine(line: string, cb: ClaudeLineCallbacks): void {
     const trimmed = line.trim();
     if (!trimmed) return;
     let obj: Record<string, unknown>;
@@ -183,17 +248,43 @@ export class ClaudeAdapter implements BotAgentAdapter {
     }
 
     if (obj.type === "assistant") {
-      const message = obj.message as { content?: Array<{ type?: string; text?: string; thinking?: string }> } | undefined;
+      const message = obj.message as {
+        content?: Array<{
+          type?: string;
+          text?: string;
+          thinking?: string;
+          id?: string;
+          name?: string;
+        }>;
+      } | undefined;
       for (const block of message?.content ?? []) {
         if (block.type === "thinking") {
           const thought = typeof block.thinking === "string" ? block.thinking : typeof block.text === "string" ? block.text : "";
-          if (thought) onThought?.(thought);
+          if (thought) cb.onThought?.(thought);
         } else if (block.type === "text" && typeof block.text === "string" && block.text) {
-          onDelta(block.text);
+          cb.onDelta(block.text);
+        } else if (block.type === "tool_use" && typeof block.id === "string" && block.id) {
+          const toolName = typeof block.name === "string" && block.name ? block.name : "tool";
+          cb.onToolStart?.(block.id, toolName);
+        }
+      }
+    } else if (obj.type === "user") {
+      const message = obj.message as {
+        content?: Array<{
+          type?: string;
+          tool_use_id?: string;
+          is_error?: boolean;
+        }>;
+      } | undefined;
+      if (Array.isArray(message?.content)) {
+        for (const block of message.content) {
+          if (block?.type === "tool_result" && typeof block.tool_use_id === "string" && block.tool_use_id) {
+            cb.onToolEnd?.(block.tool_use_id, !block.is_error);
+          }
         }
       }
     } else if (obj.type === "result" && typeof obj.result === "string") {
-      onResult(obj.result);
+      cb.onResult(obj.result);
     }
   }
 

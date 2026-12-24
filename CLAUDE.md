@@ -12,7 +12,7 @@
 | :--- | :--- | :--- |
 | `packages/hub-server` | `@hub-bot/server` | HTTP/WS 控制面（默认 `127.0.0.1:9900`）、`BotStore` 持久化、`BotRuntimeManager` 生命周期与串行队列、Agent Adapters（ACP / Claude / Codex）、Per-Bot 四大渠道运行时（微信 / 钉钉 / 飞书 / DevTailor）、`/mcp/bots/:botId` Streamable HTTP MCP 端点 |
 | `packages/hub-web` | `@hub-bot/web` | React 19 + TypeScript + Vite + Tailwind CSS v4 Web 控制台，经构建产物 `packages/hub-web/dist` 由 `hub-server` 静态托管 |
-| `packages/hub-cli` | `@hub-bot/cli` | `hub-bot` 命令行运维工具（`status` / `doctor` / `bots` / `lock` / `unlock` / `migrate` / `install` / `sync` / `uninstall`），保持零重型第三方依赖 |
+| `packages/hub-cli` | `@hub-bot/cli` | `hub-bot` 命令行运维工具（`status` / `doctor` / `bots` / `logs` / `lock` / `unlock` / `migrate` / `install` / `sync` / `uninstall`），保持零重型第三方依赖 |
 
 ---
 
@@ -93,7 +93,22 @@ cd packages/hub-cli && bunx tsc --noEmit && bun test
 
 ---
 
-## 5. 安全红线
+## 5. 统一 HTTP API 信封与结构化日志硬约束
+
+完整契约详见 [`docs/api.md`](./docs/api.md)，新增或修改接口与日志时必须遵守：
+
+1. **统一 `ApiEnvelope<T>` 与 `X-Request-Id`**：
+   - 除 SSE 流（`/api/bots/:botId/chat/stream`）、WebSocket（`/ws`）、Streamable HTTP MCP（`/mcp/bots/:botId` JSON-RPC 2.0）与静态资源外，**所有 REST 接口**必须通过 `packages/hub-server/src/core/http.ts` 中的 `apiOk(requestId, data)` / `apiError(requestId, status, code, message, details)` 返回 `{ ok: true, data, requestId }` 或 `{ ok: false, error: { code, message, details? }, requestId }`，严禁私自返回 `{ success: true, ... }` 等非标结构。
+   - 所有 HTTP 响应必须附带 `X-Request-Id` 响应头（优先采纳合法请求头 `X-Request-Id`，否则自动生成 `req_<ts36>_<hex>`）。
+   - 业务异常统一抛出 `AppError` 并映射到标准 `ApiErrorCode`（详见 `docs/api.md`）。
+2. **结构化日志 (`createLogger`) 与自动脱敏**：
+   - 服务端日志统一使用 `packages/hub-server/src/core/logger.ts` 的 `createLogger({ module })`（支持 `.child({ botId, channel, requestId, turnId })` 上下文绑定），禁止散落裸 `console.log` 打印业务状态。
+   - `<HUB_BOT_DIR>/hub.log` 严格保持 `0600` 权限与 **JSON Lines (`LogRecord`)** 格式（1 MB × 3 自动轮转），以便 `GET /api/logs` 与 `hub-bot logs`（在线优先 + 离线 `hub.log` 回退）按 `botId` / `level` / `module` / `requestId` 精准检索。
+   - 任何写入日志或错误信封的文本与对象均须经过 `redactSensitiveText` / `sanitizeMetaValue` 脱敏，严禁绕过脱敏直接落盘原始请求头或凭证对象。
+
+---
+
+## 6. 安全红线
 
 1. **权限与原子写入**：
    - 运行时根目录与状态子目录统一使用 `0o700`（`rwx------`）。

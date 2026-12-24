@@ -7,6 +7,7 @@
  */
 
 import type { Subprocess } from "bun";
+import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { resolveExtraPath } from "../core/env.js";
@@ -134,6 +135,39 @@ export function resolveWorkingDir(raw?: string): string {
   return path.resolve(trimmed);
 }
 
+export function verifyExecutable(
+  command: string,
+): { ok: true; resolvedPath: string } | { ok: false; error: string } {
+  const trimmed = command.trim();
+  const errMsg = `未找到可执行命令 "${command}"，请确认已安装对应 CLI 并加入 PATH`;
+  if (!trimmed) {
+    return { ok: false, error: errMsg };
+  }
+
+  const hasPathSep = trimmed.includes("/") || (process.platform === "win32" && trimmed.includes("\\"));
+  if (path.isAbsolute(trimmed) || hasPathSep) {
+    const candidate = trimmed.startsWith("~/")
+      ? path.join(os.homedir(), trimmed.slice(2))
+      : path.resolve(trimmed);
+    try {
+      const stat = fs.statSync(candidate);
+      if (!stat.isDirectory()) {
+        fs.accessSync(candidate, fs.constants.X_OK);
+        return { ok: true, resolvedPath: candidate };
+      }
+    } catch {
+      // Fall through to unified diagnostic error
+    }
+    return { ok: false, error: errMsg };
+  }
+
+  const found = Bun.which(trimmed, { PATH: buildUniversalPath() });
+  if (found) {
+    return { ok: true, resolvedPath: found };
+  }
+  return { ok: false, error: errMsg };
+}
+
 export function resolveExecutable(name: string): string {
   if (!name || path.isAbsolute(name)) return name;
   return Bun.which(name, { PATH: buildUniversalPath() }) || name;
@@ -142,7 +176,7 @@ export function resolveExecutable(name: string): string {
 export function antigravityAcpSpec(commandOverride?: string): AcpLaunchSpec {
   return {
     framework: "antigravity",
-    command: commandOverride || resolveExecutable("agy"),
+    command: commandOverride || "agy",
     args: (cfg) => [
       "acp",
       ...(cfg.skipPermissions ? ["--dangerously-skip-permissions"] : []),
@@ -178,6 +212,7 @@ export class AcpAdapter implements BotAgentAdapter {
   private currentModelId: string | undefined;
   private availableModels: BotModelOption[] | undefined;
   private lastError: string | undefined;
+  private resolvedCommand: string | undefined;
   private nextRpcId = 1;
   private pending = new Map<number, PendingRpc>();
   private activePromptListener: ((ev: NormalizedAgentEvent) => void) | null = null;
@@ -216,12 +251,21 @@ export class AcpAdapter implements BotAgentAdapter {
     this.status = "starting";
     this.lastError = undefined;
 
+    const checked = verifyExecutable(this.spec.command);
+    if (!checked.ok) {
+      this.status = "error";
+      this.lastError = checked.error;
+      ctx.logError(checked.error);
+      throw new Error(checked.error);
+    }
+    this.resolvedCommand = checked.resolvedPath;
+
     const cwd = resolveWorkingDir(ctx.workingDir || ctx.config.workingDir);
     const args = this.spec.args(ctx.config);
     const env = sealChildEnv(this.spec.env);
 
-    ctx.log(`[acp:${this.framework}] spawning ${this.spec.command} ${args.join(" ")} (cwd=${cwd})`);
-    const proc = Bun.spawn([this.spec.command, ...args], {
+    ctx.log(`[acp:${this.framework}] spawning ${this.resolvedCommand} ${args.join(" ")} (cwd=${cwd})`);
+    const proc = Bun.spawn([this.resolvedCommand, ...args], {
       cwd,
       env,
       stdin: "pipe",

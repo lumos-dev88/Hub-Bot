@@ -6,6 +6,7 @@ import path from "node:path";
 import fs from "node:fs";
 import { execFileSync } from "node:child_process";
 import { enqueueAppend } from "./write-queue.js";
+import { redactSensitiveText, rootLogger } from "./logger.js";
 import {
   DEFAULT_HUB_HOST,
   DEFAULT_HUB_PORT,
@@ -187,84 +188,18 @@ export function setUnlocked(): void {
   log("🔓 Hub 已解锁");
 }
 
-// ── Redaction & Logging with Rotation ───────────────────────────────────────
+// ── Redaction & Structured Logging Facade ───────────────────────────────────
 
 export function redactSensitive(s: string): string {
-  return s
-    .replace(/\b\d{8,10}:[A-Za-z0-9_-]{30,}\b/g, "<REDACTED_TOKEN>")
-    .replace(/Bearer\s+[A-Za-z0-9_.\-]+/gi, "Bearer <REDACTED>")
-    .replace(
-      /"(token|api_key|apikey|secret|clientSecret|appSecret|password|authorization|access_token)"\s*:\s*"[^"]*"/gi,
-      '"$1":"<REDACTED>"',
-    )
-    .replace(/\b(sk|pk|dtk)[-_][A-Za-z0-9_\-]{16,}\b/g, "<REDACTED_KEY>")
-    .slice(0, 300);
+  return redactSensitiveText(s, 300);
 }
 
-const LOG_MAX_SIZE = 1024 * 1024; // 1MB
-const LOG_KEEP = 3;
-let knownLogSize: number | null = null;
-let knownLogPath: string | null = null;
-
-async function getKnownLogSize(logFile: string): Promise<number> {
-  if (knownLogSize != null && knownLogPath === logFile) return knownLogSize;
-  knownLogPath = logFile;
-  try {
-    knownLogSize = (await fs.promises.stat(logFile)).size;
-  } catch {
-    knownLogSize = 0;
-  }
-  return knownLogSize;
+export function log(msg: string, meta?: Record<string, unknown>): void {
+  rootLogger.info(msg, meta);
 }
 
-async function rotateIfNeeded(logFile: string, incomingBytes: number): Promise<void> {
-  const currentSize = await getKnownLogSize(logFile);
-  if (currentSize + incomingBytes < LOG_MAX_SIZE) return;
-  try {
-    for (let i = LOG_KEEP; i >= 1; i--) {
-      const from = i === 1 ? logFile : `${logFile}.${i - 1}`;
-      const to = `${logFile}.${i}`;
-      if (i === LOG_KEEP) {
-        await fs.promises.rm(to, { force: true });
-      }
-      try {
-        await fs.promises.rename(from, to);
-      } catch (err) {
-        if (!String(err).includes("ENOENT")) throw err;
-      }
-    }
-    knownLogSize = 0;
-  } catch (err) {
-    process.stderr.write(`[hub] ERROR: 日志轮转失败: ${String(err)}\n`);
-  }
-}
-
-function pad2(n: number): string {
-  return String(n).padStart(2, "0");
-}
-
-function timestamp(): string {
-  const d = new Date();
-  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`;
-}
-
-function writeLine(line: string): void {
-  process.stderr.write(line);
-  const logFile = getLogFile();
-  enqueueAppend(logFile, line, {
-    beforeAppend: async (content) => rotateIfNeeded(logFile, Buffer.byteLength(content)),
-    afterAppend: (bytes) => {
-      knownLogSize = (knownLogSize ?? 0) + bytes;
-    },
-  });
-}
-
-export function log(msg: string): void {
-  writeLine(`[${timestamp()}] [hub] ${msg}\n`);
-}
-
-export function logError(msg: string): void {
-  writeLine(`[${timestamp()}] [hub] ERROR: ${msg}\n`);
+export function logError(msg: string, meta?: Record<string, unknown>): void {
+  rootLogger.error(msg, meta);
 }
 
 export function appendAudit(entry: Record<string, unknown>): void {

@@ -6,6 +6,7 @@
  *   hub-bot status                   查看 Hub 运行状态、锁定态、数据目录及 Bot 摘要
  *   hub-bot doctor                   完整诊断环境依赖、目录权限、Hub 连通性与 Bot 渠道状态
  *   hub-bot bots                     表格列出所有已配置 Bot（ID/名称/框架/活跃项目/运行态/渠道）
+ *   hub-bot logs [filters]           查询结构化日志（优先在线 GET /api/logs，离线回退本地 hub.log）
  *   hub-bot lock                     紧急锁定 Hub（拦截出站与外部转发）
  *   hub-bot unlock                   解除 Hub 锁定
  *   hub-bot migrate [--dry-run]      非破坏性将 ~/.forge-hub 有效资产迁移到 ~/.hub-bot
@@ -22,6 +23,7 @@ import {
   type FetchLike,
 } from "./doctor.js";
 import { HUB_VERSION } from "./env.js";
+import { formatLogsOutput, isValidLogLevel, queryHubLogs, type CliLogLevel } from "./logs.js";
 import { formatMigrateResult, migrateLegacyHubDir } from "./migrate.js";
 import {
   installHubService,
@@ -34,6 +36,7 @@ export type CliCommandName =
   | "status"
   | "doctor"
   | "bots"
+  | "logs"
   | "lock"
   | "unlock"
   | "migrate"
@@ -49,6 +52,10 @@ export interface ParsedCliArgs {
   url?: string;
   fromDir?: string;
   toDir?: string;
+  bot?: string;
+  level?: string;
+  module?: string;
+  limit?: string;
   dryRun: boolean;
   overwrite: boolean;
   noService: boolean;
@@ -61,6 +68,7 @@ const VALID_COMMANDS = new Set<string>([
   "status",
   "doctor",
   "bots",
+  "logs",
   "lock",
   "unlock",
   "migrate",
@@ -108,7 +116,7 @@ export function parseCliArgs(argv: string[]): ParsedCliArgs {
       result.json = true;
       continue;
     }
-    if (arg === "--dir" && argv[i + 1]) {
+    if (arg === "--dir" && argv[i + 1] && !argv[i + 1].startsWith("-")) {
       result.dir = argv[++i];
       continue;
     }
@@ -116,7 +124,7 @@ export function parseCliArgs(argv: string[]): ParsedCliArgs {
       result.dir = arg.slice("--dir=".length);
       continue;
     }
-    if (arg === "--url" && argv[i + 1]) {
+    if (arg === "--url" && argv[i + 1] && !argv[i + 1].startsWith("-")) {
       result.url = argv[++i];
       continue;
     }
@@ -124,7 +132,7 @@ export function parseCliArgs(argv: string[]): ParsedCliArgs {
       result.url = arg.slice("--url=".length);
       continue;
     }
-    if (arg === "--from" && argv[i + 1]) {
+    if (arg === "--from" && argv[i + 1] && !argv[i + 1].startsWith("-")) {
       result.fromDir = argv[++i];
       continue;
     }
@@ -132,12 +140,44 @@ export function parseCliArgs(argv: string[]): ParsedCliArgs {
       result.fromDir = arg.slice("--from=".length);
       continue;
     }
-    if (arg === "--to" && argv[i + 1]) {
+    if (arg === "--to" && argv[i + 1] && !argv[i + 1].startsWith("-")) {
       result.toDir = argv[++i];
       continue;
     }
     if (arg.startsWith("--to=")) {
       result.toDir = arg.slice("--to=".length);
+      continue;
+    }
+    if (arg === "--bot" && argv[i + 1] && !argv[i + 1].startsWith("-")) {
+      result.bot = argv[++i];
+      continue;
+    }
+    if (arg.startsWith("--bot=")) {
+      result.bot = arg.slice("--bot=".length);
+      continue;
+    }
+    if (arg === "--level" && argv[i + 1] && !argv[i + 1].startsWith("-")) {
+      result.level = argv[++i];
+      continue;
+    }
+    if (arg.startsWith("--level=")) {
+      result.level = arg.slice("--level=".length);
+      continue;
+    }
+    if (arg === "--module" && argv[i + 1] && !argv[i + 1].startsWith("-")) {
+      result.module = argv[++i];
+      continue;
+    }
+    if (arg.startsWith("--module=")) {
+      result.module = arg.slice("--module=".length);
+      continue;
+    }
+    if (arg === "--limit" && argv[i + 1] && !argv[i + 1].startsWith("-")) {
+      result.limit = argv[++i];
+      continue;
+    }
+    if (arg.startsWith("--limit=")) {
+      result.limit = arg.slice("--limit=".length);
       continue;
     }
     if (arg.startsWith("-")) {
@@ -168,8 +208,15 @@ export function renderHelpText(): string {
   status                 探测 Hub 运行状态、锁定状态、数据目录及已配置 Bot 概览
   doctor                 完整诊断本地环境、文件权限、Hub 连通性及各 Bot 渠道状态
   bots                   表格打印所有已配置 Bot（ID、名称、框架、活跃项目、运行态、渠道）
+  logs [options]         查询结构化日志（优先在线请求 /api/logs，离线自动回退本地 hub.log）
   lock                   紧急锁定 Hub（拦截出站发送与外部消息路由）
   unlock                 解除 Hub 锁定状态
+
+日志过滤参数 (用于 logs):
+  --bot <botId>          按 Bot ID 过滤日志记录
+  --level <lvl>          按最低日志级别过滤 (debug | info | warn | error)
+  --module <mod>         按模块名过滤 (如 http | bots | wechat | mcp)
+  --limit <N>            返回最近 N 条记录 (默认 100，最大 500)
 
 迁移与服务部署:
   migrate [--dry-run]    非破坏性将旧 ~/.forge-hub 有效资产复制到 ~/.hub-bot（保持 0700/0600 权限）
@@ -180,7 +227,7 @@ export function renderHelpText(): string {
 全局参数:
   --dir <path>           显式指定数据目录（默认读取 HUB_BOT_DIR -> ~/.hub-bot，兼容 ~/.forge-hub）
   --url <url>            显式指定 Hub 地址（默认读取 HUB_BOT_URL -> http://127.0.0.1:9900）
-  --json                 以 JSON 格式输出（适用于 status / doctor / bots / migrate）
+  --json                 以 JSON / JSON Lines 格式输出（适用于 status / doctor / bots / logs / migrate）
   -v, --version          打印版本号
   -h, --help             显示帮助信息
 `;
@@ -254,21 +301,67 @@ export async function runCli(argv: string[], deps: CliRuntimeDeps = {}): Promise
         return 1;
       }
       if (report.botsResult.kind === "unauthorized") {
-        errOut(`❌ 鉴权失败 (HTTP 401): 请确认 ${report.dirInfo.hubDir}/api-token 或 HUB_BOT_API_TOKEN`);
+        const authReason = report.botsResult.reason ?? "HTTP 401";
+        errOut(
+          `❌ 鉴权失败 (${authReason}): 请确认 ${report.dirInfo.hubDir}/api-token 或 HUB_BOT_API_TOKEN`,
+        );
         return 1;
       }
       if (report.botsResult.kind !== "ok") {
-        const reason =
-          report.botsResult.kind === "invalid"
-            ? report.botsResult.reason
-            : report.botsResult.reason;
-        errOut(`❌ 获取 Bot 列表失败: ${reason}`);
+        errOut(`❌ 获取 Bot 列表失败: ${report.botsResult.reason}`);
         return 1;
       }
       if (parsed.json) {
         out(JSON.stringify(report.botsResult.bots, null, 2));
       } else {
         out(formatBotsTable(report.botsResult.bots));
+      }
+      return 0;
+    }
+
+    case "logs": {
+      let levelFilter: CliLogLevel | undefined;
+      if (parsed.level !== undefined) {
+        const normalizedLevel = parsed.level.trim().toLowerCase();
+        if (!isValidLogLevel(normalizedLevel)) {
+          errOut(
+            `❌ 无效的日志级别: ${parsed.level}（可选值: debug | info | warn | error）`,
+          );
+          return 1;
+        }
+        levelFilter = normalizedLevel;
+      }
+
+      let limitFilter: number | undefined;
+      if (parsed.limit !== undefined) {
+        const raw = parsed.limit.trim();
+        const num = /^\d+$/.test(raw) ? Number.parseInt(raw, 10) : Number.NaN;
+        if (!Number.isInteger(num) || num <= 0) {
+          errOut(`❌ 无效的 --limit 参数: ${parsed.limit}（需为大于 0 的整数）`);
+          return 1;
+        }
+        limitFilter = num;
+      }
+
+      const res = await queryHubLogs({
+        botId: parsed.bot?.trim() || undefined,
+        level: levelFilter,
+        module: parsed.module?.trim() || undefined,
+        limit: limitFilter,
+        dirOverride: parsed.dir,
+        urlOverride: parsed.url,
+        env,
+        fetchImpl: deps.fetchImpl,
+      });
+
+      if (!res.ok) {
+        errOut(`❌ 查询日志失败: ${res.error}`);
+        return 1;
+      }
+
+      const formatted = formatLogsOutput(res.logs, { json: parsed.json });
+      if (!parsed.json || formatted.length > 0) {
+        out(formatted);
       }
       return 0;
     }

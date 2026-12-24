@@ -103,7 +103,7 @@ function ChannelBindModalContent({
                 // Fall through with confirmed bot view
               }
             }
-            onUpdated(res.bot);
+            onUpdated(res.bot ?? undefined);
           } else if (res.status === "expired") {
             setQrStatus("expired");
           } else if (res.status === "scanned") {
