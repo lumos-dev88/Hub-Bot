@@ -1,0 +1,219 @@
+/**
+ * Hub-Bot — Unified Zod v4 Schema Validation & MCP JSON-Schema Bridge
+ *
+ * Single source of truth for:
+ *   1. HTTP REST request body validation -> `AppError(400, "VALIDATION_ERROR", msg, { field, issues })`
+ *   2. Streamable HTTP MCP tool `inputSchema` generation (`z.toJSONSchema`) + runtime `args` parsing
+ */
+
+import { z } from "zod";
+import { AppError, parseJsonObject } from "./http.js";
+import type {
+  AgentFrameworkId,
+  BotChannelType,
+  BotFrameworkConfig,
+  BotRoleTier,
+  MailboxMessageKind,
+  SwarmTaskStatus,
+} from "../bots/types.js";
+
+export { z };
+
+// ── Shared Domain Enum & Config Schemas ─────────────────────────────────────
+
+export const AgentFrameworkSchema = z.enum(
+  ["antigravity", "claude-code", "codex", "custom"] as const satisfies readonly AgentFrameworkId[],
+  { error: "不支持的 Agent 框架" },
+);
+
+export const BotRoleTierSchema = z.enum(
+  ["leader", "lead", "worker"] as const satisfies readonly BotRoleTier[],
+  { error: "不支持的组织层级（仅支持 leader / lead / worker）" },
+);
+
+export const RecruitTierSchema = z.enum(["lead", "worker"] as const, {
+  error: "recruit 仅支持创建 lead 或 worker",
+});
+
+export const BotChannelTypeSchema = z.enum(
+  ["wechat", "dingtalk", "feishu", "devtailor"] as const satisfies readonly BotChannelType[],
+  { error: "不支持的渠道类型" },
+);
+
+export const MailboxMessageKindSchema = z.enum(
+  ["assign", "report", "ask", "notice"] as const satisfies readonly MailboxMessageKind[],
+  { error: "非法的邮件类型" },
+);
+
+export const SwarmTaskStatusSchema = z.enum(
+  ["pending", "in_progress", "review", "completed", "blocked"] as const satisfies readonly SwarmTaskStatus[],
+  { error: "非法的任务状态" },
+);
+
+/**
+ * Helper for HTTP JSON fields where clients may send `null` to mean "omitted".
+ */
+export function nullishToUndefined<T extends z.ZodType>(inner: T) {
+  return inner.nullish().transform((v) => (v === null ? undefined : v));
+}
+
+export function requiredTrimmedString(label: string) {
+  return z
+    .string({ error: `${label} 不能为空` })
+    .trim()
+    .min(1, `${label} 不能为空`);
+}
+
+export const BotFrameworkConfigSchema: z.ZodType<BotFrameworkConfig> = z
+  .object(
+    {
+      workingDir: nullishToUndefined(z.string({ error: "字段 workingDir 必须是字符串" })),
+      model: nullishToUndefined(z.string({ error: "字段 model 必须是字符串" })),
+      skipPermissions: nullishToUndefined(z.boolean({ error: "字段 skipPermissions 必须是布尔值" })),
+      approvalMode: nullishToUndefined(
+        z.enum(["ask", "auto"] as const, { error: "不支持的 approvalMode（仅支持 ask 或 auto）" }),
+      ),
+      endpointOrCommand: nullishToUndefined(z.string({ error: "字段 endpointOrCommand 必须是字符串" })),
+    },
+    { error: "frameworkConfig 必须是 JSON 对象" },
+  )
+  .transform((obj): BotFrameworkConfig => {
+    const out: BotFrameworkConfig = {};
+    if (obj.workingDir !== undefined) out.workingDir = obj.workingDir;
+    if (obj.model !== undefined) out.model = obj.model;
+    if (obj.skipPermissions !== undefined) out.skipPermissions = obj.skipPermissions;
+    if (obj.approvalMode !== undefined) out.approvalMode = obj.approvalMode;
+    if (obj.endpointOrCommand !== undefined) out.endpointOrCommand = obj.endpointOrCommand;
+    return out;
+  });
+
+// ── HTTP Request Validation Bridge (`ZodError` -> `AppError`) ───────────────
+
+export interface ValidationIssueSummary {
+  path: string;
+  code: string;
+  message: string;
+}
+
+export function validateWithSchema<S extends z.ZodType>(schema: S, value: unknown): z.output<S> {
+  const parsed = schema.safeParse(value);
+  if (parsed.success) {
+    return parsed.data;
+  }
+
+  const issues: ValidationIssueSummary[] = parsed.error.issues.map((issue) => ({
+    path: issue.path.map(String).join("."),
+    code: issue.code,
+    message: issue.message,
+  }));
+  const first = issues[0];
+  const topField = parsed.error.issues[0]?.path[0];
+  const field = typeof topField === "string" || typeof topField === "number" ? String(topField) : undefined;
+  const message = first?.message || "请求参数校验失败";
+
+  throw AppError.badRequest(message, "VALIDATION_ERROR", {
+    ...(field ? { field } : {}),
+    issues,
+  });
+}
+
+export async function parseBodyWithSchema<S extends z.ZodType>(
+  req: Request,
+  schema: S,
+): Promise<z.output<S>> {
+  const rawObj = await parseJsonObject(req);
+  return validateWithSchema(schema, rawObj);
+}
+
+// ── MCP JSON-Schema Generator & Tool Argument Validator ─────────────────────
+
+function sanitizeJsonSchemaNode(node: unknown): unknown {
+  if (Array.isArray(node)) {
+    return node.map(sanitizeJsonSchemaNode);
+  }
+  if (!node || typeof node !== "object") {
+    return node;
+  }
+  const out: Record<string, unknown> = {};
+  for (const [key, val] of Object.entries(node as Record<string, unknown>)) {
+    if (key === "$schema" || key === "~standard" || key === "additionalProperties") {
+      continue;
+    }
+    if (typeof val === "function") {
+      continue;
+    }
+    out[key] = sanitizeJsonSchemaNode(val);
+  }
+  return out;
+}
+
+/**
+ * Converts a Zod v4 object schema into a clean MCP `inputSchema` JSON Schema object
+ * (`{ type: "object", properties: ..., required?: ... }`).
+ */
+export function toMcpInputSchema(schema: z.ZodType): Record<string, unknown> {
+  const raw = z.toJSONSchema(schema, { unrepresentable: "any" });
+  return sanitizeJsonSchemaNode(raw) as Record<string, unknown>;
+}
+
+export interface ZodMcpToolSpec<S extends z.ZodType> {
+  name: string;
+  description: string;
+  schema: S;
+}
+
+export interface ZodMcpTool<S extends z.ZodType> {
+  readonly name: string;
+  readonly description: string;
+  readonly schema: S;
+  readonly definition: {
+    name: string;
+    description: string;
+    inputSchema: Record<string, unknown>;
+  };
+  parseArgs(
+    args: Record<string, unknown>,
+  ):
+    | { ok: true; data: z.output<S> }
+    | {
+        ok: false;
+        error: {
+          isError: true;
+          content: Array<{ type: "text"; text: string }>;
+        };
+      };
+}
+
+export function defineZodMcpTool<S extends z.ZodType>(spec: ZodMcpToolSpec<S>): ZodMcpTool<S> {
+  const definition = {
+    name: spec.name,
+    description: spec.description,
+    inputSchema: toMcpInputSchema(spec.schema),
+  };
+
+  return {
+    name: spec.name,
+    description: spec.description,
+    schema: spec.schema,
+    definition,
+    parseArgs(args: Record<string, unknown>) {
+      const res = spec.schema.safeParse(args ?? {});
+      if (res.success) {
+        return { ok: true, data: res.data };
+      }
+      const summary = res.error.issues
+        .map((issue) => {
+          const p = issue.path.map(String).join(".");
+          return p && !issue.message.includes(p) ? `${p}: ${issue.message}` : issue.message;
+        })
+        .join("; ");
+      return {
+        ok: false,
+        error: {
+          isError: true,
+          content: [{ type: "text", text: summary || "工具参数校验失败" }],
+        },
+      };
+    },
+  };
+}

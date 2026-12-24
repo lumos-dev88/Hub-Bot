@@ -282,12 +282,15 @@ export function stageThreePackageRuntime(opts: StagePackageOptions): StagedPacka
       { exts: [".ts", ".json", ".lock"] },
     );
 
-    const webPkgSrc = path.join(repoRoot, "packages", "hub-web", "package.json");
     const webDstRoot = path.join(packageRoot, "packages", "hub-web");
     fs.mkdirSync(webDstRoot, { recursive: true, mode: 0o700 });
-    if (fs.existsSync(webPkgSrc)) {
-      fs.copyFileSync(webPkgSrc, path.join(webDstRoot, "package.json"));
-    }
+    // Staged hub-web only serves prebuilt static dist/ assets; omit frontend React/Vite deps
+    // so `bun install --production` in `<hubDir>/package` stays instant and server-only.
+    fs.writeFileSync(
+      path.join(webDstRoot, "package.json"),
+      JSON.stringify({ name: "@hub-bot/web", version: "0.3.0", private: true }, null, 2),
+      "utf-8",
+    );
   }
 
   const webDistSrc = path.join(repoRoot, "packages", "hub-web", "dist");
@@ -547,6 +550,36 @@ export function installHubService(opts: ServiceCommandOptions = {}): InstallServ
   };
 }
 
+export function hasMissingServerDependencies(packageRoot: string): boolean {
+  const serverPkgPath = path.join(packageRoot, "packages", "hub-server", "package.json");
+  try {
+    if (!fs.existsSync(serverPkgPath)) return false;
+    const pkg = JSON.parse(fs.readFileSync(serverPkgPath, "utf-8")) as {
+      dependencies?: Record<string, string>;
+    };
+    const depNames = Object.keys(pkg.dependencies ?? {});
+    if (depNames.length === 0) {
+      return (
+        !fs.existsSync(path.join(packageRoot, "node_modules")) &&
+        !fs.existsSync(path.join(packageRoot, "packages", "hub-server", "node_modules"))
+      );
+    }
+    for (const dep of depNames) {
+      const segments = dep.split("/");
+      const inRoot = fs.existsSync(path.join(packageRoot, "node_modules", ...segments));
+      const inPkg = fs.existsSync(
+        path.join(packageRoot, "packages", "hub-server", "node_modules", ...segments),
+      );
+      if (!inRoot && !inPkg) {
+        return true;
+      }
+    }
+    return false;
+  } catch {
+    return true;
+  }
+}
+
 export function syncHubService(opts: ServiceCommandOptions = {}): StagedPackagePaths {
   const env = opts.env ?? process.env;
   const log = opts.log ?? console.log;
@@ -563,12 +596,8 @@ export function syncHubService(opts: ServiceCommandOptions = {}): StagedPackageP
   const staged = stageThreePackageRuntime({ repoRoot, hubDir });
   log(`✓ 运行时代码与前端静态产物已同步至 ${staged.packageRoot}`);
 
-  if (
-    installDepsAndBuildWeb &&
-    !fs.existsSync(path.join(staged.packageRoot, "node_modules")) &&
-    !fs.existsSync(path.join(staged.packageRoot, "packages", "hub-server", "node_modules"))
-  ) {
-    log("⏳ 补装运行时依赖 (bun install --production)...");
+  if (installDepsAndBuildWeb && hasMissingServerDependencies(staged.packageRoot)) {
+    log("⏳ 检测到新增运行时依赖，自动执行 bun install --production...");
     execCmd(bunPath, ["install", "--production"], { cwd: staged.packageRoot });
   }
 

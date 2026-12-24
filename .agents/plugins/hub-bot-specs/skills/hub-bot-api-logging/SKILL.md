@@ -17,9 +17,9 @@ description: >-
    - **禁止**私自返回 `{ success: true, ... }`、顶层散落字段或纯文本/HTML 404/500（`/api/*` 与 `/mcp/*` 未命中路由必须返回 JSON `404 ROUTE_NOT_FOUND`）。
 2. **`X-Request-Id` 全链路透传**：
    - 入口统一使用 `resolveRequestId(req)` 提取合法请求头（`/^[A-Za-z0-9._-]{4,64}$/`）或生成 `req_<ts36>_<6hex>`，所有响应头必须携带 `X-Request-Id`。
-3. **类型化异常与入参校验**：
-   - 业务层（如 `BotStore`、`BotRuntimeManager`）统一抛出 `AppError`（`AppError.badRequest` / `unauthorized` / `notFound` / `conflict` / `locked`），严禁用 `err.message.includes("不存在")` 猜测 HTTP 状态码。
-   - 路由层解析 JSON Body 统一使用 `parseJsonObject(req)` 及 `requireNonEmptyString` / `optionalString` / `optionalBoolean` / `optionalNumber` / `optionalStringArray`。
+3. **类型化异常与单源 Zod v4 入参校验**：
+   - 业务层（如 `BotStore`、`BotRuntimeManager`）统一抛出 `AppError`（`AppError.badRequest` / `unauthorized` / `forbidden` / `notFound` / `conflict` / `locked`），严禁用 `err.message.includes("不存在")` 猜测 HTTP 状态码。
+   - **单源 Schema 规范（`packages/hub-server/src/core/schema.ts`）**：新增或修改 HTTP 路由 JSON Body 优先使用 `parseBodyWithSchema(req, Schema)`（自动映射为 `400 VALIDATION_ERROR` 并携带 `details.field` 与 `issues`）；新增或修改 MCP 工具必须使用 `defineZodMcpTool({ name, description, schema })` 单源生成 JSON Schema `inputSchema`（自动剥离 `$schema`/`~standard`）与 `parseArgs` 运行时校验，严禁手写双份 JSON Schema 与 `typeof args.x` 散落校验。
 4. **跨端契约同步**：
    - `@hub-bot/web`：所有 `fetch` 必须经过 `packages/hub-web/src/lib/auth-api.ts` 的 `unwrapApiResponse<T>(res)` 解包（`401` 自动触发 `HUB_AUTH_EVENT` 并抛出 `HubApiClientError`）。
    - `@hub-bot/cli`：所有接口响应必须经过 `packages/hub-cli/src/doctor.ts` 的 `parseApiEnvelope<T>(status, body)` 解包，错误按 `[error.code] error.message (requestId=...)` 呈现。

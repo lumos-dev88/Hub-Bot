@@ -1,5 +1,5 @@
 /**
- * Hub-Bot — Bot Management HTTP & WebSocket Routes
+ * Hub-Bot — Bot Management HTTP & WebSocket Routes (Zod v4 Validated)
  */
 
 import fs from "node:fs";
@@ -12,32 +12,31 @@ import {
   apiError,
   apiErrorFromUnknown,
   apiOk,
-  optionalBoolean,
-  optionalNumber,
-  optionalString,
-  optionalStringArray,
-  parseJsonObject,
-  requireNonEmptyString,
   resolveRequestId,
 } from "../core/http.js";
+import {
+  AgentFrameworkSchema,
+  BotFrameworkConfigSchema,
+  BotRoleTierSchema,
+  MailboxMessageKindSchema,
+  RecruitTierSchema,
+  SwarmTaskStatusSchema,
+  nullishToUndefined,
+  parseBodyWithSchema,
+  requiredTrimmedString,
+  z,
+} from "../core/schema.js";
 import { queryRecentLogs } from "../core/logger.js";
 import { parseLogLevelParam } from "./health.js";
 import { getBotManager, type BotRuntimeManager } from "../bots/manager.js";
 import type {
-  AgentFrameworkId,
   BotChannelType,
   BotDraftInput,
-  BotFrameworkConfig,
-  BotRoleTier,
-  MailboxMessageKind,
   SwarmTaskStatus,
   WsBotSocketData,
 } from "../bots/types.js";
 
 const VALID_CHANNEL_TYPES = new Set<BotChannelType>(["wechat", "dingtalk", "feishu", "devtailor"]);
-const VALID_FRAMEWORKS = new Set<AgentFrameworkId>(["antigravity", "claude-code", "codex", "custom"]);
-const VALID_TIERS = new Set<BotRoleTier>(["leader", "lead", "worker"]);
-const VALID_MAIL_KINDS = new Set<MailboxMessageKind>(["assign", "report", "ask", "notice"]);
 const VALID_TASK_STATUSES = new Set<SwarmTaskStatus>([
   "pending",
   "in_progress",
@@ -46,30 +45,164 @@ const VALID_TASK_STATUSES = new Set<SwarmTaskStatus>([
   "blocked",
 ]);
 
-function parseFrameworkConfig(raw: unknown): BotFrameworkConfig | undefined {
-  if (raw === undefined || raw === null) return undefined;
-  if (typeof raw !== "object" || Array.isArray(raw)) {
-    throw AppError.badRequest("frameworkConfig 必须是 JSON 对象", "VALIDATION_ERROR", { field: "frameworkConfig" });
-  }
-  const obj = raw as Record<string, unknown>;
-  const cfg: BotFrameworkConfig = {};
-  const workingDir = optionalString(obj, "workingDir");
-  const model = optionalString(obj, "model");
-  const skipPermissions = optionalBoolean(obj, "skipPermissions");
-  const approvalMode = optionalString(obj, "approvalMode");
-  const endpointOrCommand = optionalString(obj, "endpointOrCommand");
-  if (approvalMode !== undefined && approvalMode !== "ask" && approvalMode !== "auto") {
-    throw AppError.badRequest(`不支持的 approvalMode: ${approvalMode}`, "VALIDATION_ERROR", {
-      field: "approvalMode",
-    });
-  }
-  if (workingDir !== undefined) cfg.workingDir = workingDir;
-  if (model !== undefined) cfg.model = model;
-  if (skipPermissions !== undefined) cfg.skipPermissions = skipPermissions;
-  if (approvalMode !== undefined) cfg.approvalMode = approvalMode;
-  if (endpointOrCommand !== undefined) cfg.endpointOrCommand = endpointOrCommand;
-  return cfg;
-}
+// ── Declarative HTTP Request Body Schemas (Zod v4) ──────────────────────────
+
+const optString = (field: string) =>
+  nullishToUndefined(z.string({ error: `字段 ${field} 必须是字符串` }));
+
+const optBoolean = (field: string) =>
+  nullishToUndefined(z.boolean({ error: `字段 ${field} 必须是布尔值` }));
+
+const optNumber = (field: string) =>
+  nullishToUndefined(z.number({ error: `字段 ${field} 必须是有效数字` }).finite());
+
+const optStringArray = (field: string) =>
+  nullishToUndefined(
+    z.array(z.string({ error: `字段 ${field} 必须是字符串数组` }), {
+      error: `字段 ${field} 必须是字符串数组`,
+    }),
+  );
+
+const CreateBotBodySchema = z.object({
+  name: requiredTrimmedString("Bot 名称"),
+  framework: AgentFrameworkSchema,
+  description: optString("description"),
+  tier: nullishToUndefined(BotRoleTierSchema),
+  roleTitle: optString("roleTitle"),
+  reportsTo: optString("reportsTo"),
+  enabled: optBoolean("enabled"),
+  avatarSeed: optNumber("avatarSeed"),
+  avatarShape: optString("avatarShape"),
+  frameworkConfig: nullishToUndefined(BotFrameworkConfigSchema),
+});
+
+const UpdateBotBodySchema = z.object({
+  name: requiredTrimmedString("Bot 名称").optional(),
+  description: optString("description"),
+  tier: BotRoleTierSchema.optional(),
+  roleTitle: z
+    .string({ error: "字段 roleTitle 必须是字符串" })
+    .nullable()
+    .optional()
+    .transform((v) => (v === null ? "" : v)),
+  reportsTo: z
+    .string({ error: "字段 reportsTo 必须是字符串" })
+    .nullable()
+    .optional()
+    .transform((v) => (v === null ? "" : v)),
+  framework: AgentFrameworkSchema.optional(),
+  enabled: optBoolean("enabled"),
+  avatarSeed: optNumber("avatarSeed"),
+  avatarShape: optString("avatarShape"),
+  frameworkConfig: nullishToUndefined(BotFrameworkConfigSchema),
+});
+
+const RecruitBotBodySchema = z.object({
+  callerBotId: optString("callerBotId"),
+  name: requiredTrimmedString("Agent 名称"),
+  tier: RecruitTierSchema,
+  roleTitle: optString("roleTitle"),
+  description: optString("description"),
+  reportsTo: optString("reportsTo"),
+  framework: nullishToUndefined(AgentFrameworkSchema),
+  frameworkConfig: nullishToUndefined(BotFrameworkConfigSchema),
+  guidedDirs: optStringArray("guidedDirs"),
+});
+
+const CreateTaskBodySchema = z.object({
+  callerBotId: optString("callerBotId"),
+  title: requiredTrimmedString("任务标题"),
+  description: optString("description"),
+  acceptance: optString("acceptance"),
+  assignee: requiredTrimmedString("任务执行人"),
+  parentTaskId: optString("parentTaskId"),
+  guidedDirs: optStringArray("guidedDirs"),
+  notifyAssignee: optBoolean("notifyAssignee"),
+});
+
+const UpdateTaskBodySchema = z.object({
+  status: nullishToUndefined(SwarmTaskStatusSchema),
+  resultSummary: optString("resultSummary"),
+  acceptance: optString("acceptance"),
+  guidedDirs: optStringArray("guidedDirs"),
+});
+
+const UpsertBlackboardBodySchema = z.object({
+  key: requiredTrimmedString("黑板 key"),
+  content: requiredTrimmedString("黑板内容"),
+  title: optString("title"),
+  authorBotId: optString("authorBotId"),
+  scopedDirs: optStringArray("scopedDirs"),
+});
+
+const AddProjectBodySchema = z.object({
+  workingDir: requiredTrimmedString("文件夹路径"),
+  name: optString("name"),
+  activate: optBoolean("activate"),
+  replaceSelection: optBoolean("replaceSelection"),
+});
+
+const UpdateProjectSelectionBodySchema = z.object({
+  selectedProjectIds: z.array(z.string({ error: "selectedProjectIds 必须是字符串数组" }), {
+    error: "selectedProjectIds 必须是字符串数组",
+  }),
+});
+
+const UpdateProjectBodySchema = z.object({
+  name: optString("name"),
+  workingDir: optString("workingDir"),
+});
+
+const SendMailboxBodySchema = z.object({
+  fromBotId: optString("fromBotId"),
+  to: requiredTrimmedString("收件方 Bot"),
+  body: requiredTrimmedString("邮件正文"),
+  kind: nullishToUndefined(MailboxMessageKindSchema),
+  subject: optString("subject"),
+  taskId: optString("taskId"),
+  guidedDirs: optStringArray("guidedDirs"),
+  autoWake: optBoolean("autoWake"),
+});
+
+const ReadMailboxBodySchema = z.object({
+  messageIds: optStringArray("messageIds"),
+});
+
+const CollaborateBodySchema = z.object({
+  toBotId: requiredTrimmedString("目标 Bot ID"),
+  goal: requiredTrimmedString("协同目标"),
+  mode: nullishToUndefined(
+    z.enum(["consult", "delegate_edit"] as const, {
+      error: "不支持的协同模式（仅支持 consult 或 delegate_edit）",
+    }),
+  ),
+  scopedDirs: optStringArray("scopedDirs"),
+  acceptance: optString("acceptance"),
+});
+
+const ChatTextBodySchema = z.object({
+  text: requiredTrimmedString("消息内容"),
+});
+
+const BindDingTalkBodySchema = z.object({
+  clientId: requiredTrimmedString("钉钉 Client ID"),
+  clientSecret: requiredTrimmedString("钉钉 Client Secret"),
+  robotCode: optString("robotCode"),
+  allowlist: optStringArray("allowlist"),
+});
+
+const BindFeishuBodySchema = z.object({
+  appId: requiredTrimmedString("飞书 App ID"),
+  appSecret: requiredTrimmedString("飞书 App Secret"),
+  domain: nullishToUndefined(
+    z.enum(["feishu", "lark"] as const, { error: "不支持的飞书域名（仅支持 feishu 或 lark）" }),
+  ),
+  allowlist: optStringArray("allowlist"),
+});
+
+const UpdateAllowlistBodySchema = z.object({
+  allowlist: optStringArray("allowlist"),
+});
 
 function browseDirectories(rawPath?: string | null): {
   currentPath: string;
@@ -133,28 +266,7 @@ export async function handleBotRoutes(
 
     // POST /bots
     if (req.method === "POST" && routePath === "/bots") {
-      const body = await parseJsonObject(req);
-      const name = requireNonEmptyString(body, "name", "Bot 名称");
-      const frameworkRaw = requireNonEmptyString(body, "framework", "Agent 框架") as AgentFrameworkId;
-      if (!VALID_FRAMEWORKS.has(frameworkRaw)) {
-        throw AppError.badRequest(`不支持的 Agent 框架: ${frameworkRaw}`, "VALIDATION_ERROR", { field: "framework" });
-      }
-      const tierRaw = optionalString(body, "tier");
-      if (tierRaw !== undefined && !VALID_TIERS.has(tierRaw as BotRoleTier)) {
-        throw AppError.badRequest(`不支持的组织层级: ${tierRaw}`, "VALIDATION_ERROR", { field: "tier" });
-      }
-      const draft: BotDraftInput = {
-        name,
-        framework: frameworkRaw,
-        description: optionalString(body, "description"),
-        tier: tierRaw as BotRoleTier | undefined,
-        roleTitle: optionalString(body, "roleTitle"),
-        reportsTo: optionalString(body, "reportsTo"),
-        enabled: optionalBoolean(body, "enabled"),
-        avatarSeed: optionalNumber(body, "avatarSeed"),
-        avatarShape: optionalString(body, "avatarShape"),
-        frameworkConfig: parseFrameworkConfig(body.frameworkConfig),
-      };
+      const draft: BotDraftInput = await parseBodyWithSchema(req, CreateBotBodySchema);
       const view = await manager.createBot(draft);
       return apiOk(requestId, { bot: view }, { status: 201 });
     }
@@ -166,28 +278,16 @@ export async function handleBotRoutes(
 
     // POST /bots/recruit (Three-Tier Swarm staff recruitment)
     if (req.method === "POST" && routePath === "/bots/recruit") {
-      const body = await parseJsonObject(req);
-      const callerBotId = optionalString(body, "callerBotId") ?? "human";
-      const name = requireNonEmptyString(body, "name", "Agent 名称");
-      const tierRaw = requireNonEmptyString(body, "tier", "组织层级");
-      if (tierRaw !== "lead" && tierRaw !== "worker") {
-        throw AppError.badRequest("recruit 仅支持创建 lead 或 worker", "VALIDATION_ERROR", {
-          field: "tier",
-        });
-      }
-      const fwRaw = optionalString(body, "framework");
-      if (fwRaw !== undefined && !VALID_FRAMEWORKS.has(fwRaw as AgentFrameworkId)) {
-        throw AppError.badRequest(`不支持的 Agent 框架: ${fwRaw}`, "VALIDATION_ERROR", { field: "framework" });
-      }
-      const recruited = await manager.recruitAgentStaff(callerBotId, {
-        name,
-        tier: tierRaw,
-        roleTitle: optionalString(body, "roleTitle"),
-        description: optionalString(body, "description"),
-        reportsTo: optionalString(body, "reportsTo"),
-        framework: fwRaw as AgentFrameworkId | undefined,
-        frameworkConfig: parseFrameworkConfig(body.frameworkConfig),
-        guidedDirs: optionalStringArray(body, "guidedDirs"),
+      const body = await parseBodyWithSchema(req, RecruitBotBodySchema);
+      const recruited = await manager.recruitAgentStaff(body.callerBotId ?? "human", {
+        name: body.name,
+        tier: body.tier,
+        roleTitle: body.roleTitle,
+        description: body.description,
+        reportsTo: body.reportsTo,
+        framework: body.framework,
+        frameworkConfig: body.frameworkConfig,
+        guidedDirs: body.guidedDirs,
       });
       return apiOk(requestId, { bot: recruited }, { status: 201 });
     }
@@ -207,35 +307,26 @@ export async function handleBotRoutes(
         });
       }
       if (req.method === "POST" && routePath === "/bots/tasks") {
-        const body = await parseJsonObject(req);
-        const callerBotId = optionalString(body, "callerBotId") ?? "human";
-        const title = requireNonEmptyString(body, "title", "任务标题");
-        const assignee = requireNonEmptyString(body, "assignee", "任务执行人");
-        const created = manager.createTeamTask(callerBotId, {
-          title,
-          description: optionalString(body, "description"),
-          acceptance: optionalString(body, "acceptance"),
-          assignee,
-          parentTaskId: optionalString(body, "parentTaskId"),
-          guidedDirs: optionalStringArray(body, "guidedDirs"),
-          notifyAssignee: optionalBoolean(body, "notifyAssignee"),
+        const body = await parseBodyWithSchema(req, CreateTaskBodySchema);
+        const created = manager.createTeamTask(body.callerBotId ?? "human", {
+          title: body.title,
+          description: body.description,
+          acceptance: body.acceptance,
+          assignee: body.assignee,
+          parentTaskId: body.parentTaskId,
+          guidedDirs: body.guidedDirs,
+          notifyAssignee: body.notifyAssignee,
         });
         return apiOk(requestId, created, { status: 201 });
       }
       if (req.method === "PATCH" && routePath.startsWith("/bots/tasks/")) {
         const taskId = decodeURIComponent(routePath.slice("/bots/tasks/".length));
-        const body = await parseJsonObject(req);
-        const statusRaw = optionalString(body, "status");
-        if (statusRaw !== undefined && !VALID_TASK_STATUSES.has(statusRaw as SwarmTaskStatus)) {
-          throw AppError.badRequest(`非法的任务状态: ${statusRaw}`, "VALIDATION_ERROR", {
-            field: "status",
-          });
-        }
+        const body = await parseBodyWithSchema(req, UpdateTaskBodySchema);
         const task = manager.store.updateSwarmTask(taskId, {
-          status: statusRaw as SwarmTaskStatus | undefined,
-          resultSummary: optionalString(body, "resultSummary"),
-          acceptance: optionalString(body, "acceptance"),
-          guidedDirs: optionalStringArray(body, "guidedDirs"),
+          status: body.status,
+          resultSummary: body.resultSummary,
+          acceptance: body.acceptance,
+          guidedDirs: body.guidedDirs,
         });
         return apiOk(requestId, { task });
       }
@@ -257,20 +348,16 @@ export async function handleBotRoutes(
         });
       }
       if (req.method === "PUT" && routePath === "/bots/blackboard") {
-        const body = await parseJsonObject(req);
-        const key = requireNonEmptyString(body, "key", "黑板 key");
-        const content = requireNonEmptyString(body, "content", "黑板内容");
-        const title = optionalString(body, "title");
-        const authorBotId = optionalString(body, "authorBotId") ?? "dashboard";
+        const body = await parseBodyWithSchema(req, UpsertBlackboardBodySchema);
+        const authorBotId = body.authorBotId ?? "dashboard";
         const authorBot = manager.store.getBot(authorBotId);
-        const scopedDirs = optionalStringArray(body, "scopedDirs");
         const entry = manager.store.upsertBlackboardEntry({
-          key,
-          title,
-          content,
+          key: body.key,
+          title: body.title,
+          content: body.content,
           authorBotId,
           authorBotName: authorBot?.name ?? "控制台",
-          scopedDirs,
+          scopedDirs: body.scopedDirs,
         });
         return apiOk(requestId, { entry });
       }
@@ -297,32 +384,13 @@ export async function handleBotRoutes(
 
     // PATCH /bots/:botId
     if (req.method === "PATCH" && segments.length === 2) {
-      const body = await parseJsonObject(req);
+      const parsed = await parseBodyWithSchema(req, UpdateBotBodySchema);
       const patch: Partial<BotDraftInput> = {};
-      if (body.name !== undefined) patch.name = requireNonEmptyString(body, "name", "Bot 名称");
-      if (body.description !== undefined) patch.description = optionalString(body, "description");
-      if (body.tier !== undefined) {
-        const tierRaw = requireNonEmptyString(body, "tier", "组织层级");
-        if (!VALID_TIERS.has(tierRaw as BotRoleTier)) {
-          throw AppError.badRequest(`不支持的组织层级: ${tierRaw}`, "VALIDATION_ERROR", {
-            field: "tier",
-          });
+      for (const [k, v] of Object.entries(parsed)) {
+        if (v !== undefined) {
+          (patch as Record<string, unknown>)[k] = v;
         }
-        patch.tier = tierRaw as BotRoleTier;
       }
-      if (body.roleTitle !== undefined) patch.roleTitle = optionalString(body, "roleTitle") ?? "";
-      if (body.reportsTo !== undefined) patch.reportsTo = optionalString(body, "reportsTo") ?? "";
-      if (body.framework !== undefined) {
-        const fw = requireNonEmptyString(body, "framework", "Agent 框架") as AgentFrameworkId;
-        if (!VALID_FRAMEWORKS.has(fw)) {
-          throw AppError.badRequest(`不支持的 Agent 框架: ${fw}`, "VALIDATION_ERROR", { field: "framework" });
-        }
-        patch.framework = fw;
-      }
-      if (body.enabled !== undefined) patch.enabled = optionalBoolean(body, "enabled");
-      if (body.avatarSeed !== undefined) patch.avatarSeed = optionalNumber(body, "avatarSeed");
-      if (body.avatarShape !== undefined) patch.avatarShape = optionalString(body, "avatarShape");
-      if (body.frameworkConfig !== undefined) patch.frameworkConfig = parseFrameworkConfig(body.frameworkConfig);
       const view = await manager.updateBot(botId, patch);
       return apiOk(requestId, { bot: view });
     }
@@ -388,28 +456,18 @@ export async function handleBotRoutes(
         });
       }
       if (req.method === "POST" && segments.length === 3) {
-        const body = await parseJsonObject(req);
-        const workingDir = requireNonEmptyString(body, "workingDir", "文件夹路径");
-        const name = optionalString(body, "name");
-        const activate = optionalBoolean(body, "activate");
-        const replaceSelection = optionalBoolean(body, "replaceSelection");
+        const body = await parseBodyWithSchema(req, AddProjectBodySchema);
         const view = await manager.addProject(botId, {
-          name,
-          workingDir,
-          activate: activate === true,
-          replaceSelection: replaceSelection === true,
+          name: body.name,
+          workingDir: body.workingDir,
+          activate: body.activate === true,
+          replaceSelection: body.replaceSelection === true,
         });
         return apiOk(requestId, { bot: view }, { status: 201 });
       }
       if (req.method === "PUT" && segments.length === 4 && segments[3] === "selection") {
-        const body = await parseJsonObject(req);
-        if (!Array.isArray(body.selectedProjectIds)) {
-          throw AppError.badRequest("selectedProjectIds 必须是字符串数组", "VALIDATION_ERROR", {
-            field: "selectedProjectIds",
-          });
-        }
-        const selectedProjectIds = optionalStringArray(body, "selectedProjectIds") ?? [];
-        const view = await manager.setSelectedProjects(botId, selectedProjectIds);
+        const body = await parseBodyWithSchema(req, UpdateProjectSelectionBodySchema);
+        const view = await manager.setSelectedProjects(botId, body.selectedProjectIds);
         return apiOk(requestId, { bot: view });
       }
       const projectId = segments[3];
@@ -417,10 +475,10 @@ export async function handleBotRoutes(
         throw AppError.badRequest("缺少 projectId", "VALIDATION_ERROR", { field: "projectId" });
       }
       if (req.method === "PATCH" && segments.length === 4) {
-        const body = await parseJsonObject(req);
+        const body = await parseBodyWithSchema(req, UpdateProjectBodySchema);
         const view = await manager.updateProject(botId, projectId, {
-          name: optionalString(body, "name"),
-          workingDir: optionalString(body, "workingDir"),
+          name: body.name,
+          workingDir: body.workingDir,
         });
         return apiOk(requestId, { bot: view });
       }
@@ -455,30 +513,22 @@ export async function handleBotRoutes(
         });
       }
       if (req.method === "POST" && segments.length === 4 && segments[3] === "send") {
-        const body = await parseJsonObject(req);
-        const to = requireNonEmptyString(body, "to", "收件方 Bot");
-        const mailBody = requireNonEmptyString(body, "body", "邮件正文");
-        const kindRaw = optionalString(body, "kind") ?? "ask";
-        if (!VALID_MAIL_KINDS.has(kindRaw as MailboxMessageKind)) {
-          throw AppError.badRequest(`非法的邮件类型: ${kindRaw}`, "VALIDATION_ERROR", { field: "kind" });
-        }
-        const fromBotId = optionalString(body, "fromBotId") ?? botId;
+        const body = await parseBodyWithSchema(req, SendMailboxBodySchema);
         const result = manager.sendMailboxMessage({
-          fromBotId,
-          to,
-          kind: kindRaw as MailboxMessageKind,
-          subject: optionalString(body, "subject"),
-          body: mailBody,
-          taskId: optionalString(body, "taskId"),
-          guidedDirs: optionalStringArray(body, "guidedDirs"),
-          autoWake: optionalBoolean(body, "autoWake"),
+          fromBotId: body.fromBotId ?? botId,
+          to: body.to,
+          kind: body.kind ?? "notice",
+          subject: body.subject,
+          body: body.body,
+          taskId: body.taskId,
+          guidedDirs: body.guidedDirs,
+          autoWake: body.autoWake,
         });
         return apiOk(requestId, result, { status: 201 });
       }
       if (req.method === "POST" && segments.length === 4 && segments[3] === "read") {
-        const body = await parseJsonObject(req);
-        const messageIds = optionalStringArray(body, "messageIds");
-        const consumed = manager.store.consumeUnreadMailbox(botId, messageIds);
+        const body = await parseBodyWithSchema(req, ReadMailboxBodySchema);
+        const consumed = manager.store.consumeUnreadMailbox(botId, body.messageIds);
         return apiOk(requestId, {
           markedCount: consumed.length,
           unreadCount: manager.store.countUnreadMailbox(botId),
@@ -488,22 +538,14 @@ export async function handleBotRoutes(
 
     // POST /bots/:botId/collaborate (Structured single-sandbox peer Bot collaboration)
     if (req.method === "POST" && segments.length === 3 && segments[2] === "collaborate") {
-      const body = await parseJsonObject(req);
-      const toBotId = requireNonEmptyString(body, "toBotId", "目标 Bot ID");
-      const goal = requireNonEmptyString(body, "goal", "协同目标");
-      const modeRaw = optionalString(body, "mode") ?? "consult";
-      if (modeRaw !== "consult" && modeRaw !== "delegate_edit") {
-        throw AppError.badRequest(`不支持的协同模式: ${modeRaw}`, "VALIDATION_ERROR", { field: "mode" });
-      }
-      const scopedDirs = optionalStringArray(body, "scopedDirs");
-      const acceptance = optionalString(body, "acceptance");
+      const body = await parseBodyWithSchema(req, CollaborateBodySchema);
       const collaboration = await manager.collaborateWithBot({
         fromBotId: botId,
-        toBotId,
-        mode: modeRaw,
-        goal,
-        scopedDirs,
-        acceptance,
+        toBotId: body.toBotId,
+        mode: body.mode ?? "consult",
+        goal: body.goal,
+        scopedDirs: body.scopedDirs,
+        acceptance: body.acceptance,
       });
       return apiOk(requestId, { collaboration });
     }
@@ -519,8 +561,7 @@ export async function handleBotRoutes(
 
     // POST /bots/:botId/chat/stream (SSE streaming for Web console)
     if (req.method === "POST" && segments.length === 4 && segments[2] === "chat" && segments[3] === "stream") {
-      const body = await parseJsonObject(req);
-      const text = requireNonEmptyString(body, "text", "消息内容");
+      const { text } = await parseBodyWithSchema(req, ChatTextBodySchema);
       if (!manager.getBotView(botId)) {
         throw AppError.notFound("BOT_NOT_FOUND", `Bot 不存在: ${botId}`);
       }
@@ -575,8 +616,7 @@ export async function handleBotRoutes(
 
     // POST /bots/:botId/test-message
     if (req.method === "POST" && segments.length === 3 && segments[2] === "test-message") {
-      const body = await parseJsonObject(req);
-      const text = requireNonEmptyString(body, "text", "消息内容");
+      const { text } = await parseBodyWithSchema(req, ChatTextBodySchema);
       let res;
       try {
         res = await manager.dispatchPrompt(botId, text, "dashboard", "dashboard-user");
@@ -641,36 +681,15 @@ export async function handleBotRoutes(
 
       // POST /bots/:botId/channels/dingtalk/bind
       if (req.method === "POST" && channelType === "dingtalk" && segments[4] === "bind") {
-        const body = await parseJsonObject(req);
-        const clientId = requireNonEmptyString(body, "clientId", "钉钉 Client ID");
-        const clientSecret = requireNonEmptyString(body, "clientSecret", "钉钉 Client Secret");
-        const robotCode = optionalString(body, "robotCode");
-        const allowlist = optionalStringArray(body, "allowlist");
-        const view = await manager.bindDingTalkChannel(botId, {
-          clientId,
-          clientSecret,
-          robotCode,
-          allowlist,
-        });
+        const body = await parseBodyWithSchema(req, BindDingTalkBodySchema);
+        const view = await manager.bindDingTalkChannel(botId, body);
         return apiOk(requestId, { bot: view });
       }
 
       // POST /bots/:botId/channels/feishu/bind
       if (req.method === "POST" && channelType === "feishu" && segments[4] === "bind") {
-        const body = await parseJsonObject(req);
-        const appId = requireNonEmptyString(body, "appId", "飞书 App ID");
-        const appSecret = requireNonEmptyString(body, "appSecret", "飞书 App Secret");
-        const domainRaw = optionalString(body, "domain");
-        if (domainRaw !== undefined && domainRaw !== "feishu" && domainRaw !== "lark") {
-          throw AppError.badRequest(`不支持的飞书域名: ${domainRaw}`, "VALIDATION_ERROR", { field: "domain" });
-        }
-        const allowlist = optionalStringArray(body, "allowlist");
-        const view = await manager.bindFeishuChannel(botId, {
-          appId,
-          appSecret,
-          domain: domainRaw,
-          allowlist,
-        });
+        const body = await parseBodyWithSchema(req, BindFeishuBodySchema);
+        const view = await manager.bindFeishuChannel(botId, body);
         return apiOk(requestId, { bot: view });
       }
 
@@ -680,9 +699,8 @@ export async function handleBotRoutes(
         (channelType === "wechat" || channelType === "dingtalk" || channelType === "feishu") &&
         segments[4] === "allowlist"
       ) {
-        const body = await parseJsonObject(req);
-        const allowlist = optionalStringArray(body, "allowlist") ?? [];
-        const view = manager.updateChannelAllowlist(botId, channelType, allowlist);
+        const body = await parseBodyWithSchema(req, UpdateAllowlistBodySchema);
+        const view = manager.updateChannelAllowlist(botId, channelType, body.allowlist ?? []);
         return apiOk(requestId, { bot: view });
       }
 

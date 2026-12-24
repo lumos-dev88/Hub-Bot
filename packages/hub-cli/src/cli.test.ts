@@ -570,6 +570,31 @@ describe("service unit renderers & isolated install/sync/uninstall", () => {
     expect(darwinCmds[0]).toContain("launchctl kickstart -k gui/");
     expect(darwinCmds[1]).toContain("launchctl bootstrap gui/");
 
+    // Verify sync automatically triggers `bun install --production` when hub-server adds a new dependency (e.g. zod)
+    fs.writeFileSync(
+      path.join(fakeRepo, "packages", "hub-server", "package.json"),
+      JSON.stringify({
+        name: "@hub-bot/server",
+        dependencies: { "@larksuiteoapi/node-sdk": "^1.65.0", zod: "^4.0.0" },
+      }),
+    );
+    const depInstallCmds: string[] = [];
+    syncHubService({
+      cwd: fakeRepo,
+      homeDir: fakeHome,
+      hubDir: fakeHubDir,
+      launchAgentsDir: fakeLaunchAgents,
+      platform: "darwin",
+      bunPath: "/usr/local/bin/bun",
+      manageOsService: false,
+      installDepsAndBuildWeb: true,
+      execCommand: (cmd, args) => {
+        depInstallCmds.push(`${cmd} ${args.join(" ")}`);
+      },
+      log: () => {},
+    });
+    expect(depInstallCmds).toEqual(["/usr/local/bin/bun install --production"]);
+
     // Uninstall removes package, service plist, and symlink while keeping state & api-token
     const uninstalled = uninstallHubService({
       homeDir: fakeHome,
