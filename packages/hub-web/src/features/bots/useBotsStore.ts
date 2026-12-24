@@ -1,0 +1,611 @@
+import { create } from "zustand";
+import {
+  apiActivateBotProject,
+  apiAddBotProject,
+  apiCreateBot,
+  apiDeleteBot,
+  apiDeleteBotProject,
+  apiFetchBotMessages,
+  apiInterruptBot,
+  apiStartBot,
+  apiStopBot,
+  apiStreamBotMessage,
+  apiUnbindChannel,
+  apiUpdateBot,
+  connectBotWs,
+  fetchServerBots,
+  type BotWsEvent,
+  type BotWsHandle,
+  type ServerBotChannel,
+  type ServerBotMessage,
+  type ServerBotView,
+} from "./api";
+import {
+  isBotChannelType,
+  type BotChannelType,
+  type BotConfig,
+  type BotDraft,
+  type BotMessage,
+} from "./catalog";
+
+export interface BotLiveToolItem {
+  toolId: string;
+  name: string;
+  status: "running" | "done" | "error";
+  summary?: string;
+  durationMs?: number;
+}
+
+export interface BotStreamViewState {
+  isStreaming: boolean;
+  text: string;
+  reasoning?: string;
+  statusLabel?: string;
+  tools: BotLiveToolItem[];
+}
+
+export type BotWsConnectionState = "connecting" | "connected" | "reconnecting" | "closed";
+
+export interface BotsDataSlice {
+  serverViews: ServerBotView[];
+  selectedBotId: string | null;
+  messagesByBot: Record<string, BotMessage[]>;
+  loadingMessagesByBot: Record<string, boolean>;
+  streamStateByBot: Record<string, BotStreamViewState>;
+  connectionStateByBot: Record<string, BotWsConnectionState>;
+}
+
+export interface BotsStore extends BotsDataSlice {
+  selectBot: (botId: string | null) => void;
+  setServerViews: (views: ServerBotView[]) => void;
+  upsertServerView: (view: ServerBotView) => void;
+  applyWsEvent: (botId: string, event: BotWsEvent) => void;
+  refreshBots: () => Promise<void>;
+  startPolling: (intervalMs?: number) => () => void;
+  connectSelectedBot: (botId: string) => () => void;
+  refetchMessages: (botId: string, projectId?: string) => Promise<void>;
+  saveBot: (draft: BotDraft, editingBotId?: string | null) => Promise<void>;
+  deleteBot: (botId: string) => Promise<void>;
+  toggleBotStatus: (botId: string) => Promise<void>;
+  unbindChannel: (botId: string, channelType: BotChannelType) => Promise<void>;
+  addProject: (
+    botId: string,
+    project: { name: string; workingDir: string; activate: boolean },
+  ) => Promise<void>;
+  deleteProject: (botId: string, projectId: string) => Promise<void>;
+  switchProject: (botId: string, projectId: string) => Promise<void>;
+  sendMessage: (botId: string, text: string) => void;
+  interruptBot: (botId: string) => void;
+  reset: () => void;
+}
+
+const EMPTY_STREAM: BotStreamViewState = {
+  isStreaming: false,
+  text: "",
+  reasoning: "",
+  tools: [],
+};
+
+// ── Pure Transformation & Reducer Helpers (testable without DOM) ────────────
+
+export function mapServerMessage(m: ServerBotMessage): BotMessage {
+  return {
+    id: m.id,
+    role: m.role,
+    text: m.text,
+    ...(m.context ? { context: m.context } : {}),
+    ...(m.reasoning ? { reasoning: m.reasoning } : {}),
+    time: new Date(m.ts).toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" }),
+    ts: m.ts,
+    meta: m.meta || m.channel,
+    ...(m.tools && m.tools.length > 0 ? { tools: m.tools } : {}),
+  };
+}
+
+export function mapServerMessages(list: ServerBotMessage[]): BotMessage[] {
+  return list.map(mapServerMessage);
+}
+
+export function upsertMessageInList(list: BotMessage[], incoming: BotMessage): BotMessage[] {
+  const index = list.findIndex((item) => item.id === incoming.id);
+  return index < 0 ? [...list, incoming] : list.map((item, i) => (i === index ? incoming : item));
+}
+
+export function resolveSelectedBotId(
+  selectedBotId: string | null,
+  serverViews: ServerBotView[],
+): string | null {
+  if (selectedBotId && serverViews.some((v) => v.bot.id === selectedBotId)) {
+    return selectedBotId;
+  }
+  return serverViews[0]?.bot.id ?? null;
+}
+
+export function deriveChannelsByBot(
+  serverViews: ServerBotView[],
+): Record<string, ServerBotChannel[]> {
+  const map: Record<string, ServerBotChannel[]> = {};
+  for (const view of serverViews) {
+    map[view.bot.id] = view.channels.filter((c) => isBotChannelType(c.type));
+  }
+  return map;
+}
+
+export function deriveBotsFromViews(
+  serverViews: ServerBotView[],
+  messagesByBot: Record<string, BotMessage[]>,
+): BotConfig[] {
+  return serverViews.map((v) => ({
+    id: v.bot.id,
+    name: v.bot.name,
+    description: v.bot.description,
+    framework: v.bot.framework,
+    frameworkConfig: v.bot.frameworkConfig,
+    channels: v.channels
+      .filter((c) => c.configured && isBotChannelType(c.type))
+      .map((c) => c.type),
+    status: v.bot.enabled ? "running" : "paused",
+    avatarSeed: v.bot.avatarSeed,
+    avatarShape: v.bot.avatarShape,
+    createdAt: v.bot.createdAt,
+    updatedAt: v.bot.updatedAt,
+    currentModelId: v.runtime.currentModelId,
+    availableModels: v.runtime.availableModels,
+    projects: v.projects,
+    activeProjectId: v.activeProjectId,
+    messages: messagesByBot[v.bot.id] ?? [],
+  }));
+}
+
+export function reduceBotWsEvent(
+  state: BotsDataSlice,
+  botId: string,
+  event: BotWsEvent,
+): Partial<BotsDataSlice> {
+  if (event.type === "connected") {
+    const turn = event.activeTurn;
+    return {
+      streamStateByBot: {
+        ...state.streamStateByBot,
+        [botId]: turn
+          ? {
+              isStreaming: true,
+              text: turn.text,
+              reasoning: turn.reasoning ?? "",
+              tools: turn.tools,
+              ...(turn.statusLabel ? { statusLabel: turn.statusLabel } : {}),
+            }
+          : { ...EMPTY_STREAM },
+      },
+    };
+  }
+
+  if (event.type === "turn_start") {
+    const nextMessagesByBot = event.userMessage
+      ? {
+          ...state.messagesByBot,
+          [botId]: upsertMessageInList(
+            state.messagesByBot[botId] ?? [],
+            mapServerMessage(event.userMessage),
+          ),
+        }
+      : state.messagesByBot;
+    return {
+      messagesByBot: nextMessagesByBot,
+      streamStateByBot: {
+        ...state.streamStateByBot,
+        [botId]: {
+          isStreaming: true,
+          text: "",
+          reasoning: "",
+          tools: [],
+          ...(event.statusLabel ? { statusLabel: event.statusLabel } : {}),
+        },
+      },
+    };
+  }
+
+  if (event.type === "delta") {
+    const current = state.streamStateByBot[botId] ?? { ...EMPTY_STREAM, isStreaming: true };
+    return {
+      streamStateByBot: {
+        ...state.streamStateByBot,
+        [botId]: { ...current, isStreaming: true, text: current.text + event.text },
+      },
+    };
+  }
+
+  if (event.type === "reasoning_delta") {
+    const current = state.streamStateByBot[botId] ?? { ...EMPTY_STREAM, isStreaming: true };
+    return {
+      streamStateByBot: {
+        ...state.streamStateByBot,
+        [botId]: {
+          ...current,
+          isStreaming: true,
+          reasoning: (current.reasoning ?? "") + event.text,
+        },
+      },
+    };
+  }
+
+  if (event.type === "tool_start") {
+    const current = state.streamStateByBot[botId] ?? { ...EMPTY_STREAM, isStreaming: true };
+    const exists = current.tools.some((tool) => tool.toolId === event.toolId);
+    return {
+      streamStateByBot: {
+        ...state.streamStateByBot,
+        [botId]: {
+          ...current,
+          isStreaming: true,
+          tools: exists
+            ? current.tools
+            : [...current.tools, { toolId: event.toolId, name: event.name, status: "running" }],
+        },
+      },
+    };
+  }
+
+  if (event.type === "tool_update") {
+    const current = state.streamStateByBot[botId] ?? { ...EMPTY_STREAM, isStreaming: true };
+    const exists = current.tools.some((tool) => tool.toolId === event.toolId);
+    const nextTools = exists
+      ? current.tools.map((tool) =>
+          tool.toolId === event.toolId
+            ? { ...tool, name: event.name, summary: event.summary }
+            : tool,
+        )
+      : [
+          ...current.tools,
+          {
+            toolId: event.toolId,
+            name: event.name,
+            status: "running" as const,
+            summary: event.summary,
+          },
+        ];
+    return {
+      streamStateByBot: {
+        ...state.streamStateByBot,
+        [botId]: { ...current, isStreaming: true, tools: nextTools },
+      },
+    };
+  }
+
+  if (event.type === "tool_end") {
+    const current = state.streamStateByBot[botId] ?? { ...EMPTY_STREAM, isStreaming: true };
+    const exists = current.tools.some((tool) => tool.toolId === event.toolId);
+    const nextStatus: "done" | "error" = event.ok ? "done" : "error";
+    const nextTools = exists
+      ? current.tools.map((tool) =>
+          tool.toolId === event.toolId
+            ? {
+                ...tool,
+                name: event.name,
+                status: nextStatus,
+                summary: event.summary ?? tool.summary,
+                durationMs: event.durationMs,
+              }
+            : tool,
+        )
+      : [
+          ...current.tools,
+          {
+            toolId: event.toolId,
+            name: event.name,
+            status: nextStatus,
+            summary: event.summary,
+            durationMs: event.durationMs,
+          },
+        ];
+    return {
+      streamStateByBot: {
+        ...state.streamStateByBot,
+        [botId]: { ...current, tools: nextTools },
+      },
+    };
+  }
+
+  if (event.type === "turn_end") {
+    return {
+      messagesByBot: {
+        ...state.messagesByBot,
+        [botId]: upsertMessageInList(
+          state.messagesByBot[botId] ?? [],
+          mapServerMessage(event.botMessage),
+        ),
+      },
+      streamStateByBot: {
+        ...state.streamStateByBot,
+        [botId]: { ...EMPTY_STREAM },
+      },
+    };
+  }
+
+  if (event.type === "project_switched") {
+    return {
+      serverViews: state.serverViews.map((v) =>
+        v.bot.id === botId
+          ? { ...v, activeProjectId: event.activeProjectId, projects: event.projects }
+          : v,
+      ),
+    };
+  }
+
+  return {};
+}
+
+// ── Runtime Socket & SSE Abort Registry ─────────────────────────────────────
+
+let activeWsRef: { botId: string; handle: BotWsHandle } | null = null;
+const streamAbortControllers: Record<string, AbortController> = {};
+
+const INITIAL_STATE: BotsDataSlice = {
+  serverViews: [],
+  selectedBotId: null,
+  messagesByBot: {},
+  loadingMessagesByBot: {},
+  streamStateByBot: {},
+  connectionStateByBot: {},
+};
+
+export const useBotsStore = create<BotsStore>((set, get) => ({
+  ...INITIAL_STATE,
+
+  selectBot: (botId) => set({ selectedBotId: botId }),
+
+  setServerViews: (views) => set({ serverViews: views }),
+
+  upsertServerView: (view) =>
+    set((state) => {
+      const exists = state.serverViews.some((v) => v.bot.id === view.bot.id);
+      return {
+        serverViews: exists
+          ? state.serverViews.map((v) => (v.bot.id === view.bot.id ? view : v))
+          : [...state.serverViews, view],
+      };
+    }),
+
+  applyWsEvent: (botId, event) =>
+    set((state) => reduceBotWsEvent(state, botId, event)),
+
+  refreshBots: async () => {
+    const res = await fetchServerBots();
+    if (res.supported) {
+      set({ serverViews: res.bots });
+    }
+  },
+
+  startPolling: (intervalMs = 8_000) => {
+    let cancelled = false;
+    const load = () => {
+      void fetchServerBots().then((res) => {
+        if (!cancelled && res.supported) {
+          set({ serverViews: res.bots });
+        }
+      });
+    };
+    load();
+    const timer = setInterval(load, intervalMs);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
+  },
+
+  refetchMessages: async (botId, projectId) => {
+    set((state) => ({
+      loadingMessagesByBot: { ...state.loadingMessagesByBot, [botId]: true },
+    }));
+    try {
+      const list = await apiFetchBotMessages(botId, 200, projectId);
+      set((state) => ({
+        messagesByBot: { ...state.messagesByBot, [botId]: mapServerMessages(list) },
+      }));
+    } catch {
+      set((state) => ({
+        messagesByBot:
+          botId in state.messagesByBot
+            ? state.messagesByBot
+            : { ...state.messagesByBot, [botId]: [] },
+      }));
+    } finally {
+      set((state) => ({
+        loadingMessagesByBot: { ...state.loadingMessagesByBot, [botId]: false },
+      }));
+    }
+  },
+
+  connectSelectedBot: (botId) => {
+    let cancelled = false;
+    void get().refetchMessages(botId);
+
+    const handle = connectBotWs(botId, {
+      onConnectionChange: (connState) => {
+        if (!cancelled) {
+          set((state) => ({
+            connectionStateByBot: { ...state.connectionStateByBot, [botId]: connState },
+          }));
+        }
+      },
+      onEvent: (event) => {
+        if (cancelled) return;
+        get().applyWsEvent(botId, event);
+        if (event.type === "project_switched") {
+          void get().refetchMessages(botId, event.activeProjectId);
+        }
+      },
+    });
+
+    activeWsRef = { botId, handle };
+    return () => {
+      cancelled = true;
+      handle.close();
+      if (activeWsRef?.handle === handle) {
+        activeWsRef = null;
+      }
+    };
+  },
+
+  saveBot: async (draft, editingBotId) => {
+    if (editingBotId) {
+      const updated = await apiUpdateBot(editingBotId, draft);
+      get().upsertServerView(updated);
+    } else {
+      const created = await apiCreateBot(draft);
+      get().upsertServerView(created);
+      set({ selectedBotId: created.bot.id });
+    }
+    await get().refreshBots();
+  },
+
+  deleteBot: async (botId) => {
+    await apiDeleteBot(botId);
+    await get().refreshBots();
+  },
+
+  toggleBotStatus: async (botId) => {
+    const target = get().serverViews.find((v) => v.bot.id === botId);
+    if (!target) return;
+    const updated = target.bot.enabled ? await apiStopBot(botId) : await apiStartBot(botId);
+    get().upsertServerView(updated);
+    await get().refreshBots();
+  },
+
+  unbindChannel: async (botId, channelType) => {
+    const updated = await apiUnbindChannel(botId, channelType);
+    get().upsertServerView(updated);
+  },
+
+  addProject: async (botId, project) => {
+    const updated = await apiAddBotProject(botId, project);
+    get().upsertServerView(updated);
+    if (project.activate) {
+      await get().refetchMessages(botId);
+    }
+  },
+
+  deleteProject: async (botId, projectId) => {
+    const updated = await apiDeleteBotProject(botId, projectId);
+    get().upsertServerView(updated);
+    await get().refetchMessages(botId);
+  },
+
+  switchProject: async (botId, projectId) => {
+    const updated = await apiActivateBotProject(botId, projectId);
+    get().upsertServerView(updated);
+    await get().refetchMessages(botId, projectId);
+  },
+
+  sendMessage: (botId, text) => {
+    if (activeWsRef?.botId === botId && activeWsRef.handle.send(text)) {
+      return;
+    }
+
+    const now = new Date().toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" });
+    set((state) => ({
+      messagesByBot: {
+        ...state.messagesByBot,
+        [botId]: [
+          ...(state.messagesByBot[botId] ?? []),
+          { id: `u-${Date.now()}`, role: "user", text, time: now, meta: "dashboard" },
+        ],
+      },
+      streamStateByBot: {
+        ...state.streamStateByBot,
+        [botId]: { isStreaming: true, text: "", reasoning: "", tools: [] },
+      },
+    }));
+
+    const controller = new AbortController();
+    streamAbortControllers[botId] = controller;
+
+    void apiStreamBotMessage(
+      botId,
+      text,
+      (ev) => {
+        if (ev.type === "delta") {
+          set((state) => {
+            const cur = state.streamStateByBot[botId] ?? { ...EMPTY_STREAM, isStreaming: true };
+            return {
+              streamStateByBot: {
+                ...state.streamStateByBot,
+                [botId]: { ...cur, isStreaming: true, text: cur.text + ev.text },
+              },
+            };
+          });
+        } else if (ev.type === "reasoning_delta") {
+          set((state) => {
+            const cur = state.streamStateByBot[botId] ?? { ...EMPTY_STREAM, isStreaming: true };
+            return {
+              streamStateByBot: {
+                ...state.streamStateByBot,
+                [botId]: { ...cur, isStreaming: true, reasoning: (cur.reasoning ?? "") + ev.text },
+              },
+            };
+          });
+        } else if (ev.type === "tool_start") {
+          set((state) => {
+            const cur = state.streamStateByBot[botId] ?? { ...EMPTY_STREAM, isStreaming: true };
+            return {
+              streamStateByBot: {
+                ...state.streamStateByBot,
+                [botId]: {
+                  ...cur,
+                  tools: [...cur.tools, { toolId: ev.toolId, name: ev.name, status: "running" }],
+                },
+              },
+            };
+          });
+        } else if (ev.type === "tool_end") {
+          set((state) => {
+            const cur = state.streamStateByBot[botId] ?? { ...EMPTY_STREAM, isStreaming: true };
+            return {
+              streamStateByBot: {
+                ...state.streamStateByBot,
+                [botId]: {
+                  ...cur,
+                  tools: cur.tools.map((t) =>
+                    t.toolId === ev.toolId ? { ...t, status: ev.ok ? "done" : "error" } : t,
+                  ),
+                },
+              },
+            };
+          });
+        }
+      },
+      controller.signal,
+    )
+      .catch(() => {
+        // Server persists final/partial reply; refetch right below
+      })
+      .finally(() => {
+        delete streamAbortControllers[botId];
+        set((state) => ({
+          streamStateByBot: {
+            ...state.streamStateByBot,
+            [botId]: { ...EMPTY_STREAM },
+          },
+        }));
+        void get().refetchMessages(botId);
+      });
+  },
+
+  interruptBot: (botId) => {
+    streamAbortControllers[botId]?.abort();
+    if (activeWsRef?.botId === botId && activeWsRef.handle.interrupt()) {
+      return;
+    }
+    void apiInterruptBot(botId).catch(() => {});
+  },
+
+  reset: () => {
+    activeWsRef?.handle.close();
+    activeWsRef = null;
+    for (const key of Object.keys(streamAbortControllers)) {
+      streamAbortControllers[key]?.abort();
+      delete streamAbortControllers[key];
+    }
+    set({ ...INITIAL_STATE });
+  },
+}));

@@ -1,37 +1,27 @@
 {
-  "name": "forge-hub",
-  "version": "0.2.0",
-  "description": "Multi-channel messaging hub for Claude Code — let your AI agent receive WeChat / Telegram / Feishu / iMessage and request remote approval from your phone.",
+  "name": "hub-bot",
+  "version": "0.3.0",
+  "description": "Hub-Bot — Multi-Bot AI Agent Runtime & Per-Bot Channel Orchestrator (WeChat / DingTalk / Feishu / DevTailor)",
   "type": "module",
   "private": true,
+  "workspaces": [
+    "packages/*"
+  ],
   "engines": {
-    "bun": ">=1.0.0"
+    "bun": ">=1.1.0"
   },
   "scripts": {
-    "setup": "cd hub-server && bun install && cd ../hub-client && bun install && cd ../forge-engine && bun install && cd ../hub-dashboard && bun install",
-    "self-test": "bun hub-test-harness/harness.ts",
-    "doctor": "bun cli.ts doctor"
+    "start": "bun packages/hub-server/src/index.ts",
+    "dev:web": "./packages/hub-web/node_modules/.bin/vite packages/hub-web",
+    "build:web": "./packages/hub-web/node_modules/.bin/tsc -b packages/hub-web && ./packages/hub-web/node_modules/.bin/vite build packages/hub-web",
+    "lint:web": "./packages/hub-web/node_modules/.bin/eslint -c packages/hub-web/eslint.config.js packages/hub-web/src",
+    "typecheck": "./packages/hub-web/node_modules/.bin/tsc -p packages/hub-server/tsconfig.json --noEmit && ./packages/hub-web/node_modules/.bin/tsc -b packages/hub-web && ./packages/hub-web/node_modules/.bin/tsc -p packages/hub-cli/tsconfig.json --noEmit",
+    "test": "bun test packages/hub-server/src packages/hub-web/src packages/hub-cli/src",
+    "cli": "bun packages/hub-cli/src/index.ts"
   },
   "repository": {
     "type": "git",
-    "url": "https://github.com/LinekForge/forge-hub.git"
+    "url": "https://github.com/lumos-dev88/Hub-Bot.git"
   },
-  "homepage": "https://github.com/LinekForge/forge-hub",
-  "author": "Linek & Forge",
-  "license": "MIT",
-  "keywords": [
-    "claude-code",
-    "mcp",
-    "channel",
-    "hub",
-    "wechat",
-    "telegram",
-    "feishu",
-    "imessage",
-    "remote-approval",
-    "anthropic"
-  ],
-  "devDependencies": {
-    "@types/bun": "latest"
-  }
+  "license": "MIT"
 }

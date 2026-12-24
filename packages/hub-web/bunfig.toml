@@ -1,0 +1,3 @@
+# Isolate HUB_BOT_DIR / FORGE_HUB_DIR when running `bun test` inside packages/hub-web
+[test]
+preload = ["../../test-setup.ts"]

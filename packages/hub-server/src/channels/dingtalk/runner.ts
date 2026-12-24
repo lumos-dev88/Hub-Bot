@@ -1,0 +1,670 @@
+/**
+ * Hub-Bot — Per-Bot Dedicated DingTalk Stream Channel Runner
+ *
+ * Implements `BotChannelRunner` over DingTalk Open Platform Enterprise Internal
+ * Robot Stream Mode (WebSocket long connection — no public IP / webhook port required).
+ */
+
+import fs from "node:fs";
+import path from "node:path";
+import type { DingTalkBotCredentials } from "../../bots/types.js";
+import type { BotChannelRunner, ChannelRunnerStatus } from "../contract.js";
+import { SEND_RETRY_DELAY_MS } from "../contract.js";
+import {
+  buildStreamWebSocketUrl,
+  DINGTALK_BOT_MESSAGE_TOPIC,
+  DingTalkApiClient,
+  isImageFilePath,
+} from "./client.js";
+import type {
+  BotDingTalkRunnerOptions,
+  DingTalkBotMessagePayload,
+  DingTalkConversationContext,
+  DingTalkSendTarget,
+  DingTalkStreamAckFrame,
+  DingTalkStreamFrame,
+  DingTalkSystemPingPayload,
+  MinimalWebSocket,
+} from "./types.js";
+
+const DEDUP_CAPACITY = 300;
+const DEFAULT_RECONNECT_BASE_MS = 2_000;
+const DEFAULT_RECONNECT_MAX_MS = 30_000;
+const WS_OPEN_STATE = 1;
+
+function decodeWsData(raw: unknown): string {
+  if (typeof raw === "string") return raw;
+  if (raw instanceof ArrayBuffer) return Buffer.from(raw).toString("utf8");
+  if (ArrayBuffer.isView(raw)) {
+    return Buffer.from(raw.buffer, raw.byteOffset, raw.byteLength).toString("utf8");
+  }
+  return String(raw ?? "");
+}
+
+export function resolveDingTalkSendTarget(
+  to: string | undefined,
+  lastContext: DingTalkConversationContext | null,
+): DingTalkSendTarget {
+  const trimmed = to?.trim();
+  if (trimmed) {
+    if (trimmed.startsWith("group:") || trimmed.startsWith("chat:")) {
+      const id = trimmed.slice(trimmed.indexOf(":") + 1).trim();
+      if (!id) throw new Error("钉钉群会话 ID 不能为空");
+      return { kind: "group", openConversationId: id };
+    }
+    if (trimmed.startsWith("user:") || trimmed.startsWith("staff:")) {
+      const id = trimmed.slice(trimmed.indexOf(":") + 1).trim();
+      if (!id) throw new Error("钉钉用户 staffId 不能为空");
+      return { kind: "user", userId: id };
+    }
+    if (
+      trimmed.startsWith("cid") ||
+      trimmed.startsWith("oc") ||
+      (lastContext?.conversationType === "2" && lastContext.conversationId === trimmed)
+    ) {
+      return { kind: "group", openConversationId: trimmed };
+    }
+    return { kind: "user", userId: trimmed };
+  }
+
+  if (!lastContext) {
+    throw new Error("暂无可用的钉钉最近会话上下文，请先在钉钉发送消息或显式指定 to 参数");
+  }
+
+  if (lastContext.conversationType === "2" && lastContext.conversationId) {
+    return { kind: "group", openConversationId: lastContext.conversationId };
+  }
+  if (lastContext.senderStaffId) {
+    return { kind: "user", userId: lastContext.senderStaffId };
+  }
+  if (
+    lastContext.conversationId &&
+    (lastContext.conversationId.startsWith("cid") || lastContext.conversationId.startsWith("oc"))
+  ) {
+    return { kind: "group", openConversationId: lastContext.conversationId };
+  }
+  if (lastContext.senderId) {
+    return { kind: "user", userId: lastContext.senderId };
+  }
+
+  throw new Error("钉钉会话上下文缺少有效的群 conversationId 或用户 senderStaffId");
+}
+
+export async function extractDingTalkInboundContent(
+  payload: DingTalkBotMessagePayload,
+  mediaDir: string,
+  client: DingTalkApiClient,
+  log?: (msg: string) => void,
+  logError?: (msg: string) => void,
+): Promise<string> {
+  const msgType = payload.msgtype ?? "text";
+
+  if (msgType === "text") {
+    return (payload.text?.content ?? "").trim();
+  }
+
+  if (msgType === "richText") {
+    const elements = payload.content?.richText ?? payload.richText ?? [];
+    const parts: string[] = [];
+    for (const el of elements) {
+      if (typeof el.text === "string" && el.text.trim()) {
+        parts.push(el.text.trim());
+      }
+      const dlCode = el.downloadCode ?? el.pictureDownloadCode;
+      if (dlCode) {
+        try {
+          const savedPath = await client.downloadMessageFile({
+            downloadCode: dlCode,
+            mediaDir,
+            kind: "picture",
+          });
+          parts.push(`[图片] ${savedPath}`);
+          log?.(`📎 富文本图片: ${savedPath}`);
+        } catch (err) {
+          logError?.(`下载富文本图片失败: ${String(err)}`);
+          parts.push("[图片] (无法下载)");
+        }
+      }
+    }
+    return parts.join("\n").trim();
+  }
+
+  if (msgType === "picture" || msgType === "audio" || msgType === "video" || msgType === "file") {
+    const parts: string[] = [];
+
+    if (msgType === "audio") {
+      const recognition = payload.content?.recognition?.trim();
+      if (recognition) {
+        parts.push(`[语音] ${recognition}`);
+      }
+    }
+
+    const downloadCode = payload.content?.downloadCode ?? payload.downloadCode;
+    if (downloadCode) {
+      const label = msgType === "picture" ? "图片" : "文件";
+      try {
+        const savedPath = await client.downloadMessageFile({
+          downloadCode,
+          mediaDir,
+          kind: msgType,
+          fileName: payload.content?.fileName,
+        });
+        parts.push(`[${label}] ${savedPath}`);
+        log?.(`📎 ${label}: ${savedPath}`);
+      } catch (err) {
+        logError?.(`下载钉钉${label}失败: ${String(err)}`);
+        parts.push(`[${label}] (无法下载)`);
+      }
+    }
+
+    return parts.join("\n").trim();
+  }
+
+  // Fallback if unknown msgtype still carries text
+  if (payload.text?.content?.trim()) {
+    return payload.text.content.trim();
+  }
+
+  return "";
+}
+
+export class BotDingTalkRunner implements BotChannelRunner {
+  readonly botId: string;
+  readonly channelType = "dingtalk" as const;
+
+  private readonly options: BotDingTalkRunnerOptions;
+  private readonly getAllowlist: () => string[];
+  private readonly log: (msg: string) => void;
+  private readonly logError: (msg: string) => void;
+  private readonly fetchImpl: typeof fetch;
+  private readonly createWebSocket: (url: string) => MinimalWebSocket;
+  private readonly reconnectBaseDelayMs: number;
+  private readonly reconnectMaxDelayMs: number;
+  private readonly sendRetryDelayMs: number;
+  private readonly now: () => number;
+
+  private client: DingTalkApiClient | null = null;
+  private activeWs: MinimalWebSocket | null = null;
+  private wsConnected = false;
+  private loopRunning = false;
+  private stopped = true;
+  private lastError: string | undefined;
+  private lastContext: DingTalkConversationContext | null = null;
+  private readonly seenMsgIds = new Set<string>();
+  private wakeSleep: (() => void) | null = null;
+
+  constructor(options: BotDingTalkRunnerOptions) {
+    this.botId = options.botId;
+    this.options = options;
+    this.getAllowlist = options.getAllowlist ?? (() => []);
+    this.log = options.log ?? (() => {});
+    this.logError = options.logError ?? (() => {});
+    this.fetchImpl = options.fetchImpl ?? globalThis.fetch;
+    this.createWebSocket = options.createWebSocket ?? ((url) => new WebSocket(url));
+    this.reconnectBaseDelayMs = options.reconnectBaseDelayMs ?? DEFAULT_RECONNECT_BASE_MS;
+    this.reconnectMaxDelayMs = options.reconnectMaxDelayMs ?? DEFAULT_RECONNECT_MAX_MS;
+    this.sendRetryDelayMs = options.sendRetryDelayMs ?? SEND_RETRY_DELAY_MS;
+    this.now = options.now ?? Date.now;
+  }
+
+  get status(): ChannelRunnerStatus {
+    return {
+      connected: !this.stopped && this.wsConnected,
+      lastError: this.lastError,
+      detail: this.wsConnected ? "stream_connected" : this.stopped ? "stopped" : "connecting",
+    };
+  }
+
+  getLastContext(): DingTalkConversationContext | null {
+    return this.lastContext;
+  }
+
+  seedLastContext(ctx: DingTalkConversationContext): void {
+    if (!this.lastContext) {
+      this.lastContext = { ...ctx };
+    }
+  }
+
+  start(): void {
+    if (this.loopRunning && !this.stopped) return;
+    const creds = this.resolveCredentials();
+    if (!creds || !creds.clientId.trim() || !creds.clientSecret.trim()) {
+      return;
+    }
+
+    this.stopped = false;
+    this.lastError = undefined;
+    this.loopRunning = true;
+    void this.connectionLoop();
+  }
+
+  stop(): void {
+    this.stopped = true;
+    this.wsConnected = false;
+    if (this.wakeSleep) {
+      const wake = this.wakeSleep;
+      this.wakeSleep = null;
+      wake();
+    }
+    if (this.activeWs) {
+      const ws = this.activeWs;
+      this.activeWs = null;
+      try {
+        ws.close(1000, "runner_stopped");
+      } catch {
+        /* ignore close errors */
+      }
+    }
+  }
+
+  async sendText(text: string, to?: string): Promise<void> {
+    const trimmed = text.trim();
+    if (!trimmed) return;
+
+    const client = this.ensureClient();
+    if (!to?.trim() && this.isSessionWebhookValid(this.lastContext)) {
+      try {
+        await client.replyViaSessionWebhook(this.lastContext!.sessionWebhook!, trimmed);
+        return;
+      } catch (err) {
+        this.logError(
+          `[bot:${this.botId}:dingtalk] sessionWebhook 发送失败，回退主动消息 OpenAPI: ${String(err)}`,
+        );
+      }
+    }
+
+    const target = resolveDingTalkSendTarget(to, this.lastContext);
+    await client.sendProactiveMarkdown(target, trimmed);
+  }
+
+  async sendFile(filePath: string, to?: string): Promise<void> {
+    const trimmedPath = filePath.trim();
+    if (!trimmedPath) {
+      throw new Error("钉钉 sendFile 的 filePath 不能为空");
+    }
+
+    const client = this.ensureClient();
+    const target = resolveDingTalkSendTarget(to, this.lastContext);
+
+    if (/^https?:\/\//i.test(trimmedPath)) {
+      await client.sendProactiveMessage(target, "sampleImageMsg", {
+        photoURL: trimmedPath,
+      });
+      return;
+    }
+
+    const stat = await fs.promises.stat(trimmedPath);
+    if (!stat.isFile()) {
+      throw new Error(`钉钉 sendFile 路径不是有效文件: ${trimmedPath}`);
+    }
+
+    const isImage = isImageFilePath(trimmedPath);
+    const mediaId = await client.uploadMedia(trimmedPath, isImage ? "image" : "file");
+
+    if (isImage) {
+      await client.sendProactiveMessage(target, "sampleImageMsg", {
+        photoURL: mediaId,
+      });
+    } else {
+      const fileName = path.basename(trimmedPath);
+      const fileType = path.extname(trimmedPath).replace(/^\./, "").toLowerCase() || "bin";
+      await client.sendProactiveMessage(target, "sampleFile", {
+        mediaId,
+        fileName,
+        fileType,
+      });
+    }
+  }
+
+  private resolveCredentials(): DingTalkBotCredentials | null {
+    const creds = this.options.getCredentials ? this.options.getCredentials() : this.options.credentials;
+    return creds ?? null;
+  }
+
+  private ensureClient(): DingTalkApiClient {
+    const creds = this.resolveCredentials();
+    if (!creds || !creds.clientId.trim() || !creds.clientSecret.trim()) {
+      throw new Error("未配置钉钉机器人凭证 (clientId / clientSecret)");
+    }
+    if (!this.client || !this.client.matchesCredentials(creds)) {
+      this.client = new DingTalkApiClient({
+        credentials: creds,
+        fetchImpl: this.fetchImpl,
+        now: this.now,
+        sendRetryDelayMs: this.sendRetryDelayMs,
+      });
+    }
+    return this.client;
+  }
+
+  private isSessionWebhookValid(
+    ctx: DingTalkConversationContext | null | undefined,
+  ): ctx is DingTalkConversationContext & { sessionWebhook: string } {
+    if (!ctx?.sessionWebhook) return false;
+    if (
+      typeof ctx.sessionWebhookExpiredTime === "number" &&
+      ctx.sessionWebhookExpiredTime > 0 &&
+      this.now() >= ctx.sessionWebhookExpiredTime
+    ) {
+      return false;
+    }
+    return true;
+  }
+
+  private isDuplicate(msgId?: string): boolean {
+    if (!msgId) return false;
+    if (this.seenMsgIds.has(msgId)) return true;
+    this.seenMsgIds.add(msgId);
+    if (this.seenMsgIds.size > DEDUP_CAPACITY) {
+      const oldest = this.seenMsgIds.values().next().value;
+      if (oldest !== undefined) this.seenMsgIds.delete(oldest);
+    }
+    return false;
+  }
+
+  private async connectionLoop(): Promise<void> {
+    let backoffMs = this.reconnectBaseDelayMs;
+    this.log(`[bot:${this.botId}:dingtalk] 启动钉钉 Stream 长连接`);
+
+    while (!this.stopped) {
+      let openedDuringAttempt = false;
+      try {
+        const client = this.ensureClient();
+        const ticket = await client.openStreamConnection();
+        if (this.stopped) break;
+
+        const wsUrl = buildStreamWebSocketUrl(ticket);
+        openedDuringAttempt = await this.runWebSocketSession(wsUrl, client);
+        if (this.stopped) break;
+
+        if (openedDuringAttempt) {
+          backoffMs = this.reconnectBaseDelayMs;
+        }
+      } catch (err) {
+        if (this.stopped) break;
+        this.wsConnected = false;
+        this.lastError = err instanceof Error ? err.message : String(err);
+        this.logError(
+          `[bot:${this.botId}:dingtalk] Stream 连接异常，${backoffMs}ms 后重连: ${this.lastError}`,
+        );
+      }
+
+      if (this.stopped) break;
+      await this.sleep(backoffMs);
+      backoffMs = Math.min(backoffMs * 2, this.reconnectMaxDelayMs);
+    }
+
+    this.wsConnected = false;
+    this.loopRunning = false;
+    this.log(`[bot:${this.botId}:dingtalk] 钉钉 Stream 长连接已停止`);
+  }
+
+  private runWebSocketSession(wsUrl: string, client: DingTalkApiClient): Promise<boolean> {
+    return new Promise<boolean>((resolve, reject) => {
+      let settled = false;
+      let opened = false;
+      const ws = this.createWebSocket(wsUrl);
+      this.activeWs = ws;
+
+      const finish = (err?: unknown) => {
+        if (settled) return;
+        settled = true;
+        if (this.activeWs === ws) {
+          this.activeWs = null;
+        }
+        this.wsConnected = false;
+        if (err !== undefined && !opened) {
+          reject(err instanceof Error ? err : new Error(String(err)));
+        } else {
+          resolve(opened);
+        }
+      };
+
+      const markOpen = () => {
+        if (opened || this.stopped) return;
+        opened = true;
+        this.wsConnected = true;
+        this.lastError = undefined;
+        this.log(`[bot:${this.botId}:dingtalk] Stream WebSocket 已连接`);
+      };
+
+      ws.addEventListener("open", () => {
+        markOpen();
+      });
+
+      ws.addEventListener("message", (event) => {
+        if (this.stopped) return;
+        const rawText = decodeWsData(event.data);
+        this.handleStreamFrameRaw(ws, rawText, client, () => {
+          // Server requested graceful disconnect -> close active socket & resolve loop for re-ticket
+          try {
+            ws.close(1000, "server_disconnect");
+          } catch {
+            /* ignore */
+          }
+          finish();
+        });
+      });
+
+      ws.addEventListener("error", (event) => {
+        const errMsg =
+          event instanceof Error
+            ? event.message
+            : typeof (event as { message?: unknown })?.message === "string"
+              ? (event as { message: string }).message
+              : "WebSocket error";
+        this.lastError = errMsg;
+        if (!opened) {
+          finish(new Error(errMsg));
+        }
+      });
+
+      ws.addEventListener("close", (event) => {
+        if (!this.stopped) {
+          this.log(
+            `[bot:${this.botId}:dingtalk] Stream WebSocket 已断开 (code=${event?.code ?? 0})`,
+          );
+        }
+        finish();
+      });
+
+      if (ws.readyState === WS_OPEN_STATE) {
+        markOpen();
+      }
+    });
+  }
+
+  private handleStreamFrameRaw(
+    ws: MinimalWebSocket,
+    rawText: string,
+    client: DingTalkApiClient,
+    onDisconnectRequested: () => void,
+  ): void {
+    let frame: DingTalkStreamFrame;
+    try {
+      frame = JSON.parse(rawText) as DingTalkStreamFrame;
+    } catch (err) {
+      this.logError(`[bot:${this.botId}:dingtalk] 无法解析 Stream 帧 JSON: ${String(err)}`);
+      return;
+    }
+
+    const topic = frame.headers?.topic ?? "";
+    const messageId = frame.headers?.messageId ?? "";
+
+    if (frame.type === "SYSTEM") {
+      if (topic === "ping") {
+        let echoData = frame.data ?? "{}";
+        try {
+          const parsed = JSON.parse(frame.data) as DingTalkSystemPingPayload;
+          if (parsed && typeof parsed === "object") {
+            echoData = frame.data;
+          }
+        } catch {
+          /* keep raw frame.data */
+        }
+
+        const pong: DingTalkStreamAckFrame = {
+          code: 200,
+          headers: {
+            contentType: "application/json",
+            messageId,
+          },
+          message: "OK",
+          data: echoData,
+        };
+        this.safeSendFrame(ws, pong);
+        return;
+      }
+
+      if (topic === "disconnect") {
+        this.log(`[bot:${this.botId}:dingtalk] 收到钉钉服务端 disconnect 通知，准备重新换取 ticket 重连`);
+        onDisconnectRequested();
+        return;
+      }
+      return;
+    }
+
+    if (frame.type === "CALLBACK") {
+      // Immediately send Stream ACK frame first to prevent DingTalk server timeout & re-delivery
+      const ack: DingTalkStreamAckFrame = {
+        code: 200,
+        headers: {
+          contentType: "application/json",
+          messageId,
+        },
+        message: "OK",
+        data: JSON.stringify({ response: null }),
+      };
+      this.safeSendFrame(ws, ack);
+
+      if (topic !== DINGTALK_BOT_MESSAGE_TOPIC) {
+        return;
+      }
+
+      let payload: DingTalkBotMessagePayload;
+      try {
+        payload = JSON.parse(frame.data) as DingTalkBotMessagePayload;
+      } catch (err) {
+        this.logError(`[bot:${this.botId}:dingtalk] 无法解析机器人消息 data: ${String(err)}`);
+        return;
+      }
+
+      // Synchronous dedup & allowlist checks before spawning async media/agent handling
+      if (this.isDuplicate(payload.msgId)) {
+        return;
+      }
+
+      if (!this.isAllowedByAllowlist(payload)) {
+        return;
+      }
+
+      const sender = (payload.senderStaffId || payload.senderId || "").trim();
+      if (!sender) {
+        return;
+      }
+
+      const msgContext: DingTalkConversationContext = {
+        sessionWebhook: payload.sessionWebhook,
+        sessionWebhookExpiredTime: payload.sessionWebhookExpiredTime,
+        conversationType: payload.conversationType,
+        senderStaffId: payload.senderStaffId,
+        senderId: payload.senderId,
+        conversationId: payload.conversationId,
+      };
+      this.lastContext = msgContext;
+
+      void this.processBotMessage(sender, payload, msgContext, client);
+    }
+  }
+
+  private safeSendFrame(ws: MinimalWebSocket, frame: DingTalkStreamAckFrame): void {
+    try {
+      ws.send(JSON.stringify(frame));
+    } catch (err) {
+      this.logError(`[bot:${this.botId}:dingtalk] 回发 Stream 帧失败: ${String(err)}`);
+    }
+  }
+
+  private isAllowedByAllowlist(payload: DingTalkBotMessagePayload): boolean {
+    const entries = this.getAllowlist()
+      .map((item) => item.trim())
+      .filter(Boolean);
+    if (entries.length === 0) return true;
+
+    const allowSet = new Set(entries);
+    const candidates = [payload.senderStaffId, payload.senderId, payload.conversationId].filter(
+      (v): v is string => Boolean(v && v.trim()),
+    );
+    const hit = candidates.some((id) => allowSet.has(id.trim()));
+    if (!hit) {
+      this.log(
+        `[bot:${this.botId}:dingtalk] 忽略未命中白名单的消息: staffId=${payload.senderStaffId ?? "-"} senderId=${payload.senderId ?? "-"} conv=${payload.conversationId ?? "-"}`,
+      );
+      return false;
+    }
+    return true;
+  }
+
+  private async processBotMessage(
+    sender: string,
+    payload: DingTalkBotMessagePayload,
+    msgContext: DingTalkConversationContext,
+    client: DingTalkApiClient,
+  ): Promise<void> {
+    try {
+      const content = await extractDingTalkInboundContent(
+        payload,
+        this.options.mediaDir,
+        client,
+        (m) => this.log(`[bot:${this.botId}:dingtalk] ${m}`),
+        (m) => this.logError(`[bot:${this.botId}:dingtalk] ${m}`),
+      );
+      if (!content || this.stopped) return;
+
+      await this.options.onInboundMessage(sender, content, async (replyText) => {
+        const cleaned = replyText.trim();
+        if (!cleaned || this.stopped) return;
+        await this.replyWithContext(cleaned, msgContext);
+      });
+    } catch (err) {
+      this.logError(`[bot:${this.botId}:dingtalk] 处理或回复入站消息失败: ${String(err)}`);
+    }
+  }
+
+  private async replyWithContext(
+    replyText: string,
+    ctx: DingTalkConversationContext,
+  ): Promise<void> {
+    const client = this.ensureClient();
+    if (this.isSessionWebhookValid(ctx)) {
+      try {
+        await client.replyViaSessionWebhook(ctx.sessionWebhook, replyText, "回复");
+        return;
+      } catch (err) {
+        this.logError(
+          `[bot:${this.botId}:dingtalk] sessionWebhook 回复失败，回退主动消息 OpenAPI: ${String(err)}`,
+        );
+      }
+    }
+
+    const target = resolveDingTalkSendTarget(undefined, ctx);
+    await client.sendProactiveMarkdown(target, replyText, "回复");
+  }
+
+  private sleep(ms: number): Promise<void> {
+    if (ms <= 0 || this.stopped) return Promise.resolve();
+    return new Promise<void>((resolve) => {
+      const timer = setTimeout(() => {
+        if (this.wakeSleep === wake) {
+          this.wakeSleep = null;
+        }
+        resolve();
+      }, ms);
+      const wake = () => {
+        clearTimeout(timer);
+        resolve();
+      };
+      this.wakeSleep = wake;
+    });
+  }
+}

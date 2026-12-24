@@ -1,0 +1,717 @@
+/**
+ * Hub-Bot CLI — Status Probing, Diagnostics (`doctor`), Bot Table, and Lock Control
+ */
+
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import {
+  readApiToken,
+  resolveHomeDir,
+  resolveHubDirInfo,
+  resolveHubUrl,
+  type HubDirResolution,
+} from "./env.js";
+
+export type BotChannelType = "wechat" | "dingtalk" | "feishu" | "devtailor";
+
+export const SUPPORTED_CHANNELS: readonly BotChannelType[] = [
+  "wechat",
+  "dingtalk",
+  "feishu",
+  "devtailor",
+];
+
+export const CHANNEL_LABELS: Record<BotChannelType, string> = {
+  wechat: "微信",
+  dingtalk: "钉钉",
+  feishu: "飞书",
+  devtailor: "DevTailor",
+};
+
+export interface CliBotProject {
+  id: string;
+  name: string;
+  workingDir: string;
+  sessionId?: string;
+}
+
+export interface CliBotChannelSummary {
+  type: BotChannelType;
+  configured: boolean;
+  connected: boolean;
+  status: "online" | "offline" | "unconfigured" | "error";
+  summary: string;
+  lastError?: string;
+}
+
+export interface CliBotView {
+  bot: {
+    id: string;
+    name: string;
+    description?: string;
+    framework: string;
+    frameworkConfig?: {
+      model?: string;
+      workingDir?: string;
+    };
+    enabled: boolean;
+  };
+  runtime: {
+    status: "running" | "stopped" | "starting" | "error";
+    sessionId?: string;
+    lastError?: string;
+    activeTurns?: number;
+    currentModelId?: string;
+  };
+  projects?: CliBotProject[];
+  activeProjectId?: string;
+  channels?: CliBotChannelSummary[];
+}
+
+export type HealthParseResult =
+  | {
+      kind: "online";
+      name: string;
+      version: string;
+      uptime: number;
+      locked: boolean;
+    }
+  | {
+      kind: "invalid";
+      reason: string;
+    };
+
+export type BotsParseResult =
+  | {
+      kind: "ok";
+      bots: CliBotView[];
+    }
+  | {
+      kind: "unauthorized";
+    }
+  | {
+      kind: "invalid";
+      reason: string;
+    };
+
+export function parseHealthResponse(status: number, body: string): HealthParseResult {
+  if (status !== 200) {
+    return { kind: "invalid", reason: `HTTP ${status}` };
+  }
+  try {
+    const data = JSON.parse(body) as {
+      ok?: unknown;
+      name?: unknown;
+      version?: unknown;
+      uptime?: unknown;
+      locked?: unknown;
+    };
+    if (typeof data.version === "string" && typeof data.uptime === "number") {
+      return {
+        kind: "online",
+        name: typeof data.name === "string" && data.name ? data.name : "hub-bot",
+        version: data.version,
+        uptime: data.uptime,
+        locked: data.locked === true,
+      };
+    }
+    return { kind: "invalid", reason: "missing version/uptime in /health response" };
+  } catch (err) {
+    return {
+      kind: "invalid",
+      reason: `invalid JSON: ${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
+}
+
+export function parseBotsResponse(status: number, body: string): BotsParseResult {
+  if (status === 401 || status === 403) {
+    return { kind: "unauthorized" };
+  }
+  if (status !== 200) {
+    return { kind: "invalid", reason: `HTTP ${status}` };
+  }
+  try {
+    const data = JSON.parse(body) as {
+      success?: unknown;
+      error?: unknown;
+      bots?: unknown;
+    };
+    if (data.error === "unauthorized") {
+      return { kind: "unauthorized" };
+    }
+    if (!Array.isArray(data.bots)) {
+      return { kind: "invalid", reason: "missing bots array in /api/bots response" };
+    }
+    const normalized = (data.bots as CliBotView[]).map((view) => ({
+      ...view,
+      channels: Array.isArray(view.channels)
+        ? view.channels.filter((ch): ch is CliBotChannelSummary =>
+            Boolean(ch && SUPPORTED_CHANNELS.includes(ch.type)),
+          )
+        : [],
+    }));
+    return { kind: "ok", bots: normalized };
+  } catch (err) {
+    return {
+      kind: "invalid",
+      reason: `invalid JSON: ${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
+}
+
+export type FetchLike = (
+  input: string | URL | Request,
+  init?: RequestInit,
+) => Promise<Response>;
+
+export async function fetchWithTimeout(
+  url: string,
+  opts: {
+    method?: "GET" | "POST";
+    token?: string;
+    body?: unknown;
+    timeoutMs?: number;
+    fetchImpl?: FetchLike;
+  } = {},
+): Promise<{ status: number; body: string }> {
+  const fetchFn = opts.fetchImpl ?? fetch;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), opts.timeoutMs ?? 2500);
+  try {
+    const headers: Record<string, string> = {};
+    if (opts.token) {
+      headers.Authorization = `Bearer ${opts.token}`;
+    }
+    if (opts.body !== undefined) {
+      headers["Content-Type"] = "application/json";
+    }
+    const res = await fetchFn(url, {
+      method: opts.method ?? "GET",
+      headers,
+      body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
+      signal: controller.signal,
+    });
+    return {
+      status: res.status,
+      body: await res.text(),
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export interface LocalDoctorCheck {
+  name: string;
+  ok: boolean;
+  optional?: boolean;
+  detail?: string;
+  hint?: string;
+}
+
+export interface HubProbeReport {
+  baseUrl: string;
+  dirInfo: HubDirResolution;
+  hasApiToken: boolean;
+  health:
+    | {
+        online: true;
+        name: string;
+        version: string;
+        uptime: number;
+        locked: boolean;
+      }
+    | {
+        online: false;
+        reason: string;
+      };
+  botsResult: BotsParseResult | { kind: "skipped"; reason: string };
+  localChecks?: LocalDoctorCheck[];
+}
+
+function whichBinary(cmd: string): string | null {
+  try {
+    return execFileSync("/usr/bin/which", [cmd], { encoding: "utf-8" }).trim() || null;
+  } catch {
+    return null;
+  }
+}
+
+export function collectLocalDoctorChecks(opts: {
+  dirInfo: HubDirResolution;
+  env?: NodeJS.ProcessEnv;
+  platform?: NodeJS.Platform;
+  whichFn?: (cmd: string) => string | null;
+}): LocalDoctorCheck[] {
+  const env = opts.env ?? process.env;
+  const platform = opts.platform ?? os.platform();
+  const which = opts.whichFn ?? whichBinary;
+  const home = resolveHomeDir(env);
+  const { hubDir } = opts.dirInfo;
+
+  const checks: LocalDoctorCheck[] = [];
+
+  const bunAvailable = Boolean(
+    (process.execPath && process.execPath.includes("bun")) || which("bun"),
+  );
+  checks.push({
+    name: "Bun 运行时",
+    ok: bunAvailable,
+    hint: bunAvailable ? undefined : "请安装 Bun >= 1.1.0: https://bun.sh",
+  });
+
+  const dirExists = fs.existsSync(hubDir);
+  if (dirExists) {
+    let modeOk = true;
+    let modeOctal = "";
+    try {
+      const mode = fs.statSync(hubDir).mode & 0o777;
+      modeOctal = `0${mode.toString(8)}`;
+      modeOk = (mode & 0o077) === 0;
+    } catch {
+      modeOk = false;
+    }
+    checks.push({
+      name: `数据目录权限 (${hubDir})`,
+      ok: modeOk,
+      detail: modeOctal || undefined,
+      hint: modeOk ? undefined : `建议收紧权限: chmod 700 "${hubDir}"`,
+    });
+  } else {
+    checks.push({
+      name: `数据目录 (${hubDir})`,
+      ok: false,
+      hint: "尚未初始化，启动 Hub Server 或运行 hub-bot install 后自动创建",
+    });
+  }
+
+  const tokenFile = path.join(hubDir, "api-token");
+  if (fs.existsSync(tokenFile)) {
+    let tokenModeOk = true;
+    try {
+      const st = fs.lstatSync(tokenFile);
+      tokenModeOk = st.isFile() && (st.mode & 0o077) === 0;
+    } catch {
+      tokenModeOk = false;
+    }
+    checks.push({
+      name: "API Token 文件权限",
+      ok: tokenModeOk,
+      detail: tokenFile,
+      hint: tokenModeOk ? undefined : `建议收紧权限: chmod 600 "${tokenFile}"`,
+    });
+  } else {
+    const hasEnvToken = Boolean(env.HUB_BOT_API_TOKEN?.trim() || env.HUB_API_TOKEN?.trim());
+    checks.push({
+      name: "API Token 配置",
+      ok: hasEnvToken,
+      optional: true,
+      hint: hasEnvToken
+        ? "使用环境变量 Token"
+        : `未检测到 ${tokenFile}，运行 hub-bot install 可自动生成`,
+    });
+  }
+
+  if (platform === "darwin") {
+    const plistPath = path.join(home, "Library", "LaunchAgents", "com.hub-bot.plist");
+    const exists = fs.existsSync(plistPath);
+    checks.push({
+      name: "macOS LaunchAgent 服务单元",
+      ok: exists,
+      optional: true,
+      detail: plistPath,
+      hint: exists ? undefined : "如需开机自启后台驻留，可运行 hub-bot install",
+    });
+  } else if (platform === "linux") {
+    const unitPath = path.join(home, ".config", "systemd", "user", "hub-bot.service");
+    const exists = fs.existsSync(unitPath);
+    checks.push({
+      name: "Linux systemd 用户服务单元",
+      ok: exists,
+      optional: true,
+      detail: unitPath,
+      hint: exists ? undefined : "如需后台常驻，可运行 hub-bot install",
+    });
+  }
+
+  const ffmpegOk = Boolean(which("ffmpeg") || env.HUB_BOT_FFMPEG_PATH || env.FORGE_FFMPEG_PATH);
+  checks.push({
+    name: "ffmpeg（语音消息收发可选依赖）",
+    ok: ffmpegOk,
+    optional: true,
+    hint: ffmpegOk ? undefined : "如需微信语音合成/转写，可安装: brew install ffmpeg",
+  });
+
+  return checks;
+}
+
+export async function probeHubStatus(opts: {
+  dirOverride?: string;
+  urlOverride?: string;
+  env?: NodeJS.ProcessEnv;
+  includeLocalChecks?: boolean;
+  timeoutMs?: number;
+  fetchImpl?: FetchLike;
+  platform?: NodeJS.Platform;
+  whichFn?: (cmd: string) => string | null;
+} = {}): Promise<HubProbeReport> {
+  const env = opts.env ?? process.env;
+  const dirInfo = resolveHubDirInfo(opts.dirOverride, env);
+  const baseUrl = resolveHubUrl(opts.urlOverride, env);
+  const token = readApiToken(dirInfo.hubDir, env);
+
+  const localChecks = opts.includeLocalChecks
+    ? collectLocalDoctorChecks({
+        dirInfo,
+        env,
+        platform: opts.platform,
+        whichFn: opts.whichFn,
+      })
+    : undefined;
+
+  let health: HubProbeReport["health"];
+  try {
+    const res = await fetchWithTimeout(`${baseUrl}/health`, {
+      timeoutMs: opts.timeoutMs ?? 2500,
+      fetchImpl: opts.fetchImpl,
+    });
+    const parsed = parseHealthResponse(res.status, res.body);
+    if (parsed.kind === "online") {
+      health = {
+        online: true,
+        name: parsed.name,
+        version: parsed.version,
+        uptime: parsed.uptime,
+        locked: parsed.locked,
+      };
+    } else {
+      health = { online: false, reason: parsed.reason };
+    }
+  } catch (err) {
+    health = {
+      online: false,
+      reason: err instanceof Error ? err.message : String(err),
+    };
+  }
+
+  if (!health.online) {
+    return {
+      baseUrl,
+      dirInfo,
+      hasApiToken: Boolean(token),
+      health,
+      botsResult: { kind: "skipped", reason: "Hub 未在线" },
+      localChecks,
+    };
+  }
+
+  let botsResult: HubProbeReport["botsResult"];
+  try {
+    const res = await fetchWithTimeout(`${baseUrl}/api/bots`, {
+      token,
+      timeoutMs: opts.timeoutMs ?? 2500,
+      fetchImpl: opts.fetchImpl,
+    });
+    botsResult = parseBotsResponse(res.status, res.body);
+  } catch (err) {
+    botsResult = {
+      kind: "invalid",
+      reason: err instanceof Error ? err.message : String(err),
+    };
+  }
+
+  return {
+    baseUrl,
+    dirInfo,
+    hasApiToken: Boolean(token),
+    health,
+    botsResult,
+    localChecks,
+  };
+}
+
+export function resolveActiveProjectDir(view: CliBotView): string {
+  const projects = view.projects ?? [];
+  if (projects.length > 0) {
+    const active =
+      projects.find((p) => p.id === view.activeProjectId) ?? projects[0];
+    if (active?.workingDir?.trim()) {
+      return active.workingDir.trim();
+    }
+  }
+  return view.bot.frameworkConfig?.workingDir?.trim() || "(未设置)";
+}
+
+export function formatBoundChannelsSummary(
+  channels: CliBotChannelSummary[] | undefined,
+  opts: { onlyBound?: boolean } = {},
+): string {
+  const byType = new Map<BotChannelType, CliBotChannelSummary>();
+  for (const ch of channels ?? []) {
+    if (SUPPORTED_CHANNELS.includes(ch.type)) {
+      byType.set(ch.type, ch);
+    }
+  }
+
+  const parts: string[] = [];
+  for (const type of SUPPORTED_CHANNELS) {
+    const label = CHANNEL_LABELS[type];
+    const item = byType.get(type);
+    const isBound = Boolean(item && (item.configured || item.connected || item.status === "online"));
+    if (opts.onlyBound && !isBound) continue;
+
+    if (!item || item.status === "unconfigured" || (!item.configured && !item.connected)) {
+      parts.push(`${label}:未配置`);
+    } else if (item.status === "online" || item.connected) {
+      parts.push(`${label}:在线`);
+    } else if (item.status === "error") {
+      parts.push(`${label}:异常`);
+    } else {
+      parts.push(`${label}:已配置(离线)`);
+    }
+  }
+
+  if (parts.length === 0) {
+    return "无已绑定渠道";
+  }
+  return parts.join(" | ");
+}
+
+export function formatUptime(seconds: number): string {
+  if (!Number.isFinite(seconds) || seconds < 0) return "0s";
+  if (seconds < 60) return `${Math.round(seconds)}s`;
+  const mins = Math.floor(seconds / 60);
+  if (mins < 60) return `${mins}m`;
+  const hours = Math.floor(mins / 60);
+  const remMins = mins % 60;
+  return remMins > 0 ? `${hours}h ${remMins}m` : `${hours}h`;
+}
+
+export function formatHubProbeReport(
+  report: HubProbeReport,
+  mode: "status" | "doctor" = "status",
+): string {
+  const lines: string[] = [];
+  lines.push(mode === "doctor" ? "🩺 Hub-Bot Doctor 诊断报告" : "📡 Hub-Bot 运行状态");
+  lines.push("────────────────────────────────────────────────────────");
+
+  if (report.health.online) {
+    const lockBadge = report.health.locked ? "🔒 已锁定 (出站与转发已拦截)" : "🔓 正常 (未锁定)";
+    lines.push(
+      `服务状态:  ✓ 在线 (${report.health.name} v${report.health.version}, 运行 ${formatUptime(report.health.uptime)})`,
+    );
+    lines.push(`监听地址:  ${report.baseUrl}`);
+    lines.push(`锁定状态:  ${lockBadge}`);
+  } else {
+    lines.push(`服务状态:  ✗ 离线或无响应 (${report.baseUrl})`);
+    lines.push(`失败原因:  ${report.health.reason}`);
+  }
+
+  if (report.dirInfo.isLegacyFallback) {
+    lines.push(`数据目录:  ${report.dirInfo.hubDir}  ⚠️ [兼容回退模式: 读取旧 ~/.forge-hub]`);
+    lines.push(
+      `           提示: 运行 \`hub-bot migrate\` 可将资产非破坏性迁移至 ${report.dirInfo.canonicalDir}`,
+    );
+  } else {
+    lines.push(`数据目录:  ${report.dirInfo.hubDir}`);
+  }
+
+  if (report.localChecks && report.localChecks.length > 0) {
+    lines.push("");
+    lines.push("环境自检:");
+    for (const c of report.localChecks) {
+      const icon = c.ok ? "✓" : c.optional ? "ℹ️" : "✗";
+      const detail = c.detail ? ` [${c.detail}]` : "";
+      lines.push(`  ${icon} ${c.name}${detail}`);
+      if (!c.ok && c.hint) {
+        lines.push(`     └─ ${c.hint}`);
+      }
+    }
+  }
+
+  lines.push("");
+  if (report.botsResult.kind === "ok") {
+    const bots = report.botsResult.bots;
+    lines.push(`已配置 Bot (${bots.length}):`);
+    if (bots.length === 0) {
+      lines.push("  (暂无已配置的 Bot，可在 Web 控制台创建)");
+    } else {
+      for (const view of bots) {
+        const runtimeIcon =
+          view.runtime.status === "running"
+            ? "● running"
+            : view.runtime.status === "starting"
+              ? "◐ starting"
+              : view.runtime.status === "error"
+                ? "✗ error"
+                : "○ stopped";
+        const projectDir = resolveActiveProjectDir(view);
+        const channelsText = formatBoundChannelsSummary(view.channels, { onlyBound: true });
+        lines.push(
+          `  • ${view.bot.name} (${view.bot.id}) [${view.bot.framework}] — ${runtimeIcon}`,
+        );
+        lines.push(`    项目目录: ${projectDir}`);
+        lines.push(`    绑定渠道: ${channelsText}`);
+        if (view.runtime.lastError) {
+          lines.push(`    最近错误: ${view.runtime.lastError}`);
+        }
+      }
+    }
+  } else if (report.botsResult.kind === "unauthorized") {
+    lines.push(
+      `Bot 列表:  ⚠️ 未授权 (HTTP 401) — 请检查 ${path.join(report.dirInfo.hubDir, "api-token")} 或环境变量 HUB_BOT_API_TOKEN`,
+    );
+  } else if (report.botsResult.kind === "invalid") {
+    lines.push(`Bot 列表:  ✗ 获取失败 (${report.botsResult.reason})`);
+  } else {
+    lines.push(`Bot 列表:  - 未探测 (${report.botsResult.reason})`);
+  }
+
+  return lines.join("\n");
+}
+
+function padColumn(value: string, width: number): string {
+  const len = Bun.stringWidth ? Bun.stringWidth(value) : value.length;
+  if (len >= width) return value;
+  return value + " ".repeat(width - len);
+}
+
+export function formatBotsTable(bots: CliBotView[]): string {
+  if (bots.length === 0) {
+    return "暂无已配置的 Bot。打开 Hub-Bot Web 控制台 (http://127.0.0.1:9900) 创建你的第一个 Bot。";
+  }
+
+  const rows = bots.map((view) => {
+    const onlineChannels = (view.channels ?? [])
+      .filter((ch) => SUPPORTED_CHANNELS.includes(ch.type) && (ch.status === "online" || ch.connected))
+      .map((ch) => CHANNEL_LABELS[ch.type]);
+    const configuredOffline = (view.channels ?? [])
+      .filter(
+        (ch) =>
+          SUPPORTED_CHANNELS.includes(ch.type) &&
+          ch.configured &&
+          ch.status !== "online" &&
+          !ch.connected,
+      )
+      .map((ch) => `${CHANNEL_LABELS[ch.type]}(离线)`);
+
+    const channelCell =
+      [...onlineChannels, ...configuredOffline].join(", ") || "-";
+
+    return {
+      id: view.bot.id,
+      name: view.bot.name,
+      framework: view.bot.framework,
+      status: view.bot.enabled ? view.runtime.status : `${view.runtime.status}(disabled)`,
+      projectDir: resolveActiveProjectDir(view),
+      channels: channelCell,
+    };
+  });
+
+  const headers = {
+    id: "ID",
+    name: "名称",
+    framework: "框架",
+    status: "运行态",
+    channels: "已上线/绑定渠道",
+    projectDir: "当前活跃项目目录",
+  };
+
+  const widthOf = (key: keyof typeof headers) => {
+    const measure = (s: string) => (Bun.stringWidth ? Bun.stringWidth(s) : s.length);
+    return Math.max(measure(headers[key]), ...rows.map((r) => measure(r[key])));
+  };
+
+  const wId = widthOf("id");
+  const wName = widthOf("name");
+  const wFw = widthOf("framework");
+  const wStatus = widthOf("status");
+  const wCh = widthOf("channels");
+
+  const lines: string[] = [];
+  lines.push(
+    [
+      padColumn(headers.id, wId),
+      padColumn(headers.name, wName),
+      padColumn(headers.framework, wFw),
+      padColumn(headers.status, wStatus),
+      padColumn(headers.channels, wCh),
+      headers.projectDir,
+    ].join("  "),
+  );
+  lines.push("─".repeat(wId + wName + wFw + wStatus + wCh + 26));
+
+  for (const r of rows) {
+    lines.push(
+      [
+        padColumn(r.id, wId),
+        padColumn(r.name, wName),
+        padColumn(r.framework, wFw),
+        padColumn(r.status, wStatus),
+        padColumn(r.channels, wCh),
+        r.projectDir,
+      ].join("  "),
+    );
+  }
+
+  return lines.join("\n");
+}
+
+export async function setHubLockState(
+  lock: boolean,
+  opts: {
+    dirOverride?: string;
+    urlOverride?: string;
+    env?: NodeJS.ProcessEnv;
+    timeoutMs?: number;
+    fetchImpl?: FetchLike;
+  } = {},
+): Promise<
+  | { ok: true; locked: boolean }
+  | { ok: false; status?: number; error: string }
+> {
+  const env = opts.env ?? process.env;
+  const dirInfo = resolveHubDirInfo(opts.dirOverride, env);
+  const baseUrl = resolveHubUrl(opts.urlOverride, env);
+  const token = readApiToken(dirInfo.hubDir, env);
+  const endpoint = lock ? "/api/lock" : "/api/unlock";
+
+  try {
+    const res = await fetchWithTimeout(`${baseUrl}${endpoint}`, {
+      method: "POST",
+      token,
+      timeoutMs: opts.timeoutMs ?? 2500,
+      fetchImpl: opts.fetchImpl,
+    });
+    if (res.status === 401 || res.status === 403) {
+      return {
+        ok: false,
+        status: res.status,
+        error: "鉴权失败 (HTTP 401)：请确认 api-token 或环境变量 HUB_BOT_API_TOKEN 正确",
+      };
+    }
+    if (res.status !== 200) {
+      return {
+        ok: false,
+        status: res.status,
+        error: `HTTP ${res.status}: ${res.body.slice(0, 200)}`,
+      };
+    }
+    const parsed = JSON.parse(res.body) as {
+      success?: boolean;
+      locked?: boolean;
+      error?: string;
+    };
+    if (parsed.success === false) {
+      return { ok: false, status: res.status, error: parsed.error ?? "操作失败" };
+    }
+    return { ok: true, locked: typeof parsed.locked === "boolean" ? parsed.locked : lock };
+  } catch (err) {
+    return {
+      ok: false,
+      error: `无法连接 Hub (${baseUrl}): ${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
+}

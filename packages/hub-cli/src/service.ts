@@ -1,0 +1,600 @@
+/**
+ * Hub-Bot CLI — Package Deployment & OS Service Unit Management (`install` / `sync` / `uninstall`)
+ *
+ * Designed around the 3-package monorepo (`packages/hub-server`, `packages/hub-web/dist`, `packages/hub-cli`):
+ * - Stages runtime snapshot into `<HUB_DIR>/package/`
+ * - Renders macOS LaunchAgent (`com.hub-bot.plist`) or Linux systemd user unit (`hub-bot.service`)
+ * - Creates `~/bin/hub-bot` CLI symlink
+ * - Preserves all user state (`state/`, `bots/`, `api-token`, `hub-config.json`, `devtailor/`, `sendable/`)
+ *
+ * All filesystem targets and command executors are injectable so unit tests run
+ * strictly inside temporary directories and NEVER touch real `~/Library/LaunchAgents`
+ * or restart running background services.
+ */
+
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import {
+  DEFAULT_HUB_PORT,
+  resolveHomeDir,
+  resolveHubDir,
+  resolveHubPort,
+  syncApiTokenFileAt,
+} from "./env.js";
+
+export const LAUNCHD_LABEL = "com.hub-bot";
+export const SYSTEMD_UNIT_NAME = "hub-bot.service";
+
+const CURRENT_DIR = path.dirname(fileURLToPath(import.meta.url));
+export const DEFAULT_MONOREPO_ROOT = path.resolve(CURRENT_DIR, "..", "..", "..");
+
+function escapeXml(raw: string): string {
+  return raw
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&apos;");
+}
+
+export function buildServicePathEnv(homeDir: string, currentPath?: string): string {
+  return Array.from(
+    new Set([
+      ...(currentPath ? currentPath.split(":").filter(Boolean) : []),
+      path.join(homeDir, "bin"),
+      path.join(homeDir, ".local", "bin"),
+      path.join(homeDir, ".bun", "bin"),
+      "/opt/homebrew/bin",
+      "/usr/local/bin",
+      "/usr/bin",
+      "/bin",
+    ]),
+  ).join(":");
+}
+
+export interface ServiceUnitRenderOptions {
+  bunPath: string;
+  entryScript: string;
+  workingDirectory?: string;
+  hubDir: string;
+  homeDir?: string;
+  port?: number;
+  pathEnv?: string;
+  label?: string;
+}
+
+/**
+ * Pure renderer for macOS LaunchAgent `com.hub-bot.plist`.
+ */
+export function renderLaunchAgentPlist(opts: ServiceUnitRenderOptions): string {
+  const label = opts.label ?? LAUNCHD_LABEL;
+  const homeDir = opts.homeDir ?? os.homedir();
+  const port = opts.port ?? DEFAULT_HUB_PORT;
+  const workDir = opts.workingDirectory ?? path.join(opts.hubDir, "package");
+  const mergedPath = buildServicePathEnv(homeDir, opts.pathEnv);
+  const stdoutPath = path.join(opts.hubDir, "hub.log");
+  const stderrPath = path.join(opts.hubDir, "hub-stderr.log");
+
+  return `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>${escapeXml(label)}</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>${escapeXml(opts.bunPath)}</string>
+    <string>${escapeXml(opts.entryScript)}</string>
+  </array>
+  <key>WorkingDirectory</key>
+  <string>${escapeXml(workDir)}</string>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>ThrottleInterval</key>
+  <integer>15</integer>
+  <key>StandardOutPath</key>
+  <string>${escapeXml(stdoutPath)}</string>
+  <key>StandardErrorPath</key>
+  <string>${escapeXml(stderrPath)}</string>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>HUB_BOT_DIR</key>
+    <string>${escapeXml(opts.hubDir)}</string>
+    <key>HUB_BOT_PORT</key>
+    <string>${escapeXml(String(port))}</string>
+    <key>PATH</key>
+    <string>${escapeXml(mergedPath)}</string>
+  </dict>
+</dict>
+</plist>
+`;
+}
+
+/**
+ * Pure renderer for Linux systemd user service `hub-bot.service`.
+ */
+export function renderSystemdUserUnit(opts: ServiceUnitRenderOptions): string {
+  const homeDir = opts.homeDir ?? os.homedir();
+  const port = opts.port ?? DEFAULT_HUB_PORT;
+  const workDir = opts.workingDirectory ?? path.join(opts.hubDir, "package");
+  const mergedPath = buildServicePathEnv(homeDir, opts.pathEnv);
+  const stdoutPath = path.join(opts.hubDir, "hub.log");
+  const stderrPath = path.join(opts.hubDir, "hub-stderr.log");
+
+  return `[Unit]
+Description=Hub-Bot Multi-Bot Agent Runtime
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=${workDir}
+ExecStart="${opts.bunPath}" "${opts.entryScript}"
+Restart=always
+RestartSec=5
+Environment="HUB_BOT_DIR=${opts.hubDir}"
+Environment="HUB_BOT_PORT=${port}"
+Environment="PATH=${mergedPath}"
+StandardOutput=append:${stdoutPath}
+StandardError=append:${stderrPath}
+
+[Install]
+WantedBy=default.target
+`;
+}
+
+function copyFilteredTree(
+  src: string,
+  dst: string,
+  opts: { exts?: string[]; skipDirs?: Set<string> } = {},
+): void {
+  if (!fs.existsSync(src)) {
+    throw new Error(`源码路径不存在: ${src}`);
+  }
+  const skipDirs = opts.skipDirs ?? new Set(["node_modules", ".git", "dist"]);
+  fs.mkdirSync(dst, { recursive: true, mode: 0o700 });
+
+  for (const entry of fs.readdirSync(src, { withFileTypes: true })) {
+    if (entry.name === ".DS_Store") continue;
+    if (skipDirs.has(entry.name)) continue;
+
+    const sp = path.join(src, entry.name);
+    const dp = path.join(dst, entry.name);
+    const lst = fs.lstatSync(sp);
+    if (lst.isSymbolicLink()) continue;
+
+    if (lst.isDirectory()) {
+      copyFilteredTree(sp, dp, opts);
+    } else if (lst.isFile()) {
+      if (opts.exts && !opts.exts.some((ext) => entry.name.endsWith(ext))) {
+        continue;
+      }
+      fs.mkdirSync(path.dirname(dp), { recursive: true, mode: 0o700 });
+      fs.copyFileSync(sp, dp);
+    }
+  }
+}
+
+export interface StagePackageOptions {
+  repoRoot?: string;
+  hubDir: string;
+}
+
+export interface StagedPackagePaths {
+  packageRoot: string;
+  serverEntry: string;
+  cliEntry: string;
+  webDistDir: string;
+  webDistCopied: boolean;
+}
+
+/**
+ * Copies `packages/hub-server`, `packages/hub-web/dist`, and `packages/hub-cli`
+ * into `<hubDir>/package/` while keeping `<hubDir>` user state untouched.
+ */
+export function stageThreePackageRuntime(opts: StagePackageOptions): StagedPackagePaths {
+  const repoRoot = path.resolve(opts.repoRoot ?? DEFAULT_MONOREPO_ROOT);
+  const hubDir = path.resolve(opts.hubDir);
+  const packageRoot = path.join(hubDir, "package");
+
+  fs.mkdirSync(hubDir, { recursive: true, mode: 0o700 });
+  try {
+    fs.chmodSync(hubDir, 0o700);
+  } catch {
+    // ignore on non-POSIX
+  }
+
+  const sendableDir = path.join(hubDir, "sendable");
+  fs.mkdirSync(sendableDir, { recursive: true, mode: 0o700 });
+  try {
+    fs.chmodSync(sendableDir, 0o700);
+  } catch {
+    // ignore
+  }
+
+  if (repoRoot !== packageRoot) {
+    fs.rmSync(packageRoot, { recursive: true, force: true });
+    fs.mkdirSync(packageRoot, { recursive: true, mode: 0o700 });
+
+    const rootPkg = path.join(repoRoot, "package.json");
+    if (fs.existsSync(rootPkg)) {
+      fs.copyFileSync(rootPkg, path.join(packageRoot, "package.json"));
+    }
+    for (const lockName of ["bun.lock", "bun.lockb"]) {
+      const lockSrc = path.join(repoRoot, lockName);
+      if (fs.existsSync(lockSrc)) {
+        fs.copyFileSync(lockSrc, path.join(packageRoot, lockName));
+      }
+    }
+
+    copyFilteredTree(
+      path.join(repoRoot, "packages", "hub-server"),
+      path.join(packageRoot, "packages", "hub-server"),
+      { exts: [".ts", ".json", ".lock"] },
+    );
+
+    copyFilteredTree(
+      path.join(repoRoot, "packages", "hub-cli"),
+      path.join(packageRoot, "packages", "hub-cli"),
+      { exts: [".ts", ".json", ".lock"] },
+    );
+
+    const webPkgSrc = path.join(repoRoot, "packages", "hub-web", "package.json");
+    const webDstRoot = path.join(packageRoot, "packages", "hub-web");
+    fs.mkdirSync(webDstRoot, { recursive: true, mode: 0o700 });
+    if (fs.existsSync(webPkgSrc)) {
+      fs.copyFileSync(webPkgSrc, path.join(webDstRoot, "package.json"));
+    }
+  }
+
+  const webDistSrc = path.join(repoRoot, "packages", "hub-web", "dist");
+  const webDistDst = path.join(packageRoot, "packages", "hub-web", "dist");
+  let webDistCopied = false;
+  if (fs.existsSync(webDistSrc)) {
+    if (repoRoot !== packageRoot) {
+      copyFilteredTree(webDistSrc, webDistDst, { skipDirs: new Set([".git"]) });
+    }
+    webDistCopied = true;
+  }
+
+  const cliEntry = path.join(packageRoot, "packages", "hub-cli", "src", "index.ts");
+  if (fs.existsSync(cliEntry)) {
+    try {
+      fs.chmodSync(cliEntry, 0o755);
+    } catch {
+      // ignore
+    }
+  }
+
+  return {
+    packageRoot,
+    serverEntry: path.join(packageRoot, "packages", "hub-server", "src", "index.ts"),
+    cliEntry,
+    webDistDir: webDistDst,
+    webDistCopied,
+  };
+}
+
+export function ensureCliSymlink(opts: { binDir: string; cliEntryPath: string }): string {
+  fs.mkdirSync(opts.binDir, { recursive: true });
+  const linkPath = path.join(opts.binDir, "hub-bot");
+  try {
+    fs.lstatSync(linkPath);
+    fs.unlinkSync(linkPath);
+  } catch (err) {
+    if ((err as { code?: string })?.code !== "ENOENT") throw err;
+  }
+  fs.symlinkSync(opts.cliEntryPath, linkPath);
+  return linkPath;
+}
+
+export function removeCliSymlinkIfOwned(opts: { binDir: string; hubDir: string }): boolean {
+  const linkPath = path.join(opts.binDir, "hub-bot");
+  try {
+    const lst = fs.lstatSync(linkPath);
+    if (!lst.isSymbolicLink()) return false;
+    const target = fs.readlinkSync(linkPath);
+    if (target.includes("hub-cli") || target.startsWith(opts.hubDir)) {
+      fs.unlinkSync(linkPath);
+      return true;
+    }
+  } catch {
+    return false;
+  }
+  return false;
+}
+
+export type CommandExecutor = (
+  cmd: string,
+  args: string[],
+  opts?: { cwd?: string },
+) => void;
+
+const defaultExecutor: CommandExecutor = (cmd, args, opts) => {
+  execFileSync(cmd, args, { cwd: opts?.cwd, stdio: "inherit" });
+};
+
+export function resolveBunExecutable(whichFn?: (cmd: string) => string | null): string {
+  if (process.execPath && path.basename(process.execPath).startsWith("bun")) {
+    return process.execPath;
+  }
+  if (whichFn) {
+    return whichFn("bun") ?? "bun";
+  }
+  try {
+    return execFileSync("/usr/bin/which", ["bun"], { encoding: "utf-8" }).trim() || "bun";
+  } catch {
+    return "bun";
+  }
+}
+
+export interface ServiceCommandOptions {
+  repoRoot?: string;
+  hubDir?: string;
+  homeDir?: string;
+  binDir?: string;
+  launchAgentsDir?: string;
+  systemdUserDir?: string;
+  platform?: NodeJS.Platform;
+  port?: number;
+  bunPath?: string;
+  env?: NodeJS.ProcessEnv;
+  /**
+   * When false (e.g. `--no-service` or unit tests), skips `bun install`, `bun run build`,
+   * `launchctl`, and `systemctl` process invocations while still staging files,
+   * writing service unit files to the target directory, and creating the symlink.
+   */
+  manageOsService?: boolean;
+  installDepsAndBuildWeb?: boolean;
+  execCommand?: CommandExecutor;
+  log?: (msg: string) => void;
+}
+
+export interface InstallServiceResult {
+  hubDir: string;
+  staged: StagedPackagePaths;
+  serviceUnitPath?: string;
+  symlinkPath: string;
+  apiTokenFile: string;
+}
+
+export function installHubService(opts: ServiceCommandOptions = {}): InstallServiceResult {
+  const env = opts.env ?? process.env;
+  const log = opts.log ?? console.log;
+  const homeDir = path.resolve(opts.homeDir ?? resolveHomeDir(env));
+  const hubDir = path.resolve(opts.hubDir ?? path.join(homeDir, ".hub-bot"));
+  const repoRoot = path.resolve(opts.repoRoot ?? DEFAULT_MONOREPO_ROOT);
+  const platform = opts.platform ?? os.platform();
+  const port = opts.port ?? resolveHubPort(env);
+  const bunPath = opts.bunPath ?? resolveBunExecutable();
+  const binDir = path.resolve(opts.binDir ?? path.join(homeDir, "bin"));
+  const execCmd = opts.execCommand ?? defaultExecutor;
+  const manageOsService = opts.manageOsService !== false;
+  const installDepsAndBuildWeb = opts.installDepsAndBuildWeb ?? manageOsService;
+
+  log(`🔧 Hub-Bot install -> ${hubDir}`);
+
+  // Build web dist in source repo first if missing and building is enabled
+  const webDistInRepo = path.join(repoRoot, "packages", "hub-web", "dist");
+  const webPkgDir = path.join(repoRoot, "packages", "hub-web");
+  if (!fs.existsSync(webDistInRepo) && installDepsAndBuildWeb && fs.existsSync(webPkgDir)) {
+    log("⏳ 构建 packages/hub-web 前端产物...");
+    execCmd(bunPath, ["run", "build"], { cwd: webPkgDir });
+  }
+
+  // 1. Stage 3 packages into <hubDir>/package
+  const staged = stageThreePackageRuntime({ repoRoot, hubDir });
+  log(`✓ 运行时包已同步至 ${staged.packageRoot}`);
+
+  // 2. Ensure API token exists with 0600
+  const apiTokenFile = path.join(hubDir, "api-token");
+  syncApiTokenFileAt({
+    hubDir,
+    apiTokenFile,
+    token: env.HUB_BOT_API_TOKEN?.trim() || env.HUB_API_TOKEN?.trim(),
+    generateIfMissing: true,
+    log,
+  });
+
+  // 3. Install runtime dependencies inside staged package
+  if (installDepsAndBuildWeb) {
+    log("⏳ 安装运行时依赖 (bun install)...");
+    execCmd(bunPath, ["install", "--production"], { cwd: staged.packageRoot });
+  }
+
+  // 4. Symlink ~/bin/hub-bot
+  const symlinkPath = ensureCliSymlink({ binDir, cliEntryPath: staged.cliEntry });
+  log(`✓ CLI 软链已创建: ${symlinkPath} -> ${staged.cliEntry}`);
+
+  // 5. Render & write OS service unit
+  let serviceUnitPath: string | undefined;
+  if (platform === "darwin") {
+    const launchAgentsDir = path.resolve(
+      opts.launchAgentsDir ?? path.join(homeDir, "Library", "LaunchAgents"),
+    );
+    fs.mkdirSync(launchAgentsDir, { recursive: true });
+    serviceUnitPath = path.join(launchAgentsDir, `${LAUNCHD_LABEL}.plist`);
+    const plist = renderLaunchAgentPlist({
+      bunPath,
+      entryScript: staged.serverEntry,
+      workingDirectory: staged.packageRoot,
+      hubDir,
+      homeDir,
+      port,
+      pathEnv: env.PATH,
+    });
+    fs.writeFileSync(serviceUnitPath, plist, "utf-8");
+    log(`✓ LaunchAgent 配置已写入: ${serviceUnitPath}`);
+
+    if (manageOsService) {
+      const uid = String(process.getuid?.() ?? os.userInfo().uid);
+      try {
+        execCmd("launchctl", ["bootout", `gui/${uid}/${LAUNCHD_LABEL}`]);
+      } catch {
+        // ignore if not currently loaded
+      }
+      execCmd("launchctl", ["bootstrap", `gui/${uid}`, serviceUnitPath]);
+      log("✓ Hub-Bot 服务已通过 launchd 启动");
+    }
+  } else if (platform === "linux") {
+    const systemdUserDir = path.resolve(
+      opts.systemdUserDir ?? path.join(homeDir, ".config", "systemd", "user"),
+    );
+    fs.mkdirSync(systemdUserDir, { recursive: true });
+    serviceUnitPath = path.join(systemdUserDir, SYSTEMD_UNIT_NAME);
+    const unit = renderSystemdUserUnit({
+      bunPath,
+      entryScript: staged.serverEntry,
+      workingDirectory: staged.packageRoot,
+      hubDir,
+      homeDir,
+      port,
+      pathEnv: env.PATH,
+    });
+    fs.writeFileSync(serviceUnitPath, unit, "utf-8");
+    log(`✓ systemd 用户服务已写入: ${serviceUnitPath}`);
+
+    if (manageOsService) {
+      execCmd("systemctl", ["--user", "daemon-reload"]);
+      execCmd("systemctl", ["--user", "enable", "--now", SYSTEMD_UNIT_NAME]);
+      log("✓ Hub-Bot 服务已通过 systemd --user 启动");
+    }
+  }
+
+  return {
+    hubDir,
+    staged,
+    serviceUnitPath,
+    symlinkPath,
+    apiTokenFile,
+  };
+}
+
+export function syncHubService(opts: ServiceCommandOptions = {}): StagedPackagePaths {
+  const env = opts.env ?? process.env;
+  const log = opts.log ?? console.log;
+  const homeDir = path.resolve(opts.homeDir ?? resolveHomeDir(env));
+  const hubDir = path.resolve(opts.hubDir ?? resolveHubDir(undefined, env));
+  const repoRoot = path.resolve(opts.repoRoot ?? DEFAULT_MONOREPO_ROOT);
+  const platform = opts.platform ?? os.platform();
+  const execCmd = opts.execCommand ?? defaultExecutor;
+  const manageOsService = opts.manageOsService !== false;
+
+  log(`🔄 Hub-Bot sync -> ${hubDir}`);
+  const staged = stageThreePackageRuntime({ repoRoot, hubDir });
+  log(`✓ 运行时代码与前端静态产物已同步至 ${staged.packageRoot}`);
+
+  if (manageOsService) {
+    if (platform === "darwin") {
+      const plistPath = path.join(
+        opts.launchAgentsDir ?? path.join(homeDir, "Library", "LaunchAgents"),
+        `${LAUNCHD_LABEL}.plist`,
+      );
+      if (fs.existsSync(plistPath)) {
+        const uid = String(process.getuid?.() ?? os.userInfo().uid);
+        try {
+          execCmd("launchctl", ["bootout", `gui/${uid}/${LAUNCHD_LABEL}`]);
+        } catch {
+          // ignore
+        }
+        execCmd("launchctl", ["bootstrap", `gui/${uid}`, plistPath]);
+        log("✓ Hub-Bot 服务已重启 (launchd)");
+      }
+    } else if (platform === "linux") {
+      const unitPath = path.join(
+        opts.systemdUserDir ?? path.join(homeDir, ".config", "systemd", "user"),
+        SYSTEMD_UNIT_NAME,
+      );
+      if (fs.existsSync(unitPath)) {
+        execCmd("systemctl", ["--user", "restart", SYSTEMD_UNIT_NAME]);
+        log("✓ Hub-Bot 服务已重启 (systemd --user)");
+      }
+    }
+  }
+
+  return staged;
+}
+
+export interface UninstallServiceResult {
+  hubDir: string;
+  removedPackageDir: boolean;
+  removedServiceUnit: boolean;
+  removedSymlink: boolean;
+}
+
+export function uninstallHubService(opts: ServiceCommandOptions = {}): UninstallServiceResult {
+  const env = opts.env ?? process.env;
+  const log = opts.log ?? console.log;
+  const homeDir = path.resolve(opts.homeDir ?? resolveHomeDir(env));
+  const hubDir = path.resolve(opts.hubDir ?? path.join(homeDir, ".hub-bot"));
+  const binDir = path.resolve(opts.binDir ?? path.join(homeDir, "bin"));
+  const platform = opts.platform ?? os.platform();
+  const execCmd = opts.execCommand ?? defaultExecutor;
+  const manageOsService = opts.manageOsService !== false;
+
+  log(`🗑️  Hub-Bot uninstall (${hubDir})`);
+
+  let removedServiceUnit = false;
+  if (platform === "darwin") {
+    const plistPath = path.join(
+      opts.launchAgentsDir ?? path.join(homeDir, "Library", "LaunchAgents"),
+      `${LAUNCHD_LABEL}.plist`,
+    );
+    if (fs.existsSync(plistPath)) {
+      if (manageOsService) {
+        const uid = String(process.getuid?.() ?? os.userInfo().uid);
+        try {
+          execCmd("launchctl", ["bootout", `gui/${uid}/${LAUNCHD_LABEL}`]);
+        } catch {
+          // ignore
+        }
+      }
+      fs.unlinkSync(plistPath);
+      removedServiceUnit = true;
+      log(`✓ 已移除 LaunchAgent: ${plistPath}`);
+    }
+  } else if (platform === "linux") {
+    const unitPath = path.join(
+      opts.systemdUserDir ?? path.join(homeDir, ".config", "systemd", "user"),
+      SYSTEMD_UNIT_NAME,
+    );
+    if (fs.existsSync(unitPath)) {
+      if (manageOsService) {
+        try {
+          execCmd("systemctl", ["--user", "disable", "--now", SYSTEMD_UNIT_NAME]);
+        } catch {
+          // ignore
+        }
+      }
+      fs.unlinkSync(unitPath);
+      removedServiceUnit = true;
+      log(`✓ 已移除 systemd 服务单元: ${unitPath}`);
+    }
+  }
+
+  const packageDir = path.join(hubDir, "package");
+  let removedPackageDir = false;
+  if (fs.existsSync(packageDir)) {
+    fs.rmSync(packageDir, { recursive: true, force: true });
+    removedPackageDir = true;
+    log(`✓ 已清理运行时代码目录: ${packageDir}`);
+  }
+
+  const removedSymlink = removeCliSymlinkIfOwned({ binDir, hubDir });
+  if (removedSymlink) {
+    log(`✓ 已移除 CLI 软链: ${path.join(binDir, "hub-bot")}`);
+  }
+
+  log(`✓ 用户数据与 Bot 凭证目录已保留 (${hubDir}/state, api-token, hub-config.json)`);
+
+  return {
+    hubDir,
+    removedPackageDir,
+    removedServiceUnit,
+    removedSymlink,
+  };
+}

@@ -1,21 +1,18 @@
 /**
- * Test environment isolation — runs before every test file.
+ * Test environment isolation — runs before every test file across all packages.
  *
- * Redirects FORGE_HUB_DIR to a temporary directory so that tests
- * never read or write the real ~/.forge-hub/ state (allowlists,
- * credentials, chat history, etc.).
- *
- * Without this, bun's cross-file module cache can cause STATE_DIR
- * to resolve to the real home directory, and test assertions that
- * call saveChannelState() will silently overwrite production data.
+ * Redirects both HUB_BOT_DIR and legacy FORGE_HUB_DIR to an isolated temporary
+ * directory so tests NEVER read or write real ~/.hub-bot or ~/.forge-hub state.
  */
 
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-if (!process.env.FORGE_HUB_DIR) {
-  process.env.FORGE_HUB_DIR = fs.mkdtempSync(
-    path.join(os.tmpdir(), "forge-hub-test-"),
-  );
-}
+const isolatedDir =
+  process.env.HUB_BOT_DIR ||
+  process.env.FORGE_HUB_DIR ||
+  fs.mkdtempSync(path.join(os.tmpdir(), "hub-bot-test-"));
+
+process.env.HUB_BOT_DIR = isolatedDir;
+process.env.FORGE_HUB_DIR = isolatedDir;

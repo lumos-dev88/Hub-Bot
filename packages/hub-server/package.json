@@ -1,0 +1,21 @@
+{
+  "name": "@hub-bot/server",
+  "version": "0.3.0",
+  "description": "Hub-Bot Server — Multi-Bot AI Agent Runtime & Per-Bot Channel Orchestrator",
+  "type": "module",
+  "private": true,
+  "scripts": {
+    "start": "bun src/index.ts",
+    "typecheck": "bunx tsc --noEmit",
+    "test": "bun test"
+  },
+  "devDependencies": {
+    "@types/bun": "latest"
+  },
+  "engines": {
+    "bun": ">=1.1.0"
+  },
+  "dependencies": {
+    "@larksuiteoapi/node-sdk": "^1.65.0"
+  }
+}

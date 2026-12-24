@@ -1,0 +1,20 @@
+{
+  "name": "@hub-bot/cli",
+  "version": "0.3.0",
+  "description": "Hub-Bot CLI — Multi-Bot runtime status, diagnostics, migration, and service deployment",
+  "type": "module",
+  "private": true,
+  "bin": {
+    "hub-bot": "./src/index.ts"
+  },
+  "scripts": {
+    "typecheck": "bunx tsc --noEmit",
+    "test": "bun test"
+  },
+  "devDependencies": {
+    "@types/bun": "latest"
+  },
+  "engines": {
+    "bun": ">=1.1.0"
+  }
+}
