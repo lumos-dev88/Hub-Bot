@@ -282,15 +282,12 @@ export function stageThreePackageRuntime(opts: StagePackageOptions): StagedPacka
       { exts: [".ts", ".json", ".lock"] },
     );
 
+    const webPkgSrc = path.join(repoRoot, "packages", "hub-web", "package.json");
     const webDstRoot = path.join(packageRoot, "packages", "hub-web");
     fs.mkdirSync(webDstRoot, { recursive: true, mode: 0o700 });
-    // Staged hub-web only serves prebuilt static dist/ assets; omit frontend React/Vite deps
-    // so `bun install --production` in `<hubDir>/package` stays instant and server-only.
-    fs.writeFileSync(
-      path.join(webDstRoot, "package.json"),
-      JSON.stringify({ name: "@hub-bot/web", version: "0.3.0", private: true }, null, 2),
-      "utf-8",
-    );
+    if (fs.existsSync(webPkgSrc)) {
+      fs.copyFileSync(webPkgSrc, path.join(webDstRoot, "package.json"));
+    }
   }
 
   const webDistSrc = path.join(repoRoot, "packages", "hub-web", "dist");
