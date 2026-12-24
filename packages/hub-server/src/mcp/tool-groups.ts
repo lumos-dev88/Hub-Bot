@@ -186,7 +186,7 @@ export const BLACKBOARD_WRITE_TOOL: BotMcpToolDefinition = {
 export const SEND_MESSAGE_TOOL: BotMcpToolDefinition = {
   name: "send_message",
   description:
-    "主流 Agent 原生异步邮箱（Mailbox）投递工具：向团队内任意上级、负责人或员工发送结构化邮件（assign=任务委派、report=完成汇报、ask=技术请求、notice=通知）。非阻塞落盘，收件方空闲时自动唤醒处理；汇报（report）闭环后无需再发客套回执。",
+    "向团队内其他 Agent 发送异步消息（对齐 Claude Code Agent Teams SendMessage）。你的普通文本输出对其他 Agent 不可见，跨 Agent 沟通统一调用本工具；消息非阻塞写入对方收件箱并在对方空闲时自动唤醒。",
   inputSchema: {
     type: "object",
     properties: {
@@ -194,22 +194,22 @@ export const SEND_MESSAGE_TOOL: BotMcpToolDefinition = {
         type: "string",
         description: "收件方 Agent Bot 的 ID（如 bot-xxx）或精确名称",
       },
-      kind: {
-        type: "string",
-        enum: ["assign", "report", "ask", "notice"],
-        description: "信件类型：assign(委派) / report(向上汇报结果) / ask(请求协助) / notice(知会)",
-      },
       subject: {
         type: "string",
-        description: "简短邮件标题",
+        description: "可选：5-10 字简短摘要（展示在 UI 收件箱预览中）",
       },
       body: {
         type: "string",
-        description: "正文（写清结论、目标、涉及的文件路径或任务契约，不粘贴冗长原始日志）",
+        description: "消息正文（直接写清上下文、问题或结论）",
+      },
+      kind: {
+        type: "string",
+        enum: ["assign", "report", "ask", "notice"],
+        description: "可选：仅用于 UI 展示的标签（默认 notice）",
       },
       taskId: {
         type: "string",
-        description: "可选：关联的蜂群任务 ID（如 task-xxx）",
+        description: "可选：关联的任务单 ID（如 task-xxx）",
       },
       guidedDirs: {
         type: "array",
@@ -218,7 +218,7 @@ export const SEND_MESSAGE_TOOL: BotMcpToolDefinition = {
       },
       autoWake: {
         type: "boolean",
-        description: "可选：是否自动唤醒空闲收件方（默认 true；纯抄送备忘可传 false）",
+        description: "可选：是否自动唤醒空闲收件方（默认 true）",
       },
     },
     required: ["to", "body"],
@@ -632,11 +632,11 @@ const HUB_SWARM_MAILBOX_GROUP: BotToolGroup = {
       if (!to || !body) {
         return { isError: true, content: [{ type: "text", text: "to 与 body 不能为空" }] };
       }
-      const kindRaw = typeof args.kind === "string" ? args.kind.trim() : "ask";
+      const kindRaw = typeof args.kind === "string" ? args.kind.trim() : "notice";
       const validKinds = new Set<MailboxMessageKind>(["assign", "report", "ask", "notice"]);
       const kind: MailboxMessageKind = validKinds.has(kindRaw as MailboxMessageKind)
         ? (kindRaw as MailboxMessageKind)
-        : "ask";
+        : "notice";
       const subject = typeof args.subject === "string" ? args.subject : undefined;
       const taskId = typeof args.taskId === "string" ? args.taskId : undefined;
       const guidedDirs = Array.isArray(args.guidedDirs)

@@ -51,9 +51,9 @@ describe("Three-Tier Hierarchical Swarm (Leader -> Lead -> Worker) & Async Mailb
             text: input.text,
           });
 
-          // When Worker receives an `assign` mail from Frontend Lead, it updates task status and mails a report back!
+          // When Worker receives a `<teammate_message>` from Frontend Lead, it decides to update task status and reply via `send_message`
           if (bot.name === "UI 组件员工" && input.channel === "mailbox") {
-            const taskMatch = /任务=(task-[a-z0-9-]+)/i.exec(input.text);
+            const taskMatch = /task_id="(task-[a-z0-9-]+)"/i.exec(input.text);
             if (taskMatch) {
               await callToolForBot(
                 {

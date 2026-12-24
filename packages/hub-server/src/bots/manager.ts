@@ -1294,7 +1294,7 @@ export class BotRuntimeManager {
       fromTier,
       toBotId: recipient.id,
       toBotName: recipient.name,
-      kind: input.kind ?? "ask",
+      kind: input.kind ?? "notice",
       subject: input.subject,
       body: input.body,
       taskId: input.taskId,
@@ -1384,32 +1384,34 @@ export class BotRuntimeManager {
         ];
 
         const mailBlocks = unread
-          .map((m, i) => {
-            const header = `[信件 ${i + 1}/${unread.length}] id=${m.id} | 来自=${m.fromBotName} (${m.fromTier}) | 类型=${m.kind}${m.taskId ? ` | 任务=${m.taskId}` : ""}`;
-            const dirsLine =
-              m.guidedDirs && m.guidedDirs.length > 0 ? `\n引导目录: ${m.guidedDirs.join(", ")}` : "";
-            return `${header}\n主题: ${m.subject}${dirsLine}\n正文:\n${m.body}`;
+          .map((m) => {
+            const attrs = [
+              `id=${JSON.stringify(m.id)}`,
+              `from=${JSON.stringify(m.fromBotName)}`,
+              `from_id=${JSON.stringify(m.fromBotId)}`,
+              `tier=${JSON.stringify(m.fromTier)}`,
+              ...(m.subject ? [`summary=${JSON.stringify(m.subject)}`] : []),
+              ...(m.taskId ? [`task_id=${JSON.stringify(m.taskId)}`] : []),
+              ...(m.guidedDirs && m.guidedDirs.length > 0
+                ? [`guided_dirs=${JSON.stringify(m.guidedDirs.join(", "))}`]
+                : []),
+            ].join(" ");
+            return `<teammate_message ${attrs}>\n${m.body}\n</teammate_message>`;
           })
-          .join("\n\n---\n\n");
+          .join("\n\n");
 
-        const roleLabel =
-          bot.tier === "leader" ? "L1 领导人" : bot.tier === "lead" ? "L2 负责人" : "L3 专职员工";
         const wakeupPrompt = [
-          `<mailbox_inbox recipient="${bot.name}" tier="${bot.tier}" count="${unread.length}" hop="${maxHop}/${this.maxAutoWakeHops}">`,
-          `你（${bot.name} · ${roleLabel}${bot.roleTitle ? ` · ${bot.roleTitle}` : ""}）收到了 ${unread.length} 封新协同信件：`,
-          ``,
+          `<mailbox_inbox recipient=${JSON.stringify(bot.name)} tier=${JSON.stringify(bot.tier)} count="${unread.length}">`,
           mailBlocks,
-          ``,
-          `【处理与回信准则】`,
-          `- 若信件为任务委派（assign）或协助请求（ask）：完成工作后，调用 update_task_status（如有 taskId）并通过 send_message(kind="report") 向委派方汇报简明结论与产物路径。`,
-          `- 若信件为下属汇报（report）或通知（notice）且已闭环：总结归档即可，**无需再发礼貌性“收到/谢谢”回信**，避免无意义的乒乓唤醒。`,
           `</mailbox_inbox>`,
+          `（系统提示：你在本回合的普通文本输出对其他 Agent 不可见；需要与某位 Agent 沟通时请调用 send_message，无需回复时直接结束回合。）`,
         ].join("\n");
 
+        const summaryText = latest.subject || latest.body.slice(0, 48).replace(/\s+/g, " ");
         const displaySummary =
           unread.length === 1
-            ? `✉ [收件箱 · 来自 ${latest.fromBotName} · ${latest.kind}] ${latest.subject}`
-            : `✉ [收件箱批量唤醒 · ${unread.length} 封新信件] 最新来自 ${latest.fromBotName}: ${latest.subject}`;
+            ? `✉ [来自 ${latest.fromBotName}] ${summaryText}`
+            : `✉ [收件箱 · ${unread.length} 条新消息] 最新来自 ${latest.fromBotName}: ${summaryText}`;
 
         await this.dispatchPrompt(botId, wakeupPrompt, "mailbox", latest.fromBotName, undefined, undefined, {
           displayText: displaySummary,

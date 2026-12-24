@@ -19,7 +19,7 @@ description: >-
 3. **三层层级蜂群组织 (`leader -> lead -> worker`) 与异步邮箱自动唤醒 (`mailbox.jsonl`)**：
    - 每个 Bot 拥有层级属性 `tier: "leader" | "lead" | "worker"` 与汇报上级 `reportsTo?: string`（防环校验，删除节点自动上移从属关系）。
    - **L1 `leader`（领导人）**拥有 `recruit_agent` / `assign_team_role` 动态建立负责人与分派员工（受 `maxStaffBots=12` 软上限保护）；**L1 `leader` 与 L2 `lead`（负责人）**拥有 `create_team_task` 派单权；全员标配主流训练原生 `send_message` / `check_mailbox` / `get_org_chart` / `list_team_tasks` / `update_task_status`。
-   - **异步投递 + 空闲自动唤醒（Reactive Wakeup）+ 防乒乓跳数预算**：邮件非阻塞写入 `<botId>/mailbox.jsonl`；收件方空闲时自动合并唤醒处理，忙碌时在当前回合后串行唤醒；单条自动唤醒链超过 `maxAutoWakeHops=8` 时自动暂停自动唤醒防烧 Token 死循环。
+   - **异步投递 + 空闲自动唤醒（对齐 Claude Code Agent Teams `<teammate_message>`）+ 防乒乓跳数预算**：邮件非阻塞写入 `<botId>/mailbox.jsonl`；收件方空闲时以 `<mailbox_inbox><teammate_message ...>` 批量唤醒，仅声明「本回合普通文本输出对其他 Agent 不可见，需沟通时调 `send_message`」，**严禁按 `kind` 做硬编码分类自动回信兜底或强加教条规则**，回复与否完全由模型自主判断；单条自动唤醒链超过 `maxAutoWakeHops=8` 时暂停自动唤醒防死循环。
 4. **单沙箱跨 Bot 结构化协同 (`collaborateWithBot` & 环路熔断)**：
    - 遵循「高带宽走共享磁盘/黑板（`<HUB_DIR>/state/blackboard/entries.json`），低带宽走结构化信封（`consult` 只读咨询 / `delegate_edit` 授权目录修改）」。
    - 同步协同调用携带 `callChain: string[]`，检测到环路（如 `A -> B -> A`）或深度 `> 2` 时立即抛出 `409 CONFLICT` 拦截，杜绝跨 Bot FIFO 队列循环等待死锁。
