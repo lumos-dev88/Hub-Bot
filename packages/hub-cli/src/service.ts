@@ -33,6 +33,35 @@ export const LEGACY_SYSTEMD_UNIT_NAME = "forge-hub.service";
 const CURRENT_DIR = path.dirname(fileURLToPath(import.meta.url));
 export const DEFAULT_MONOREPO_ROOT = path.resolve(CURRENT_DIR, "..", "..", "..");
 
+export function isValidHubMonorepoRoot(dir: string): boolean {
+  return (
+    fs.existsSync(path.join(dir, "packages", "hub-server", "src", "index.ts")) &&
+    fs.existsSync(path.join(dir, "packages", "hub-cli", "src", "index.ts"))
+  );
+}
+
+/**
+ * Resolves the source monorepo root for `install` / `sync`.
+ * When `hub-bot` is invoked via the `~/bin/hub-bot` symlink pointing inside `<hubDir>/package`,
+ * `DEFAULT_MONOREPO_ROOT` equals `<hubDir>/package`; preferring `cwd` when `cwd` is a valid
+ * Hub-Bot source checkout ensures `hub-bot sync` from the git repo actually stages new code.
+ */
+export function resolveMonorepoRoot(opts: {
+  repoRoot?: string;
+  cwd?: string;
+  hubDir: string;
+}): string {
+  if (opts.repoRoot) {
+    return path.resolve(opts.repoRoot);
+  }
+  const stagedPackageRoot = path.join(path.resolve(opts.hubDir), "package");
+  const candidateCwd = path.resolve(opts.cwd ?? process.cwd());
+  if (candidateCwd !== stagedPackageRoot && isValidHubMonorepoRoot(candidateCwd)) {
+    return candidateCwd;
+  }
+  return DEFAULT_MONOREPO_ROOT;
+}
+
 function escapeXml(raw: string): string {
   return raw
     .replace(/&/g, "&amp;")
@@ -219,7 +248,6 @@ export function stageThreePackageRuntime(opts: StagePackageOptions): StagedPacka
   }
 
   if (repoRoot !== packageRoot) {
-    fs.rmSync(packageRoot, { recursive: true, force: true });
     fs.mkdirSync(packageRoot, { recursive: true, mode: 0o700 });
 
     const rootPkg = path.join(repoRoot, "package.json");
@@ -233,12 +261,21 @@ export function stageThreePackageRuntime(opts: StagePackageOptions): StagedPacka
       }
     }
 
+    // Replace source trees cleanly while preserving installed runtime node_modules
+    fs.rmSync(path.join(packageRoot, "packages", "hub-server", "src"), {
+      recursive: true,
+      force: true,
+    });
     copyFilteredTree(
       path.join(repoRoot, "packages", "hub-server"),
       path.join(packageRoot, "packages", "hub-server"),
       { exts: [".ts", ".json", ".lock"] },
     );
 
+    fs.rmSync(path.join(packageRoot, "packages", "hub-cli", "src"), {
+      recursive: true,
+      force: true,
+    });
     copyFilteredTree(
       path.join(repoRoot, "packages", "hub-cli"),
       path.join(packageRoot, "packages", "hub-cli"),
@@ -258,6 +295,7 @@ export function stageThreePackageRuntime(opts: StagePackageOptions): StagedPacka
   let webDistCopied = false;
   if (fs.existsSync(webDistSrc)) {
     if (repoRoot !== packageRoot) {
+      fs.rmSync(webDistDst, { recursive: true, force: true });
       copyFilteredTree(webDistSrc, webDistDst, { skipDirs: new Set([".git"]) });
     }
     webDistCopied = true;
@@ -336,6 +374,7 @@ export function resolveBunExecutable(whichFn?: (cmd: string) => string | null): 
 
 export interface ServiceCommandOptions {
   repoRoot?: string;
+  cwd?: string;
   hubDir?: string;
   homeDir?: string;
   binDir?: string;
@@ -369,7 +408,7 @@ export function installHubService(opts: ServiceCommandOptions = {}): InstallServ
   const log = opts.log ?? console.log;
   const homeDir = path.resolve(opts.homeDir ?? resolveHomeDir(env));
   const hubDir = path.resolve(opts.hubDir ?? path.join(homeDir, ".hub-bot"));
-  const repoRoot = path.resolve(opts.repoRoot ?? DEFAULT_MONOREPO_ROOT);
+  const repoRoot = resolveMonorepoRoot({ repoRoot: opts.repoRoot, cwd: opts.cwd, hubDir });
   const platform = opts.platform ?? os.platform();
   const port = opts.port ?? resolveHubPort(env);
   const bunPath = opts.bunPath ?? resolveBunExecutable();
@@ -513,14 +552,25 @@ export function syncHubService(opts: ServiceCommandOptions = {}): StagedPackageP
   const log = opts.log ?? console.log;
   const homeDir = path.resolve(opts.homeDir ?? resolveHomeDir(env));
   const hubDir = path.resolve(opts.hubDir ?? resolveHubDir(undefined, env));
-  const repoRoot = path.resolve(opts.repoRoot ?? DEFAULT_MONOREPO_ROOT);
+  const repoRoot = resolveMonorepoRoot({ repoRoot: opts.repoRoot, cwd: opts.cwd, hubDir });
   const platform = opts.platform ?? os.platform();
+  const bunPath = opts.bunPath ?? resolveBunExecutable();
   const execCmd = opts.execCommand ?? defaultExecutor;
   const manageOsService = opts.manageOsService !== false;
+  const installDepsAndBuildWeb = opts.installDepsAndBuildWeb ?? manageOsService;
 
-  log(`🔄 Hub-Bot sync -> ${hubDir}`);
+  log(`🔄 Hub-Bot sync (${repoRoot} -> ${hubDir})`);
   const staged = stageThreePackageRuntime({ repoRoot, hubDir });
   log(`✓ 运行时代码与前端静态产物已同步至 ${staged.packageRoot}`);
+
+  if (
+    installDepsAndBuildWeb &&
+    !fs.existsSync(path.join(staged.packageRoot, "node_modules")) &&
+    !fs.existsSync(path.join(staged.packageRoot, "packages", "hub-server", "node_modules"))
+  ) {
+    log("⏳ 补装运行时依赖 (bun install --production)...");
+    execCmd(bunPath, ["install", "--production"], { cwd: staged.packageRoot });
+  }
 
   if (manageOsService) {
     if (platform === "darwin") {

@@ -13,10 +13,13 @@ import { redactSensitiveText } from "./logger.js";
 
 export type ApiErrorCode =
   | "UNAUTHORIZED"
+  | "FORBIDDEN"
   | "INVALID_JSON"
   | "VALIDATION_ERROR"
   | "BOT_NOT_FOUND"
   | "PROJECT_NOT_FOUND"
+  | "TASK_NOT_FOUND"
+  | "BLACKBOARD_ENTRY_NOT_FOUND"
   | "TOKEN_NOT_FOUND"
   | "CHANNEL_NOT_SUPPORTED"
   | "ROUTE_NOT_FOUND"
@@ -65,7 +68,20 @@ export class AppError extends Error {
     return new AppError(401, "UNAUTHORIZED", message);
   }
 
-  static notFound(code: "BOT_NOT_FOUND" | "PROJECT_NOT_FOUND" | "TOKEN_NOT_FOUND" | "ROUTE_NOT_FOUND", message: string): AppError {
+  static forbidden(message = "当前角色无权执行此操作"): AppError {
+    return new AppError(403, "FORBIDDEN", message);
+  }
+
+  static notFound(
+    code:
+      | "BOT_NOT_FOUND"
+      | "PROJECT_NOT_FOUND"
+      | "TASK_NOT_FOUND"
+      | "BLACKBOARD_ENTRY_NOT_FOUND"
+      | "TOKEN_NOT_FOUND"
+      | "ROUTE_NOT_FOUND",
+    message: string,
+  ): AppError {
     return new AppError(404, code, message);
   }
 

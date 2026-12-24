@@ -13,12 +13,19 @@ import {
 } from "@/lib/auth-api";
 import type {
   AgentFrameworkId,
+  BotBlackboardEntry,
   BotChannelType,
+  BotCollabSummary,
   BotFrameworkConfig,
+  BotMailboxMessage,
   BotMessageContext,
   BotMessageToolCall,
   BotModelOption,
   BotProject,
+  BotRoleTier,
+  MailboxMessageKind,
+  SwarmTaskRecord,
+  SwarmTaskStatus,
 } from "./catalog";
 
 export { HubApiClientError, unwrapApiResponse } from "@/lib/auth-api";
@@ -46,6 +53,9 @@ export interface ServerBotRecord {
   id: string;
   name: string;
   description: string;
+  tier?: BotRoleTier;
+  roleTitle?: string;
+  reportsTo?: string;
   framework: AgentFrameworkId;
   frameworkConfig: BotFrameworkConfig;
   enabled: boolean;
@@ -67,8 +77,12 @@ export interface ServerBotView {
     activeTurns: number;
     currentModelId?: string;
     availableModels?: ServerBotModelOption[];
+    lockedWriteDirs?: string[];
+    unreadMailCount?: number;
   };
   projects?: ServerBotProject[];
+  selectedProjectIds?: string[];
+  selectedDirs?: string[];
   activeProjectId?: string;
   channels: ServerBotChannel[];
 }
@@ -87,7 +101,26 @@ export interface BrowseDirsResponse {
 
 export interface BotProjectsResponse {
   activeProjectId: string;
+  selectedProjectIds?: string[];
+  selectedDirs?: string[];
   projects: ServerBotProject[];
+}
+
+export interface BlackboardResponse {
+  entries: BotBlackboardEntry[];
+  writeLeases: Array<{ dir: string; holderBotId: string; acquiredAt: number }>;
+}
+
+export interface PeerCollabResponse {
+  collaboration: {
+    fromBotId: string;
+    toBotId: string;
+    toBotName: string;
+    mode: "consult" | "delegate_edit";
+    scopedDirs: string[];
+    reply: string;
+    durationMs: number;
+  };
 }
 
 export interface DeleteBotResponse {
@@ -102,6 +135,9 @@ export interface InterruptBotResponse {
 export interface BotApiDraft {
   name: string;
   description?: string;
+  tier?: BotRoleTier;
+  roleTitle?: string;
+  reportsTo?: string;
   framework: AgentFrameworkId;
   frameworkConfig: BotFrameworkConfig;
   avatarSeed: number;
@@ -149,6 +185,8 @@ export interface ServerBotMessage {
   reasoning?: string;
   meta?: string;
   tools?: ServerBotMessageToolCall[];
+  scopedDirs?: string[];
+  collab?: BotCollabSummary;
 }
 
 export type ServerLogLevel = "debug" | "info" | "warn" | "error";
@@ -326,6 +364,125 @@ export async function apiActivateBotProject(botId: string, projectId: string): P
   return data.bot;
 }
 
+export async function apiSetBotSelectedProjects(
+  botId: string,
+  selectedProjectIds: string[],
+): Promise<ServerBotView> {
+  const data = await botFetch<{ bot: ServerBotView }>(
+    `/bots/${encodeURIComponent(botId)}/projects/selection`,
+    {
+      method: "PUT",
+      body: JSON.stringify({ selectedProjectIds }),
+    },
+  );
+  return data.bot;
+}
+
+export async function apiFetchBlackboard(): Promise<BlackboardResponse> {
+  return await botFetch<BlackboardResponse>("/bots/blackboard");
+}
+
+export async function apiFetchBotMailbox(
+  botId: string,
+  status: "unread" | "read" | "all" = "all",
+  limit = 50,
+): Promise<{ unreadCount: number; messages: BotMailboxMessage[] }> {
+  return await botFetch<{ unreadCount: number; messages: BotMailboxMessage[] }>(
+    `/bots/${encodeURIComponent(botId)}/mailbox?status=${status}&limit=${limit}`,
+  );
+}
+
+export async function apiSendBotMail(
+  fromBotId: string,
+  input: {
+    to: string;
+    kind?: MailboxMessageKind;
+    subject?: string;
+    body: string;
+    taskId?: string;
+    guidedDirs?: string[];
+    autoWake?: boolean;
+  },
+): Promise<{ message: BotMailboxMessage; autoWakeScheduled: boolean; wakeSkippedReason?: string }> {
+  return await botFetch<{
+    message: BotMailboxMessage;
+    autoWakeScheduled: boolean;
+    wakeSkippedReason?: string;
+  }>(`/bots/${encodeURIComponent(fromBotId)}/mailbox/send`, {
+    method: "POST",
+    body: JSON.stringify(input),
+  });
+}
+
+export async function apiMarkBotMailRead(
+  botId: string,
+  messageIds?: string[],
+): Promise<{ markedCount: number; unreadCount: number }> {
+  return await botFetch<{ markedCount: number; unreadCount: number }>(
+    `/bots/${encodeURIComponent(botId)}/mailbox/read`,
+    {
+      method: "POST",
+      body: JSON.stringify({ ...(messageIds ? { messageIds } : {}) }),
+    },
+  );
+}
+
+export async function apiFetchSwarmTasks(filter?: {
+  assigneeBotId?: string;
+  status?: SwarmTaskStatus;
+}): Promise<{ tasks: SwarmTaskRecord[] }> {
+  const params = new URLSearchParams();
+  if (filter?.assigneeBotId) params.set("assigneeBotId", filter.assigneeBotId);
+  if (filter?.status) params.set("status", filter.status);
+  const qs = params.toString();
+  return await botFetch<{ tasks: SwarmTaskRecord[] }>(`/bots/tasks${qs ? `?${qs}` : ""}`);
+}
+
+export async function apiCreateSwarmTask(input: {
+  callerBotId?: string;
+  title: string;
+  description?: string;
+  acceptance?: string;
+  assignee: string;
+  guidedDirs?: string[];
+  notifyAssignee?: boolean;
+}): Promise<{ task: SwarmTaskRecord }> {
+  return await botFetch<{ task: SwarmTaskRecord }>("/bots/tasks", {
+    method: "POST",
+    body: JSON.stringify(input),
+  });
+}
+
+export async function apiUpdateSwarmTask(
+  taskId: string,
+  patch: { status?: SwarmTaskStatus; resultSummary?: string },
+): Promise<{ task: SwarmTaskRecord }> {
+  return await botFetch<{ task: SwarmTaskRecord }>(`/bots/tasks/${encodeURIComponent(taskId)}`, {
+    method: "PATCH",
+    body: JSON.stringify(patch),
+  });
+}
+
+export async function apiCollaborateWithBot(
+  botId: string,
+  input: {
+    toBotId: string;
+    mode: "consult" | "delegate_edit";
+    goal: string;
+    scopedDirs?: string[];
+    acceptance?: string;
+  },
+): Promise<PeerCollabResponse["collaboration"]> {
+  const data = await botFetch<PeerCollabResponse>(
+    `/bots/${encodeURIComponent(botId)}/collaborate`,
+    {
+      method: "POST",
+      body: JSON.stringify(input),
+    },
+  );
+  return data.collaboration;
+}
+
 export type BotStreamEvent =
   | { type: "start"; botId: string }
   | { type: "delta"; text: string }
@@ -436,7 +593,14 @@ export type BotWsEvent =
       durationMs?: number;
     }
   | { type: "turn_end"; botId: string; botMessage: ServerBotMessage }
-  | { type: "project_switched"; botId: string; activeProjectId: string; projects: ServerBotProject[] }
+  | {
+      type: "project_switched";
+      botId: string;
+      activeProjectId: string;
+      selectedProjectIds?: string[];
+      projects: ServerBotProject[];
+    }
+  | { type: "mailbox_updated"; botId: string; unreadMailCount: number }
   | { type: "error"; botId: string; code: string; message: string }
   | { type: "pong" };
 

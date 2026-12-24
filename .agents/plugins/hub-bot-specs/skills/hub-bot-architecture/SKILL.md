@@ -1,21 +1,28 @@
 ---
 name: hub-bot-architecture
 description: >-
-  Hub-Bot 核心架构、BotRuntimeManager Per-Bot FIFO 串行调度、多项目热切换、BotAgentAdapter 契约（verifyExecutable 真探活及 ACP / Claude Code / Codex MCP 自动挂载）、动态 Streamable HTTP MCP 工具组与 0700/0600 磁盘存储布局规范。当修改运行时管理、适配器、MCP 工具组、自举重启或状态存储时必须先读取本 Skill。
+  Hub-Bot 核心架构、恒定 Agent Bot 身份（单连续会话与统一时间线）、动态多文件夹工作区作用域（selectedProjectIds + 目录写租约）、单沙箱跨 Bot 协同总线（hub-collab MCP + 共享黑板）、BotAgentAdapter 契约（verifyExecutable 真探活及 ACP / Claude Code / Codex 多目录与 MCP 自动挂载）与 0700/0600 磁盘存储布局规范。当修改运行时管理、适配器、MCP 工具组、自举重启或状态存储时必须先读取本 Skill。
 ---
 
 # Hub-Bot 核心架构与 Adapter 规范
 
 修改 `BotRuntimeManager`、`BotStore`、`src/adapters/*`、`src/mcp/*` 或 `hub-restart.ts` 时必须遵守以下架构不变量。
 
-## 1. `BotRuntimeManager` 调度与多项目不变量
+## 1. `BotRuntimeManager` 调度、恒定身份与单沙箱协同不变量
 
-1. **Per-Bot FIFO 串行队列 (`slot.queue`)**：
-   - 同一 `botId` 来自任何入口（微信、钉钉、飞书、DevTailor、Web 控制台）的 `dispatchPrompt` 与项目切换操作，必须挂载在该 Bot 专属的 `slot.queue` 上严格串行执行，防止同一工作区并发写冲突与会话状态损坏。
-   - 不同 `botId` 之间拥有独立 `BotSlot`，完全并行、互不阻塞。
-2. **多项目工作区热切换 (`switchProject`)**：
-   - 每个 Bot 维护多个 `BotProjectRecord`（`{ id, name, workingDir, sessionId }`）与按项目隔离的 `messages.jsonl`。
-   - 切换项目时优先调用 `adapter.switchSession({ cwd, resumeSessionId, model })` 原地秒切（不重启 `agy acp` 子进程）；不支持原地切换的短进程适配器更新活跃项目指针并在下一回合自动按新目录与对应 `sessionId` 执行。
+1. **恒定 Agent Bot 身份 (`1 Bot = 1 Session + 1 Timeline`)**：
+   - 每个 `botId` 代表一个具有持久身份与记忆的专职 Agent Bot，全局仅维护单一连续会话句柄（`<botId>/session.json`）与单一统一消息时间线（`<botId>/messages.jsonl`，旧版 `projects/<id>/messages.jsonl` 自动按时间戳无损归并并归档为 `.migrated`）。
+   - **文件夹仅是动态多选引导目录（`selectedProjectIds: string[]`）**：勾选文件夹用于引导当前开发聚焦目录；**未勾选（`[]`）即全局工作区访问（不做只读封锁）**；增减或清空文件夹**绝不重置、切换或新建 Agent 会话**。
+2. **Per-Bot FIFO 串行队列 (`slot.queue`) 与目录写租约 (`activeDirLeases`)**：
+   - 同一 `botId` 来自任何入口（微信、钉钉、飞书、DevTailor、Web 控制台、`peer-bot`）的 `dispatchPrompt` 在该 Bot 专属 `slot.queue` 上严格串行。
+   - 不同 `botId` 并行执行；当两个独立 Bot 的写回合（`!readOnlyScope`）涉及重叠目录（相同目录或父子目录）时，通过 `acquireDirectoryWriteLeases` 自动排队防并发写踩踏（只读回合不阻塞；父 Bot 同步委托子 Bot `delegate_edit` 时自动继承父调用链租约避免自锁）。
+3. **三层层级蜂群组织 (`leader -> lead -> worker`) 与异步邮箱自动唤醒 (`mailbox.jsonl`)**：
+   - 每个 Bot 拥有层级属性 `tier: "leader" | "lead" | "worker"` 与汇报上级 `reportsTo?: string`（防环校验，删除节点自动上移从属关系）。
+   - **L1 `leader`（领导人）**拥有 `recruit_agent` / `assign_team_role` 动态建立负责人与分派员工（受 `maxStaffBots=12` 软上限保护）；**L1 `leader` 与 L2 `lead`（负责人）**拥有 `create_team_task` 派单权；全员标配主流训练原生 `send_message` / `check_mailbox` / `get_org_chart` / `list_team_tasks` / `update_task_status`。
+   - **异步投递 + 空闲自动唤醒（Reactive Wakeup）+ 防乒乓跳数预算**：邮件非阻塞写入 `<botId>/mailbox.jsonl`；收件方空闲时自动合并唤醒处理，忙碌时在当前回合后串行唤醒；单条自动唤醒链超过 `maxAutoWakeHops=8` 时自动暂停自动唤醒防烧 Token 死循环。
+4. **单沙箱跨 Bot 结构化协同 (`collaborateWithBot` & 环路熔断)**：
+   - 遵循「高带宽走共享磁盘/黑板（`<HUB_DIR>/state/blackboard/entries.json`），低带宽走结构化信封（`consult` 只读咨询 / `delegate_edit` 授权目录修改）」。
+   - 同步协同调用携带 `callChain: string[]`，检测到环路（如 `A -> B -> A`）或深度 `> 2` 时立即抛出 `409 CONFLICT` 拦截，杜绝跨 Bot FIFO 队列循环等待死锁。
 
 ## 2. `BotAgentAdapter` 真探活与 MCP 自动挂载契约
 
@@ -36,7 +43,7 @@ description: >-
 ## 3. 动态 Streamable HTTP MCP 工具组 (`/mcp/bots/:botId`)
 
 - 工具组定义收敛于 `packages/hub-server/src/mcp/tool-groups.ts`。
-- 暴露哪些工具取决于**该 `botId` 当前已绑定的渠道状态**（`hub-core` 常驻；绑定微信解锁 `wechat` 工具组；配对至少 1 台 DevTailor 设备解锁 19 项 `devtailor` 浏览器工具），而非单条入站消息来源，从而兼顾上下文瘦身与“微信发指令 → 操控本机浏览器截图 → 发回微信”的跨渠道协同。
+- `hub-core`（通道回复、聊天历史、安全自举重启）与 `hub-collab`（`list_peer_bots`、`collaborate_with_bot`、`blackboard_read`、`blackboard_write`）始终常驻；渠道工具组取决于**该 `botId` 当前已绑定的渠道状态**（绑定微信解锁 `wechat` 工具组；绑定钉钉/飞书解锁对应文件外发工具；配对至少 1 台 DevTailor 设备解锁 19 项 `devtailor` 浏览器工具）。
 
 ## 4. 详细参考手册（按需查阅）
 

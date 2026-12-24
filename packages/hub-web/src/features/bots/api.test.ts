@@ -9,12 +9,15 @@ import {
   unwrapApiResponse,
 } from "@/lib/auth-api";
 import {
+  apiCollaborateWithBot,
   apiCreateBot,
   apiDeleteBot,
+  apiFetchBlackboard,
   apiFetchBotLogs,
   apiFetchBotMessages,
   apiInterruptBot,
   apiPollWechatQr,
+  apiSetBotSelectedProjects,
   apiStreamBotMessage,
   fetchServerBots,
   type ServerBotView,
@@ -181,6 +184,43 @@ describe("Unified HTTP ApiEnvelope client contract", () => {
       if (url === "/api/bots/bot-alpha/channels/wechat/qr/sid-1") {
         return envelopeOk({ status: "pending", bot: null });
       }
+      if (url === "/api/bots/bot-alpha/projects/selection" && init?.method === "PUT") {
+        return envelopeOk({
+          bot: {
+            ...sampleView,
+            selectedProjectIds: ["proj-1", "proj-2"],
+            selectedDirs: ["~/代码/hub-bot", "~/代码/devtailor"],
+          },
+        });
+      }
+      if (url === "/api/bots/blackboard" && (!init?.method || init.method === "GET")) {
+        return envelopeOk({
+          entries: [
+            {
+              key: "contract/scope",
+              title: "Scope Contract",
+              content: "selectedProjectIds[]",
+              authorBotId: "bot-alpha",
+              authorBotName: "Bot bot-alpha",
+              updatedAt: "2026-12-24T04:10:00.000Z",
+            },
+          ],
+          writeLeases: [],
+        });
+      }
+      if (url === "/api/bots/bot-alpha/collaborate" && init?.method === "POST") {
+        return envelopeOk({
+          collaboration: {
+            fromBotId: "bot-alpha",
+            toBotId: "bot-beta",
+            toBotName: "Bot Beta",
+            mode: "consult",
+            scopedDirs: ["~/代码/hub-bot"],
+            reply: "契约一致",
+            durationMs: 45,
+          },
+        });
+      }
       throw new Error(`Unexpected request: ${url}`);
     });
 
@@ -229,6 +269,19 @@ describe("Unified HTTP ApiEnvelope client contract", () => {
 
     const qrPoll = await apiPollWechatQr("bot-alpha", "sid-1");
     expect(qrPoll).toEqual({ status: "pending", bot: null });
+
+    const scopeUpdated = await apiSetBotSelectedProjects("bot-alpha", ["proj-1", "proj-2"]);
+    expect(scopeUpdated.selectedProjectIds).toEqual(["proj-1", "proj-2"]);
+
+    const bb = await apiFetchBlackboard();
+    expect(bb.entries[0]?.key).toBe("contract/scope");
+
+    const collab = await apiCollaborateWithBot("bot-alpha", {
+      toBotId: "bot-beta",
+      mode: "consult",
+      goal: "核对字段",
+    });
+    expect(collab.reply).toBe("契约一致");
   });
 
   test("2) dispatches HUB_AUTH_EVENT and throws HubApiClientError on 401 UNAUTHORIZED", async () => {

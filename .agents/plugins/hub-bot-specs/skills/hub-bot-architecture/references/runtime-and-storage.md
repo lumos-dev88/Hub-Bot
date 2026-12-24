@@ -39,17 +39,19 @@ flowchart TB
 
 ## 2. 三种 `BotAgentAdapter` 实现对照
 
-| 适配器 | `framework` | 探活与进程模型 | 会话续接与项目切换 | Per-Bot MCP 挂载实现 |
+| 适配器 | `framework` | 探活与进程模型 | 连续会话与多目录作用域挂载 | Per-Bot MCP 挂载实现 |
 | :--- | :--- | :--- | :--- | :--- |
-| **`AcpAdapter`** | `antigravity` / `custom` | `verifyExecutable` + 常驻子进程（ACP v1 JSON-RPC 2.0 over stdio） | `session/new` / `session/resume`；支持不重启进程原地 `switchSession` 与 `session/set_model` | 在 `session/new` / `session/resume` 参数 `mcpServers` 中原生传入 HTTP MCP 描述符 |
-| **`ClaudeAdapter`** | `claude-code` | `verifyExecutable` + 按回合短进程 `claude -p --mcp-config <tmp> --output-format stream-json --verbose` | 从 `system`/`result` 提取 `session_id`，后续回合附加 `--resume <session_id>` | `os.tmpdir()` 下创建 `0700` 目录与 `0600` `mcp-config.json`（置于 `--output-format` 之前防吞 prompt），`finally` 无条件删除 |
-| **`CodexAdapter`** | `codex` | `verifyExecutable` + 按回合短进程 `codex exec --json --skip-git-repo-check` | 首轮从 `thread.started` 捕获 `thread_id`，后续执行 `codex exec resume <thread_id> --json` | 传入 `-c mcp_servers.<safeName>.url=...` 与 `-c mcp_servers.<safeName>.bearer_token_env_var="HUB_BOT_MCP_TOKEN_<i>"`，Token 仅走子进程 `env` |
+| **`AcpAdapter`** | `antigravity` / `custom` | `verifyExecutable` + 常驻子进程（ACP v1 JSON-RPC 2.0 over stdio） | 单一持久 `sessionId`（切目录不调 `session/new`），每轮动态注入 `<workspace_scope>` 边界契约 | 在 `session/new` / `session/resume` 参数 `mcpServers` 中原生传入 HTTP MCP 描述符 |
+| **`ClaudeAdapter`** | `claude-code` | `verifyExecutable` + 按回合短进程 `claude -p --mcp-config <tmp> --add-dir <dirs...> --output-format stream-json --verbose` | 固定 `baseCwd` 续接同一 `--resume <session_id>`，额外已勾选目录通过前置 `--add-dir` 动态挂载 | `os.tmpdir()` 下创建 `0700` 目录与 `0600` `mcp-config.json`（与 `--add-dir` 一并置于 `--output-format` 之前防吞 prompt），`finally` 无条件删除 |
+| **`CodexAdapter`** | `codex` | `verifyExecutable` + 按回合短进程 `codex exec [--add-dir <dir> \| -s read-only] [resume <id> --all] --json` | 续接同一 `thread_id`（`resume <id> --all`），前置 `--add-dir` 挂载多目录，零目录/只读咨询时传 `-s read-only` | 传入 `-c mcp_servers.<safeName>.url=...` 与 `-c mcp_servers.<safeName>.bearer_token_env_var="HUB_BOT_MCP_TOKEN_<i>"`，Token 仅走子进程 `env` |
 
 ## 3. 动态 MCP 工具组矩阵 (`packages/hub-server/src/mcp/tool-groups.ts`)
 
 | 工具组 ID | 挂载条件 | 暴露工具清单 |
 | :--- | :--- | :--- |
 | `hub-core` | 始终挂载 | `send_channel_reply`、`get_chat_history`、`restart_hub` |
+| `hub-swarm` | 始终挂载（按 `tier` 动态赋权） | 全员：`send_message`、`check_mailbox`、`get_org_chart`、`list_team_tasks`、`update_task_status`；L1/L2 额外解锁：`create_team_task`；仅 L1 `leader` 解锁：`recruit_agent`、`assign_team_role` |
+| `hub-collab` | 始终挂载 | `list_peer_bots`、`collaborate_with_bot`、`blackboard_read`、`blackboard_write` |
 | `devtailor` | 该 Bot 已配对 `>= 1` 台 DevTailor 设备 | 19 项实时浏览器页面快照、元素定位、点击输入、Console 日志与截图工具 |
 | `wechat` | 该 Bot 已扫码绑定微信账号 | `wechat_send_file`、`wechat_send_voice` |
 | `dingtalk` / `feishu` | 已绑定对应企业凭证 | 对应渠道文件外发工具扩展位 |
@@ -73,13 +75,15 @@ flowchart TB
 ├── package/                                     # [0700] `hub-bot install/sync` 部署的三包运行时快照
 ├── sendable/                                    # [0700] 允许外发至外部渠道的本地文件白名单目录
 ├── devtailor/images/                            # [0700] DevTailor 浏览器标注与截图存储目录
+├── state/swarm/tasks.json                       # [0600] 三层蜂群共享任务看板
+├── state/blackboard/entries.json                # [0600] 单沙箱跨 Bot 共享黑板契约与产物索引
 └── state/bots/                                  # [0700] 多 Bot 状态根目录（兼容 <HUB_DIR>/bots/）
-    ├── bots.json                                # [0600] Bot 元数据（绝不含任何渠道密钥）
+    ├── bots.json                                # [0600] Bot 元数据与三层组织树（tier / roleTitle / reportsTo）
     └── <botId>/                                 # [0700] 单 Bot 隔离目录
-        ├── projects.json                        # [0600] 多项目工作区列表、activeProjectId 与各项目 sessionId
-        ├── session.json                         # [0600] 默认项目兼容会话句柄
-        ├── messages.jsonl                       # [0600] 默认项目消息时间线
-        ├── projects/<projectId>/messages.jsonl  # [0600] 非默认项目独立消息时间线
+        ├── projects.json                        # [0600] 引导文件夹书签池与多选 selectedProjectIds[]（为空即全局访问）
+        ├── session.json                         # [0600] 单 Bot 唯一连续会话句柄 { sessionId, baseCwd }
+        ├── messages.jsonl                       # [0600] 单 Bot 统一连续消息时间线（旧分项目消息自动归并）
+        ├── mailbox.jsonl                        # [0600] 单 Bot 持久化异步收件箱（unread/read + hopCount）
         ├── media/                               # [0700] 该 Bot 入站/出站媒体缓存目录
         └── channels/                            # [0700] 四大渠道隔离凭证
             ├── wechat/{account,allowlist,sync-buf}.json      # [0600]

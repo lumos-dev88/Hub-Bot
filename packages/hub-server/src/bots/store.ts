@@ -3,9 +3,9 @@
  *
  * Layout under <HUB_DIR>/state/bots/ (or <HUB_DIR>/bots/):
  *   bots.json                                 # Bot definitions (no channel secrets)
- *   <botId>/projects.json                     # Per-Bot multi-project workspace list & sessionIds
- *   <botId>/messages.jsonl                    # Default project timeline
- *   <botId>/projects/<projId>/messages.jsonl  # Per-project isolated timeline
+ *   <botId>/projects.json                     # Per-Bot workspace folder pool & multi-select `selectedProjectIds`
+ *   <botId>/session.json                      # Single continuous Agent session handle per Bot
+ *   <botId>/messages.jsonl                    # Single unified continuous timeline per Bot
  *   <botId>/channels/wechat/account.json      # chmod 0600, per-Bot WeChat credentials
  *   <botId>/channels/wechat/allowlist.json    # per-Bot WeChat allowlist
  *   <botId>/channels/wechat/sync-buf.json     # per-Bot WeChat sync cursor
@@ -14,6 +14,9 @@
  *   <botId>/channels/feishu/credentials.json  # chmod 0600, per-Bot Feishu SDK credentials
  *   <botId>/channels/feishu/allowlist.json    # per-Bot Feishu allowlist
  *   <botId>/channels/devtailor/tokens.json    # chmod 0600, SHA-256 hashes of paired botTokens
+ *
+ * Shared single-sandbox collaboration blackboard:
+ *   <HUB_DIR>/state/blackboard/entries.json   # chmod 0600, cross-Bot structured notes & contracts
  */
 
 import crypto from "node:crypto";
@@ -23,15 +26,22 @@ import path from "node:path";
 import { resolveBotsRootDir, resolveHubDir } from "../core/env.js";
 import { AppError } from "../core/http.js";
 import type {
+  BotBlackboardEntry,
   BotChannelType,
   BotDraftInput,
+  BotMailboxMessage,
   BotMessageRecord,
   BotProjectRecord,
   BotRecord,
+  BotRoleTier,
+  BotWorkspaceState,
   DevTailorDeviceSummary,
   DevTailorTokenRecord,
   DingTalkBotCredentials,
   FeishuBotCredentials,
+  MailboxMessageKind,
+  SwarmTaskRecord,
+  SwarmTaskStatus,
   WechatBotAccount,
 } from "./types.js";
 
@@ -39,6 +49,14 @@ export { resolveHubDir };
 
 const VALID_BOT_ID = /^[a-zA-Z0-9_-]{1,64}$/;
 const VALID_FRAMEWORKS = new Set(["antigravity", "claude-code", "codex", "custom"]);
+const VALID_ROLE_TIERS = new Set<BotRoleTier>(["leader", "lead", "worker"]);
+const VALID_TASK_STATUSES = new Set<SwarmTaskStatus>([
+  "pending",
+  "in_progress",
+  "review",
+  "completed",
+  "blocked",
+]);
 const PAIR_CODE_TTL_MS = 5 * 60 * 1000;
 
 export function sha256Hex(value: string): string {
@@ -98,6 +116,7 @@ export class BotStore {
   readonly hubDir: string;
   readonly botsRoot: string;
   private readonly pairCodes = new Map<string, ActivePairCode>();
+  private readonly unifiedMessageBots = new Set<string>();
 
   constructor(hubDir?: string) {
     this.hubDir = resolveHubDir(hubDir);
@@ -127,15 +146,91 @@ export class BotStore {
     return path.join(this.botDir(botId), "media");
   }
 
-  // ── Bot CRUD ──────────────────────────────────────────────────────────────
+  // ── Bot CRUD & Three-Tier Hierarchy (Leader -> Lead -> Worker) ────────────
+
+  private normalizeBotRecord(raw: Partial<BotRecord> & { id: string; name: string }): BotRecord {
+    const tier: BotRoleTier =
+      raw.tier && VALID_ROLE_TIERS.has(raw.tier) ? raw.tier : "worker";
+    const reportsTo =
+      tier === "leader"
+        ? undefined
+        : typeof raw.reportsTo === "string" && raw.reportsTo.trim()
+          ? raw.reportsTo.trim()
+          : undefined;
+    return {
+      ...(raw as BotRecord),
+      tier,
+      ...(typeof raw.roleTitle === "string" && raw.roleTitle.trim()
+        ? { roleTitle: raw.roleTitle.trim() }
+        : {}),
+      ...(reportsTo ? { reportsTo } : {}),
+    };
+  }
+
+  private validateHierarchy(
+    existingBots: BotRecord[],
+    targetId: string,
+    tier: BotRoleTier,
+    rawReportsTo?: string,
+  ): string | undefined {
+    if (!VALID_ROLE_TIERS.has(tier)) {
+      throw AppError.badRequest(`不支持的组织层级: ${String(tier)}`, "VALIDATION_ERROR", {
+        field: "tier",
+      });
+    }
+    if (tier === "leader") {
+      return undefined;
+    }
+    const reportsTo = rawReportsTo?.trim();
+    if (!reportsTo) {
+      return undefined;
+    }
+    if (reportsTo === targetId) {
+      throw AppError.badRequest("Bot 不能将直属上级设为自己", "VALIDATION_ERROR", {
+        field: "reportsTo",
+      });
+    }
+    const byId = new Map(existingBots.map((b) => [b.id, b]));
+    const manager = byId.get(reportsTo);
+    if (!manager) {
+      throw AppError.badRequest(`指定的直属上级 Bot 不存在: ${reportsTo}`, "VALIDATION_ERROR", {
+        field: "reportsTo",
+      });
+    }
+    // Walk up reporting chain to guarantee zero cycles
+    const visited = new Set<string>([targetId]);
+    let cursor: string | undefined = reportsTo;
+    while (cursor) {
+      if (visited.has(cursor)) {
+        throw AppError.badRequest("组织汇报关系存在循环引用，已拦截", "VALIDATION_ERROR", {
+          field: "reportsTo",
+        });
+      }
+      visited.add(cursor);
+      cursor = cursor === targetId ? reportsTo : byId.get(cursor)?.reportsTo;
+    }
+    return reportsTo;
+  }
 
   listBots(): BotRecord[] {
     const raw = readJsonSafe<unknown>(this.botsFile(), []);
-    return Array.isArray(raw) ? (raw as BotRecord[]) : [];
+    if (!Array.isArray(raw)) return [];
+    return (raw as BotRecord[]).map((b) => this.normalizeBotRecord(b));
   }
 
   getBot(botId: string): BotRecord | null {
     return this.listBots().find((b) => b.id === botId) ?? null;
+  }
+
+  findBotByIdOrName(idOrName: string): BotRecord | null {
+    const trimmed = typeof idOrName === "string" ? idOrName.trim() : "";
+    if (!trimmed) return null;
+    const all = this.listBots();
+    return (
+      all.find((b) => b.id === trimmed) ??
+      all.find((b) => b.name.toLowerCase() === trimmed.toLowerCase()) ??
+      null
+    );
   }
 
   createBot(input: BotDraftInput): BotRecord {
@@ -147,12 +242,20 @@ export class BotStore {
       });
     }
 
+    const existing = this.listBots();
     const now = new Date().toISOString();
     const id = `bot-${Date.now().toString(36)}-${crypto.randomBytes(3).toString("hex")}`;
+    const tier: BotRoleTier = input.tier ?? "worker";
+    const reportsTo = this.validateHierarchy(existing, id, tier, input.reportsTo);
+    const roleTitle = input.roleTitle?.trim();
+
     const record: BotRecord = {
       id,
       name,
       description: (input.description ?? "").trim(),
+      tier,
+      ...(roleTitle ? { roleTitle } : {}),
+      ...(reportsTo ? { reportsTo } : {}),
       framework: input.framework,
       frameworkConfig: { ...(input.frameworkConfig ?? {}) },
       enabled: input.enabled ?? true,
@@ -162,7 +265,7 @@ export class BotStore {
       updatedAt: now,
     };
 
-    const all = [record, ...this.listBots()];
+    const all = [record, ...existing];
     writeJsonAtomic(this.botsFile(), all, 0o600);
     ensureDir(this.botDir(id), 0o700);
     return record;
@@ -182,10 +285,20 @@ export class BotStore {
       });
     }
 
+    const nextTier: BotRoleTier = patch.tier ?? current.tier ?? "worker";
+    const candidateReportsTo =
+      patch.reportsTo !== undefined ? patch.reportsTo : current.reportsTo;
+    const nextReportsTo = this.validateHierarchy(all, botId, nextTier, candidateReportsTo);
+    const nextRoleTitle =
+      patch.roleTitle !== undefined ? patch.roleTitle.trim() : current.roleTitle;
+
     const updated: BotRecord = {
       ...current,
       name: nextName,
       description: patch.description !== undefined ? patch.description.trim() : current.description,
+      tier: nextTier,
+      roleTitle: nextRoleTitle || undefined,
+      reportsTo: nextReportsTo,
       framework: patch.framework ?? current.framework,
       frameworkConfig: patch.frameworkConfig ? { ...patch.frameworkConfig } : current.frameworkConfig,
       enabled: patch.enabled !== undefined ? patch.enabled : current.enabled,
@@ -193,6 +306,8 @@ export class BotStore {
       avatarShape: patch.avatarShape ?? current.avatarShape,
       updatedAt: new Date().toISOString(),
     };
+    if (!updated.roleTitle) delete updated.roleTitle;
+    if (!updated.reportsTo) delete updated.reportsTo;
 
     all[idx] = updated;
     writeJsonAtomic(this.botsFile(), all, 0o600);
@@ -201,8 +316,17 @@ export class BotStore {
 
   deleteBot(botId: string): boolean {
     const all = this.listBots();
-    const next = all.filter((b) => b.id !== botId);
-    if (next.length === all.length) return false;
+    const removed = all.find((b) => b.id === botId);
+    if (!removed) return false;
+    const next = all
+      .filter((b) => b.id !== botId)
+      .map((b) => {
+        if (b.reportsTo !== botId) return b;
+        const fallbackParent = removed.reportsTo && removed.reportsTo !== b.id ? removed.reportsTo : undefined;
+        const copy = { ...b, reportsTo: fallbackParent };
+        if (!copy.reportsTo) delete copy.reportsTo;
+        return copy;
+      });
     writeJsonAtomic(this.botsFile(), next, 0o600);
     for (const [code, entry] of this.pairCodes.entries()) {
       if (entry.botId === botId) this.pairCodes.delete(code);
@@ -215,7 +339,7 @@ export class BotStore {
     return true;
   }
 
-  // ── Per-Bot Multi-Project Sessions ────────────────────────────────────────
+  // ── Per-Bot Workspace Folders & Dynamic Multi-Folder Scope ────────────────
 
   private projectsFile(botId: string): string {
     return path.join(this.botDir(botId), "projects.json");
@@ -223,36 +347,52 @@ export class BotStore {
 
   private deriveProjectName(workingDir?: string): string {
     const trimmed = (workingDir ?? "").trim().replace(/\/+$/, "");
-    if (!trimmed || trimmed === "~") return "默认项目";
+    if (!trimmed || trimmed === "~") return "默认目录";
     const base = path.basename(trimmed);
-    return base || "默认项目";
+    return base || "默认目录";
   }
 
-  getProjectsState(botId: string): { activeProjectId: string; projects: BotProjectRecord[] } {
+  getProjectsState(botId: string): BotWorkspaceState {
     const bot = this.getBot(botId);
     const file = this.projectsFile(botId);
-    const raw = readJsonSafe<{ activeProjectId?: string; projects?: BotProjectRecord[] } | null>(file, null);
+    const raw = readJsonSafe<{
+      activeProjectId?: string;
+      selectedProjectIds?: string[];
+      projects?: BotProjectRecord[];
+    } | null>(file, null);
     if (raw && Array.isArray(raw.projects) && raw.projects.length > 0) {
-      const validActive = raw.projects.some((p) => p.id === raw.activeProjectId)
-        ? raw.activeProjectId!
-        : raw.projects[0].id;
-      return { activeProjectId: validActive, projects: raw.projects };
+      const validIds = new Set(raw.projects.map((p) => p.id));
+      const fallbackActive =
+        raw.activeProjectId && validIds.has(raw.activeProjectId)
+          ? raw.activeProjectId
+          : raw.projects[0].id;
+      const selectedProjectIds = Array.isArray(raw.selectedProjectIds)
+        ? [...new Set(raw.selectedProjectIds.filter((id) => typeof id === "string" && validIds.has(id)))]
+        : [fallbackActive];
+      const activeProjectId = selectedProjectIds[0] ?? fallbackActive;
+      return {
+        activeProjectId,
+        selectedProjectIds,
+        projects: raw.projects,
+      };
     }
     const now = bot?.createdAt || new Date().toISOString();
     const workingDir = bot?.frameworkConfig.workingDir?.trim() || "";
-    const legacySession = this.readLegacySessionId(botId);
     const fallback: BotProjectRecord = {
       id: "default",
       name: this.deriveProjectName(workingDir),
       workingDir,
-      ...(legacySession ? { sessionId: legacySession } : {}),
       createdAt: now,
       updatedAt: now,
     };
-    return { activeProjectId: "default", projects: [fallback] };
+    return {
+      activeProjectId: "default",
+      selectedProjectIds: ["default"],
+      projects: [fallback],
+    };
   }
 
-  private saveProjectsState(botId: string, state: { activeProjectId: string; projects: BotProjectRecord[] }): void {
+  private saveProjectsState(botId: string, state: BotWorkspaceState): void {
     writeJsonAtomic(this.projectsFile(botId), state, 0o600);
   }
 
@@ -261,13 +401,43 @@ export class BotStore {
     return state.projects.find((p) => p.id === state.activeProjectId) ?? state.projects[0];
   }
 
+  getSelectedProjects(botId: string): BotProjectRecord[] {
+    const state = this.getProjectsState(botId);
+    const byId = new Map(state.projects.map((p) => [p.id, p]));
+    const ordered: BotProjectRecord[] = [];
+    for (const id of state.selectedProjectIds) {
+      const hit = byId.get(id);
+      if (hit) ordered.push(hit);
+    }
+    return ordered;
+  }
+
+  getSelectedDirs(botId: string): string[] {
+    const bot = this.getBot(botId);
+    const selected = this.getSelectedProjects(botId);
+    if (selected.length === 0) return [];
+    const dirs: string[] = [];
+    for (const proj of selected) {
+      const dir = proj.workingDir.trim() || (proj.id === "default" ? bot?.frameworkConfig.workingDir?.trim() || "" : "");
+      if (dir && !dirs.includes(dir)) {
+        dirs.push(dir);
+      }
+    }
+    return dirs;
+  }
+
   addProject(
     botId: string,
-    input: { name?: string; workingDir: string; activate?: boolean },
-  ): { project: BotProjectRecord; activeProjectId: string; projects: BotProjectRecord[] } {
+    input: {
+      name?: string;
+      workingDir: string;
+      activate?: boolean;
+      replaceSelection?: boolean;
+    },
+  ): { project: BotProjectRecord } & BotWorkspaceState {
     if (!this.getBot(botId)) throw AppError.notFound("BOT_NOT_FOUND", `Bot 不存在: ${botId}`);
     const workingDir = (input.workingDir ?? "").trim();
-    if (!workingDir) throw AppError.badRequest("项目目录不能为空", "VALIDATION_ERROR", { field: "workingDir" });
+    if (!workingDir) throw AppError.badRequest("文件夹路径不能为空", "VALIDATION_ERROR", { field: "workingDir" });
     const state = this.getProjectsState(botId);
     const now = new Date().toISOString();
     const project: BotProjectRecord = {
@@ -278,8 +448,19 @@ export class BotStore {
       updatedAt: now,
     };
     const nextProjects = [...state.projects, project];
-    const activeProjectId = input.activate ? project.id : state.activeProjectId;
-    const nextState = { activeProjectId, projects: nextProjects };
+    let selectedProjectIds = state.selectedProjectIds;
+    let activeProjectId = state.activeProjectId;
+    if (input.activate) {
+      selectedProjectIds = input.replaceSelection
+        ? [project.id]
+        : [project.id, ...state.selectedProjectIds.filter((id) => id !== project.id)];
+      activeProjectId = project.id;
+    }
+    const nextState: BotWorkspaceState = {
+      activeProjectId,
+      selectedProjectIds,
+      projects: nextProjects,
+    };
     this.saveProjectsState(botId, nextState);
     return { project, ...nextState };
   }
@@ -288,25 +469,27 @@ export class BotStore {
     botId: string,
     projectId: string,
     patch: { name?: string; workingDir?: string },
-  ): { project: BotProjectRecord; activeProjectId: string; projects: BotProjectRecord[]; dirChanged: boolean } {
+  ): { project: BotProjectRecord; dirChanged: boolean } & BotWorkspaceState {
     if (!this.getBot(botId)) throw AppError.notFound("BOT_NOT_FOUND", `Bot 不存在: ${botId}`);
     const state = this.getProjectsState(botId);
     const idx = state.projects.findIndex((p) => p.id === projectId);
-    if (idx === -1) throw AppError.notFound("PROJECT_NOT_FOUND", `项目不存在: ${projectId}`);
+    if (idx === -1) throw AppError.notFound("PROJECT_NOT_FOUND", `文件夹不存在: ${projectId}`);
     const prev = state.projects[idx];
     const nextDir = patch.workingDir !== undefined ? patch.workingDir.trim() : prev.workingDir;
-    if (!nextDir) throw AppError.badRequest("项目目录不能为空", "VALIDATION_ERROR", { field: "workingDir" });
+    if (!nextDir) throw AppError.badRequest("文件夹路径不能为空", "VALIDATION_ERROR", { field: "workingDir" });
     const dirChanged = nextDir !== prev.workingDir;
     const updated: BotProjectRecord = {
       ...prev,
       name: patch.name !== undefined ? (patch.name.trim() || this.deriveProjectName(nextDir)).slice(0, 60) : prev.name,
       workingDir: nextDir,
-      ...(dirChanged ? { sessionId: undefined } : {}),
       updatedAt: new Date().toISOString(),
     };
-    if (dirChanged) delete updated.sessionId;
     const nextProjects = state.projects.map((p, i) => (i === idx ? updated : p));
-    const nextState = { activeProjectId: state.activeProjectId, projects: nextProjects };
+    const nextState: BotWorkspaceState = {
+      activeProjectId: state.activeProjectId,
+      selectedProjectIds: state.selectedProjectIds,
+      projects: nextProjects,
+    };
     this.saveProjectsState(botId, nextState);
     return { project: updated, ...nextState, dirChanged };
   }
@@ -314,93 +497,225 @@ export class BotStore {
   deleteProject(
     botId: string,
     projectId: string,
-  ): { activeProjectId: string; projects: BotProjectRecord[]; activeChanged: boolean } {
+  ): { activeChanged: boolean } & BotWorkspaceState {
     if (!this.getBot(botId)) throw AppError.notFound("BOT_NOT_FOUND", `Bot 不存在: ${botId}`);
     const state = this.getProjectsState(botId);
     if (state.projects.length <= 1) {
-      throw AppError.conflict("CONFLICT", "至少保留一个项目");
+      throw AppError.conflict("CONFLICT", "至少保留一个工作文件夹书签");
     }
     const nextProjects = state.projects.filter((p) => p.id !== projectId);
     if (nextProjects.length === state.projects.length) {
-      throw AppError.notFound("PROJECT_NOT_FOUND", `项目不存在: ${projectId}`);
+      throw AppError.notFound("PROJECT_NOT_FOUND", `文件夹不存在: ${projectId}`);
     }
-    const activeChanged = state.activeProjectId === projectId;
-    const activeProjectId = activeChanged ? nextProjects[0].id : state.activeProjectId;
-    const nextState = { activeProjectId, projects: nextProjects };
+    // Merge any legacy messages under projects/<projectId> before removing bookmark metadata
+    this.ensureUnifiedMessages(botId);
+    const nextSelected = state.selectedProjectIds.filter((id) => id !== projectId);
+    const activeChanged = state.activeProjectId === projectId || nextSelected.length !== state.selectedProjectIds.length;
+    const activeProjectId =
+      nextSelected[0] ??
+      (state.activeProjectId !== projectId ? state.activeProjectId : nextProjects[0].id);
+    const nextState: BotWorkspaceState = {
+      activeProjectId,
+      selectedProjectIds: nextSelected,
+      projects: nextProjects,
+    };
     this.saveProjectsState(botId, nextState);
-    if (projectId !== "default") {
-      try {
-        fs.rmSync(path.join(this.botDir(botId), "projects", projectId), { recursive: true, force: true });
-      } catch {
-        // best-effort cleanup
+    return { ...nextState, activeChanged };
+  }
+
+  setSelectedProjects(botId: string, projectIds: string[]): BotWorkspaceState {
+    if (!this.getBot(botId)) throw AppError.notFound("BOT_NOT_FOUND", `Bot 不存在: ${botId}`);
+    const state = this.getProjectsState(botId);
+    const validIds = new Set(state.projects.map((p) => p.id));
+    const deduped: string[] = [];
+    for (const rawId of projectIds) {
+      const id = rawId.trim();
+      if (!id) continue;
+      if (!validIds.has(id)) {
+        throw AppError.notFound("PROJECT_NOT_FOUND", `文件夹不存在: ${id}`);
+      }
+      if (!deduped.includes(id)) {
+        deduped.push(id);
       }
     }
-    return { ...nextState, activeChanged };
+    const activeProjectId =
+      deduped[0] ?? (validIds.has(state.activeProjectId) ? state.activeProjectId : state.projects[0].id);
+    const nextState: BotWorkspaceState = {
+      activeProjectId,
+      selectedProjectIds: deduped,
+      projects: state.projects,
+    };
+    this.saveProjectsState(botId, nextState);
+    return nextState;
   }
 
   setActiveProject(
     botId: string,
     projectId: string,
-  ): { project: BotProjectRecord; activeProjectId: string; projects: BotProjectRecord[] } {
+  ): { project: BotProjectRecord } & BotWorkspaceState {
     if (!this.getBot(botId)) throw AppError.notFound("BOT_NOT_FOUND", `Bot 不存在: ${botId}`);
     const state = this.getProjectsState(botId);
     const target = state.projects.find((p) => p.id === projectId);
-    if (!target) throw AppError.notFound("PROJECT_NOT_FOUND", `项目不存在: ${projectId}`);
-    const nextState = { activeProjectId: target.id, projects: state.projects };
-    this.saveProjectsState(botId, nextState);
+    if (!target) throw AppError.notFound("PROJECT_NOT_FOUND", `文件夹不存在: ${projectId}`);
+    const nextState = this.setSelectedProjects(botId, [target.id]);
     return { project: target, ...nextState };
   }
 
-  // ── Session Handle Persistence ────────────────────────────────────────────
+  // ── Single Continuous Per-Bot Session Handle ──────────────────────────────
 
-  private readLegacySessionId(botId: string): string | undefined {
-    const data = readJsonSafe<{ sessionId?: string }>(path.join(this.botDir(botId), "session.json"), {});
-    return typeof data.sessionId === "string" && data.sessionId ? data.sessionId : undefined;
+  private sessionFile(botId: string): string {
+    return path.join(this.botDir(botId), "session.json");
   }
 
-  getSavedSessionId(botId: string, projectId?: string): string | undefined {
-    const state = this.getProjectsState(botId);
-    const targetId = projectId || state.activeProjectId;
-    const proj = state.projects.find((p) => p.id === targetId);
-    if (proj?.sessionId) return proj.sessionId;
-    if (targetId === "default") return this.readLegacySessionId(botId);
-    return undefined;
-  }
+  getSavedSession(botId: string): { sessionId?: string; baseCwd?: string } {
+    const data = readJsonSafe<{ sessionId?: string; baseCwd?: string }>(this.sessionFile(botId), {});
+    if (typeof data.sessionId === "string" && data.sessionId) {
+      return {
+        sessionId: data.sessionId,
+        ...(typeof data.baseCwd === "string" && data.baseCwd ? { baseCwd: data.baseCwd } : {}),
+      };
+    }
 
-  saveSessionId(botId: string, sessionId: string, projectId?: string): void {
-    const state = this.getProjectsState(botId);
-    const targetId = projectId || state.activeProjectId;
-    const idx = state.projects.findIndex((p) => p.id === targetId);
-    if (idx !== -1) {
-      const nextProjects = state.projects.map((p, i) =>
-        i === idx ? { ...p, sessionId, updatedAt: new Date().toISOString() } : p,
+    // Legacy fallback: promote existing project-level sessionId once so existing Bots keep continuity
+    const rawProjects = readJsonSafe<{
+      activeProjectId?: string;
+      projects?: BotProjectRecord[];
+    } | null>(this.projectsFile(botId), null);
+    if (rawProjects && Array.isArray(rawProjects.projects)) {
+      const activeHit = rawProjects.projects.find(
+        (p) => p.id === rawProjects.activeProjectId && typeof p.sessionId === "string" && p.sessionId,
       );
-      this.saveProjectsState(botId, { activeProjectId: state.activeProjectId, projects: nextProjects });
+      const anyHit = activeHit ?? rawProjects.projects.find((p) => typeof p.sessionId === "string" && p.sessionId);
+      if (anyHit?.sessionId) {
+        const promotedCwd = anyHit.workingDir?.trim() || undefined;
+        this.saveSessionId(botId, anyHit.sessionId, promotedCwd);
+        return { sessionId: anyHit.sessionId, ...(promotedCwd ? { baseCwd: promotedCwd } : {}) };
+      }
     }
-    if (targetId === "default") {
-      writeJsonAtomic(path.join(this.botDir(botId), "session.json"), {
+    return {};
+  }
+
+  getSavedSessionId(botId: string, _legacyProjectId?: string): string | undefined {
+    return this.getSavedSession(botId).sessionId;
+  }
+
+  saveSessionId(botId: string, sessionId: string, baseCwd?: string): void {
+    const prev = readJsonSafe<{ sessionId?: string; baseCwd?: string }>(this.sessionFile(botId), {});
+    const resolvedBaseCwd = baseCwd?.trim() || prev.baseCwd;
+    writeJsonAtomic(
+      this.sessionFile(botId),
+      {
         sessionId,
+        ...(resolvedBaseCwd ? { baseCwd: resolvedBaseCwd } : {}),
         updatedAt: new Date().toISOString(),
-      });
+      },
+      0o600,
+    );
+  }
+
+  // ── Unified Continuous Per-Bot Message Timeline ───────────────────────────
+
+  private messagesFile(botId: string): string {
+    return path.join(this.botDir(botId), "messages.jsonl");
+  }
+
+  private parseJsonlMessages(filePath: string): BotMessageRecord[] {
+    if (!fs.existsSync(filePath)) return [];
+    try {
+      const lines = fs.readFileSync(filePath, "utf-8").split("\n").filter((l) => l.trim().length > 0);
+      const out: BotMessageRecord[] = [];
+      for (const line of lines) {
+        try {
+          out.push(JSON.parse(line) as BotMessageRecord);
+        } catch {
+          // skip corrupted partial line
+        }
+      }
+      return out;
+    } catch {
+      return [];
     }
   }
 
-  // ── Per-Bot / Per-Project Message Timeline ────────────────────────────────
+  /**
+   * Non-destructively merges any legacy `<botId>/projects/<projId>/messages.jsonl` timelines
+   * into the single unified `<botId>/messages.jsonl` timeline sorted chronologically.
+   */
+  private ensureUnifiedMessages(botId: string): void {
+    if (this.unifiedMessageBots.has(botId)) return;
+    this.unifiedMessageBots.add(botId);
 
-  private messagesFile(botId: string, projectId?: string): string {
-    const resolvedId = projectId || this.getProjectsState(botId).activeProjectId;
-    if (!resolvedId || resolvedId === "default") {
-      return path.join(this.botDir(botId), "messages.jsonl");
+    const legacyProjectsRoot = path.join(this.botDir(botId), "projects");
+    if (!fs.existsSync(legacyProjectsRoot)) return;
+
+    let subDirs: fs.Dirent[] = [];
+    try {
+      subDirs = fs.readdirSync(legacyProjectsRoot, { withFileTypes: true }).filter((d) => d.isDirectory());
+    } catch {
+      return;
     }
-    const safeId = resolvedId.replace(/[^a-zA-Z0-9_-]/g, "");
-    return path.join(this.botDir(botId), "projects", safeId || "default", "messages.jsonl");
+
+    const legacyFiles: string[] = [];
+    for (const dir of subDirs) {
+      const candidate = path.join(legacyProjectsRoot, dir.name, "messages.jsonl");
+      if (fs.existsSync(candidate)) {
+        legacyFiles.push(candidate);
+      }
+    }
+    if (legacyFiles.length === 0) return;
+
+    const mainFile = this.messagesFile(botId);
+    const mergedById = new Map<string, { rec: BotMessageRecord; order: number }>();
+    let seq = 0;
+
+    for (const rec of this.parseJsonlMessages(mainFile)) {
+      if (rec?.id) mergedById.set(rec.id, { rec, order: seq++ });
+    }
+    for (const file of legacyFiles) {
+      for (const rec of this.parseJsonlMessages(file)) {
+        if (rec?.id && !mergedById.has(rec.id)) {
+          mergedById.set(rec.id, { rec, order: seq++ });
+        }
+      }
+    }
+
+    const sorted = [...mergedById.values()]
+      .sort((a, b) => {
+        const ta = Date.parse(a.rec.ts || "");
+        const tb = Date.parse(b.rec.ts || "");
+        if (Number.isFinite(ta) && Number.isFinite(tb) && ta !== tb) {
+          return ta - tb;
+        }
+        return a.order - b.order;
+      })
+      .map((item) => item.rec);
+
+    ensureDir(path.dirname(mainFile), 0o700);
+    const tmp = `${mainFile}.tmp.${process.pid}.${Date.now()}`;
+    const body = sorted.length > 0 ? `${sorted.map((r) => JSON.stringify(r)).join("\n")}\n` : "";
+    fs.writeFileSync(tmp, body, { encoding: "utf-8", mode: 0o600 });
+    try {
+      fs.chmodSync(tmp, 0o600);
+    } catch {
+      // best-effort
+    }
+    fs.renameSync(tmp, mainFile);
+
+    for (const file of legacyFiles) {
+      try {
+        fs.renameSync(file, `${file}.migrated`);
+      } catch {
+        // best-effort archive
+      }
+    }
   }
 
   appendMessage(
     botId: string,
     entry: Omit<BotMessageRecord, "id" | "ts"> & { id?: string; ts?: string },
-    projectId?: string,
+    _legacyProjectId?: string,
   ): BotMessageRecord {
+    this.ensureUnifiedMessages(botId);
     const record: BotMessageRecord = {
       id: entry.id || `m-${Date.now().toString(36)}-${crypto.randomBytes(3).toString("hex")}`,
       ts: entry.ts || new Date().toISOString(),
@@ -412,32 +727,319 @@ export class BotStore {
       ...(entry.reasoning ? { reasoning: entry.reasoning } : {}),
       ...(entry.meta ? { meta: entry.meta } : {}),
       ...(entry.tools && entry.tools.length > 0 ? { tools: entry.tools } : {}),
+      ...(entry.scopedDirs && entry.scopedDirs.length > 0 ? { scopedDirs: entry.scopedDirs } : {}),
+      ...(entry.collab ? { collab: entry.collab } : {}),
     };
-    const file = this.messagesFile(botId, projectId);
+    const file = this.messagesFile(botId);
     ensureDir(path.dirname(file), 0o700);
     fs.appendFileSync(file, `${JSON.stringify(record)}\n`, { encoding: "utf-8", mode: 0o600 });
     return record;
   }
 
-  listMessages(botId: string, limit = 200, projectId?: string): BotMessageRecord[] {
-    const file = this.messagesFile(botId, projectId);
+  listMessages(botId: string, limit = 200, _legacyProjectId?: string): BotMessageRecord[] {
+    this.ensureUnifiedMessages(botId);
+    const file = this.messagesFile(botId);
     if (!fs.existsSync(file)) return [];
     const cap = Math.min(Math.max(1, limit), 1000);
+    const all = this.parseJsonlMessages(file);
+    return all.slice(-cap);
+  }
+
+  // ── Shared Single-Sandbox Blackboard (<HUB_DIR>/state/blackboard) ─────────
+
+  private blackboardFile(): string {
+    return path.join(this.hubDir, "state", "blackboard", "entries.json");
+  }
+
+  listBlackboardEntries(): BotBlackboardEntry[] {
+    const raw = readJsonSafe<unknown>(this.blackboardFile(), []);
+    return Array.isArray(raw) ? (raw as BotBlackboardEntry[]) : [];
+  }
+
+  getBlackboardEntry(key: string): BotBlackboardEntry | null {
+    const normalized = key.trim();
+    if (!normalized) return null;
+    return this.listBlackboardEntries().find((e) => e.key === normalized) ?? null;
+  }
+
+  upsertBlackboardEntry(input: {
+    key: string;
+    title?: string;
+    content: string;
+    authorBotId: string;
+    authorBotName: string;
+    scopedDirs?: string[];
+  }): BotBlackboardEntry {
+    const key = input.key.trim();
+    if (!key || !/^[a-zA-Z0-9._:/-]{1,80}$/.test(key)) {
+      throw AppError.badRequest(
+        "黑板 key 不能为空且仅允许字母、数字及 . _ : / -（最长 80 字符）",
+        "VALIDATION_ERROR",
+        { field: "key" },
+      );
+    }
+    const content = input.content.trim();
+    if (!content) {
+      throw AppError.badRequest("黑板内容不能为空", "VALIDATION_ERROR", { field: "content" });
+    }
+    const all = this.listBlackboardEntries();
+    const entry: BotBlackboardEntry = {
+      key,
+      title: (input.title?.trim() || key).slice(0, 120),
+      content,
+      authorBotId: input.authorBotId,
+      authorBotName: input.authorBotName,
+      ...(input.scopedDirs && input.scopedDirs.length > 0 ? { scopedDirs: input.scopedDirs } : {}),
+      updatedAt: new Date().toISOString(),
+    };
+    const idx = all.findIndex((e) => e.key === key);
+    const next = idx === -1 ? [entry, ...all] : all.map((e, i) => (i === idx ? entry : e));
+    writeJsonAtomic(this.blackboardFile(), next, 0o600);
+    return entry;
+  }
+
+  deleteBlackboardEntry(key: string): boolean {
+    const normalized = key.trim();
+    const all = this.listBlackboardEntries();
+    const next = all.filter((e) => e.key !== normalized);
+    if (next.length === all.length) return false;
+    writeJsonAtomic(this.blackboardFile(), next, 0o600);
+    return true;
+  }
+
+  // ── Per-Bot Async Mailbox (<botId>/mailbox.jsonl) ─────────────────────────
+
+  private mailboxFile(botId: string): string {
+    return path.join(this.botDir(botId), "mailbox.jsonl");
+  }
+
+  private parseMailboxLines(filePath: string): BotMailboxMessage[] {
+    if (!fs.existsSync(filePath)) return [];
     try {
-      const lines = fs.readFileSync(file, "utf-8").split("\n").filter((l) => l.trim().length > 0);
-      const slice = lines.slice(-cap);
-      const out: BotMessageRecord[] = [];
-      for (const line of slice) {
+      const lines = fs.readFileSync(filePath, "utf-8").split("\n").filter((l) => l.trim().length > 0);
+      const out: BotMailboxMessage[] = [];
+      for (const line of lines) {
         try {
-          out.push(JSON.parse(line) as BotMessageRecord);
+          out.push(JSON.parse(line) as BotMailboxMessage);
         } catch {
-          // skip corrupted partial line
+          // ignore malformed line
         }
       }
       return out;
     } catch {
       return [];
     }
+  }
+
+  private writeMailboxLinesAtomic(botId: string, messages: BotMailboxMessage[]): void {
+    const file = this.mailboxFile(botId);
+    ensureDir(path.dirname(file), 0o700);
+    const tmp = `${file}.tmp.${process.pid}.${Date.now()}`;
+    const body = messages.length > 0 ? `${messages.map((m) => JSON.stringify(m)).join("\n")}\n` : "";
+    fs.writeFileSync(tmp, body, { encoding: "utf-8", mode: 0o600 });
+    try {
+      fs.chmodSync(tmp, 0o600);
+    } catch {
+      // best-effort
+    }
+    fs.renameSync(tmp, file);
+  }
+
+  appendMailboxMessage(input: {
+    fromBotId: string;
+    fromBotName: string;
+    fromTier: BotRoleTier | "human";
+    toBotId: string;
+    toBotName: string;
+    kind?: MailboxMessageKind;
+    subject?: string;
+    body: string;
+    taskId?: string;
+    guidedDirs?: string[];
+    hopCount?: number;
+  }): BotMailboxMessage {
+    if (!this.getBot(input.toBotId)) {
+      throw AppError.notFound("BOT_NOT_FOUND", `收件方 Bot 不存在: ${input.toBotId}`);
+    }
+    const body = input.body.trim();
+    if (!body) {
+      throw AppError.badRequest("邮件正文 body 不能为空", "VALIDATION_ERROR", { field: "body" });
+    }
+    const kind: MailboxMessageKind = input.kind ?? "ask";
+    const subject = (input.subject?.trim() || body.split("\n")[0] || "协同消息").slice(0, 120);
+    const record: BotMailboxMessage = {
+      id: `mail-${Date.now().toString(36)}-${crypto.randomBytes(3).toString("hex")}`,
+      ts: new Date().toISOString(),
+      fromBotId: input.fromBotId,
+      fromBotName: input.fromBotName,
+      fromTier: input.fromTier,
+      toBotId: input.toBotId,
+      toBotName: input.toBotName,
+      kind,
+      subject,
+      body,
+      ...(input.taskId?.trim() ? { taskId: input.taskId.trim() } : {}),
+      ...(input.guidedDirs && input.guidedDirs.length > 0 ? { guidedDirs: input.guidedDirs } : {}),
+      hopCount: Math.max(1, input.hopCount ?? 1),
+      status: "unread",
+    };
+    const file = this.mailboxFile(input.toBotId);
+    ensureDir(path.dirname(file), 0o700);
+    fs.appendFileSync(file, `${JSON.stringify(record)}\n`, { encoding: "utf-8", mode: 0o600 });
+    return record;
+  }
+
+  listMailboxMessages(
+    botId: string,
+    opts?: { status?: "unread" | "read" | "all"; limit?: number },
+  ): BotMailboxMessage[] {
+    if (!this.getBot(botId)) throw AppError.notFound("BOT_NOT_FOUND", `Bot 不存在: ${botId}`);
+    const all = this.parseMailboxLines(this.mailboxFile(botId));
+    const statusFilter = opts?.status ?? "all";
+    const filtered = statusFilter === "all" ? all : all.filter((m) => m.status === statusFilter);
+    const cap = Math.min(Math.max(1, opts?.limit ?? 50), 200);
+    return filtered.slice(-cap);
+  }
+
+  countUnreadMailbox(botId: string): number {
+    const all = this.parseMailboxLines(this.mailboxFile(botId));
+    let count = 0;
+    for (const m of all) {
+      if (m.status === "unread") count++;
+    }
+    return count;
+  }
+
+  consumeUnreadMailbox(botId: string, messageIds?: string[]): BotMailboxMessage[] {
+    if (!this.getBot(botId)) throw AppError.notFound("BOT_NOT_FOUND", `Bot 不存在: ${botId}`);
+    const all = this.parseMailboxLines(this.mailboxFile(botId));
+    if (all.length === 0) return [];
+    const targetSet = messageIds && messageIds.length > 0 ? new Set(messageIds) : null;
+    const now = new Date().toISOString();
+    const consumed: BotMailboxMessage[] = [];
+    const next = all.map((m) => {
+      if (m.status === "unread" && (!targetSet || targetSet.has(m.id))) {
+        const readMsg: BotMailboxMessage = { ...m, status: "read", readAt: now };
+        consumed.push(readMsg);
+        return readMsg;
+      }
+      return m;
+    });
+    if (consumed.length > 0) {
+      this.writeMailboxLinesAtomic(botId, next);
+    }
+    return consumed;
+  }
+
+  // ── Shared Hierarchical Swarm Task Board (<HUB_DIR>/state/swarm/tasks.json) ─
+
+  private swarmTasksFile(): string {
+    return path.join(this.hubDir, "state", "swarm", "tasks.json");
+  }
+
+  listSwarmTasks(filter?: {
+    assigneeBotId?: string;
+    creatorBotId?: string;
+    status?: SwarmTaskStatus;
+  }): SwarmTaskRecord[] {
+    const raw = readJsonSafe<unknown>(this.swarmTasksFile(), []);
+    const list = Array.isArray(raw) ? (raw as SwarmTaskRecord[]) : [];
+    return list.filter((t) => {
+      if (filter?.assigneeBotId && t.assigneeBotId !== filter.assigneeBotId) return false;
+      if (filter?.creatorBotId && t.creatorBotId !== filter.creatorBotId) return false;
+      if (filter?.status && t.status !== filter.status) return false;
+      return true;
+    });
+  }
+
+  getSwarmTask(taskId: string): SwarmTaskRecord | null {
+    const id = taskId.trim();
+    if (!id) return null;
+    return this.listSwarmTasks().find((t) => t.id === id) ?? null;
+  }
+
+  createSwarmTask(input: {
+    title: string;
+    description?: string;
+    acceptance?: string;
+    creatorBotId: string;
+    creatorBotName: string;
+    assigneeBotId: string;
+    assigneeBotName: string;
+    parentTaskId?: string;
+    guidedDirs?: string[];
+  }): SwarmTaskRecord {
+    const title = input.title.trim();
+    if (!title) {
+      throw AppError.badRequest("任务标题 title 不能为空", "VALIDATION_ERROR", { field: "title" });
+    }
+    const now = new Date().toISOString();
+    const record: SwarmTaskRecord = {
+      id: `task-${Date.now().toString(36)}-${crypto.randomBytes(3).toString("hex")}`,
+      title: title.slice(0, 160),
+      description: (input.description ?? "").trim(),
+      ...(input.acceptance?.trim() ? { acceptance: input.acceptance.trim() } : {}),
+      status: "pending",
+      creatorBotId: input.creatorBotId,
+      creatorBotName: input.creatorBotName,
+      assigneeBotId: input.assigneeBotId,
+      assigneeBotName: input.assigneeBotName,
+      ...(input.parentTaskId?.trim() ? { parentTaskId: input.parentTaskId.trim() } : {}),
+      ...(input.guidedDirs && input.guidedDirs.length > 0 ? { guidedDirs: input.guidedDirs } : {}),
+      wakeHopsUsed: 0,
+      createdAt: now,
+      updatedAt: now,
+    };
+    const all = [record, ...this.listSwarmTasks()];
+    writeJsonAtomic(this.swarmTasksFile(), all, 0o600);
+    return record;
+  }
+
+  updateSwarmTask(
+    taskId: string,
+    patch: {
+      status?: SwarmTaskStatus;
+      assigneeBotId?: string;
+      assigneeBotName?: string;
+      resultSummary?: string;
+      acceptance?: string;
+      guidedDirs?: string[];
+    },
+  ): SwarmTaskRecord {
+    const all = this.listSwarmTasks();
+    const idx = all.findIndex((t) => t.id === taskId.trim());
+    if (idx === -1) {
+      throw AppError.notFound("TASK_NOT_FOUND", `蜂群任务不存在: ${taskId}`);
+    }
+    if (patch.status !== undefined && !VALID_TASK_STATUSES.has(patch.status)) {
+      throw AppError.badRequest(`非法的任务状态: ${String(patch.status)}`, "VALIDATION_ERROR", {
+        field: "status",
+      });
+    }
+    const cur = all[idx];
+    const updated: SwarmTaskRecord = {
+      ...cur,
+      ...(patch.status !== undefined ? { status: patch.status } : {}),
+      ...(patch.assigneeBotId !== undefined ? { assigneeBotId: patch.assigneeBotId } : {}),
+      ...(patch.assigneeBotName !== undefined ? { assigneeBotName: patch.assigneeBotName } : {}),
+      ...(patch.resultSummary !== undefined ? { resultSummary: patch.resultSummary.trim() } : {}),
+      ...(patch.acceptance !== undefined ? { acceptance: patch.acceptance.trim() } : {}),
+      ...(patch.guidedDirs !== undefined ? { guidedDirs: patch.guidedDirs } : {}),
+      updatedAt: new Date().toISOString(),
+    };
+    all[idx] = updated;
+    writeJsonAtomic(this.swarmTasksFile(), all, 0o600);
+    return updated;
+  }
+
+  incrementTaskWakeHops(taskId: string): number {
+    const all = this.listSwarmTasks();
+    const idx = all.findIndex((t) => t.id === taskId.trim());
+    if (idx === -1) return 0;
+    const nextHops = (all[idx].wakeHopsUsed ?? 0) + 1;
+    all[idx] = { ...all[idx], wakeHopsUsed: nextHops, updatedAt: new Date().toISOString() };
+    writeJsonAtomic(this.swarmTasksFile(), all, 0o600);
+    return nextHops;
   }
 
   // ── Unified Per-Bot Channel Allowlists ────────────────────────────────────

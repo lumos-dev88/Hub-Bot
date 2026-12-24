@@ -3,17 +3,20 @@ import { Avatar, IconCheck } from "@/icons";
 import {
   AGENT_FRAMEWORKS,
   AVATAR_SHAPES,
+  BOT_ROLE_TIERS,
   defaultFrameworkConfig,
   getModelOptionsForBot,
   type AgentFrameworkId,
   type BotConfig,
   type BotDraft,
   type BotFrameworkConfig,
+  type BotRoleTier,
 } from "./catalog";
 
 interface BotModalProps {
   open: boolean;
   initialBot?: BotConfig | null;
+  allBots?: BotConfig[];
   initialStep?: 1 | 2;
   onClose: () => void;
   onSave: (draft: BotDraft) => void;
@@ -35,6 +38,7 @@ export function BotModal(props: BotModalProps) {
 
 function BotModalContent({
   initialBot,
+  allBots = [],
   initialStep = 1,
   onClose,
   onSave,
@@ -42,6 +46,9 @@ function BotModalContent({
   const [step, setStep] = useState<1 | 2>(initialStep);
   const [name, setName] = useState(() => initialBot?.name ?? "");
   const [description, setDescription] = useState(() => initialBot?.description ?? "");
+  const [tier, setTier] = useState<BotRoleTier>(() => initialBot?.tier ?? "worker");
+  const [roleTitle, setRoleTitle] = useState(() => initialBot?.roleTitle ?? "");
+  const [reportsTo, setReportsTo] = useState(() => initialBot?.reportsTo ?? "");
   const [framework, setFramework] = useState<AgentFrameworkId>(
     () => initialBot?.framework ?? "antigravity",
   );
@@ -157,6 +164,9 @@ function BotModalContent({
     onSave({
       name: name.trim(),
       description: description.trim(),
+      tier,
+      roleTitle: roleTitle.trim() || undefined,
+      reportsTo: tier === "leader" ? "" : reportsTo.trim(),
       framework,
       frameworkConfig,
       avatarSeed,
@@ -341,14 +351,81 @@ function BotModalContent({
                     setName(e.target.value);
                     if (error) setError("");
                   }}
-                  placeholder="例如：前端 Review 助手 / 值班研发 Bot"
+                  placeholder="例如：总架构领导人 / 前端负责人 / 测试回归员工"
                   style={inputStyle}
                   autoFocus
                 />
               </div>
 
               <div>
-                <label style={labelStyle}>角色说明（可选）</label>
+                <label style={labelStyle}>三层蜂群层级（组织角色）</label>
+                <div style={{ display: "grid", gridTemplateColumns: "repeat(3, 1fr)", gap: 8 }}>
+                  {BOT_ROLE_TIERS.map((opt) => {
+                    const active = tier === opt.id;
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => {
+                          setTier(opt.id);
+                          if (opt.id === "leader") setReportsTo("");
+                        }}
+                        style={{
+                          padding: "9px 10px",
+                          borderRadius: 10,
+                          textAlign: "left",
+                          background: active ? "rgba(99,102,241,0.14)" : "rgba(255,255,255,0.02)",
+                          border: active ? "1px solid var(--indigo-border)" : "1px solid var(--border-soft)",
+                          display: "flex",
+                          flexDirection: "column",
+                          gap: 3,
+                        }}
+                      >
+                        <span style={{ fontSize: 12, fontWeight: 600, color: "var(--text-0)" }}>
+                          {opt.label}
+                        </span>
+                        <span style={{ fontSize: 10.5, color: "var(--text-3)", lineHeight: 1.4 }}>
+                          {opt.hint}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div style={{ display: "grid", gridTemplateColumns: tier === "leader" ? "1fr" : "1fr 1fr", gap: 10 }}>
+                <div>
+                  <label style={labelStyle}>岗位头衔（可选）</label>
+                  <input
+                    value={roleTitle}
+                    onChange={(e) => setRoleTitle(e.target.value)}
+                    placeholder="如：全局总控 / 前端技术负责人 / UI 自动化员工"
+                    style={inputStyle}
+                  />
+                </div>
+                {tier !== "leader" && (
+                  <div>
+                    <label style={labelStyle}>直属汇报上级（可选）</label>
+                    <select
+                      value={reportsTo}
+                      onChange={(e) => setReportsTo(e.target.value)}
+                      style={inputStyle}
+                    >
+                      <option value="">未指定直属上级</option>
+                      {allBots
+                        .filter((b) => b.id !== initialBot?.id)
+                        .map((b) => (
+                          <option key={b.id} value={b.id}>
+                            {b.name} ({b.tier === "leader" ? "L1 领导人" : b.tier === "lead" ? "L2 负责人" : "L3 员工"})
+                          </option>
+                        ))}
+                    </select>
+                  </div>
+                )}
+              </div>
+
+              <div>
+                <label style={labelStyle}>角色职责说明（可选）</label>
                 <textarea
                   value={description}
                   onChange={(e) => setDescription(e.target.value)}

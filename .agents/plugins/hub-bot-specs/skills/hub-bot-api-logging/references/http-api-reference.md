@@ -34,11 +34,14 @@ export interface ApiErrorEnvelope {
 | `error.code` | HTTP 状态码 | 触发场景说明 |
 | :--- | :---: | :--- |
 | `UNAUTHORIZED` | `401` | 缺少凭证、Bearer Token 不匹配、Dashboard Cookie 无效或登录口令错误 |
+| `FORBIDDEN` | `403` | 当前 Bot 层级角色（如 `worker` / `lead`）无权执行高阶组织操作（如 `recruit_agent`） |
 | `INVALID_JSON` | `400` | 请求体无法解析为合法 JSON |
 | `VALIDATION_ERROR` | `400` | 请求体非 JSON 对象、必填字段缺失、类型或枚举值非法（`details.field` 标明字段） |
 | `CHANNEL_NOT_SUPPORTED` | `400` | 渠道类型不在 `"wechat" \| "dingtalk" \| "feishu" \| "devtailor"` 范围内 |
 | `BOT_NOT_FOUND` | `404` | 指定 `botId` 不存在 |
 | `PROJECT_NOT_FOUND` | `404` | 指定 `projectId` 在目标 Bot 下不存在 |
+| `TASK_NOT_FOUND` | `404` | 指定蜂群任务 `taskId` 不存在 |
+| `BLACKBOARD_ENTRY_NOT_FOUND` | `404` | 指定共享黑板 `key` 不存在 |
 | `TOKEN_NOT_FOUND` | `404` | 待吊销的 DevTailor 设备 `tokenId` 不存在 |
 | `ROUTE_NOT_FOUND` | `404` | 请求的 HTTP 方法或 API 路径未注册 |
 | `CONFLICT` | `409` | 资源状态冲突（如尝试删除最后一个保留项目或渠道未运行） |
@@ -90,15 +93,17 @@ interface BotRuntimeView {
     activeTurns: number;
     currentModelId?: string;
     availableModels?: Array<{ modelId: string; name: string }>;
+    lockedWriteDirs?: string[];
   };
   projects: Array<{
     id: string;
     name: string;
     workingDir: string;
-    sessionId?: string;
     createdAt: string;
     updatedAt: string;
   }>;
+  selectedProjectIds: string[];
+  selectedDirs: string[];
   activeProjectId: string;
   channels: Array<{
     type: "wechat" | "dingtalk" | "feishu" | "devtailor";
@@ -124,18 +129,31 @@ interface BotRuntimeView {
 | :--- | :--- | :--- |
 | `GET /api/bots` | 无 | `200` → `{ bots: BotRuntimeView[] }` |
 | `POST /api/bots` | `{ name, framework, description?, enabled?, avatarSeed?, avatarShape?, frameworkConfig? }` | `201` → `{ bot: BotRuntimeView }` |
+| `GET /api/bots/org-chart` | 无 | `200` → `{ leaders, leads, workers, tasksSummary }` |
+| `POST /api/bots/recruit` | `{ callerBotId?, name, tier: "lead" \| "worker", roleTitle?, description?, reportsTo?, framework?, guidedDirs? }` | `201` → `{ bot: BotRuntimeView }` |
+| `GET /api/bots/tasks` | Query: `?assigneeBotId=&status=` | `200` → `{ tasks: SwarmTaskRecord[] }` |
+| `POST /api/bots/tasks` | `{ callerBotId?, title, assignee, description?, acceptance?, guidedDirs?, notifyAssignee? }` | `201` → `{ task, mailResult? }` |
+| `PATCH /api/bots/tasks/:taskId` | `{ status?, resultSummary?, acceptance?, guidedDirs? }` | `200` → `{ task: SwarmTaskRecord }` |
+| `GET /api/bots/:botId/mailbox` | Query: `?status=all\|unread\|read&limit=50` | `200` → `{ unreadCount, messages: BotMailboxMessage[] }` |
+| `POST /api/bots/:botId/mailbox/send` | `{ to, body, kind?, subject?, taskId?, guidedDirs?, autoWake? }` | `201` → `{ message, autoWakeScheduled, wakeSkippedReason? }` |
+| `POST /api/bots/:botId/mailbox/read` | `{ messageIds?: string[] }` | `200` → `{ markedCount, unreadCount }` |
 | `GET /api/bots/fs/browse` | Query: `?path=<dir>` | `200` → `{ currentPath, parentPath, dirs: Array<{ name, path, isGitRepo }> }` |
+| `GET /api/bots/blackboard` | 无 | `200` → `{ entries: BotBlackboardEntry[], writeLeases: Array<{ dir, holderBotId, acquiredAt }> }` |
+| `PUT /api/bots/blackboard` | `{ key, content, title?, authorBotId?, scopedDirs? }` | `200` → `{ entry: BotBlackboardEntry }` |
+| `DELETE /api/bots/blackboard/:key` | 无 | `200` → `{ deleted: true, key }` |
 | `GET /api/bots/:botId` | 无 | `200` → `{ bot: BotRuntimeView }` |
 | `PATCH /api/bots/:botId` | `Partial<BotDraftInput>` | `200` → `{ bot: BotRuntimeView }` |
 | `DELETE /api/bots/:botId` | 无 | `200` → `{ deleted: true, botId }` |
 | `POST /api/bots/:botId/start` | 无 | `200` → `{ bot: BotRuntimeView }` |
 | `POST /api/bots/:botId/stop` | 无 | `200` → `{ bot: BotRuntimeView }` |
 | `POST /api/bots/:botId/interrupt` | 无 | `200` → `{ interrupted: boolean }` |
-| `GET /api/bots/:botId/messages` | Query: `?projectId=&limit=200` | `200` → `{ messages: BotMessageRecord[] }` |
+| `POST /api/bots/:botId/collaborate` | `{ toBotId, goal, mode?: "consult" \| "delegate_edit", scopedDirs?, acceptance? }` | `200` → `{ collaboration: PeerBotCollabResult }` |
+| `GET /api/bots/:botId/messages` | Query: `?limit=200` | `200` → `{ messages: BotMessageRecord[] }`（单 Bot 统一连续时间线） |
 | `GET /api/bots/:botId/logs` | Query: `?level=&module=&limit=100` | `200` → `{ logs: LogRecord[] }` |
 | `POST /api/bots/:botId/test-message` | `{ text: string }` | `200` → `{ reply, sessionId?, stopReason? }` |
-| `GET /api/bots/:botId/projects` | 无 | `200` → `{ activeProjectId, projects }` |
-| `POST /api/bots/:botId/projects` | `{ workingDir, name?, activate? }` | `201` → `{ bot: BotRuntimeView }` |
+| `GET /api/bots/:botId/projects` | 无 | `200` → `{ activeProjectId, selectedProjectIds, selectedDirs, projects }` |
+| `POST /api/bots/:botId/projects` | `{ workingDir, name?, activate?, replaceSelection? }` | `201` → `{ bot: BotRuntimeView }` |
+| `PUT /api/bots/:botId/projects/selection` | `{ selectedProjectIds: string[] }`（支持 `[]` 只读纯对话与 `1..N` 多目录作用域） | `200` → `{ bot: BotRuntimeView }` |
 | `PATCH /api/bots/:botId/projects/:projectId` | `{ name?, workingDir? }` | `200` → `{ bot: BotRuntimeView }` |
 | `DELETE /api/bots/:botId/projects/:projectId` | 无 | `200` → `{ bot: BotRuntimeView }` |
 | `POST /api/bots/:botId/projects/:projectId/activate` | 无 | `200` → `{ bot: BotRuntimeView }` |

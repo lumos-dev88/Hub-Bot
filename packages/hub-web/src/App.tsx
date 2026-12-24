@@ -10,7 +10,7 @@ import { BotModal } from "@/features/bots/BotModal";
 import { BotsWorkbench } from "@/features/bots/BotsWorkbench";
 import { ChannelBindModal } from "@/features/bots/ChannelBindModal";
 import type { BotChannelType, BotConfig } from "@/features/bots/catalog";
-import { resolveSelectedBotId, useBotsStore } from "@/features/bots/useBotsStore";
+import { deriveBotsFromViews, resolveSelectedBotId, useBotsStore } from "@/features/bots/useBotsStore";
 
 class ErrorBoundary extends Component<React.PropsWithChildren, { error: Error | null }> {
   state: { error: Error | null } = { error: null };
@@ -203,6 +203,7 @@ export default function App() {
       <BotModal
         open={modalOpen}
         initialBot={editingBot}
+        allBots={deriveBotsFromViews(serverViews, {})}
         initialStep={modalStep}
         onClose={() => setModalOpen(false)}
         onSave={(draft) => void saveBot(draft, editingBot?.id)}

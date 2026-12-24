@@ -25,9 +25,14 @@
 2. **权限与脱敏**：运行时目录 `0o700`，凭证与 `hub.log` 统一 `0o600` 原子写入（防符号链接穿透）；公开 API 视图与日志严禁泄露明文 `token` / `clientSecret` / `appSecret` / `dtk_*`。
 3. **外发文件沙箱与子进程净化**：渠道外发本地文件必须经 `validateOutboundLocalFilePath` 校验位于 `sendable/`、`devtailor/images/` 或 `<botDir>/media/` 内；拉起 Agent 子进程必须经 `sealChildEnv` 剥离宿主 IDE 会话环境变量。
 
-## 4. 按需加载专项 Skills 路由
+## 4. 项目管理与任务追踪（Linear 优先）
+
+- 本仓库（`hub-bot`）的所有架构演进、功能拆解与 Issue 跟踪统一通过 **Linear MCP（`linear_linear`，项目：`Hub-Bot 层级蜂群与多 Agent 平台` `P-SAN-2`）** 维护，**不再使用滴答清单（`dida` CLI）**。
+
+## 5. 按需加载专项 Skills 路由
 
 涉及具体模块开发或排障时，**必须先读取对应 Skill**：
 - 修改/新增 HTTP 接口、错误码、前端/CLI 解包或日志打印 → 读取 `hub-bot-api-logging`
 - 修改 `BotRuntimeManager`、`BotStore`、`AcpAdapter`/`ClaudeAdapter`/`CodexAdapter`、动态 MCP 工具组或自举重启 → 读取 `hub-bot-architecture`
 - 修改微信 / 钉钉 / 飞书 / DevTailor 渠道或 `hub-bot` CLI 部署/迁移/诊断 → 读取 `hub-bot-channels-ops`
+- 设计、在 OpenPencil 绘制或开发 Hub-Bot 电脑端桌面 UI 与组件 → 读取 `hub-bot-desktop-ui`（含完整 `DESIGN.md`）

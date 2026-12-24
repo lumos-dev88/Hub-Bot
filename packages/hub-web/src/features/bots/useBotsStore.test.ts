@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, test } from "bun:test";
 import type { ServerBotView } from "./api";
+import { buildOrgSidebarTree } from "./catalog";
 import {
   deriveBotsFromViews,
   deriveChannelsByBot,
@@ -181,7 +182,15 @@ describe("useBotsStore", () => {
       type: "project_switched",
       botId: "b1",
       activeProjectId: "proj-2",
+      selectedProjectIds: ["proj-2", "proj-1"],
       projects: [
+        {
+          id: "proj-1",
+          name: "hub-bot",
+          workingDir: "~/代码/devtailor-hub",
+          createdAt: "2026-12-24T00:00:00.000Z",
+          updatedAt: "2026-12-24T00:00:00.000Z",
+        },
         {
           id: "proj-2",
           name: "next-proj",
@@ -194,6 +203,64 @@ describe("useBotsStore", () => {
 
     state = useBotsStore.getState();
     expect(state.serverViews[0].activeProjectId).toBe("proj-2");
-    expect(state.serverViews[0].projects?.[0].name).toBe("next-proj");
+    expect(state.serverViews[0].selectedProjectIds).toEqual(["proj-2", "proj-1"]);
+    // Messages remain unified and untouched when workspace folder scope changes!
+    expect(state.messagesByBot.b1.map((m) => m.id)).toEqual(["m-user-1", "m-bot-1"]);
+
+    store.applyWsEvent("b1", {
+      type: "mailbox_updated",
+      botId: "b1",
+      unreadMailCount: 3,
+    });
+    state = useBotsStore.getState();
+    expect(state.serverViews[0].runtime.unreadMailCount).toBe(3);
+  });
+
+  test("buildOrgSidebarTree nests L3 workers under L2 leads and keeps unassigned workers visible", () => {
+    const vLeader = makeServerView("leader-1");
+    vLeader.bot.tier = "leader";
+    vLeader.bot.name = "总架构领导人";
+
+    const vLeadFe = makeServerView("lead-fe");
+    vLeadFe.bot.tier = "lead";
+    vLeadFe.bot.reportsTo = "leader-1";
+    vLeadFe.bot.name = "前端负责人";
+
+    const vLeadBe = makeServerView("lead-be");
+    vLeadBe.bot.tier = "lead";
+    vLeadBe.bot.reportsTo = "leader-1";
+    vLeadBe.bot.name = "后端负责人";
+
+    const vWorkerFe = makeServerView("worker-fe");
+    vWorkerFe.bot.tier = "worker";
+    vWorkerFe.bot.reportsTo = "lead-fe";
+    vWorkerFe.bot.name = "前端开发 Agent";
+
+    const vWorkerUnassigned = makeServerView("worker-free");
+    vWorkerUnassigned.bot.tier = "worker";
+    vWorkerUnassigned.bot.reportsTo = "leader-1"; // reports directly to L1, not an L2 lead
+    vWorkerUnassigned.bot.name = "机动QA Agent";
+
+    const bots = deriveBotsFromViews(
+      [vLeader, vLeadFe, vLeadBe, vWorkerFe, vWorkerUnassigned],
+      {},
+    );
+    const tree = buildOrgSidebarTree(bots);
+
+    expect(tree.leaders.map((b) => b.id)).toEqual(["leader-1"]);
+    expect(tree.departments).toHaveLength(2);
+    expect(tree.departments[0].lead.id).toBe("lead-fe");
+    expect(tree.departments[0].members.map((m) => m.id)).toEqual(["worker-fe"]);
+    expect(tree.departments[1].lead.id).toBe("lead-be");
+    expect(tree.departments[1].members).toEqual([]);
+    expect(tree.unassignedWorkers.map((w) => w.id)).toEqual(["worker-free"]);
+
+    // When unassigned worker moves under lead-be, it moves out of unassignedWorkers into lead-be's members
+    const movedBots = bots.map((b) =>
+      b.id === "worker-free" ? { ...b, reportsTo: "lead-be" } : b,
+    );
+    const movedTree = buildOrgSidebarTree(movedBots);
+    expect(movedTree.unassignedWorkers).toEqual([]);
+    expect(movedTree.departments[1].members.map((m) => m.id)).toEqual(["worker-free"]);
   });
 });

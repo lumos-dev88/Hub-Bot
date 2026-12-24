@@ -377,5 +377,36 @@ describe("Adapter executable verification & MCP mounting", () => {
       finalText: "Codex 回复成功",
       sessionId: "codex-thread-777",
     });
+
+    // Multi-folder scope & read-only scope resume checks on CodexAdapter + ClaudeAdapter
+    const extraDirA = path.join(tmpDir, "extra-a");
+    const extraDirB = path.join(tmpDir, "extra-b");
+    fs.mkdirSync(extraDirA, { recursive: true });
+    fs.mkdirSync(extraDirB, { recursive: true });
+
+    await adapter.sendPrompt({
+      text: "跨目录修改",
+      primaryWorkingDir: tmpDir,
+      editableDirs: [tmpDir, extraDirA, extraDirB],
+    });
+    const resumedCapture = JSON.parse(fs.readFileSync(captureFile, "utf8")) as { argv: string[] };
+    const resumeIdx = resumedCapture.argv.indexOf("resume");
+    const addDirIdx = resumedCapture.argv.indexOf("--add-dir");
+    expect(resumeIdx).toBeGreaterThan(0);
+    // --add-dir MUST appear before `resume <thread_id>` in Codex CLI
+    expect(addDirIdx).toBeGreaterThan(0);
+    expect(addDirIdx).toBeLessThan(resumeIdx);
+    expect(resumedCapture.argv).toContain("--all");
+    expect(resumedCapture.argv).toContain(extraDirA);
+    expect(resumedCapture.argv).toContain(extraDirB);
+
+    await adapter.sendPrompt({
+      text: "只读咨询",
+      primaryWorkingDir: tmpDir,
+      editableDirs: [],
+      readOnlyScope: true,
+    });
+    const roCapture = JSON.parse(fs.readFileSync(captureFile, "utf8")) as { argv: string[] };
+    expect(roCapture.argv.slice(0, 3)).toEqual(["exec", "-s", "read-only"]);
   });
 });

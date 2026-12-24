@@ -51,6 +51,9 @@ export interface CliBotView {
     id: string;
     name: string;
     description?: string;
+    tier?: "leader" | "lead" | "worker";
+    roleTitle?: string;
+    reportsTo?: string;
     framework: string;
     frameworkConfig?: {
       model?: string;
@@ -64,18 +67,24 @@ export interface CliBotView {
     lastError?: string;
     activeTurns?: number;
     currentModelId?: string;
+    unreadMailCount?: number;
   };
   projects?: CliBotProject[];
+  selectedProjectIds?: string[];
+  selectedDirs?: string[];
   activeProjectId?: string;
   channels?: CliBotChannelSummary[];
 }
 
 export type ApiErrorCode =
   | "UNAUTHORIZED"
+  | "FORBIDDEN"
   | "INVALID_JSON"
   | "VALIDATION_ERROR"
   | "BOT_NOT_FOUND"
   | "PROJECT_NOT_FOUND"
+  | "TASK_NOT_FOUND"
+  | "BLACKBOARD_ENTRY_NOT_FOUND"
   | "TOKEN_NOT_FOUND"
   | "CHANNEL_NOT_SUPPORTED"
   | "ROUTE_NOT_FOUND"
@@ -645,7 +654,19 @@ export async function probeHubStatus(opts: {
 }
 
 export function resolveActiveProjectDir(view: CliBotView): string {
+  if (Array.isArray(view.selectedProjectIds) && view.selectedProjectIds.length === 0) {
+    return "(全局访问)";
+  }
+  if (Array.isArray(view.selectedDirs) && view.selectedDirs.length > 0) {
+    return view.selectedDirs.join(", ");
+  }
   const projects = view.projects ?? [];
+  if (Array.isArray(view.selectedProjectIds) && view.selectedProjectIds.length > 0 && projects.length > 0) {
+    const dirs = view.selectedProjectIds
+      .map((id) => projects.find((p) => p.id === id)?.workingDir?.trim())
+      .filter((d): d is string => Boolean(d));
+    if (dirs.length > 0) return dirs.join(", ");
+  }
   if (projects.length > 0) {
     const active =
       projects.find((p) => p.id === view.activeProjectId) ?? projects[0];
@@ -761,8 +782,10 @@ export function formatHubProbeReport(
                 : "○ stopped";
         const projectDir = resolveActiveProjectDir(view);
         const channelsText = formatBoundChannelsSummary(view.channels, { onlyBound: true });
+        const tierBadge = view.bot.tier ? ` (${view.bot.tier})` : "";
+        const mailTip = view.runtime.unreadMailCount ? ` · 未读邮件:${view.runtime.unreadMailCount}` : "";
         lines.push(
-          `  • ${view.bot.name} (${view.bot.id}) [${view.bot.framework}] — ${runtimeIcon}`,
+          `  • ${view.bot.name}${tierBadge} (${view.bot.id}) [${view.bot.framework}] — ${runtimeIcon}${mailTip}`,
         );
         lines.push(`    项目目录: ${projectDir}`);
         lines.push(`    绑定渠道: ${channelsText}`);
@@ -829,7 +852,7 @@ export function formatBotsTable(bots: CliBotView[]): string {
     framework: "框架",
     status: "运行态",
     channels: "已上线/绑定渠道",
-    projectDir: "当前活跃项目目录",
+    projectDir: "当前作用目录",
   };
 
   const widthOf = (key: keyof typeof headers) => {

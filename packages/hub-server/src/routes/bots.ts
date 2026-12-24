@@ -28,11 +28,23 @@ import type {
   BotChannelType,
   BotDraftInput,
   BotFrameworkConfig,
+  BotRoleTier,
+  MailboxMessageKind,
+  SwarmTaskStatus,
   WsBotSocketData,
 } from "../bots/types.js";
 
 const VALID_CHANNEL_TYPES = new Set<BotChannelType>(["wechat", "dingtalk", "feishu", "devtailor"]);
 const VALID_FRAMEWORKS = new Set<AgentFrameworkId>(["antigravity", "claude-code", "codex", "custom"]);
+const VALID_TIERS = new Set<BotRoleTier>(["leader", "lead", "worker"]);
+const VALID_MAIL_KINDS = new Set<MailboxMessageKind>(["assign", "report", "ask", "notice"]);
+const VALID_TASK_STATUSES = new Set<SwarmTaskStatus>([
+  "pending",
+  "in_progress",
+  "review",
+  "completed",
+  "blocked",
+]);
 
 function parseFrameworkConfig(raw: unknown): BotFrameworkConfig | undefined {
   if (raw === undefined || raw === null) return undefined;
@@ -127,10 +139,17 @@ export async function handleBotRoutes(
       if (!VALID_FRAMEWORKS.has(frameworkRaw)) {
         throw AppError.badRequest(`不支持的 Agent 框架: ${frameworkRaw}`, "VALIDATION_ERROR", { field: "framework" });
       }
+      const tierRaw = optionalString(body, "tier");
+      if (tierRaw !== undefined && !VALID_TIERS.has(tierRaw as BotRoleTier)) {
+        throw AppError.badRequest(`不支持的组织层级: ${tierRaw}`, "VALIDATION_ERROR", { field: "tier" });
+      }
       const draft: BotDraftInput = {
         name,
         framework: frameworkRaw,
         description: optionalString(body, "description"),
+        tier: tierRaw as BotRoleTier | undefined,
+        roleTitle: optionalString(body, "roleTitle"),
+        reportsTo: optionalString(body, "reportsTo"),
         enabled: optionalBoolean(body, "enabled"),
         avatarSeed: optionalNumber(body, "avatarSeed"),
         avatarShape: optionalString(body, "avatarShape"),
@@ -140,11 +159,127 @@ export async function handleBotRoutes(
       return apiOk(requestId, { bot: view }, { status: 201 });
     }
 
+    // GET /bots/org-chart
+    if (req.method === "GET" && routePath === "/bots/org-chart") {
+      return apiOk(requestId, manager.getOrgChart());
+    }
+
+    // POST /bots/recruit (Three-Tier Swarm staff recruitment)
+    if (req.method === "POST" && routePath === "/bots/recruit") {
+      const body = await parseJsonObject(req);
+      const callerBotId = optionalString(body, "callerBotId") ?? "human";
+      const name = requireNonEmptyString(body, "name", "Agent 名称");
+      const tierRaw = requireNonEmptyString(body, "tier", "组织层级");
+      if (tierRaw !== "lead" && tierRaw !== "worker") {
+        throw AppError.badRequest("recruit 仅支持创建 lead 或 worker", "VALIDATION_ERROR", {
+          field: "tier",
+        });
+      }
+      const fwRaw = optionalString(body, "framework");
+      if (fwRaw !== undefined && !VALID_FRAMEWORKS.has(fwRaw as AgentFrameworkId)) {
+        throw AppError.badRequest(`不支持的 Agent 框架: ${fwRaw}`, "VALIDATION_ERROR", { field: "framework" });
+      }
+      const recruited = await manager.recruitAgentStaff(callerBotId, {
+        name,
+        tier: tierRaw,
+        roleTitle: optionalString(body, "roleTitle"),
+        description: optionalString(body, "description"),
+        reportsTo: optionalString(body, "reportsTo"),
+        framework: fwRaw as AgentFrameworkId | undefined,
+        frameworkConfig: parseFrameworkConfig(body.frameworkConfig),
+        guidedDirs: optionalStringArray(body, "guidedDirs"),
+      });
+      return apiOk(requestId, { bot: recruited }, { status: 201 });
+    }
+
+    // Shared Swarm Task Board routes: /bots/tasks...
+    if (routePath === "/bots/tasks" || routePath.startsWith("/bots/tasks/")) {
+      if (req.method === "GET" && routePath === "/bots/tasks") {
+        const url = new URL(req.url);
+        const assigneeBotId = url.searchParams.get("assigneeBotId")?.trim() || undefined;
+        const statusRaw = url.searchParams.get("status")?.trim() || undefined;
+        const status =
+          statusRaw && VALID_TASK_STATUSES.has(statusRaw as SwarmTaskStatus)
+            ? (statusRaw as SwarmTaskStatus)
+            : undefined;
+        return apiOk(requestId, {
+          tasks: manager.store.listSwarmTasks({ assigneeBotId, status }),
+        });
+      }
+      if (req.method === "POST" && routePath === "/bots/tasks") {
+        const body = await parseJsonObject(req);
+        const callerBotId = optionalString(body, "callerBotId") ?? "human";
+        const title = requireNonEmptyString(body, "title", "任务标题");
+        const assignee = requireNonEmptyString(body, "assignee", "任务执行人");
+        const created = manager.createTeamTask(callerBotId, {
+          title,
+          description: optionalString(body, "description"),
+          acceptance: optionalString(body, "acceptance"),
+          assignee,
+          parentTaskId: optionalString(body, "parentTaskId"),
+          guidedDirs: optionalStringArray(body, "guidedDirs"),
+          notifyAssignee: optionalBoolean(body, "notifyAssignee"),
+        });
+        return apiOk(requestId, created, { status: 201 });
+      }
+      if (req.method === "PATCH" && routePath.startsWith("/bots/tasks/")) {
+        const taskId = decodeURIComponent(routePath.slice("/bots/tasks/".length));
+        const body = await parseJsonObject(req);
+        const statusRaw = optionalString(body, "status");
+        if (statusRaw !== undefined && !VALID_TASK_STATUSES.has(statusRaw as SwarmTaskStatus)) {
+          throw AppError.badRequest(`非法的任务状态: ${statusRaw}`, "VALIDATION_ERROR", {
+            field: "status",
+          });
+        }
+        const task = manager.store.updateSwarmTask(taskId, {
+          status: statusRaw as SwarmTaskStatus | undefined,
+          resultSummary: optionalString(body, "resultSummary"),
+          acceptance: optionalString(body, "acceptance"),
+          guidedDirs: optionalStringArray(body, "guidedDirs"),
+        });
+        return apiOk(requestId, { task });
+      }
+    }
+
     // GET /bots/fs/browse?path=<dir>
     if (req.method === "GET" && routePath === "/bots/fs/browse") {
       const url = new URL(req.url);
       const listing = browseDirectories(url.searchParams.get("path"));
       return apiOk(requestId, listing);
+    }
+
+    // Shared single-sandbox Blackboard routes: /bots/blackboard...
+    if (routePath === "/bots/blackboard" || routePath.startsWith("/bots/blackboard/")) {
+      if (req.method === "GET" && routePath === "/bots/blackboard") {
+        return apiOk(requestId, {
+          entries: manager.store.listBlackboardEntries(),
+          writeLeases: manager.getLockedWriteDirs(),
+        });
+      }
+      if (req.method === "PUT" && routePath === "/bots/blackboard") {
+        const body = await parseJsonObject(req);
+        const key = requireNonEmptyString(body, "key", "黑板 key");
+        const content = requireNonEmptyString(body, "content", "黑板内容");
+        const title = optionalString(body, "title");
+        const authorBotId = optionalString(body, "authorBotId") ?? "dashboard";
+        const authorBot = manager.store.getBot(authorBotId);
+        const scopedDirs = optionalStringArray(body, "scopedDirs");
+        const entry = manager.store.upsertBlackboardEntry({
+          key,
+          title,
+          content,
+          authorBotId,
+          authorBotName: authorBot?.name ?? "控制台",
+          scopedDirs,
+        });
+        return apiOk(requestId, { entry });
+      }
+      if (req.method === "DELETE" && routePath.startsWith("/bots/blackboard/")) {
+        const rawKey = decodeURIComponent(routePath.slice("/bots/blackboard/".length));
+        const deleted = manager.store.deleteBlackboardEntry(rawKey);
+        if (!deleted) throw AppError.notFound("BLACKBOARD_ENTRY_NOT_FOUND", `黑板条目不存在: ${rawKey}`);
+        return apiOk(requestId, { deleted: true, key: rawKey });
+      }
     }
 
     const segments = routePath.split("/").filter(Boolean); // ["bots", botId, ...]
@@ -166,6 +301,17 @@ export async function handleBotRoutes(
       const patch: Partial<BotDraftInput> = {};
       if (body.name !== undefined) patch.name = requireNonEmptyString(body, "name", "Bot 名称");
       if (body.description !== undefined) patch.description = optionalString(body, "description");
+      if (body.tier !== undefined) {
+        const tierRaw = requireNonEmptyString(body, "tier", "组织层级");
+        if (!VALID_TIERS.has(tierRaw as BotRoleTier)) {
+          throw AppError.badRequest(`不支持的组织层级: ${tierRaw}`, "VALIDATION_ERROR", {
+            field: "tier",
+          });
+        }
+        patch.tier = tierRaw as BotRoleTier;
+      }
+      if (body.roleTitle !== undefined) patch.roleTitle = optionalString(body, "roleTitle") ?? "";
+      if (body.reportsTo !== undefined) patch.reportsTo = optionalString(body, "reportsTo") ?? "";
       if (body.framework !== undefined) {
         const fw = requireNonEmptyString(body, "framework", "Agent 框架") as AgentFrameworkId;
         if (!VALID_FRAMEWORKS.has(fw)) {
@@ -229,26 +375,42 @@ export async function handleBotRoutes(
       return apiOk(requestId, { logs });
     }
 
-    // Per-Bot Multi-Project routes: /bots/:botId/projects...
+    // Per-Bot Multi-Folder Workspace Scope routes: /bots/:botId/projects...
     if (segments[2] === "projects") {
       if (!manager.getBotView(botId)) {
         throw AppError.notFound("BOT_NOT_FOUND", `Bot 不存在: ${botId}`);
       }
       if (req.method === "GET" && segments.length === 3) {
         const state = manager.store.getProjectsState(botId);
-        return apiOk(requestId, state);
+        return apiOk(requestId, {
+          ...state,
+          selectedDirs: manager.store.getSelectedDirs(botId),
+        });
       }
       if (req.method === "POST" && segments.length === 3) {
         const body = await parseJsonObject(req);
-        const workingDir = requireNonEmptyString(body, "workingDir", "项目目录");
+        const workingDir = requireNonEmptyString(body, "workingDir", "文件夹路径");
         const name = optionalString(body, "name");
         const activate = optionalBoolean(body, "activate");
+        const replaceSelection = optionalBoolean(body, "replaceSelection");
         const view = await manager.addProject(botId, {
           name,
           workingDir,
           activate: activate === true,
+          replaceSelection: replaceSelection === true,
         });
         return apiOk(requestId, { bot: view }, { status: 201 });
+      }
+      if (req.method === "PUT" && segments.length === 4 && segments[3] === "selection") {
+        const body = await parseJsonObject(req);
+        if (!Array.isArray(body.selectedProjectIds)) {
+          throw AppError.badRequest("selectedProjectIds 必须是字符串数组", "VALIDATION_ERROR", {
+            field: "selectedProjectIds",
+          });
+        }
+        const selectedProjectIds = optionalStringArray(body, "selectedProjectIds") ?? [];
+        const view = await manager.setSelectedProjects(botId, selectedProjectIds);
+        return apiOk(requestId, { bot: view });
       }
       const projectId = segments[3];
       if (!projectId) {
@@ -270,6 +432,80 @@ export async function handleBotRoutes(
         const view = await manager.switchProject(botId, projectId);
         return apiOk(requestId, { bot: view });
       }
+    }
+
+    // Per-Bot Async Mailbox routes: /bots/:botId/mailbox...
+    if (segments[2] === "mailbox") {
+      if (!manager.getBotView(botId)) {
+        throw AppError.notFound("BOT_NOT_FOUND", `Bot 不存在: ${botId}`);
+      }
+      if (req.method === "GET" && segments.length === 3) {
+        const url = new URL(req.url);
+        const statusParam = url.searchParams.get("status");
+        const status: "unread" | "read" | "all" =
+          statusParam === "unread" || statusParam === "read" ? statusParam : "all";
+        const limitRaw = Number.parseInt(url.searchParams.get("limit") ?? "50", 10);
+        const messages = manager.store.listMailboxMessages(botId, {
+          status,
+          limit: Number.isFinite(limitRaw) ? limitRaw : 50,
+        });
+        return apiOk(requestId, {
+          unreadCount: manager.store.countUnreadMailbox(botId),
+          messages,
+        });
+      }
+      if (req.method === "POST" && segments.length === 4 && segments[3] === "send") {
+        const body = await parseJsonObject(req);
+        const to = requireNonEmptyString(body, "to", "收件方 Bot");
+        const mailBody = requireNonEmptyString(body, "body", "邮件正文");
+        const kindRaw = optionalString(body, "kind") ?? "ask";
+        if (!VALID_MAIL_KINDS.has(kindRaw as MailboxMessageKind)) {
+          throw AppError.badRequest(`非法的邮件类型: ${kindRaw}`, "VALIDATION_ERROR", { field: "kind" });
+        }
+        const fromBotId = optionalString(body, "fromBotId") ?? botId;
+        const result = manager.sendMailboxMessage({
+          fromBotId,
+          to,
+          kind: kindRaw as MailboxMessageKind,
+          subject: optionalString(body, "subject"),
+          body: mailBody,
+          taskId: optionalString(body, "taskId"),
+          guidedDirs: optionalStringArray(body, "guidedDirs"),
+          autoWake: optionalBoolean(body, "autoWake"),
+        });
+        return apiOk(requestId, result, { status: 201 });
+      }
+      if (req.method === "POST" && segments.length === 4 && segments[3] === "read") {
+        const body = await parseJsonObject(req);
+        const messageIds = optionalStringArray(body, "messageIds");
+        const consumed = manager.store.consumeUnreadMailbox(botId, messageIds);
+        return apiOk(requestId, {
+          markedCount: consumed.length,
+          unreadCount: manager.store.countUnreadMailbox(botId),
+        });
+      }
+    }
+
+    // POST /bots/:botId/collaborate (Structured single-sandbox peer Bot collaboration)
+    if (req.method === "POST" && segments.length === 3 && segments[2] === "collaborate") {
+      const body = await parseJsonObject(req);
+      const toBotId = requireNonEmptyString(body, "toBotId", "目标 Bot ID");
+      const goal = requireNonEmptyString(body, "goal", "协同目标");
+      const modeRaw = optionalString(body, "mode") ?? "consult";
+      if (modeRaw !== "consult" && modeRaw !== "delegate_edit") {
+        throw AppError.badRequest(`不支持的协同模式: ${modeRaw}`, "VALIDATION_ERROR", { field: "mode" });
+      }
+      const scopedDirs = optionalStringArray(body, "scopedDirs");
+      const acceptance = optionalString(body, "acceptance");
+      const collaboration = await manager.collaborateWithBot({
+        fromBotId: botId,
+        toBotId,
+        mode: modeRaw,
+        goal,
+        scopedDirs,
+        acceptance,
+      });
+      return apiOk(requestId, { collaboration });
     }
 
     // POST /bots/:botId/interrupt

@@ -2,6 +2,69 @@ export type AgentFrameworkId = "antigravity" | "claude-code" | "codex" | "custom
 
 export type BotChannelType = "wechat" | "dingtalk" | "feishu" | "devtailor";
 
+export type BotRoleTier = "leader" | "lead" | "worker";
+
+export type MailboxMessageKind = "assign" | "report" | "ask" | "notice";
+
+export type SwarmTaskStatus = "pending" | "in_progress" | "review" | "completed" | "blocked";
+
+export const BOT_ROLE_TIERS: Array<{ id: BotRoleTier; label: string; shortLabel: string; hint: string }> = [
+  {
+    id: "leader",
+    label: "L1 · 领导人 (Leader)",
+    shortLabel: "领导人",
+    hint: "全局统筹规划，可按实际需求动态建立负责人与分派员工",
+  },
+  {
+    id: "lead",
+    label: "L2 · 负责人 (Lead)",
+    shortLabel: "负责人",
+    hint: "领域主管，负责任务拆解、调度本组员工与阶段汇报",
+  },
+  {
+    id: "worker",
+    label: "L3 · 专职员工 (Worker)",
+    shortLabel: "员工",
+    hint: "独立岗位执行具体开发与测试，通过异步邮箱汇报",
+  },
+];
+
+export interface BotMailboxMessage {
+  id: string;
+  ts: string;
+  fromBotId: string;
+  fromBotName: string;
+  fromTier: BotRoleTier | "human";
+  toBotId: string;
+  toBotName: string;
+  kind: MailboxMessageKind;
+  subject: string;
+  body: string;
+  taskId?: string;
+  guidedDirs?: string[];
+  hopCount: number;
+  status: "unread" | "read";
+  readAt?: string;
+}
+
+export interface SwarmTaskRecord {
+  id: string;
+  title: string;
+  description: string;
+  acceptance?: string;
+  status: SwarmTaskStatus;
+  creatorBotId: string;
+  creatorBotName: string;
+  assigneeBotId: string;
+  assigneeBotName: string;
+  parentTaskId?: string;
+  guidedDirs?: string[];
+  resultSummary?: string;
+  wakeHopsUsed: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
 export const BOT_CHANNEL_TYPES: readonly BotChannelType[] = [
   "wechat",
   "dingtalk",
@@ -146,6 +209,27 @@ export interface BotMessageContext {
   imageCount?: number;
 }
 
+export interface BotCollabSummary {
+  direction: "outbound" | "inbound";
+  peerBotId: string;
+  peerBotName: string;
+  mode: "consult" | "delegate_edit";
+  goal: string;
+  scopedDirs: string[];
+  status: "done" | "error";
+  durationMs?: number;
+}
+
+export interface BotBlackboardEntry {
+  key: string;
+  title: string;
+  content: string;
+  authorBotId: string;
+  authorBotName: string;
+  scopedDirs?: string[];
+  updatedAt: string;
+}
+
 export interface BotMessage {
   id: string;
   role: "user" | "bot";
@@ -156,6 +240,8 @@ export interface BotMessage {
   ts?: string;
   meta?: string;
   tools?: BotMessageToolCall[];
+  scopedDirs?: string[];
+  collab?: BotCollabSummary;
 }
 
 export interface BotProject {
@@ -171,6 +257,9 @@ export interface BotConfig {
   id: string;
   name: string;
   description: string;
+  tier: BotRoleTier;
+  roleTitle?: string;
+  reportsTo?: string;
   framework: AgentFrameworkId;
   frameworkConfig: BotFrameworkConfig;
   channels: BotChannelType[];
@@ -184,6 +273,10 @@ export interface BotConfig {
   currentModelId?: string;
   availableModels?: BotModelOption[];
   projects?: BotProject[];
+  selectedProjectIds?: string[];
+  selectedDirs?: string[];
+  lockedWriteDirs?: string[];
+  unreadMailCount?: number;
   activeProjectId?: string;
   messages: BotMessage[];
 }
@@ -191,6 +284,9 @@ export interface BotConfig {
 export interface BotDraft {
   name: string;
   description: string;
+  tier?: BotRoleTier;
+  roleTitle?: string;
+  reportsTo?: string;
   framework: AgentFrameworkId;
   frameworkConfig: BotFrameworkConfig;
   avatarSeed: number;
@@ -285,4 +381,53 @@ export function parseAllowlistInput(raw: string): string[] {
 
 export function formatAllowlistInput(allowlist?: string[]): string {
   return (allowlist ?? []).join("\n");
+}
+
+export interface OrgDepartmentGroup {
+  lead: BotConfig;
+  members: BotConfig[];
+}
+
+export interface OrgSidebarTree {
+  leaders: BotConfig[];
+  departments: OrgDepartmentGroup[];
+  unassignedWorkers: BotConfig[];
+}
+
+/**
+ * Assembles flat BotConfig records into a 3-tier hierarchical reporting tree:
+ *   1. `leaders` (L1): global orchestrators at the top
+ *   2. `departments` (L2 -> L3): each L2 `lead` with its direct-report `worker`s indented underneath
+ *   3. `unassignedWorkers` (L3 fallback): workers reporting directly to L1 or without an L2 lead, so zero bots are ever lost
+ */
+export function buildOrgSidebarTree(bots: BotConfig[]): OrgSidebarTree {
+  const leaders = bots.filter((b) => b.tier === "leader");
+  const leads = bots.filter((b) => b.tier === "lead");
+  const leadIds = new Set(leads.map((l) => l.id));
+  const workers = bots.filter((b) => (b.tier ?? "worker") === "worker");
+
+  const membersByLeadId = new Map<string, BotConfig[]>();
+  for (const lead of leads) {
+    membersByLeadId.set(lead.id, []);
+  }
+
+  const unassignedWorkers: BotConfig[] = [];
+  for (const worker of workers) {
+    if (worker.reportsTo && leadIds.has(worker.reportsTo)) {
+      membersByLeadId.get(worker.reportsTo)!.push(worker);
+    } else {
+      unassignedWorkers.push(worker);
+    }
+  }
+
+  const departments: OrgDepartmentGroup[] = leads.map((lead) => ({
+    lead,
+    members: membersByLeadId.get(lead.id) ?? [],
+  }));
+
+  return {
+    leaders,
+    departments,
+    unassignedWorkers,
+  };
 }

@@ -199,6 +199,22 @@ describe("doctor & status parsing (Unified ApiEnvelope)", () => {
       expect(table).toContain("antigravity");
       expect(table).toContain("/workspace/hub-web");
       expect(table).toContain("微信, 钉钉, DevTailor, 飞书(离线)");
+
+      const multiScopeTable = formatBotsTable([
+        {
+          ...parsedBots.bots[0]!,
+          selectedProjectIds: ["proj-1", "proj-2"],
+          selectedDirs: ["/workspace/hub-web", "/workspace/devtailor"],
+        },
+        {
+          ...parsedBots.bots[0]!,
+          bot: { ...parsedBots.bots[0]!.bot, id: "bot-global", name: "全局总控" },
+          selectedProjectIds: [],
+          selectedDirs: [],
+        },
+      ]);
+      expect(multiScopeTable).toContain("/workspace/hub-web, /workspace/devtailor");
+      expect(multiScopeTable).toContain("(全局访问)");
     }
 
     const parsedStatus = parseStatusResponse(
@@ -501,13 +517,27 @@ describe("service unit renderers & isolated install/sync/uninstall", () => {
     fs.mkdirSync(path.dirname(botsJson), { recursive: true });
     fs.writeFileSync(botsJson, '[{"id":"bot-keep"}]');
 
-    // Sync updates staged server source cleanly
+    // Pre-plant staged node_modules (as created by install) and verify sync preserves them
+    const stagedNodeModule = path.join(
+      fakeHubDir,
+      "package",
+      "packages",
+      "hub-server",
+      "node_modules",
+      "@larksuiteoapi",
+      "node-sdk",
+      "index.js",
+    );
+    fs.mkdirSync(path.dirname(stagedNodeModule), { recursive: true });
+    fs.writeFileSync(stagedNodeModule, "export default {};");
+
+    // Sync updates staged server source cleanly even when invoked via symlink (cwd = fakeRepo, no explicit repoRoot)
     fs.writeFileSync(
       path.join(fakeRepo, "packages", "hub-server", "src", "index.ts"),
       'console.log("server v2");',
     );
     const synced = syncHubService({
-      repoRoot: fakeRepo,
+      cwd: fakeRepo,
       homeDir: fakeHome,
       hubDir: fakeHubDir,
       launchAgentsDir: fakeLaunchAgents,
@@ -517,6 +547,7 @@ describe("service unit renderers & isolated install/sync/uninstall", () => {
       log: () => {},
     });
     expect(fs.readFileSync(synced.serverEntry, "utf-8")).toContain("server v2");
+    expect(fs.existsSync(stagedNodeModule)).toBe(true);
 
     // Uninstall removes package, service plist, and symlink while keeping state & api-token
     const uninstalled = uninstallHubService({

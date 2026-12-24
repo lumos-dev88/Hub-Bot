@@ -114,16 +114,28 @@ export class CodexAdapter implements BotAgentAdapter {
       throw new Error(`CodexAdapter not running (status=${this.status})`);
     }
 
-    const cwd = resolveWorkingDir(this.ctx.workingDir || this.ctx.config.workingDir);
+    const cwd = resolveWorkingDir(
+      input.primaryWorkingDir || this.ctx.workingDir || this.ctx.config.workingDir,
+    );
+    const additionalDirs = [...new Set((input.editableDirs ?? []).map((d) => resolveWorkingDir(d)))].filter(
+      (dir) => dir && dir !== cwd,
+    );
     const args: string[] = ["exec"];
+    if (input.readOnlyScope) {
+      args.push("-s", "read-only");
+    } else {
+      for (const extraDir of additionalDirs) {
+        args.push("--add-dir", extraDir);
+      }
+    }
     if (this.sessionId) {
-      args.push("resume", this.sessionId);
+      args.push("resume", this.sessionId, "--all");
     }
     args.push("--json", "--skip-git-repo-check");
     if (this.ctx.config.model?.trim()) {
       args.push("--model", this.ctx.config.model.trim());
     }
-    if (this.ctx.config.approvalMode === "auto") {
+    if (this.ctx.config.approvalMode === "auto" && !this.sessionId && !input.readOnlyScope) {
       args.push("--full-auto");
     }
 

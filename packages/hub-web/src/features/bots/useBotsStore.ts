@@ -7,6 +7,7 @@ import {
   apiDeleteBotProject,
   apiFetchBotMessages,
   apiInterruptBot,
+  apiSetBotSelectedProjects,
   apiStartBot,
   apiStopBot,
   apiStreamBotMessage,
@@ -74,6 +75,8 @@ export interface BotsStore extends BotsDataSlice {
   ) => Promise<void>;
   deleteProject: (botId: string, projectId: string) => Promise<void>;
   switchProject: (botId: string, projectId: string) => Promise<void>;
+  setSelectedProjects: (botId: string, selectedProjectIds: string[]) => Promise<void>;
+  toggleProjectSelection: (botId: string, projectId: string) => Promise<void>;
   sendMessage: (botId: string, text: string) => void;
   interruptBot: (botId: string) => void;
   reset: () => void;
@@ -99,6 +102,8 @@ export function mapServerMessage(m: ServerBotMessage): BotMessage {
     ts: m.ts,
     meta: m.meta || m.channel,
     ...(m.tools && m.tools.length > 0 ? { tools: m.tools } : {}),
+    ...(m.scopedDirs && m.scopedDirs.length > 0 ? { scopedDirs: m.scopedDirs } : {}),
+    ...(m.collab ? { collab: m.collab } : {}),
   };
 }
 
@@ -139,6 +144,9 @@ export function deriveBotsFromViews(
     id: v.bot.id,
     name: v.bot.name,
     description: v.bot.description,
+    tier: v.bot.tier ?? "worker",
+    ...(v.bot.roleTitle ? { roleTitle: v.bot.roleTitle } : {}),
+    ...(v.bot.reportsTo ? { reportsTo: v.bot.reportsTo } : {}),
     framework: v.bot.framework,
     frameworkConfig: v.bot.frameworkConfig,
     channels: v.channels
@@ -154,6 +162,12 @@ export function deriveBotsFromViews(
     currentModelId: v.runtime.currentModelId,
     availableModels: v.runtime.availableModels,
     projects: v.projects,
+    selectedProjectIds:
+      v.selectedProjectIds ??
+      (v.activeProjectId ? [v.activeProjectId] : v.projects?.[0] ? [v.projects[0].id] : []),
+    selectedDirs: v.selectedDirs,
+    lockedWriteDirs: v.runtime.lockedWriteDirs,
+    unreadMailCount: v.runtime.unreadMailCount ?? 0,
     activeProjectId: v.activeProjectId,
     messages: messagesByBot[v.bot.id] ?? [],
   }));
@@ -328,7 +342,24 @@ export function reduceBotWsEvent(
     return {
       serverViews: state.serverViews.map((v) =>
         v.bot.id === botId
-          ? { ...v, activeProjectId: event.activeProjectId, projects: event.projects }
+          ? {
+              ...v,
+              activeProjectId: event.activeProjectId,
+              selectedProjectIds:
+                event.selectedProjectIds ??
+                (event.activeProjectId ? [event.activeProjectId] : []),
+              projects: event.projects,
+            }
+          : v,
+      ),
+    };
+  }
+
+  if (event.type === "mailbox_updated") {
+    return {
+      serverViews: state.serverViews.map((v) =>
+        v.bot.id === botId
+          ? { ...v, runtime: { ...v.runtime, unreadMailCount: event.unreadMailCount } }
           : v,
       ),
     };
@@ -433,9 +464,6 @@ export const useBotsStore = create<BotsStore>((set, get) => ({
       onEvent: (event) => {
         if (cancelled) return;
         get().applyWsEvent(botId, event);
-        if (event.type === "project_switched") {
-          void get().refetchMessages(botId, event.activeProjectId);
-        }
       },
     });
 
@@ -482,21 +510,34 @@ export const useBotsStore = create<BotsStore>((set, get) => ({
   addProject: async (botId, project) => {
     const updated = await apiAddBotProject(botId, project);
     get().upsertServerView(updated);
-    if (project.activate) {
-      await get().refetchMessages(botId);
-    }
   },
 
   deleteProject: async (botId, projectId) => {
     const updated = await apiDeleteBotProject(botId, projectId);
     get().upsertServerView(updated);
-    await get().refetchMessages(botId);
   },
 
   switchProject: async (botId, projectId) => {
     const updated = await apiActivateBotProject(botId, projectId);
     get().upsertServerView(updated);
-    await get().refetchMessages(botId, projectId);
+  },
+
+  setSelectedProjects: async (botId, selectedProjectIds) => {
+    const updated = await apiSetBotSelectedProjects(botId, selectedProjectIds);
+    get().upsertServerView(updated);
+  },
+
+  toggleProjectSelection: async (botId, projectId) => {
+    const view = get().serverViews.find((v) => v.bot.id === botId);
+    if (!view) return;
+    const current =
+      view.selectedProjectIds ??
+      (view.activeProjectId ? [view.activeProjectId] : view.projects?.[0] ? [view.projects[0].id] : []);
+    const next = current.includes(projectId)
+      ? current.filter((id) => id !== projectId)
+      : [...current, projectId];
+    const updated = await apiSetBotSelectedProjects(botId, next);
+    get().upsertServerView(updated);
   },
 
   sendMessage: (botId, text) => {

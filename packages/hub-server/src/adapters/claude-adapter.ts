@@ -92,7 +92,12 @@ export class ClaudeAdapter implements BotAgentAdapter {
       throw new Error(`ClaudeAdapter not running (status=${this.status})`);
     }
 
-    const cwd = resolveWorkingDir(this.ctx.workingDir || this.ctx.config.workingDir);
+    const cwd = resolveWorkingDir(
+      input.primaryWorkingDir || this.ctx.workingDir || this.ctx.config.workingDir,
+    );
+    const additionalDirs = [...new Set((input.editableDirs ?? []).map((d) => resolveWorkingDir(d)))].filter(
+      (dir) => dir && dir !== cwd,
+    );
     let mcpTmpDir: string | null = null;
     let proc: Subprocess<"ignore", "pipe", "pipe"> | null = null;
 
@@ -127,11 +132,14 @@ export class ClaudeAdapter implements BotAgentAdapter {
         fs.chmodSync(mcpConfigPath, 0o600);
       }
 
-      // Place `--mcp-config <file>` before `--output-format` because `--mcp-config <configs...>`
-      // is variadic in Claude CLI and would otherwise consume the trailing positional prompt.
+      // Place variadic `--mcp-config <file>` and `--add-dir <dirs...>` BEFORE `--output-format`
+      // so variadic option parsers never consume the trailing positional prompt.
       const args = ["-p"];
       if (mcpConfigPath) {
         args.push("--mcp-config", mcpConfigPath);
+      }
+      for (const extraDir of additionalDirs) {
+        args.push("--add-dir", extraDir);
       }
       args.push("--output-format", "stream-json", "--verbose");
       if (this.sessionId) {

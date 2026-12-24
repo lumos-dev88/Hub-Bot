@@ -1,0 +1,306 @@
+import { afterEach, describe, expect, it } from "bun:test";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { BotRuntimeManager } from "./manager.js";
+import { BotStore } from "./store.js";
+import { callToolForBot, listToolsForBot } from "../mcp/tool-groups.js";
+import { handleBotRoutes } from "../routes/bots.js";
+
+const tempDirs: string[] = [];
+
+function makeTempDir(prefix: string): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop()!;
+    try {
+      fs.rmSync(dir, { recursive: true, force: true });
+    } catch {
+      // ignore
+    }
+  }
+});
+
+describe("Three-Tier Hierarchical Swarm (Leader -> Lead -> Worker) & Async Mailbox", () => {
+  it("exposes tiered MCP tools by role, lets Leader recruit Lead & Worker, dispatches tasks via async mailbox wakeup, and reports back", async () => {
+    const hubDir = makeTempDir("hub-swarm-3tier-");
+    const workDir = makeTempDir("hub-swarm-work-");
+    const store = new BotStore(hubDir);
+
+    const wokenPrompts: Array<{ botName: string; channel: string; text: string }> = [];
+
+    const manager = new BotRuntimeManager({
+      store,
+      maxStaffBots: 5,
+      maxAutoWakeHops: 4,
+      createAdapter: (bot) => ({
+        framework: "custom",
+        start: async () => {},
+        stop: async () => {},
+        interrupt: async () => {},
+        health: () => ({ ok: true, status: "running", sessionId: `sess-${bot.id}` }),
+        sendPrompt: async (input) => {
+          wokenPrompts.push({
+            botName: bot.name,
+            channel: input.channel ?? "",
+            text: input.text,
+          });
+
+          // When Worker receives an `assign` mail from Frontend Lead, it updates task status and mails a report back!
+          if (bot.name === "UI 组件员工" && input.channel === "mailbox") {
+            const taskMatch = /任务=(task-[a-z0-9-]+)/i.exec(input.text);
+            if (taskMatch) {
+              await callToolForBot(
+                {
+                  botId: bot.id,
+                  manager,
+                  restartHandler: () => ({ accepted: false, message: "noop" }),
+                  isHubLocked: () => false,
+                },
+                "update_task_status",
+                {
+                  taskId: taskMatch[1],
+                  status: "completed",
+                  resultSummary: "已完成多目录胶囊与邮箱徽标组件",
+                },
+              );
+              await callToolForBot(
+                {
+                  botId: bot.id,
+                  manager,
+                  restartHandler: () => ({ accepted: false, message: "noop" }),
+                  isHubLocked: () => false,
+                },
+                "send_message",
+                {
+                  to: "前端负责人",
+                  kind: "report",
+                  subject: "组件开发完成汇报",
+                  body: "所有测试已通过，代码位于 packages/hub-web",
+                  taskId: taskMatch[1],
+                },
+              );
+            }
+          }
+          return { finalText: `[${bot.name}] 已处理`, sessionId: `sess-${bot.id}` };
+        },
+      }),
+      log: () => {},
+      logError: () => {},
+    });
+
+    try {
+      // 1. Create L1 Leader Bot
+      const leader = await manager.createBot({
+        name: "总架构领导人",
+        tier: "leader",
+        roleTitle: "全局总控 Leader",
+        framework: "custom",
+        frameworkConfig: { workingDir: workDir, endpointOrCommand: "noop" },
+      });
+
+      const leaderTools = listToolsForBot({
+        botId: leader.bot.id,
+        manager,
+        restartHandler: () => ({ accepted: false, message: "noop" }),
+      }).map((t) => t.name);
+      expect(leaderTools).toContain("recruit_agent");
+      expect(leaderTools).toContain("assign_team_role");
+      expect(leaderTools).toContain("create_team_task");
+      expect(leaderTools).toContain("send_message");
+
+      // 2. Leader dynamically recruits an L2 Lead (`前端负责人`) and an L3 Worker (`UI 组件员工` reporting to `前端负责人`)
+      const recruitLeadRes = await callToolForBot(
+        {
+          botId: leader.bot.id,
+          manager,
+          restartHandler: () => ({ accepted: false, message: "noop" }),
+          isHubLocked: () => false,
+        },
+        "recruit_agent",
+        {
+          name: "前端负责人",
+          tier: "lead",
+          roleTitle: "桌面端负责人",
+          description: "负责前端任务拆解与验收",
+          guidedDirs: [workDir],
+        },
+      );
+      expect(recruitLeadRes?.isError).toBeUndefined();
+      const leadInfo = JSON.parse(recruitLeadRes!.content[0]!.text!) as { botId: string; reportsTo: string };
+      expect(leadInfo.reportsTo).toBe(leader.bot.id);
+
+      const recruitWorkerRes = await callToolForBot(
+        {
+          botId: leader.bot.id,
+          manager,
+          restartHandler: () => ({ accepted: false, message: "noop" }),
+          isHubLocked: () => false,
+        },
+        "recruit_agent",
+        {
+          name: "UI 组件员工",
+          tier: "worker",
+          roleTitle: "React 组件工程师",
+          reportsTo: "前端负责人",
+          guidedDirs: [workDir],
+        },
+      );
+      expect(recruitWorkerRes?.isError).toBeUndefined();
+      const workerInfo = JSON.parse(recruitWorkerRes!.content[0]!.text!) as { botId: string; reportsTo: string };
+      expect(workerInfo.reportsTo).toBe(leadInfo.botId);
+
+      // Verify tiered tool visibility: Lead has `create_team_task` but NOT `recruit_agent`; Worker has neither
+      const leadTools = listToolsForBot({
+        botId: leadInfo.botId,
+        manager,
+        restartHandler: () => ({ accepted: false, message: "noop" }),
+      }).map((t) => t.name);
+      expect(leadTools).toContain("create_team_task");
+      expect(leadTools).not.toContain("recruit_agent");
+
+      const workerTools = listToolsForBot({
+        botId: workerInfo.botId,
+        manager,
+        restartHandler: () => ({ accepted: false, message: "noop" }),
+      }).map((t) => t.name);
+      expect(workerTools).toContain("send_message");
+      expect(workerTools).not.toContain("create_team_task");
+      expect(workerTools).not.toContain("recruit_agent");
+
+      // L2 Lead attempting to call `recruit_agent` directly is strictly forbidden
+      const forbiddenRecruit = await callToolForBot(
+        {
+          botId: leadInfo.botId,
+          manager,
+          restartHandler: () => ({ accepted: false, message: "noop" }),
+          isHubLocked: () => false,
+        },
+        "recruit_agent",
+        { name: "越权员工", tier: "worker" },
+      );
+      expect(forbiddenRecruit?.isError).toBe(true);
+      expect(forbiddenRecruit?.content[0]?.text).toContain("仅 L1 领导人");
+
+      // 3. L2 Lead creates a task for its direct-report Worker -> triggers async mailbox delivery + reactive wakeup chain!
+      const createTaskRes = await callToolForBot(
+        {
+          botId: leadInfo.botId,
+          manager,
+          restartHandler: () => ({ accepted: false, message: "noop" }),
+          isHubLocked: () => false,
+        },
+        "create_team_task",
+        {
+          title: "实现侧栏三层组织树",
+          description: "按 leader / lead / worker 分组展示",
+          acceptance: "bun test 全过",
+          assignee: "UI 组件员工",
+          guidedDirs: [workDir],
+        },
+      );
+      expect(createTaskRes?.isError).toBeUndefined();
+
+      // Wait deterministically for async reactive mailbox wakeups (Lead -> Worker assign -> Lead report)
+      await manager.waitForIdleMailboxWakes();
+
+      expect(wokenPrompts.map((p) => `${p.botName}:${p.channel}`)).toEqual([
+        "UI 组件员工:mailbox",
+        "前端负责人:mailbox",
+      ]);
+
+      const tasks = store.listSwarmTasks();
+      expect(tasks).toHaveLength(1);
+      expect(tasks[0]!.status).toBe("completed");
+      expect(tasks[0]!.resultSummary).toContain("已完成多目录胶囊与邮箱徽标组件");
+
+      // 4. Verify reporting cycle rejection via REST PATCH
+      const cycleRes = await handleBotRoutes(
+        new Request(`http://127.0.0.1/bots/${leadInfo.botId}`, {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ reportsTo: workerInfo.botId }),
+        }),
+        `/bots/${leadInfo.botId}`,
+        manager,
+      );
+      expect(cycleRes!.status).toBe(400);
+      const cycleJson = (await cycleRes!.json()) as { ok: boolean; error: { code: string; message: string } };
+      expect(cycleJson.ok).toBe(false);
+      expect(cycleJson.error.message).toContain("循环引用");
+    } finally {
+      await manager.stopAll();
+    }
+  });
+
+  it("enforces ping-pong hop budget so endless back-and-forth send_message loops pause auto-wakeup safely", async () => {
+    const hubDir = makeTempDir("hub-swarm-hop-");
+    const store = new BotStore(hubDir);
+    let wakeExecutions = 0;
+
+    const manager = new BotRuntimeManager({
+      store,
+      maxAutoWakeHops: 3,
+      createAdapter: (bot) => ({
+        framework: "custom",
+        start: async () => {},
+        stop: async () => {},
+        interrupt: async () => {},
+        health: () => ({ ok: true, status: "running", sessionId: `s-${bot.id}` }),
+        sendPrompt: async () => {
+          wakeExecutions++;
+          const peer = bot.name === "AgentAlpha" ? "AgentBeta" : "AgentAlpha";
+          manager.sendMailboxMessage({
+            fromBotId: bot.id,
+            to: peer,
+            kind: "ask",
+            subject: `ping-${wakeExecutions}`,
+            body: "无限互发测试",
+          });
+          return { finalText: "pinged" };
+        },
+      }),
+      log: () => {},
+      logError: () => {},
+    });
+
+    try {
+      const a = await manager.createBot({
+        name: "AgentAlpha",
+        tier: "lead",
+        framework: "custom",
+        frameworkConfig: { endpointOrCommand: "noop" },
+      });
+      await manager.createBot({
+        name: "AgentBeta",
+        tier: "lead",
+        framework: "custom",
+        frameworkConfig: { endpointOrCommand: "noop" },
+      });
+
+      // Kick off hop 1: Alpha -> Beta
+      const first = manager.sendMailboxMessage({
+        fromBotId: a.bot.id,
+        to: "AgentBeta",
+        kind: "ask",
+        subject: "start",
+        body: "开始互问",
+      });
+      expect(first.autoWakeScheduled).toBe(true);
+
+      await manager.waitForIdleMailboxWakes();
+
+      // With maxAutoWakeHops = 3: hop 1 wakes Beta, Beta sends hop 2 waking Alpha, Alpha sends hop 3 waking Beta,
+      // Beta sends hop 4 (> 3) which lands in Alpha's inbox WITHOUT auto-waking!
+      expect(wakeExecutions).toBe(3);
+      expect(store.countUnreadMailbox(a.bot.id)).toBe(1);
+    } finally {
+      await manager.stopAll();
+    }
+  });
+});

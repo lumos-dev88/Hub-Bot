@@ -7,12 +7,13 @@
  */
 
 import crypto from "node:crypto";
+import path from "node:path";
 import { isLocked, readAuthToken } from "../core/config.js";
 import { resolveHubPort } from "../core/env.js";
 import { AppError } from "../core/http.js";
 import { createLogger, type LogContext, type Logger } from "../core/logger.js";
 import { resolveAsr } from "../services/asr.js";
-import { AcpAdapter, antigravityAcpSpec } from "../adapters/acp-adapter.js";
+import { AcpAdapter, antigravityAcpSpec, resolveWorkingDir } from "../adapters/acp-adapter.js";
 import { ClaudeAdapter } from "../adapters/claude-adapter.js";
 import { CodexAdapter } from "../adapters/codex-adapter.js";
 import type { BotChannelRunner } from "../channels/contract.js";
@@ -30,20 +31,124 @@ import { consumePendingPostRestartHook } from "./hub-restart.js";
 import { BotStore, type ActivePairCode } from "./store.js";
 import type {
   AcpHttpMcpServer,
+  AgentFrameworkId,
   BotActiveTurnSnapshot,
   BotAgentAdapter,
   BotChannelSummary,
   BotChannelType,
+  BotCollabSummary,
   BotDraftInput,
+  BotFrameworkConfig,
   BotLiveToolState,
+  BotMailboxMessage,
   BotMessageContext,
   BotMessageToolCall,
   BotRecord,
+  BotRoleTier,
   BotRuntimeView,
   BotStreamEvent,
+  MailboxMessageKind,
   NormalizedAgentEvent,
   PromptResult,
+  SwarmTaskRecord,
+  SwarmTaskStatus,
 } from "./types.js";
+
+export interface SendMailboxInput {
+  fromBotId: string;
+  to: string;
+  kind?: MailboxMessageKind;
+  subject?: string;
+  body: string;
+  taskId?: string;
+  guidedDirs?: string[];
+  autoWake?: boolean;
+}
+
+export interface SendMailboxResult {
+  message: BotMailboxMessage;
+  autoWakeScheduled: boolean;
+  wakeSkippedReason?: string;
+}
+
+export interface RecruitAgentInput {
+  name: string;
+  tier: "lead" | "worker";
+  roleTitle?: string;
+  description?: string;
+  reportsTo?: string;
+  framework?: AgentFrameworkId;
+  frameworkConfig?: BotFrameworkConfig;
+  guidedDirs?: string[];
+}
+
+export interface AssignTeamRoleInput {
+  targetBotId: string;
+  tier?: BotRoleTier;
+  reportsTo?: string;
+  roleTitle?: string;
+}
+
+export interface CreateTeamTaskInput {
+  title: string;
+  description?: string;
+  acceptance?: string;
+  assignee: string;
+  parentTaskId?: string;
+  guidedDirs?: string[];
+  notifyAssignee?: boolean;
+}
+
+const DEFAULT_MAX_AUTO_WAKE_HOPS = 8;
+const DEFAULT_MAX_STAFF_BOTS = 12;
+
+export interface PeerBotCollabRequest {
+  fromBotId: string;
+  toBotId: string;
+  mode: "consult" | "delegate_edit";
+  goal: string;
+  scopedDirs?: string[];
+  acceptance?: string;
+  callChain?: string[];
+}
+
+export interface PeerBotCollabResult {
+  fromBotId: string;
+  toBotId: string;
+  toBotName: string;
+  mode: "consult" | "delegate_edit";
+  scopedDirs: string[];
+  reply: string;
+  durationMs: number;
+}
+
+const MAX_COLLAB_CHAIN_DEPTH = 2;
+
+function dirsOverlap(dirA: string, dirB: string): boolean {
+  const a = path.resolve(dirA);
+  const b = path.resolve(dirB);
+  return a === b || a.startsWith(`${b}${path.sep}`) || b.startsWith(`${a}${path.sep}`);
+}
+
+export function buildWorkspaceScopeBlock(editableDirs: string[], readOnlyScope: boolean): string {
+  if (readOnlyScope) {
+    return (
+      `<workspace_scope mode="read_only">\n` +
+      `【工作目录边界契约】本轮来自只读协同咨询（consult）。仅允许回答问题与只读查阅代码，严禁创建、修改或删除任何文件。\n` +
+      `</workspace_scope>`
+    );
+  }
+  if (editableDirs.length === 0) {
+    return "";
+  }
+  const lines = editableDirs.map((d) => `- ${resolveWorkingDir(d)}`).join("\n");
+  return (
+    `<workspace_scope mode="guided_dirs" count="${editableDirs.length}">\n` +
+    `【当前引导工作目录】用户当前勾选了以下文件夹作为本轮开发与修正的聚焦范围（增减目录不会重置你的会话记忆）：\n` +
+    `${lines}\n` +
+    `</workspace_scope>`
+  );
+}
 
 export type AdapterFactory = (bot: BotRecord) => BotAgentAdapter | null;
 
@@ -84,10 +189,18 @@ interface ActiveChannelTurn {
   restartRequested?: boolean;
   internal?: boolean;
   statusLabel?: string;
+  callChain: string[];
+  mailHopCount: number;
   streamText: string;
   reasoningText: string;
   tools: BotMessageToolCall[];
   pendingTools: Map<string, PendingTurnTool>;
+}
+
+interface ActiveDirectoryLease {
+  dir: string;
+  holderBotId: string;
+  acquiredAt: number;
 }
 
 interface BotSlot {
@@ -146,6 +259,12 @@ export class BotRuntimeManager {
   private readonly slots = new Map<string, BotSlot>();
   private readonly eventListeners = new Map<string, Set<(ev: BotStreamEvent) => void>>();
   private readonly executedPostRestartJobs = new Set<string>();
+  private readonly activeDirLeases: ActiveDirectoryLease[] = [];
+  private readonly dirLeaseWaiters: Array<() => void> = [];
+  private readonly pendingMailboxWakes = new Set<string>();
+  private readonly mailboxWakePromises = new Set<Promise<void>>();
+  private readonly maxAutoWakeHops: number;
+  private readonly maxStaffBots: number;
   private readonly createAdapter: AdapterFactory;
   private readonly runnerFactories: ChannelRunnerFactories;
   private readonly baseLogger: Logger;
@@ -161,6 +280,8 @@ export class BotRuntimeManager {
     createAdapter?: AdapterFactory;
     runnerFactories?: ChannelRunnerFactories;
     browserTools?: BrowserToolsProvider | null;
+    maxAutoWakeHops?: number;
+    maxStaffBots?: number;
     log?: (msg: string) => void;
     logError?: (msg: string) => void;
   }) {
@@ -169,6 +290,8 @@ export class BotRuntimeManager {
     this.createAdapter = opts?.createAdapter ?? defaultAdapterFactory;
     this.runnerFactories = opts?.runnerFactories ?? {};
     this.customBrowserTools = opts?.browserTools ?? null;
+    this.maxAutoWakeHops = Math.max(1, opts?.maxAutoWakeHops ?? DEFAULT_MAX_AUTO_WAKE_HOPS);
+    this.maxStaffBots = Math.max(2, opts?.maxStaffBots ?? DEFAULT_MAX_STAFF_BOTS);
     this.baseLogger = createLogger({ module: "bots" });
     this.customLog = opts?.log;
     this.customLogError = opts?.logError;
@@ -465,22 +588,28 @@ export class BotRuntimeManager {
     }
     if (slot.adapter && !slot.adapter.health().ok) {
       try {
-        const activeProject = this.store.getActiveProject(bot.id);
+        const savedSession = this.store.getSavedSession(bot.id);
+        const selectedDirs = this.store.getSelectedDirs(bot.id);
+        const baseWorkingDir =
+          savedSession.baseCwd ||
+          selectedDirs[0] ||
+          bot.frameworkConfig.workingDir ||
+          this.store.getActiveProject(bot.id).workingDir ||
+          "";
         await slot.adapter.start({
           botId: bot.id,
-          workingDir: activeProject.workingDir || bot.frameworkConfig.workingDir || "",
+          workingDir: baseWorkingDir,
           config: bot.frameworkConfig,
-          resumeSessionId: this.store.getSavedSessionId(bot.id, activeProject.id),
+          resumeSessionId: savedSession.sessionId,
           mcpServers: buildBotMcpServers(bot.id, this.store.hubDir),
           log: (m) => this.logInfo(m, { module: "adapter", botId: bot.id, framework: bot.framework }),
           logError: (m) => this.logErr(m, { module: "adapter", botId: bot.id, framework: bot.framework }),
         });
         const sid = slot.adapter.health().sessionId;
-        if (sid) this.store.saveSessionId(bot.id, sid, activeProject.id);
+        if (sid) this.store.saveSessionId(bot.id, sid, baseWorkingDir);
         this.logInfo(`Bot Agent 已启动 (${bot.framework})`, {
           botId: bot.id,
           framework: bot.framework,
-          projectId: activeProject.id,
         });
       } catch (err) {
         slot.lastError = err instanceof Error ? err.message : String(err);
@@ -632,49 +761,26 @@ export class BotRuntimeManager {
     return this.store.deleteBot(botId);
   }
 
-  // ── Per-Bot Multi-Project Management ──────────────────────────────────────
+  // ── Per-Bot Multi-Folder Workspace Scope (Zero Session Reset) ─────────────
 
-  private async syncAdapterToActiveProject(botId: string): Promise<void> {
-    const bot = this.store.getBot(botId);
-    const slot = this.slots.get(botId);
-    if (!bot || !slot?.adapter || !slot.adapter.health().ok) return;
-
-    const activeProject = this.store.getActiveProject(botId);
-    if (slot.adapter.switchSession) {
-      const switched = await slot.adapter.switchSession({
-        cwd: activeProject.workingDir || bot.frameworkConfig.workingDir || "",
-        resumeSessionId: this.store.getSavedSessionId(botId, activeProject.id),
-        model: bot.frameworkConfig.model,
-      });
-      if (switched.sessionId) {
-        this.store.saveSessionId(botId, switched.sessionId, activeProject.id);
-      }
-      return;
-    }
-
-    await this.stopBot(botId, false);
-    if (bot.enabled) {
-      await this.startBot(botId).catch((err) => {
-        this.logErr(`切换项目重启 Bot ${botId} 失败: ${String(err)}`, { botId });
-      });
-    }
+  private emitWorkspaceScopeChanged(botId: string): BotRuntimeView {
+    const view = this.getBotView(botId)!;
+    this.emitBotEvent(botId, {
+      type: "project_switched",
+      botId,
+      activeProjectId: view.activeProjectId,
+      selectedProjectIds: view.selectedProjectIds,
+      projects: view.projects,
+    });
+    return view;
   }
 
   async addProject(
     botId: string,
-    input: { name?: string; workingDir: string; activate?: boolean },
+    input: { name?: string; workingDir: string; activate?: boolean; replaceSelection?: boolean },
   ): Promise<BotRuntimeView> {
-    const created = this.store.addProject(botId, input);
-    if (input.activate) {
-      await this.syncAdapterToActiveProject(botId);
-      this.emitBotEvent(botId, {
-        type: "project_switched",
-        botId,
-        activeProjectId: created.activeProjectId,
-        projects: created.projects,
-      });
-    }
-    return this.getBotView(botId)!;
+    this.store.addProject(botId, input);
+    return this.emitWorkspaceScopeChanged(botId);
   }
 
   async updateProject(
@@ -682,44 +788,213 @@ export class BotRuntimeManager {
     projectId: string,
     patch: { name?: string; workingDir?: string },
   ): Promise<BotRuntimeView> {
-    const updated = this.store.updateProject(botId, projectId, patch);
-    if (updated.dirChanged && updated.activeProjectId === projectId) {
-      await this.syncAdapterToActiveProject(botId);
-    }
-    this.emitBotEvent(botId, {
-      type: "project_switched",
-      botId,
-      activeProjectId: updated.activeProjectId,
-      projects: updated.projects,
-    });
-    return this.getBotView(botId)!;
+    this.store.updateProject(botId, projectId, patch);
+    return this.emitWorkspaceScopeChanged(botId);
   }
 
   async deleteProject(botId: string, projectId: string): Promise<BotRuntimeView> {
-    const res = this.store.deleteProject(botId, projectId);
-    if (res.activeChanged) {
-      await this.syncAdapterToActiveProject(botId);
-    }
-    this.emitBotEvent(botId, {
-      type: "project_switched",
-      botId,
-      activeProjectId: res.activeProjectId,
-      projects: res.projects,
-    });
-    return this.getBotView(botId)!;
+    this.store.deleteProject(botId, projectId);
+    return this.emitWorkspaceScopeChanged(botId);
+  }
+
+  async setSelectedProjects(botId: string, projectIds: string[]): Promise<BotRuntimeView> {
+    this.store.setSelectedProjects(botId, projectIds);
+    return this.emitWorkspaceScopeChanged(botId);
   }
 
   async switchProject(botId: string, projectId: string): Promise<BotRuntimeView> {
     this.store.setActiveProject(botId, projectId);
-    await this.syncAdapterToActiveProject(botId);
-    const view = this.getBotView(botId)!;
-    this.emitBotEvent(botId, {
-      type: "project_switched",
-      botId,
-      activeProjectId: view.activeProjectId,
-      projects: view.projects,
-    });
-    return view;
+    return this.emitWorkspaceScopeChanged(botId);
+  }
+
+  // ── Single-Sandbox Directory Write Leases & Peer Bot Collaboration ────────
+
+  getLockedWriteDirs(botId?: string): Array<{ dir: string; holderBotId: string; acquiredAt: number }> {
+    return botId
+      ? this.activeDirLeases.filter((l) => l.holderBotId === botId).map((l) => ({ ...l }))
+      : this.activeDirLeases.map((l) => ({ ...l }));
+  }
+
+  private async acquireDirectoryWriteLeases(
+    botId: string,
+    rawDirs: string[],
+    callChain: string[],
+  ): Promise<() => void> {
+    const normalizedDirs = [...new Set(rawDirs.map((d) => resolveWorkingDir(d)).filter(Boolean))].sort();
+    if (normalizedDirs.length === 0) {
+      return () => {};
+    }
+
+    const inheritedHolders = new Set(callChain);
+    const hasConflict = (): boolean => {
+      for (const wanted of normalizedDirs) {
+        for (const existing of this.activeDirLeases) {
+          if (existing.holderBotId === botId || inheritedHolders.has(existing.holderBotId)) {
+            continue;
+          }
+          if (dirsOverlap(wanted, existing.dir)) {
+            return true;
+          }
+        }
+      }
+      return false;
+    };
+
+    while (hasConflict()) {
+      await new Promise<void>((resolve) => {
+        this.dirLeaseWaiters.push(resolve);
+      });
+    }
+
+    const now = Date.now();
+    const acquired: ActiveDirectoryLease[] = normalizedDirs.map((dir) => ({
+      dir,
+      holderBotId: botId,
+      acquiredAt: now,
+    }));
+    this.activeDirLeases.push(...acquired);
+
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      for (const item of acquired) {
+        const idx = this.activeDirLeases.indexOf(item);
+        if (idx >= 0) this.activeDirLeases.splice(idx, 1);
+      }
+      const waiters = this.dirLeaseWaiters.splice(0, this.dirLeaseWaiters.length);
+      for (const wake of waiters) {
+        wake();
+      }
+    };
+  }
+
+  getActiveTurnCallChain(botId: string): string[] {
+    return this.slots.get(botId)?.activeTurn?.callChain ?? [botId];
+  }
+
+  async collaborateWithBot(req: PeerBotCollabRequest): Promise<PeerBotCollabResult> {
+    if (isLocked()) {
+      throw AppError.locked("Hub 当前处于紧急锁定状态，禁止执行跨 Bot 协同任务");
+    }
+    const fromBot = this.store.getBot(req.fromBotId);
+    if (!fromBot) throw AppError.notFound("BOT_NOT_FOUND", `发起方 Bot 不存在: ${req.fromBotId}`);
+    const toBot = this.store.getBot(req.toBotId);
+    if (!toBot) throw AppError.notFound("BOT_NOT_FOUND", `目标 Bot 不存在: ${req.toBotId}`);
+    if (fromBot.id === toBot.id) {
+      throw AppError.badRequest("Bot 不能调用自身进行跨 Bot 协同", "VALIDATION_ERROR", { field: "toBotId" });
+    }
+    if (!toBot.enabled) {
+      throw AppError.conflict("BOT_PAUSED", `目标 Bot「${toBot.name}」当前已暂停，无法接收协同请求`);
+    }
+    const goal = req.goal.trim();
+    if (!goal) {
+      throw AppError.badRequest("协同任务目标 goal 不能为空", "VALIDATION_ERROR", { field: "goal" });
+    }
+
+    const parentChain = req.callChain ?? this.getActiveTurnCallChain(fromBot.id);
+    if (parentChain.includes(toBot.id)) {
+      throw AppError.conflict(
+        "CONFLICT",
+        `检测到跨 Bot 循环同步调用 (${[...parentChain, toBot.id].join(" -> ")})，已拦截以防死锁；请改用共享黑板或直接返回结果`,
+      );
+    }
+    if (parentChain.length > MAX_COLLAB_CHAIN_DEPTH) {
+      throw AppError.conflict(
+        "CONFLICT",
+        `跨 Bot 同步委托深度超过上限 (max=${MAX_COLLAB_CHAIN_DEPTH})，请收敛调用链路`,
+      );
+    }
+
+    const requestedDirs = (req.scopedDirs ?? []).map((d) => d.trim()).filter(Boolean);
+    const effectiveScopedDirs =
+      requestedDirs.length > 0
+        ? requestedDirs.map((d) => resolveWorkingDir(d))
+        : req.mode === "delegate_edit"
+          ? this.store.getSelectedDirs(fromBot.id).map((d) => resolveWorkingDir(d))
+          : this.store.getSelectedDirs(toBot.id).map((d) => resolveWorkingDir(d));
+
+    if (req.mode === "delegate_edit" && effectiveScopedDirs.length === 0) {
+      throw AppError.badRequest(
+        "delegate_edit 委托编辑模式必须至少指定一个可编辑文件夹 scopedDirs",
+        "VALIDATION_ERROR",
+        { field: "scopedDirs" },
+      );
+    }
+
+    const modeLabel = req.mode === "consult" ? "只读咨询 (consult)" : "委托编辑 (delegate_edit)";
+    const scopeHint =
+      effectiveScopedDirs.length > 0 ? effectiveScopedDirs.join(", ") : "(未限定特定目录，仅只读)";
+    const handoffPrompt = [
+      `【单沙箱跨 Bot 结构化协同请求】`,
+      `- 发起方 Agent Bot：${fromBot.name} (${fromBot.id})`,
+      `- 协同模式：${modeLabel}`,
+      `- 关注/授权目录：${scopeHint}`,
+      ...(req.acceptance?.trim() ? [`- 验收标准：${req.acceptance.trim()}`] : []),
+      `- 任务目标：\n${goal}`,
+      ``,
+      `请直接针对上述目标给出精炼结论${req.mode === "delegate_edit" ? "及所修改的文件路径与验证结果" : "（本轮为只读咨询，严禁修改任何文件）"}，避免客套铺垫。`,
+    ].join("\n");
+
+    const startedAt = Date.now();
+    const nextChain = [...parentChain, toBot.id];
+    const inboundCollab: BotCollabSummary = {
+      direction: "inbound",
+      peerBotId: fromBot.id,
+      peerBotName: fromBot.name,
+      mode: req.mode,
+      goal,
+      scopedDirs: effectiveScopedDirs,
+      status: "done",
+    };
+
+    const res = await this.dispatchPrompt(
+      toBot.id,
+      handoffPrompt,
+      "peer-bot",
+      fromBot.name,
+      undefined,
+      undefined,
+      {
+        displayText: `[跨 Bot 协同 · 来自 ${fromBot.name}] ${goal}`,
+        statusLabel: `正在协同处理「${fromBot.name}」的${req.mode === "consult" ? "只读咨询" : "委托修改"}…`,
+        scopedDirsOverride: req.mode === "delegate_edit" ? effectiveScopedDirs : [],
+        readOnlyScope: req.mode === "consult",
+        callChain: nextChain,
+        collab: inboundCollab,
+      },
+    );
+    const durationMs = Math.max(0, Date.now() - startedAt);
+    const reply = res.finalText?.trim() || "(目标 Bot 未返回文本)";
+
+    // Attach structured summary to caller Bot's pending `collaborate_with_bot` tool card if active
+    const callerTurn = this.slots.get(fromBot.id)?.activeTurn;
+    if (callerTurn) {
+      const shortSummary = `→ ${toBot.name} (${req.mode}): ${reply.replace(/\s+/g, " ").slice(0, 140)}`;
+      for (const pending of callerTurn.pendingTools.values()) {
+        if (/collaborate_with_bot/i.test(pending.name) && !pending.summary) {
+          pending.summary = shortSummary;
+          this.emitBotEvent(fromBot.id, {
+            type: "tool_update",
+            botId: fromBot.id,
+            toolId: pending.toolId,
+            name: pending.name,
+            summary: shortSummary,
+          });
+          break;
+        }
+      }
+    }
+
+    return {
+      fromBotId: fromBot.id,
+      toBotId: toBot.id,
+      toBotName: toBot.name,
+      mode: req.mode,
+      scopedDirs: effectiveScopedDirs,
+      reply,
+      durationMs,
+    };
   }
 
   private async tryHandleProjectSlashCommand(
@@ -728,13 +1003,65 @@ export class BotRuntimeManager {
     channelReplySink?: (replyText: string) => Promise<void> | void,
   ): Promise<PromptResult | null> {
     const trimmed = text.trim();
-    if (/^\/(projects|p)$/i.test(trimmed)) {
-      const { activeProjectId, projects } = this.store.getProjectsState(botId);
+    if (/^\/(dirs|projects|p)$/i.test(trimmed)) {
+      const { selectedProjectIds, projects } = this.store.getProjectsState(botId);
+      const selectedSet = new Set(selectedProjectIds);
       const lines = projects.map((p, idx) => {
-        const mark = p.id === activeProjectId ? "●" : "○";
-        return `${mark} ${idx + 1}. ${p.name} (${p.workingDir || "~/"})`;
+        const mark = selectedSet.has(p.id) ? "✓" : "○";
+        return `[${mark}] ${idx + 1}. ${p.name} (${p.workingDir || "~/"})`;
       });
-      const reply = `当前项目列表（发 /use <编号或名称> 切换）：\n${lines.join("\n")}`;
+      const modeTip =
+        selectedProjectIds.length === 0
+          ? "当前模式：全局访问（未限定特定引导目录，Agent 记忆保持连续）"
+          : `当前已选 ${selectedProjectIds.length} 个引导目录（Agent 记忆连续，切换不重开会话）`;
+      const reply = `${modeTip}\n${lines.join("\n")}\n用法：发 /dirs 1,2 多选引导目录，/dirs none 切回全局访问，或 /use <编号/名称> 单选。`;
+      if (channelReplySink) await channelReplySink(reply);
+      return { finalText: reply, stopReason: "command" };
+    }
+
+    const dirsMatch = /^\/(?:dirs|scope)\s+(.+)$/i.exec(trimmed);
+    if (dirsMatch) {
+      const spec = dirsMatch[1].trim();
+      const { projects } = this.store.getProjectsState(botId);
+      if (/^(none|off|0|clear|global)$/i.test(spec)) {
+        await this.setSelectedProjects(botId, []);
+        const reply = "已取消目录限定（当前为全局工作区访问），Agent 会话与记忆保持连续。";
+        if (channelReplySink) await channelReplySink(reply);
+        return { finalText: reply, stopReason: "command" };
+      }
+      if (/^all$/i.test(spec)) {
+        await this.setSelectedProjects(botId, projects.map((p) => p.id));
+        const names = projects.map((p) => p.name).join("、");
+        const reply = `已勾选全部 ${projects.length} 个作用文件夹（${names}），Agent 会话与记忆保持连续。`;
+        if (channelReplySink) await channelReplySink(reply);
+        return { finalText: reply, stopReason: "command" };
+      }
+      const tokens = spec.split(/[\s,，]+/).map((t) => t.trim()).filter(Boolean);
+      const matchedIds: string[] = [];
+      const missing: string[] = [];
+      for (const tok of tokens) {
+        const idx = /^\d+$/.test(tok) ? Number.parseInt(tok, 10) - 1 : -1;
+        const hit =
+          (idx >= 0 && idx < projects.length ? projects[idx] : null) ??
+          projects.find((p) => p.id === tok || p.name.toLowerCase() === tok.toLowerCase()) ??
+          projects.find((p) => p.name.toLowerCase().includes(tok.toLowerCase()));
+        if (!hit) {
+          missing.push(tok);
+        } else if (!matchedIds.includes(hit.id)) {
+          matchedIds.push(hit.id);
+        }
+      }
+      if (missing.length > 0 || matchedIds.length === 0) {
+        const reply = `未找到匹配文件夹「${missing.join(", ") || spec}」，发 /dirs 查看可选列表。`;
+        if (channelReplySink) await channelReplySink(reply);
+        return { finalText: reply, stopReason: "command" };
+      }
+      const view = await this.setSelectedProjects(botId, matchedIds);
+      const selectedNames = view.projects
+        .filter((p) => view.selectedProjectIds.includes(p.id))
+        .map((p) => `${p.name} (${p.workingDir || "~/"})`)
+        .join("、");
+      const reply = `已更新当前作用文件夹为：${selectedNames}（Agent 会话记忆保持连续）。`;
       if (channelReplySink) await channelReplySink(reply);
       return { finalText: reply, stopReason: "command" };
     }
@@ -749,17 +1076,436 @@ export class BotRuntimeManager {
         projects.find((p) => p.id === query || p.name.toLowerCase() === query.toLowerCase()) ??
         projects.find((p) => p.name.toLowerCase().includes(query.toLowerCase()));
       if (!target) {
-        const reply = `未找到匹配项目「${query}」，发 /projects 查看完整列表。`;
+        const reply = `未找到匹配文件夹「${query}」，发 /dirs 查看完整列表。`;
         if (channelReplySink) await channelReplySink(reply);
         return { finalText: reply, stopReason: "command" };
       }
       await this.switchProject(botId, target.id);
-      const reply = `已切换到项目「${target.name}」（${target.workingDir || "~/"}），后续对话将使用该项目的独立上下文。`;
+      const reply = `已将当前作用文件夹设为「${target.name}」（${target.workingDir || "~/"}），Agent 会话与记忆保持连续。`;
       if (channelReplySink) await channelReplySink(reply);
       return { finalText: reply, stopReason: "command" };
     }
 
     return null;
+  }
+
+  // ── Three-Tier Hierarchical Swarm (Leader / Lead / Worker) & Async Mailbox ─
+
+  getOrgChart(): {
+    leaders: Array<Record<string, unknown>>;
+    leads: Array<Record<string, unknown>>;
+    workers: Array<Record<string, unknown>>;
+    tasksSummary: { total: number; pending: number; inProgress: number; review: number; completed: number; blocked: number };
+  } {
+    const views = this.listBotViews();
+    const byId = new Map(views.map((v) => [v.bot.id, v]));
+    const summarize = (v: BotRuntimeView) => ({
+      botId: v.bot.id,
+      name: v.bot.name,
+      tier: v.bot.tier,
+      roleTitle: v.bot.roleTitle || (v.bot.tier === "leader" ? "全局领导人" : v.bot.tier === "lead" ? "领域负责人" : "专职员工"),
+      description: v.bot.description || "",
+      reportsTo: v.bot.reportsTo ?? null,
+      reportsToName: v.bot.reportsTo ? byId.get(v.bot.reportsTo)?.bot.name ?? v.bot.reportsTo : null,
+      directReports: views.filter((c) => c.bot.reportsTo === v.bot.id).map((c) => ({
+        botId: c.bot.id,
+        name: c.bot.name,
+        tier: c.bot.tier,
+        roleTitle: c.bot.roleTitle ?? null,
+      })),
+      framework: v.bot.framework,
+      enabled: v.bot.enabled,
+      status: v.runtime.status,
+      unreadMailCount: v.runtime.unreadMailCount ?? 0,
+      guidedDirs: v.selectedDirs,
+      boundChannels: v.channels.filter((c) => c.configured).map((c) => c.type),
+    });
+
+    const tasks = this.store.listSwarmTasks();
+    return {
+      leaders: views.filter((v) => v.bot.tier === "leader").map(summarize),
+      leads: views.filter((v) => v.bot.tier === "lead").map(summarize),
+      workers: views.filter((v) => v.bot.tier === "worker").map(summarize),
+      tasksSummary: {
+        total: tasks.length,
+        pending: tasks.filter((t) => t.status === "pending").length,
+        inProgress: tasks.filter((t) => t.status === "in_progress").length,
+        review: tasks.filter((t) => t.status === "review").length,
+        completed: tasks.filter((t) => t.status === "completed").length,
+        blocked: tasks.filter((t) => t.status === "blocked").length,
+      },
+    };
+  }
+
+  async recruitAgentStaff(callerBotId: string, input: RecruitAgentInput): Promise<BotRuntimeView> {
+    if (isLocked()) {
+      throw AppError.locked("Hub 当前处于紧急锁定状态，禁止动态创建 Agent 员工");
+    }
+    let leaderBot: BotRecord | null = null;
+    if (callerBotId !== "human") {
+      leaderBot = this.store.getBot(callerBotId);
+      if (!leaderBot) throw AppError.notFound("BOT_NOT_FOUND", `发起方 Bot 不存在: ${callerBotId}`);
+      if (leaderBot.tier !== "leader") {
+        throw AppError.forbidden(
+          `仅 L1 领导人（leader）拥有创建负责人或员工的权限（当前 Bot「${leaderBot.name}」层级为 ${leaderBot.tier}）`,
+        );
+      }
+    }
+
+    if (input.tier !== "lead" && input.tier !== "worker") {
+      throw AppError.badRequest("recruit_agent 仅允许创建 lead（负责人）或 worker（员工）", "VALIDATION_ERROR", {
+        field: "tier",
+      });
+    }
+
+    const activeCount = this.store.listBots().filter((b) => b.enabled).length;
+    if (activeCount >= this.maxStaffBots) {
+      throw AppError.conflict(
+        "CONFLICT",
+        `活跃 Agent 数量已达团队上限 (${this.maxStaffBots})，请复用现有员工或先停用闲置 Bot`,
+      );
+    }
+
+    let resolvedReportsTo = input.reportsTo?.trim();
+    if (resolvedReportsTo) {
+      const managerHit = this.store.findBotByIdOrName(resolvedReportsTo);
+      if (!managerHit) {
+        throw AppError.badRequest(`指定的汇报上级不存在: ${resolvedReportsTo}`, "VALIDATION_ERROR", {
+          field: "reportsTo",
+        });
+      }
+      resolvedReportsTo = managerHit.id;
+    } else if (leaderBot) {
+      resolvedReportsTo = leaderBot.id;
+    }
+
+    const framework: AgentFrameworkId = input.framework ?? leaderBot?.framework ?? "antigravity";
+    const guidedDirs = (input.guidedDirs ?? []).map((d) => d.trim()).filter(Boolean);
+    const inheritedConfig: BotFrameworkConfig = {
+      ...(leaderBot?.frameworkConfig ?? {}),
+      ...(input.frameworkConfig ?? {}),
+      ...(guidedDirs[0] ? { workingDir: guidedDirs[0] } : {}),
+    };
+
+    const created = await this.createBot({
+      name: input.name,
+      description: input.description,
+      tier: input.tier,
+      roleTitle:
+        input.roleTitle?.trim() || (input.tier === "lead" ? "领域负责人" : "专职员工"),
+      reportsTo: resolvedReportsTo,
+      framework,
+      frameworkConfig: inheritedConfig,
+      enabled: true,
+    });
+
+    // Seed additional guided folders if multiple directories were specified
+    if (guidedDirs.length > 1) {
+      for (let i = 1; i < guidedDirs.length; i++) {
+        await this.addProject(created.bot.id, {
+          workingDir: guidedDirs[i],
+          activate: true,
+        });
+      }
+    }
+
+    this.logInfo(`动态招募团队成员: ${created.bot.name} (${created.bot.tier})`, {
+      botId: created.bot.id,
+      callerBotId,
+    });
+    return this.getBotView(created.bot.id)!;
+  }
+
+  async assignTeamRole(callerBotId: string, input: AssignTeamRoleInput): Promise<BotRuntimeView> {
+    const target = this.store.findBotByIdOrName(input.targetBotId);
+    if (!target) {
+      throw AppError.notFound("BOT_NOT_FOUND", `目标 Bot 不存在: ${input.targetBotId}`);
+    }
+
+    if (callerBotId !== "human") {
+      const caller = this.store.getBot(callerBotId);
+      if (!caller) throw AppError.notFound("BOT_NOT_FOUND", `发起方 Bot 不存在: ${callerBotId}`);
+      if (caller.tier === "worker") {
+        throw AppError.forbidden("专职员工（worker）无权调整团队架构或汇报关系");
+      }
+      if (caller.tier === "lead") {
+        if (target.reportsTo !== caller.id) {
+          throw AppError.forbidden(`负责人「${caller.name}」仅可调整直属员工的岗位头衔`);
+        }
+        if ((input.tier && input.tier !== "worker") || (input.reportsTo && input.reportsTo !== caller.id)) {
+          throw AppError.forbidden("负责人（lead）不能升格他人层级或变更上级汇报线，请上报领导人（leader）");
+        }
+      }
+    }
+
+    let resolvedReportsTo = input.reportsTo;
+    if (typeof resolvedReportsTo === "string" && resolvedReportsTo.trim()) {
+      const mgr = this.store.findBotByIdOrName(resolvedReportsTo);
+      if (!mgr) {
+        throw AppError.badRequest(`指定的汇报上级不存在: ${resolvedReportsTo}`, "VALIDATION_ERROR", {
+          field: "reportsTo",
+        });
+      }
+      resolvedReportsTo = mgr.id;
+    }
+
+    return await this.updateBot(target.id, {
+      ...(input.tier !== undefined ? { tier: input.tier } : {}),
+      ...(resolvedReportsTo !== undefined ? { reportsTo: resolvedReportsTo } : {}),
+      ...(input.roleTitle !== undefined ? { roleTitle: input.roleTitle } : {}),
+    });
+  }
+
+  sendMailboxMessage(input: SendMailboxInput): SendMailboxResult {
+    if (isLocked()) {
+      throw AppError.locked("Hub 当前处于紧急锁定状态，禁止投递跨 Bot 邮件");
+    }
+    const recipient = this.store.findBotByIdOrName(input.to);
+    if (!recipient) {
+      throw AppError.notFound("BOT_NOT_FOUND", `未找到收件方 Agent Bot: ${input.to}`);
+    }
+
+    let fromBotName = "管理员";
+    let fromTier: BotRoleTier | "human" = "human";
+    let currentTurnHop = 0;
+
+    if (input.fromBotId !== "human") {
+      const sender = this.store.getBot(input.fromBotId);
+      if (!sender) {
+        throw AppError.notFound("BOT_NOT_FOUND", `发件方 Bot 不存在: ${input.fromBotId}`);
+      }
+      if (sender.id === recipient.id) {
+        throw AppError.badRequest("Bot 不能向自己的邮箱投递消息", "VALIDATION_ERROR", { field: "to" });
+      }
+      fromBotName = sender.name;
+      fromTier = sender.tier;
+      currentTurnHop = this.slots.get(sender.id)?.activeTurn?.mailHopCount ?? 0;
+    }
+
+    const nextHopCount = currentTurnHop + 1;
+    let taskHops = 0;
+    if (input.taskId?.trim()) {
+      taskHops = this.store.incrementTaskWakeHops(input.taskId.trim());
+    }
+
+    const message = this.store.appendMailboxMessage({
+      fromBotId: input.fromBotId,
+      fromBotName,
+      fromTier,
+      toBotId: recipient.id,
+      toBotName: recipient.name,
+      kind: input.kind ?? "ask",
+      subject: input.subject,
+      body: input.body,
+      taskId: input.taskId,
+      guidedDirs: input.guidedDirs,
+      hopCount: nextHopCount,
+    });
+
+    const unreadMailCount = this.store.countUnreadMailbox(recipient.id);
+    this.emitBotEvent(recipient.id, {
+      type: "mailbox_updated",
+      botId: recipient.id,
+      unreadMailCount,
+    });
+
+    // Attach concise tool card summary on sender's active turn if running
+    if (input.fromBotId !== "human") {
+      const senderTurn = this.slots.get(input.fromBotId)?.activeTurn;
+      if (senderTurn) {
+        const shortSummary = `✉ → ${recipient.name} [${message.kind}] ${message.subject}`;
+        for (const pending of senderTurn.pendingTools.values()) {
+          if (/send_message/i.test(pending.name) && !pending.summary) {
+            pending.summary = shortSummary;
+            this.emitBotEvent(input.fromBotId, {
+              type: "tool_update",
+              botId: input.fromBotId,
+              toolId: pending.toolId,
+              name: pending.name,
+              summary: shortSummary,
+            });
+            break;
+          }
+        }
+      }
+    }
+
+    if (input.autoWake === false) {
+      return { message, autoWakeScheduled: false, wakeSkippedReason: "auto_wake_disabled" };
+    }
+    if (!recipient.enabled) {
+      return { message, autoWakeScheduled: false, wakeSkippedReason: "recipient_paused" };
+    }
+    if (this.shuttingDown || isLocked()) {
+      return { message, autoWakeScheduled: false, wakeSkippedReason: "hub_shutting_down_or_locked" };
+    }
+    if (nextHopCount > this.maxAutoWakeHops || (taskHops > 0 && taskHops > this.maxAutoWakeHops * 2)) {
+      this.logInfo(
+        `邮箱投递触达防乒乓跳数预算 (hop=${nextHopCount}/${this.maxAutoWakeHops})，信件已入箱但暂停自动唤醒`,
+        { botId: recipient.id },
+      );
+      return { message, autoWakeScheduled: false, wakeSkippedReason: "hop_budget_exceeded" };
+    }
+
+    this.scheduleMailboxWakeup(recipient.id);
+    return { message, autoWakeScheduled: true };
+  }
+
+  private scheduleMailboxWakeup(botId: string): void {
+    if (this.shuttingDown || this.pendingMailboxWakes.has(botId)) return;
+    this.pendingMailboxWakes.add(botId);
+
+    const task = (async () => {
+      try {
+        // Yield a microtask + wait for any currently running turn on `botId` to finish so incoming
+        // mails coalesce cleanly into a single wakeup batch without deadlocking.
+        await Promise.resolve();
+        const slot = this.getOrCreateSlot(botId);
+        await slot.queue.catch(() => {});
+        this.pendingMailboxWakes.delete(botId);
+
+        if (this.shuttingDown || isLocked()) return;
+        const bot = this.store.getBot(botId);
+        if (!bot || !bot.enabled) return;
+
+        const unread = this.store.consumeUnreadMailbox(botId);
+        if (unread.length === 0) return;
+
+        this.emitBotEvent(botId, {
+          type: "mailbox_updated",
+          botId,
+          unreadMailCount: this.store.countUnreadMailbox(botId),
+        });
+
+        const maxHop = unread.reduce((acc, m) => Math.max(acc, m.hopCount || 1), 1);
+        const latest = unread[unread.length - 1]!;
+        const guidedFromMails = [
+          ...new Set(unread.flatMap((m) => m.guidedDirs ?? []).map((d) => d.trim()).filter(Boolean)),
+        ];
+
+        const mailBlocks = unread
+          .map((m, i) => {
+            const header = `[信件 ${i + 1}/${unread.length}] id=${m.id} | 来自=${m.fromBotName} (${m.fromTier}) | 类型=${m.kind}${m.taskId ? ` | 任务=${m.taskId}` : ""}`;
+            const dirsLine =
+              m.guidedDirs && m.guidedDirs.length > 0 ? `\n引导目录: ${m.guidedDirs.join(", ")}` : "";
+            return `${header}\n主题: ${m.subject}${dirsLine}\n正文:\n${m.body}`;
+          })
+          .join("\n\n---\n\n");
+
+        const roleLabel =
+          bot.tier === "leader" ? "L1 领导人" : bot.tier === "lead" ? "L2 负责人" : "L3 专职员工";
+        const wakeupPrompt = [
+          `<mailbox_inbox recipient="${bot.name}" tier="${bot.tier}" count="${unread.length}" hop="${maxHop}/${this.maxAutoWakeHops}">`,
+          `你（${bot.name} · ${roleLabel}${bot.roleTitle ? ` · ${bot.roleTitle}` : ""}）收到了 ${unread.length} 封新协同信件：`,
+          ``,
+          mailBlocks,
+          ``,
+          `【处理与回信准则】`,
+          `- 若信件为任务委派（assign）或协助请求（ask）：完成工作后，调用 update_task_status（如有 taskId）并通过 send_message(kind="report") 向委派方汇报简明结论与产物路径。`,
+          `- 若信件为下属汇报（report）或通知（notice）且已闭环：总结归档即可，**无需再发礼貌性“收到/谢谢”回信**，避免无意义的乒乓唤醒。`,
+          `</mailbox_inbox>`,
+        ].join("\n");
+
+        const displaySummary =
+          unread.length === 1
+            ? `✉ [收件箱 · 来自 ${latest.fromBotName} · ${latest.kind}] ${latest.subject}`
+            : `✉ [收件箱批量唤醒 · ${unread.length} 封新信件] 最新来自 ${latest.fromBotName}: ${latest.subject}`;
+
+        await this.dispatchPrompt(botId, wakeupPrompt, "mailbox", latest.fromBotName, undefined, undefined, {
+          displayText: displaySummary,
+          statusLabel: `正在处理来自「${latest.fromBotName}」的邮箱信件…`,
+          mailHopCount: maxHop,
+          ...(guidedFromMails.length > 0 ? { scopedDirsOverride: guidedFromMails } : {}),
+        });
+      } catch (err) {
+        this.logErr(`Bot ${botId} 异步邮箱自动唤醒执行失败: ${String(err)}`, { botId });
+      } finally {
+        this.pendingMailboxWakes.delete(botId);
+        // If new mail arrived while this wakeup turn was executing, schedule one follow-up pass
+        if (!this.shuttingDown && !isLocked() && this.store.countUnreadMailbox(botId) > 0) {
+          const bot = this.store.getBot(botId);
+          if (bot?.enabled) {
+            this.scheduleMailboxWakeup(botId);
+          }
+        }
+      }
+    })();
+
+    this.mailboxWakePromises.add(task);
+    void task.finally(() => {
+      this.mailboxWakePromises.delete(task);
+    });
+  }
+
+  async waitForIdleMailboxWakes(timeoutMs = 5_000): Promise<void> {
+    const deadline = Date.now() + timeoutMs;
+    while (this.mailboxWakePromises.size > 0 && Date.now() < deadline) {
+      await Promise.allSettled([...this.mailboxWakePromises]);
+    }
+  }
+
+  createTeamTask(
+    callerBotId: string,
+    input: CreateTeamTaskInput,
+  ): { task: SwarmTaskRecord; mailResult?: SendMailboxResult } {
+    if (isLocked()) {
+      throw AppError.locked("Hub 当前处于紧急锁定状态，禁止派发蜂群任务");
+    }
+    const assignee = this.store.findBotByIdOrName(input.assignee);
+    if (!assignee) {
+      throw AppError.notFound("BOT_NOT_FOUND", `未找到任务接收方 Bot: ${input.assignee}`);
+    }
+
+    let creatorName = "管理员";
+    if (callerBotId !== "human") {
+      const caller = this.store.getBot(callerBotId);
+      if (!caller) throw AppError.notFound("BOT_NOT_FOUND", `发起方 Bot 不存在: ${callerBotId}`);
+      if (caller.tier === "worker") {
+        throw AppError.forbidden(
+          "专职员工（worker）不能向下创建派单任务，请通过 send_message 向直属负责人请求协调",
+        );
+      }
+      if (caller.tier === "lead" && assignee.id !== caller.id && assignee.reportsTo !== caller.id) {
+        throw AppError.forbidden(
+          `负责人「${caller.name}」仅可向本组直属员工派单（目标「${assignee.name}」不在你的汇报线下，请发信联系对方负责人或上报领导人）`,
+        );
+      }
+      creatorName = caller.name;
+    }
+
+    const guidedDirs = (input.guidedDirs ?? []).map((d) => d.trim()).filter(Boolean);
+    const task = this.store.createSwarmTask({
+      title: input.title,
+      description: input.description,
+      acceptance: input.acceptance,
+      creatorBotId: callerBotId,
+      creatorBotName: creatorName,
+      assigneeBotId: assignee.id,
+      assigneeBotName: assignee.name,
+      parentTaskId: input.parentTaskId,
+      guidedDirs,
+    });
+
+    let mailResult: SendMailboxResult | undefined;
+    if (input.notifyAssignee !== false && assignee.id !== callerBotId) {
+      const bodyLines = [
+        `任务单 ID: ${task.id}`,
+        `任务标题: ${task.title}`,
+        ...(task.description ? [`任务说明:\n${task.description}`] : []),
+        ...(task.acceptance ? [`验收标准:\n${task.acceptance}`] : []),
+      ];
+      mailResult = this.sendMailboxMessage({
+        fromBotId: callerBotId,
+        to: assignee.id,
+        kind: "assign",
+        subject: `[任务派单 ${task.id}] ${task.title}`,
+        body: bodyLines.join("\n\n"),
+        taskId: task.id,
+        guidedDirs,
+      });
+    }
+
+    return { task, ...(mailResult ? { mailResult } : {}) };
   }
 
   // ── Real-time Event Bus (WebSocket broadcast per Bot) ─────────────────────
@@ -831,6 +1577,11 @@ export class BotRuntimeManager {
       statusLabel?: string;
       displayText?: string;
       context?: BotMessageContext;
+      scopedDirsOverride?: string[];
+      readOnlyScope?: boolean;
+      callChain?: string[];
+      collab?: BotCollabSummary;
+      mailHopCount?: number;
     },
   ): Promise<PromptResult> {
     const bot = this.store.getBot(botId);
@@ -839,9 +1590,10 @@ export class BotRuntimeManager {
 
     const isInternal = Boolean(options?.internal);
     const statusLabel = options?.statusLabel;
-    const isExternalChannel = channel !== "dashboard";
+    const isPeerBotChannel = channel === "peer-bot" || channel === "mailbox";
+    const isExternalChannel = channel !== "dashboard" && !isPeerBotChannel;
     const channelEvent = isInternal ? "post_restart_hook" : "message";
-    const promptText = isExternalChannel
+    const channelBody = isExternalChannel
       ? `【${channel} 通道协议（Channel）】当前消息来自外部通道 ${channel}，并已挂载 send_channel_reply 工具。\n` +
         `- 硬性要求：凡是收到 <channel source="${channel}"> 标签，本轮结束前必须调用一次 send_channel_reply(text) 发送简短的人话总结（突出结论、状态或下一步），长任务中途也可按需调用汇报进度。\n` +
         `- 格式红线：严禁把原始终端输出、大段日志、整段代码或长表格整段搬进外部通道，完整细节留在主输出即可。\n\n` +
@@ -850,7 +1602,7 @@ export class BotRuntimeManager {
 
     const slot = this.getOrCreateSlot(botId);
     const run = async (): Promise<PromptResult> => {
-      if (!isInternal) {
+      if (!isInternal && !isPeerBotChannel) {
         const cmdResult = await this.tryHandleProjectSlashCommand(botId, text, channelReplySink);
         if (cmdResult) {
           onEvent?.({ type: "done", finalText: cmdResult.finalText });
@@ -858,8 +1610,21 @@ export class BotRuntimeManager {
         }
       }
 
-      const activeProject = this.store.getActiveProject(botId);
-      const projectId = activeProject.id;
+      const rawSelectedDirs =
+        options?.scopedDirsOverride !== undefined
+          ? options.scopedDirsOverride
+          : this.store.getSelectedDirs(botId);
+      const editableDirs = [...new Set(rawSelectedDirs.map((d) => resolveWorkingDir(d)).filter(Boolean))];
+      // Empty folder selection = full global access (NOT read-only); only explicit `options.readOnlyScope` (e.g. `consult`) restricts writes
+      const readOnlyScope = Boolean(options?.readOnlyScope);
+      const scopeBlock = buildWorkspaceScopeBlock(editableDirs, readOnlyScope);
+      const promptText = scopeBlock ? `${scopeBlock}\n\n${channelBody}` : channelBody;
+      const callChain = options?.callChain ?? [botId];
+
+      const releaseLeases = readOnlyScope
+        ? () => {}
+        : await this.acquireDirectoryWriteLeases(botId, editableDirs, callChain);
+
       const turnStartedAt = Date.now();
       slot.activeTurns++;
       const turnId = `m-${Date.now().toString(36)}-${crypto.randomBytes(3).toString("hex")}`;
@@ -870,6 +1635,8 @@ export class BotRuntimeManager {
         toolReplied: false,
         ...(isInternal ? { internal: true } : {}),
         ...(statusLabel ? { statusLabel } : {}),
+        callChain,
+        mailHopCount: options?.mailHopCount ?? 0,
         streamText: "",
         reasoningText: "",
         tools: [],
@@ -886,18 +1653,16 @@ export class BotRuntimeManager {
         });
       } else {
         const storedText = options?.displayText !== undefined ? options.displayText : text;
-        const userMessage = this.store.appendMessage(
-          botId,
-          {
-            role: "user",
-            channel,
-            sender,
-            text: storedText,
-            ...(options?.context ? { context: options.context } : {}),
-            meta: channel,
-          },
-          projectId,
-        );
+        const userMessage = this.store.appendMessage(botId, {
+          role: "user",
+          channel,
+          sender,
+          text: storedText,
+          ...(options?.context ? { context: options.context } : {}),
+          ...(editableDirs.length > 0 ? { scopedDirs: editableDirs } : {}),
+          ...(options?.collab ? { collab: options.collab } : {}),
+          meta: channel,
+        });
         this.emitBotEvent(botId, { type: "turn_start", botId, channel, userMessage });
       }
 
@@ -960,33 +1725,50 @@ export class BotRuntimeManager {
         if (!slot.adapter) {
           throw new AppError(502, "ADAPTER_ERROR", `框架 ${bot.framework} 的运行时适配器尚未配置可执行命令`);
         }
+        const savedSession = this.store.getSavedSession(bot.id);
+        const primaryWorkingDir =
+          savedSession.baseCwd ||
+          editableDirs[0] ||
+          bot.frameworkConfig.workingDir ||
+          this.store.getActiveProject(bot.id).workingDir ||
+          "";
         if (!slot.adapter.health().ok) {
           await slot.adapter.start({
             botId: bot.id,
-            workingDir: activeProject.workingDir || bot.frameworkConfig.workingDir || "",
+            workingDir: primaryWorkingDir,
             config: bot.frameworkConfig,
-            resumeSessionId: this.store.getSavedSessionId(bot.id, projectId),
+            resumeSessionId: savedSession.sessionId,
             mcpServers: buildBotMcpServers(bot.id, this.store.hubDir),
             log: (m) => this.logInfo(m, { module: "adapter", botId: bot.id, framework: bot.framework }),
             logError: (m) => this.logErr(m, { module: "adapter", botId: bot.id, framework: bot.framework }),
           });
           const sid = slot.adapter.health().sessionId;
-          if (sid) this.store.saveSessionId(bot.id, sid, projectId);
+          if (sid) this.store.saveSessionId(bot.id, sid, primaryWorkingDir);
         }
         this.logInfo(`开始处理对话轮次`, {
           botId,
-          projectId,
           channel,
           turnId,
           sender,
           internal: isInternal,
+          scopeCount: editableDirs.length,
+          readOnlyScope,
         });
-        const res = await slot.adapter.sendPrompt({ text: promptText, channel, sender }, handleEvent);
+        const res = await slot.adapter.sendPrompt(
+          {
+            text: promptText,
+            channel,
+            sender,
+            primaryWorkingDir,
+            editableDirs: readOnlyScope ? [] : editableDirs,
+            readOnlyScope,
+          },
+          handleEvent,
+        );
         flushPendingTools("done");
-        if (res.sessionId) this.store.saveSessionId(bot.id, res.sessionId, projectId);
+        if (res.sessionId) this.store.saveSessionId(bot.id, res.sessionId, primaryWorkingDir);
         this.logInfo(`对话轮次完成`, {
           botId,
-          projectId,
           channel,
           turnId,
           durationMs: Date.now() - turnStartedAt,
@@ -994,20 +1776,25 @@ export class BotRuntimeManager {
         });
 
         const finalText = res.finalText?.trim() ? res.finalText : turn.tools.length > 0 ? "" : "(空回复)";
-        const botMessage = this.store.appendMessage(
-          botId,
-          {
-            id: turn.botMessageId,
-            role: "bot",
-            channel,
-            sender: bot.name,
-            text: finalText,
-            ...(turn.reasoningText.trim() ? { reasoning: turn.reasoningText.trim() } : {}),
-            meta: `${bot.framework}${channel ? ` · ${channel}` : ""}`,
-            ...(turn.tools.length > 0 ? { tools: turn.tools } : {}),
-          },
-          projectId,
-        );
+        const botMessage = this.store.appendMessage(botId, {
+          id: turn.botMessageId,
+          role: "bot",
+          channel,
+          sender: bot.name,
+          text: finalText,
+          ...(turn.reasoningText.trim() ? { reasoning: turn.reasoningText.trim() } : {}),
+          meta: `${bot.framework}${channel ? ` · ${channel}` : ""}`,
+          ...(turn.tools.length > 0 ? { tools: turn.tools } : {}),
+          ...(editableDirs.length > 0 ? { scopedDirs: editableDirs } : {}),
+          ...(options?.collab
+            ? {
+                collab: {
+                  ...options.collab,
+                  durationMs: Date.now() - turnStartedAt,
+                },
+              }
+            : {}),
+        });
         if (turn.sink && !turn.toolReplied && res.finalText?.trim()) {
           await turn.sink(res.finalText.trim(), botMessage.id);
         }
@@ -1039,7 +1826,6 @@ export class BotRuntimeManager {
         slot.lastError = err instanceof Error ? err.message : errText;
         this.logErr(`对话轮次执行失败: ${slot.lastError}`, {
           botId,
-          projectId,
           channel,
           turnId,
           durationMs: Date.now() - turnStartedAt,
@@ -1053,10 +1839,20 @@ export class BotRuntimeManager {
           ...(turn.reasoningText.trim() ? { reasoning: turn.reasoningText.trim() } : {}),
           meta: "error",
           ...(turn.tools.length > 0 ? { tools: turn.tools } : {}),
+          ...(options?.collab
+            ? {
+                collab: {
+                  ...options.collab,
+                  status: "error",
+                  durationMs: Date.now() - turnStartedAt,
+                },
+              }
+            : {}),
         });
         this.emitBotEvent(botId, { type: "turn_end", botId, botMessage });
         throw err;
       } finally {
+        releaseLeases();
         if (slot.activeTurn === turn) slot.activeTurn = null;
         slot.activeTurns = Math.max(0, slot.activeTurns - 1);
       }
@@ -1349,17 +2145,24 @@ export class BotRuntimeManager {
     });
 
     const projectsState = this.store.getProjectsState(bot.id);
+    const selectedDirs = this.store.getSelectedDirs(bot.id);
+    const lockedWriteDirs = this.getLockedWriteDirs(bot.id).map((l) => l.dir);
+    const unreadMailCount = this.store.countUnreadMailbox(bot.id);
     return {
       bot,
       runtime: {
         status: runtimeStatus,
-        sessionId: adapterHealth?.sessionId ?? this.store.getSavedSessionId(bot.id, projectsState.activeProjectId),
+        sessionId: adapterHealth?.sessionId ?? this.store.getSavedSessionId(bot.id),
         lastError: adapterHealth?.lastError ?? slot?.lastError,
         activeTurns: slot?.activeTurns ?? 0,
         ...(adapterHealth?.currentModelId ? { currentModelId: adapterHealth.currentModelId } : {}),
         ...(adapterHealth?.availableModels?.length ? { availableModels: adapterHealth.availableModels } : {}),
+        ...(lockedWriteDirs.length > 0 ? { lockedWriteDirs } : {}),
+        unreadMailCount,
       },
       projects: projectsState.projects,
+      selectedProjectIds: projectsState.selectedProjectIds,
+      selectedDirs,
       activeProjectId: projectsState.activeProjectId,
       channels,
     };

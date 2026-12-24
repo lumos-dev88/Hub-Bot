@@ -10,6 +10,54 @@ export type AgentFrameworkId = "antigravity" | "claude-code" | "codex" | "custom
 
 export type BotChannelType = "wechat" | "dingtalk" | "feishu" | "devtailor";
 
+/**
+ * Three-Tier Hierarchical Swarm Role:
+ *   - `leader` (L1 领导人): Global orchestrator; can dynamically recruit/assign `lead` & `worker` bots
+ *   - `lead`   (L2 负责人): Domain lead; decomposes goals, assigns tasks to team `worker`s, reports to `leader`
+ *   - `worker` (L3 员工):   Specialist staff; executes scoped/global work and reports via async mailbox
+ */
+export type BotRoleTier = "leader" | "lead" | "worker";
+
+export type MailboxMessageKind = "assign" | "report" | "ask" | "notice";
+
+export interface BotMailboxMessage {
+  id: string;
+  ts: string;
+  fromBotId: string;
+  fromBotName: string;
+  fromTier: BotRoleTier | "human";
+  toBotId: string;
+  toBotName: string;
+  kind: MailboxMessageKind;
+  subject: string;
+  body: string;
+  taskId?: string;
+  guidedDirs?: string[];
+  hopCount: number;
+  status: "unread" | "read";
+  readAt?: string;
+}
+
+export type SwarmTaskStatus = "pending" | "in_progress" | "review" | "completed" | "blocked";
+
+export interface SwarmTaskRecord {
+  id: string;
+  title: string;
+  description: string;
+  acceptance?: string;
+  status: SwarmTaskStatus;
+  creatorBotId: string;
+  creatorBotName: string;
+  assigneeBotId: string;
+  assigneeBotName: string;
+  parentTaskId?: string;
+  guidedDirs?: string[];
+  resultSummary?: string;
+  wakeHopsUsed: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
 export interface BotFrameworkConfig {
   model?: string;
   workingDir?: string;
@@ -27,15 +75,48 @@ export interface BotProjectRecord {
   id: string;
   name: string;
   workingDir: string;
+  /** @deprecated Legacy per-project session handle; unified per-Bot session lives in `<botId>/session.json`. */
   sessionId?: string;
   createdAt: string;
   updatedAt: string;
+}
+
+export interface BotWorkspaceState {
+  projects: BotProjectRecord[];
+  /** Multi-select folder IDs authorized for editing in the current scope (0..N). */
+  selectedProjectIds: string[];
+  /** Primary folder ID for backward compatibility (`selectedProjectIds[0] ?? projects[0]?.id ?? "default"`). */
+  activeProjectId: string;
+}
+
+export interface BotBlackboardEntry {
+  key: string;
+  title: string;
+  content: string;
+  authorBotId: string;
+  authorBotName: string;
+  scopedDirs?: string[];
+  updatedAt: string;
+}
+
+export interface BotCollabSummary {
+  direction: "outbound" | "inbound";
+  peerBotId: string;
+  peerBotName: string;
+  mode: "consult" | "delegate_edit";
+  goal: string;
+  scopedDirs: string[];
+  status: "done" | "error";
+  durationMs?: number;
 }
 
 export interface BotRecord {
   id: string;
   name: string;
   description: string;
+  tier: BotRoleTier;
+  roleTitle?: string;
+  reportsTo?: string;
   framework: AgentFrameworkId;
   frameworkConfig: BotFrameworkConfig;
   enabled: boolean;
@@ -72,8 +153,12 @@ export interface BotRuntimeView {
     activeTurns: number;
     currentModelId?: string;
     availableModels?: BotModelOption[];
+    lockedWriteDirs?: string[];
+    unreadMailCount?: number;
   };
   projects: BotProjectRecord[];
+  selectedProjectIds: string[];
+  selectedDirs: string[];
   activeProjectId: string;
   channels: BotChannelSummary[];
 }
@@ -81,6 +166,9 @@ export interface BotRuntimeView {
 export interface BotDraftInput {
   name: string;
   description?: string;
+  tier?: BotRoleTier;
+  roleTitle?: string;
+  reportsTo?: string;
   framework: AgentFrameworkId;
   frameworkConfig?: BotFrameworkConfig;
   avatarSeed?: number;
@@ -120,6 +208,9 @@ export interface PromptInput {
   text: string;
   sender?: string;
   channel?: string;
+  primaryWorkingDir?: string;
+  editableDirs?: string[];
+  readOnlyScope?: boolean;
 }
 
 export interface PromptResult {
@@ -222,6 +313,8 @@ export interface BotMessageRecord {
   reasoning?: string;
   meta?: string;
   tools?: BotMessageToolCall[];
+  scopedDirs?: string[];
+  collab?: BotCollabSummary;
 }
 
 export interface BotLiveToolState {
@@ -265,7 +358,14 @@ export type BotStreamEvent =
       durationMs?: number;
     }
   | { type: "turn_end"; botId: string; botMessage: BotMessageRecord }
-  | { type: "project_switched"; botId: string; activeProjectId: string; projects: BotProjectRecord[] }
+  | {
+      type: "project_switched";
+      botId: string;
+      activeProjectId: string;
+      selectedProjectIds: string[];
+      projects: BotProjectRecord[];
+    }
+  | { type: "mailbox_updated"; botId: string; unreadMailCount: number }
   | { type: "error"; botId: string; code: string; message: string }
   | { type: "pong" };
 
