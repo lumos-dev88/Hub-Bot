@@ -593,7 +593,9 @@ describe("service unit renderers & isolated install/sync/uninstall", () => {
       },
       log: () => {},
     });
-    expect(depInstallCmds).toEqual(["/usr/local/bin/bun install --production"]);
+    expect(depInstallCmds).toEqual([
+      "/usr/local/bin/bun install --production --no-frozen-lockfile",
+    ]);
 
     // Uninstall removes package, service plist, and symlink while keeping state & api-token
     const uninstalled = uninstallHubService({

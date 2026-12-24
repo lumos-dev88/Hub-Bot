@@ -447,7 +447,9 @@ export function installHubService(opts: ServiceCommandOptions = {}): InstallServ
   // 3. Install runtime dependencies inside staged package
   if (installDepsAndBuildWeb) {
     log("⏳ 安装运行时依赖 (bun install)...");
-    execCmd(bunPath, ["install", "--production"], { cwd: staged.packageRoot });
+    execCmd(bunPath, ["install", "--production", "--no-frozen-lockfile"], {
+      cwd: staged.packageRoot,
+    });
   }
 
   // 4. Symlink ~/bin/hub-bot
@@ -598,7 +600,9 @@ export function syncHubService(opts: ServiceCommandOptions = {}): StagedPackageP
 
   if (installDepsAndBuildWeb && hasMissingServerDependencies(staged.packageRoot)) {
     log("⏳ 检测到新增运行时依赖，自动执行 bun install --production...");
-    execCmd(bunPath, ["install", "--production"], { cwd: staged.packageRoot });
+    execCmd(bunPath, ["install", "--production", "--no-frozen-lockfile"], {
+      cwd: staged.packageRoot,
+    });
   }
 
   if (manageOsService) {
