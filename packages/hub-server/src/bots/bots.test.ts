@@ -286,6 +286,70 @@ for await (const chunk of Bun.stdin.stream()) {
     }
   });
 
+  it("renews session/prompt idle timeout on streaming session/update activity so long active turns are not killed", async () => {
+    const dir = makeTempDir("forge-acp-active-stream-");
+    const mockScript = path.join(dir, "mock-active-stream-acp.ts");
+    fs.writeFileSync(
+      mockScript,
+      `
+const decoder = new TextDecoder();
+let buf = "";
+for await (const chunk of Bun.stdin.stream()) {
+  buf += decoder.decode(chunk, { stream: true });
+  const lines = buf.split("\\n");
+  buf = lines.pop() ?? "";
+  for (const line of lines) {
+    if (!line.trim()) continue;
+    const msg = JSON.parse(line);
+    if (msg.method === "initialize") {
+      console.log(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1 } }));
+    } else if (msg.method === "session/new") {
+      console.log(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "acp-sess-long" } }));
+    } else if (msg.method === "session/prompt") {
+      for (let i = 1; i <= 4; i++) {
+        await Bun.sleep(50);
+        console.log(JSON.stringify({
+          jsonrpc: "2.0",
+          method: "session/update",
+          params: {
+            sessionId: "acp-sess-long",
+            update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "step-" + i + " " } }
+          }
+        }));
+      }
+      await Bun.sleep(30);
+      console.log(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } }));
+    }
+  }
+}
+`,
+      "utf-8",
+    );
+
+    // Idle timeout = 120ms, total turn takes ~230ms (> 120ms) with heartbeats every 50ms
+    const adapter = new AcpAdapter({
+      framework: "antigravity",
+      command: process.execPath,
+      args: () => [mockScript],
+      promptTimeoutMs: 120,
+    });
+
+    await adapter.start({
+      botId: "bot-active-long",
+      workingDir: dir,
+      config: {},
+      log: () => {},
+      logError: () => {},
+    });
+
+    try {
+      const res = await adapter.sendPrompt({ text: "run 4-part refactor" });
+      expect(res.finalText).toBe("step-1 step-2 step-3 step-4");
+    } finally {
+      await adapter.stop();
+    }
+  });
+
   it("captures availableModels, applies configured model on startup, and hot-switches model without restarting", async () => {
     const dir = makeTempDir("forge-acp-model-");
     const modelLog = path.join(dir, "models.log");

@@ -29,6 +29,7 @@ export interface AcpLaunchSpec {
   args: (config: BotFrameworkConfig) => string[];
   env?: Record<string, string>;
   promptTimeoutMs?: number;
+  maxPromptDurationMs?: number;
 }
 
 const SEALED_ENV_KEYS = [
@@ -190,10 +191,12 @@ interface PendingRpc {
   resolve: (result: unknown) => void;
   reject: (err: Error) => void;
   timer: ReturnType<typeof setTimeout>;
+  touch?: () => void;
 }
 
 const RPC_INIT_TIMEOUT_MS = 20_000;
-const RPC_PROMPT_TIMEOUT_MS = 10 * 60 * 1000;
+const RPC_PROMPT_IDLE_TIMEOUT_MS = 30 * 60 * 1000;
+const RPC_PROMPT_MAX_TOTAL_MS = 4 * 60 * 60 * 1000;
 
 class AcpRpcTimeoutError extends Error {
   constructor(method: string, timeoutMs: number) {
@@ -372,14 +375,17 @@ export class AcpAdapter implements BotAgentAdapter {
     this.activePromptListener = onEvent ?? null;
 
     try {
-      const promptTimeoutMs = this.spec.promptTimeoutMs ?? RPC_PROMPT_TIMEOUT_MS;
+      const idleTimeoutMs = this.spec.promptTimeoutMs ?? RPC_PROMPT_IDLE_TIMEOUT_MS;
+      const maxTotalMs =
+        this.spec.maxPromptDurationMs ?? Math.max(idleTimeoutMs * 10, RPC_PROMPT_MAX_TOTAL_MS);
       const res = (await this.rpcCall(
         "session/prompt",
         {
           sessionId: this.sessionId,
           prompt: [{ type: "text", text: input.text }],
         },
-        promptTimeoutMs,
+        idleTimeoutMs,
+        { slidingIdle: true, maxTotalMs },
       )) as { stopReason?: string; output?: string } | undefined;
 
       const finalText = this.activePromptBuffer.trim() || (typeof res?.output === "string" ? res.output : "");
@@ -543,23 +549,58 @@ export class AcpAdapter implements BotAgentAdapter {
     this.proc.stdin.write(`${JSON.stringify(payload)}\n`);
   }
 
-  private rpcCall(method: string, params: Record<string, unknown>, timeoutMs: number): Promise<unknown> {
+  private rpcCall(
+    method: string,
+    params: Record<string, unknown>,
+    timeoutMs: number,
+    opts?: { slidingIdle?: boolean; maxTotalMs?: number },
+  ): Promise<unknown> {
     const id = this.nextRpcId++;
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
-        this.pending.delete(id);
-        reject(new AcpRpcTimeoutError(method, timeoutMs));
-      }, timeoutMs);
+      const startedAt = Date.now();
+      const maxTotalMs = opts?.maxTotalMs ?? timeoutMs;
+      const deadlineMs = startedAt + maxTotalMs;
 
-      this.pending.set(id, { method, resolve, reject, timer });
+      const makeTimer = (delayMs: number) =>
+        setTimeout(() => {
+          this.pending.delete(id);
+          const elapsed = Date.now() - startedAt;
+          const hitCap = Boolean(opts?.slidingIdle && Date.now() >= deadlineMs && elapsed > timeoutMs);
+          reject(new AcpRpcTimeoutError(method, hitCap ? maxTotalMs : timeoutMs));
+        }, delayMs);
+
+      const entry: PendingRpc = {
+        method,
+        resolve,
+        reject,
+        timer: makeTimer(opts?.slidingIdle ? Math.min(timeoutMs, maxTotalMs) : timeoutMs),
+      };
+
+      if (opts?.slidingIdle) {
+        entry.touch = () => {
+          if (!this.pending.has(id)) return;
+          const remainingTotal = deadlineMs - Date.now();
+          if (remainingTotal <= 0) return;
+          clearTimeout(entry.timer);
+          entry.timer = makeTimer(Math.min(timeoutMs, remainingTotal));
+        };
+      }
+
+      this.pending.set(id, entry);
       try {
         this.writeJson({ jsonrpc: "2.0", id, method, params });
       } catch (err) {
-        clearTimeout(timer);
+        clearTimeout(entry.timer);
         this.pending.delete(id);
         reject(err instanceof Error ? err : new Error(String(err)));
       }
     });
+  }
+
+  private touchPendingPrompts(): void {
+    for (const pending of this.pending.values()) {
+      pending.touch?.();
+    }
   }
 
   private handleIncomingLine(line: string): void {
@@ -589,12 +630,14 @@ export class AcpAdapter implements BotAgentAdapter {
 
     // Server-initiated notification: session/update
     if (msg.method === "session/update") {
+      this.touchPendingPrompts();
       this.handleSessionUpdate(msg.params as Record<string, unknown> | undefined);
       return;
     }
 
     // Server-initiated permission request: default fail-closed unless skipPermissions
     if (msg.method === "session/request_permission" && msg.id !== undefined) {
+      this.touchPendingPrompts();
       const params = (msg.params ?? {}) as {
         options?: Array<{ optionId?: string; kind?: string }>;
         toolCall?: { title?: string; toolCallId?: string };
@@ -697,6 +740,7 @@ export class AcpAdapter implements BotAgentAdapter {
     (async () => {
       try {
         for await (const chunk of proc.stderr) {
+          this.touchPendingPrompts();
           const text = decoder.decode(chunk, { stream: true }).trim();
           if (text) this.ctx?.log(`[acp:${this.framework}:stderr] ${text.slice(0, 300)}`);
         }
