@@ -142,7 +142,7 @@ export function migrateLegacyHubDir(opts: MigrateOptions = {}): MigrateResult {
     ensureSecureDir(dstDir, dryRun, createdDirsSet, toDir);
     const entries = fs.readdirSync(srcDir, { withFileTypes: true });
     for (const entry of entries) {
-      if (entry.name === ".DS_Store") continue;
+      if (entry.name === ".DS_Store" || entry.name.endsWith(".db-shm") || entry.name.endsWith(".db-wal")) continue;
       const srcPath = path.join(srcDir, entry.name);
       const dstPath = path.join(dstDir, entry.name);
       const relPath = path.join(relPrefix, entry.name);
@@ -179,6 +179,12 @@ export function migrateLegacyHubDir(opts: MigrateOptions = {}): MigrateResult {
       if (asset.relPath !== "bots") {
         result.missingAssets.push(asset.relPath);
       }
+      continue;
+    }
+
+    // In legacy ~/.forge-hub, top-level `bots/` held TypeScript source files (`manager.ts`, etc.),
+    // while actual Bot data lived in `state/bots/`. Only migrate top-level `bots/` if it holds `bots.json`.
+    if (asset.relPath === "bots" && !fs.existsSync(path.join(srcAsset, "bots.json"))) {
       continue;
     }
 

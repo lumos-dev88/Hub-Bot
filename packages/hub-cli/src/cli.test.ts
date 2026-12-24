@@ -329,11 +329,14 @@ describe("migrate non-destructive copy & permissions", () => {
     fs.mkdirSync(path.join(legacyDir, "devtailor", "images"), { recursive: true });
     fs.mkdirSync(path.join(legacyDir, "sendable"), { recursive: true });
     fs.mkdirSync(path.join(legacyDir, "engine-data"), { recursive: true });
+    fs.mkdirSync(path.join(legacyDir, "bots"), { recursive: true });
 
     fs.writeFileSync(path.join(legacyDir, "api-token"), "legacy-secret-token", { mode: 0o644 });
     fs.writeFileSync(path.join(legacyDir, "hub-config.json"), '{"port":9900}', { mode: 0o644 });
     fs.writeFileSync(path.join(legacyDir, "lock-phrase.json"), '{"obsolete":true}');
     fs.writeFileSync(path.join(legacyDir, "engine-data", "old.db"), "obsolete");
+    fs.writeFileSync(path.join(legacyDir, "bots", "manager.ts"), "// legacy source code");
+    fs.writeFileSync(path.join(legacyDir, "devtailor", "sessions.db-shm"), "transient-shm");
     fs.writeFileSync(
       path.join(legacyDir, "state", "bots", "bots.json"),
       JSON.stringify([{ id: "bot-1", name: "Bot One" }]),
@@ -374,9 +377,11 @@ describe("migrate non-destructive copy & permissions", () => {
       ).mode & 0o777,
     ).toBe(0o600);
 
-    // Obsolete forge-hub files must NOT be migrated
+    // Obsolete forge-hub files & legacy source-only bots/ dir must NOT be migrated
     expect(fs.existsSync(path.join(newDir, "lock-phrase.json"))).toBe(false);
     expect(fs.existsSync(path.join(newDir, "engine-data"))).toBe(false);
+    expect(fs.existsSync(path.join(newDir, "bots"))).toBe(false);
+    expect(fs.existsSync(path.join(newDir, "devtailor", "sessions.db-shm"))).toBe(false);
 
     // Source directory must remain completely untouched
     expect(fs.readFileSync(path.join(legacyDir, "api-token"), "utf-8")).toBe("legacy-secret-token");
@@ -427,6 +432,8 @@ describe("service unit renderers & isolated install/sync/uninstall", () => {
     const fakeHubDir = path.join(fakeHome, ".hub-bot");
     const fakeBinDir = path.join(fakeHome, "bin");
     const fakeLaunchAgents = path.join(fakeHome, "Library", "LaunchAgents");
+    fs.mkdirSync(fakeLaunchAgents, { recursive: true });
+    fs.writeFileSync(path.join(fakeLaunchAgents, "com.forge-hub.plist"), "<plist>legacy</plist>");
 
     // Seed fake 3-package monorepo
     fs.mkdirSync(path.join(fakeRepo, "packages", "hub-server", "src"), { recursive: true });
@@ -486,6 +493,8 @@ describe("service unit renderers & isolated install/sync/uninstall", () => {
     expect(fs.lstatSync(installed.symlinkPath).isSymbolicLink()).toBe(true);
     expect(installed.serviceUnitPath).toBe(path.join(fakeLaunchAgents, "com.hub-bot.plist"));
     expect(fs.existsSync(installed.serviceUnitPath!)).toBe(true);
+    expect(fs.existsSync(path.join(fakeLaunchAgents, "com.forge-hub.plist"))).toBe(false);
+    expect(fs.existsSync(path.join(fakeLaunchAgents, "com.forge-hub.plist.bak"))).toBe(true);
 
     // Seed user bot state inside fakeHubDir
     const botsJson = path.join(fakeHubDir, "state", "bots", "bots.json");

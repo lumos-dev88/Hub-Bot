@@ -26,7 +26,9 @@ import {
 } from "./env.js";
 
 export const LAUNCHD_LABEL = "com.hub-bot";
+export const LEGACY_LAUNCHD_LABEL = "com.forge-hub";
 export const SYSTEMD_UNIT_NAME = "hub-bot.service";
+export const LEGACY_SYSTEMD_UNIT_NAME = "forge-hub.service";
 
 const CURRENT_DIR = path.dirname(fileURLToPath(import.meta.url));
 export const DEFAULT_MONOREPO_ROOT = path.resolve(CURRENT_DIR, "..", "..", "..");
@@ -417,6 +419,23 @@ export function installHubService(opts: ServiceCommandOptions = {}): InstallServ
       opts.launchAgentsDir ?? path.join(homeDir, "Library", "LaunchAgents"),
     );
     fs.mkdirSync(launchAgentsDir, { recursive: true });
+
+    // Retire legacy com.forge-hub LaunchAgent if present so port 9900 / 34781 will not collide
+    const legacyPlistPath = path.join(launchAgentsDir, `${LEGACY_LAUNCHD_LABEL}.plist`);
+    if (fs.existsSync(legacyPlistPath)) {
+      if (manageOsService) {
+        const uid = String(process.getuid?.() ?? os.userInfo().uid);
+        try {
+          execCmd("launchctl", ["bootout", `gui/${uid}/${LEGACY_LAUNCHD_LABEL}`]);
+        } catch {
+          // ignore if not currently loaded
+        }
+      }
+      const backupPlistPath = `${legacyPlistPath}.bak`;
+      fs.renameSync(legacyPlistPath, backupPlistPath);
+      log(`✓ 已停用并归档旧版 LaunchAgent: ${backupPlistPath}`);
+    }
+
     serviceUnitPath = path.join(launchAgentsDir, `${LAUNCHD_LABEL}.plist`);
     const plist = renderLaunchAgentPlist({
       bunPath,
@@ -445,6 +464,21 @@ export function installHubService(opts: ServiceCommandOptions = {}): InstallServ
       opts.systemdUserDir ?? path.join(homeDir, ".config", "systemd", "user"),
     );
     fs.mkdirSync(systemdUserDir, { recursive: true });
+
+    const legacyUnitPath = path.join(systemdUserDir, LEGACY_SYSTEMD_UNIT_NAME);
+    if (fs.existsSync(legacyUnitPath)) {
+      if (manageOsService) {
+        try {
+          execCmd("systemctl", ["--user", "disable", "--now", LEGACY_SYSTEMD_UNIT_NAME]);
+        } catch {
+          // ignore
+        }
+      }
+      const backupUnitPath = `${legacyUnitPath}.bak`;
+      fs.renameSync(legacyUnitPath, backupUnitPath);
+      log(`✓ 已停用并归档旧版 systemd 服务: ${backupUnitPath}`);
+    }
+
     serviceUnitPath = path.join(systemdUserDir, SYSTEMD_UNIT_NAME);
     const unit = renderSystemdUserUnit({
       bunPath,
