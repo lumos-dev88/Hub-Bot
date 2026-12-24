@@ -3,8 +3,10 @@ import {
   apiActivateBotProject,
   apiAddBotProject,
   apiCreateBot,
+  apiCreateWorkspace,
   apiDeleteBot,
   apiDeleteBotProject,
+  apiDeleteWorkspace,
   apiFetchBotMessages,
   apiInterruptBot,
   apiSetBotSelectedProjects,
@@ -13,6 +15,7 @@ import {
   apiStreamBotMessage,
   apiUnbindChannel,
   apiUpdateBot,
+  apiUpdateWorkspace,
   connectBotWs,
   fetchServerBots,
   type BotWsEvent,
@@ -22,11 +25,15 @@ import {
   type ServerBotView,
 } from "./api";
 import {
+  DEFAULT_WORKSPACE_ID,
   isBotChannelType,
   type BotChannelType,
   type BotConfig,
   type BotDraft,
   type BotMessage,
+  type WorkspaceDraft,
+  type WorkspaceRecord,
+  type WorkspaceSummary,
 } from "./catalog";
 
 export interface BotLiveToolItem {
@@ -48,6 +55,8 @@ export interface BotStreamViewState {
 export type BotWsConnectionState = "connecting" | "connected" | "reconnecting" | "closed";
 
 export interface BotsDataSlice {
+  workspaces: WorkspaceSummary[];
+  selectedWorkspaceId: string | null;
   serverViews: ServerBotView[];
   selectedBotId: string | null;
   messagesByBot: Record<string, BotMessage[]>;
@@ -57,8 +66,12 @@ export interface BotsDataSlice {
 }
 
 export interface BotsStore extends BotsDataSlice {
+  selectWorkspace: (workspaceId: string) => void;
+  createWorkspace: (draft: WorkspaceDraft) => Promise<WorkspaceRecord>;
+  updateWorkspace: (workspaceId: string, patch: Partial<WorkspaceDraft>) => Promise<WorkspaceRecord>;
+  deleteWorkspace: (workspaceId: string) => Promise<void>;
   selectBot: (botId: string | null) => void;
-  setServerViews: (views: ServerBotView[]) => void;
+  setServerViews: (views: ServerBotView[], workspaces?: WorkspaceSummary[]) => void;
   upsertServerView: (view: ServerBotView) => void;
   applyWsEvent: (botId: string, event: BotWsEvent) => void;
   refreshBots: () => Promise<void>;
@@ -116,14 +129,60 @@ export function upsertMessageInList(list: BotMessage[], incoming: BotMessage): B
   return index < 0 ? [...list, incoming] : list.map((item, i) => (i === index ? incoming : item));
 }
 
+const SELECTED_WS_STORAGE_KEY = "hub-bot:selected-workspace";
+
+function readStoredWorkspaceId(): string | null {
+  try {
+    if (typeof localStorage === "undefined") return null;
+    const raw = localStorage.getItem(SELECTED_WS_STORAGE_KEY)?.trim();
+    return raw || null;
+  } catch {
+    return null;
+  }
+}
+
+function writeStoredWorkspaceId(workspaceId: string): void {
+  try {
+    if (typeof localStorage !== "undefined") {
+      localStorage.setItem(SELECTED_WS_STORAGE_KEY, workspaceId);
+    }
+  } catch {
+    // ignore storage quota / test env
+  }
+}
+
+export function resolveSelectedWorkspaceId(
+  selectedWorkspaceId: string | null,
+  workspaces: WorkspaceSummary[],
+  serverViews: ServerBotView[] = [],
+): string {
+  if (workspaces.length > 0) {
+    if (selectedWorkspaceId && workspaces.some((w) => w.workspace.id === selectedWorkspaceId)) {
+      return selectedWorkspaceId;
+    }
+    return workspaces[0]!.workspace.id;
+  }
+  const wsIds = Array.from(
+    new Set(serverViews.map((v) => v.bot.workspaceId || DEFAULT_WORKSPACE_ID)),
+  );
+  if (selectedWorkspaceId && wsIds.includes(selectedWorkspaceId)) {
+    return selectedWorkspaceId;
+  }
+  return wsIds[0] ?? DEFAULT_WORKSPACE_ID;
+}
+
 export function resolveSelectedBotId(
   selectedBotId: string | null,
   serverViews: ServerBotView[],
+  workspaceId?: string | null,
 ): string | null {
-  if (selectedBotId && serverViews.some((v) => v.bot.id === selectedBotId)) {
+  const pool = workspaceId
+    ? serverViews.filter((v) => (v.bot.workspaceId || DEFAULT_WORKSPACE_ID) === workspaceId)
+    : serverViews;
+  if (selectedBotId && pool.some((v) => v.bot.id === selectedBotId)) {
     return selectedBotId;
   }
-  return serverViews[0]?.bot.id ?? null;
+  return pool[0]?.bot.id ?? null;
 }
 
 export function deriveChannelsByBot(
@@ -142,6 +201,7 @@ export function deriveBotsFromViews(
 ): BotConfig[] {
   return serverViews.map((v) => ({
     id: v.bot.id,
+    workspaceId: v.bot.workspaceId || DEFAULT_WORKSPACE_ID,
     name: v.bot.name,
     description: v.bot.description,
     tier: v.bot.tier ?? "worker",
@@ -374,6 +434,8 @@ let activeWsRef: { botId: string; handle: BotWsHandle } | null = null;
 const streamAbortControllers: Record<string, AbortController> = {};
 
 const INITIAL_STATE: BotsDataSlice = {
+  workspaces: [],
+  selectedWorkspaceId: readStoredWorkspaceId(),
   serverViews: [],
   selectedBotId: null,
   messagesByBot: {},
@@ -385,9 +447,55 @@ const INITIAL_STATE: BotsDataSlice = {
 export const useBotsStore = create<BotsStore>((set, get) => ({
   ...INITIAL_STATE,
 
+  selectWorkspace: (workspaceId) => {
+    writeStoredWorkspaceId(workspaceId);
+    set((state) => ({
+      selectedWorkspaceId: workspaceId,
+      selectedBotId: resolveSelectedBotId(null, state.serverViews, workspaceId),
+    }));
+  },
+
+  createWorkspace: async (draft) => {
+    const created = await apiCreateWorkspace(draft);
+    writeStoredWorkspaceId(created.id);
+    set({ selectedWorkspaceId: created.id, selectedBotId: null });
+    await get().refreshBots();
+    return created;
+  },
+
+  updateWorkspace: async (workspaceId, patch) => {
+    const updated = await apiUpdateWorkspace(workspaceId, patch);
+    await get().refreshBots();
+    return updated;
+  },
+
+  deleteWorkspace: async (workspaceId) => {
+    await apiDeleteWorkspace(workspaceId);
+    await get().refreshBots();
+    const nextWsId = resolveSelectedWorkspaceId(
+      get().selectedWorkspaceId === workspaceId ? null : get().selectedWorkspaceId,
+      get().workspaces,
+      get().serverViews,
+    );
+    writeStoredWorkspaceId(nextWsId);
+    set((state) => ({
+      selectedWorkspaceId: nextWsId,
+      selectedBotId: resolveSelectedBotId(state.selectedBotId, state.serverViews, nextWsId),
+    }));
+  },
+
   selectBot: (botId) => set({ selectedBotId: botId }),
 
-  setServerViews: (views) => set({ serverViews: views }),
+  setServerViews: (views, workspaces) =>
+    set((state) => ({
+      serverViews: views,
+      ...(workspaces ? { workspaces } : {}),
+      selectedWorkspaceId: resolveSelectedWorkspaceId(
+        state.selectedWorkspaceId,
+        workspaces ?? state.workspaces,
+        views,
+      ),
+    })),
 
   upsertServerView: (view) =>
     set((state) => {
@@ -405,7 +513,15 @@ export const useBotsStore = create<BotsStore>((set, get) => ({
   refreshBots: async () => {
     const res = await fetchServerBots();
     if (res.supported) {
-      set({ serverViews: res.bots });
+      set((state) => ({
+        serverViews: res.bots,
+        workspaces: res.workspaces,
+        selectedWorkspaceId: resolveSelectedWorkspaceId(
+          state.selectedWorkspaceId,
+          res.workspaces,
+          res.bots,
+        ),
+      }));
     }
   },
 
@@ -414,7 +530,15 @@ export const useBotsStore = create<BotsStore>((set, get) => ({
     const load = () => {
       void fetchServerBots().then((res) => {
         if (!cancelled && res.supported) {
-          set({ serverViews: res.bots });
+          set((state) => ({
+            serverViews: res.bots,
+            workspaces: res.workspaces,
+            selectedWorkspaceId: resolveSelectedWorkspaceId(
+              state.selectedWorkspaceId,
+              res.workspaces,
+              res.bots,
+            ),
+          }));
         }
       });
     };
@@ -482,7 +606,16 @@ export const useBotsStore = create<BotsStore>((set, get) => ({
       const updated = await apiUpdateBot(editingBotId, draft);
       get().upsertServerView(updated);
     } else {
-      const created = await apiCreateBot(draft);
+      const state = get();
+      const effectiveWsId = resolveSelectedWorkspaceId(
+        state.selectedWorkspaceId,
+        state.workspaces,
+        state.serverViews,
+      );
+      const created = await apiCreateBot({
+        ...draft,
+        workspaceId: draft.workspaceId ?? effectiveWsId,
+      });
       get().upsertServerView(created);
       set({ selectedBotId: created.bot.id });
     }

@@ -52,6 +52,9 @@ import type {
   PromptResult,
   SwarmTaskRecord,
   SwarmTaskStatus,
+  WorkspaceDraftInput,
+  WorkspaceRecord,
+  WorkspaceSummary,
 } from "./types.js";
 
 export interface SendMailboxInput {
@@ -72,6 +75,7 @@ export interface SendMailboxResult {
 }
 
 export interface RecruitAgentInput {
+  workspaceId?: string;
   name: string;
   tier: "lead" | "worker";
   roleTitle?: string;
@@ -90,6 +94,7 @@ export interface AssignTeamRoleInput {
 }
 
 export interface CreateTeamTaskInput {
+  workspaceId?: string;
   title: string;
   description?: string;
   acceptance?: string;
@@ -695,10 +700,49 @@ export class BotRuntimeManager {
     return (this.slots.get(botId)?.activeTurns ?? 0) > 0;
   }
 
-  // ── CRUD Wrappers ─────────────────────────────────────────────────────────
+  // ── CRUD Wrappers & Top-Level Workspace Isolation ─────────────────────────
 
-  listBotViews(): BotRuntimeView[] {
-    return this.store.listBots().map((bot) => this.buildView(bot));
+  listWorkspaces(): WorkspaceRecord[] {
+    return this.store.listWorkspaces();
+  }
+
+  listWorkspaceSummaries(): WorkspaceSummary[] {
+    const allViews = this.listBotViews();
+    return this.store.listWorkspaces().map((workspace) => {
+      const wsViews = allViews.filter((v) => v.bot.workspaceId === workspace.id);
+      return {
+        workspace,
+        botCount: wsViews.length,
+        runningBotCount: wsViews.filter((v) => v.runtime.status === "running").length,
+        unreadMailCount: wsViews.reduce((acc, v) => acc + (v.runtime.unreadMailCount ?? 0), 0),
+      };
+    });
+  }
+
+  createWorkspace(input: WorkspaceDraftInput): WorkspaceRecord {
+    return this.store.createWorkspace(input);
+  }
+
+  updateWorkspace(workspaceId: string, patch: Partial<WorkspaceDraftInput>): WorkspaceRecord {
+    return this.store.updateWorkspace(workspaceId, patch);
+  }
+
+  deleteWorkspace(workspaceId: string): boolean {
+    return this.store.deleteWorkspace(workspaceId);
+  }
+
+  private resolveBotInWorkspaceOrThrow(idOrName: string, workspaceId: string, label = "Agent Bot"): BotRecord {
+    const localHit = this.store.findBotByIdOrName(idOrName, workspaceId);
+    if (localHit) return localHit;
+    const exactOtherWs = this.store.getBot(idOrName.trim());
+    if (exactOtherWs && exactOtherWs.workspaceId !== workspaceId) {
+      throw AppError.forbidden(`禁止跨项目访问或通信：目标 ${label} 属于其他隔离项目`);
+    }
+    throw AppError.notFound("BOT_NOT_FOUND", `当前项目内未找到${label}: ${idOrName}`);
+  }
+
+  listBotViews(workspaceId?: string): BotRuntimeView[] {
+    return this.store.listBots(workspaceId).map((bot) => this.buildView(bot));
   }
 
   getBotView(botId: string): BotRuntimeView | null {
@@ -881,6 +925,9 @@ export class BotRuntimeManager {
     if (!fromBot) throw AppError.notFound("BOT_NOT_FOUND", `发起方 Bot 不存在: ${req.fromBotId}`);
     const toBot = this.store.getBot(req.toBotId);
     if (!toBot) throw AppError.notFound("BOT_NOT_FOUND", `目标 Bot 不存在: ${req.toBotId}`);
+    if (fromBot.workspaceId !== toBot.workspaceId) {
+      throw AppError.forbidden("禁止跨项目协同：两个 Agent 不属于同一顶层项目");
+    }
     if (fromBot.id === toBot.id) {
       throw AppError.badRequest("Bot 不能调用自身进行跨 Bot 协同", "VALIDATION_ERROR", { field: "toBotId" });
     }
@@ -1091,16 +1138,19 @@ export class BotRuntimeManager {
 
   // ── Three-Tier Hierarchical Swarm (Leader / Lead / Worker) & Async Mailbox ─
 
-  getOrgChart(): {
+  getOrgChart(workspaceId?: string): {
+    workspaceId?: string;
     leaders: Array<Record<string, unknown>>;
     leads: Array<Record<string, unknown>>;
     workers: Array<Record<string, unknown>>;
     tasksSummary: { total: number; pending: number; inProgress: number; review: number; completed: number; blocked: number };
   } {
-    const views = this.listBotViews();
+    const filterWs = workspaceId?.trim() || undefined;
+    const views = this.listBotViews(filterWs);
     const byId = new Map(views.map((v) => [v.bot.id, v]));
     const summarize = (v: BotRuntimeView) => ({
       botId: v.bot.id,
+      workspaceId: v.bot.workspaceId,
       name: v.bot.name,
       tier: v.bot.tier,
       roleTitle: v.bot.roleTitle || (v.bot.tier === "leader" ? "全局领导人" : v.bot.tier === "lead" ? "领域负责人" : "专职员工"),
@@ -1121,8 +1171,9 @@ export class BotRuntimeManager {
       boundChannels: v.channels.filter((c) => c.configured).map((c) => c.type),
     });
 
-    const tasks = this.store.listSwarmTasks();
+    const tasks = this.store.listSwarmTasks({ workspaceId: filterWs });
     return {
+      ...(filterWs ? { workspaceId: filterWs } : {}),
       leaders: views.filter((v) => v.bot.tier === "leader").map(summarize),
       leads: views.filter((v) => v.bot.tier === "lead").map(summarize),
       workers: views.filter((v) => v.bot.tier === "worker").map(summarize),
@@ -1150,6 +1201,9 @@ export class BotRuntimeManager {
           `仅 L1 领导人（leader）拥有创建负责人或员工的权限（当前 Bot「${leaderBot.name}」层级为 ${leaderBot.tier}）`,
         );
       }
+      if (input.workspaceId?.trim() && input.workspaceId.trim() !== leaderBot.workspaceId) {
+        throw AppError.forbidden("禁止跨项目招募 Agent：领导人只能在当前所属项目内组建团队");
+      }
     }
 
     if (input.tier !== "lead" && input.tier !== "worker") {
@@ -1158,19 +1212,25 @@ export class BotRuntimeManager {
       });
     }
 
-    const activeCount = this.store.listBots().filter((b) => b.enabled).length;
+    const targetWorkspace = this.store.resolveWorkspaceOrThrow(
+      leaderBot?.workspaceId ?? input.workspaceId,
+    );
+
+    const activeCount = this.store
+      .listBots(targetWorkspace.id)
+      .filter((b) => b.enabled).length;
     if (activeCount >= this.maxStaffBots) {
       throw AppError.conflict(
         "CONFLICT",
-        `活跃 Agent 数量已达团队上限 (${this.maxStaffBots})，请复用现有员工或先停用闲置 Bot`,
+        `当前项目活跃 Agent 数量已达团队上限 (${this.maxStaffBots})，请复用现有员工或先停用闲置 Bot`,
       );
     }
 
     let resolvedReportsTo = input.reportsTo?.trim();
     if (resolvedReportsTo) {
-      const managerHit = this.store.findBotByIdOrName(resolvedReportsTo);
+      const managerHit = this.store.findBotByIdOrName(resolvedReportsTo, targetWorkspace.id);
       if (!managerHit) {
-        throw AppError.badRequest(`指定的汇报上级不存在: ${resolvedReportsTo}`, "VALIDATION_ERROR", {
+        throw AppError.badRequest(`当前项目内未找到指定的汇报上级: ${resolvedReportsTo}`, "VALIDATION_ERROR", {
           field: "reportsTo",
         });
       }
@@ -1184,10 +1244,15 @@ export class BotRuntimeManager {
     const inheritedConfig: BotFrameworkConfig = {
       ...(leaderBot?.frameworkConfig ?? {}),
       ...(input.frameworkConfig ?? {}),
-      ...(guidedDirs[0] ? { workingDir: guidedDirs[0] } : {}),
+      ...(guidedDirs[0]
+        ? { workingDir: guidedDirs[0] }
+        : targetWorkspace.rootDir && !leaderBot?.frameworkConfig?.workingDir
+          ? { workingDir: targetWorkspace.rootDir }
+          : {}),
     };
 
     const created = await this.createBot({
+      workspaceId: targetWorkspace.id,
       name: input.name,
       description: input.description,
       tier: input.tier,
@@ -1217,17 +1282,15 @@ export class BotRuntimeManager {
   }
 
   async assignTeamRole(callerBotId: string, input: AssignTeamRoleInput): Promise<BotRuntimeView> {
-    const target = this.store.findBotByIdOrName(input.targetBotId);
-    if (!target) {
-      throw AppError.notFound("BOT_NOT_FOUND", `目标 Bot 不存在: ${input.targetBotId}`);
-    }
-
+    let callerWorkspaceId: string | undefined;
     if (callerBotId !== "human") {
       const caller = this.store.getBot(callerBotId);
       if (!caller) throw AppError.notFound("BOT_NOT_FOUND", `发起方 Bot 不存在: ${callerBotId}`);
       if (caller.tier === "worker") {
         throw AppError.forbidden("专职员工（worker）无权调整团队架构或汇报关系");
       }
+      callerWorkspaceId = caller.workspaceId;
+      const target = this.resolveBotInWorkspaceOrThrow(input.targetBotId, caller.workspaceId, "目标 Bot");
       if (caller.tier === "lead") {
         if (target.reportsTo !== caller.id) {
           throw AppError.forbidden(`负责人「${caller.name}」仅可调整直属员工的岗位头衔`);
@@ -1238,11 +1301,18 @@ export class BotRuntimeManager {
       }
     }
 
+    const target = callerWorkspaceId
+      ? this.resolveBotInWorkspaceOrThrow(input.targetBotId, callerWorkspaceId, "目标 Bot")
+      : this.store.findBotByIdOrName(input.targetBotId);
+    if (!target) {
+      throw AppError.notFound("BOT_NOT_FOUND", `目标 Bot 不存在: ${input.targetBotId}`);
+    }
+
     let resolvedReportsTo = input.reportsTo;
     if (typeof resolvedReportsTo === "string" && resolvedReportsTo.trim()) {
-      const mgr = this.store.findBotByIdOrName(resolvedReportsTo);
+      const mgr = this.store.findBotByIdOrName(resolvedReportsTo, target.workspaceId);
       if (!mgr) {
-        throw AppError.badRequest(`指定的汇报上级不存在: ${resolvedReportsTo}`, "VALIDATION_ERROR", {
+        throw AppError.badRequest(`当前项目内未找到指定的汇报上级: ${resolvedReportsTo}`, "VALIDATION_ERROR", {
           field: "reportsTo",
         });
       }
@@ -1260,26 +1330,31 @@ export class BotRuntimeManager {
     if (isLocked()) {
       throw AppError.locked("Hub 当前处于紧急锁定状态，禁止投递跨 Bot 邮件");
     }
-    const recipient = this.store.findBotByIdOrName(input.to);
-    if (!recipient) {
-      throw AppError.notFound("BOT_NOT_FOUND", `未找到收件方 Agent Bot: ${input.to}`);
-    }
 
     let fromBotName = "管理员";
     let fromTier: BotRoleTier | "human" = "human";
     let currentTurnHop = 0;
+    let senderWorkspaceId: string | undefined;
 
     if (input.fromBotId !== "human") {
       const sender = this.store.getBot(input.fromBotId);
       if (!sender) {
         throw AppError.notFound("BOT_NOT_FOUND", `发件方 Bot 不存在: ${input.fromBotId}`);
       }
-      if (sender.id === recipient.id) {
-        throw AppError.badRequest("Bot 不能向自己的邮箱投递消息", "VALIDATION_ERROR", { field: "to" });
-      }
+      senderWorkspaceId = sender.workspaceId;
       fromBotName = sender.name;
       fromTier = sender.tier;
       currentTurnHop = this.slots.get(sender.id)?.activeTurn?.mailHopCount ?? 0;
+    }
+
+    const recipient = senderWorkspaceId
+      ? this.resolveBotInWorkspaceOrThrow(input.to, senderWorkspaceId, "收件方 Agent Bot")
+      : this.store.findBotByIdOrName(input.to);
+    if (!recipient) {
+      throw AppError.notFound("BOT_NOT_FOUND", `未找到收件方 Agent Bot: ${input.to}`);
+    }
+    if (input.fromBotId !== "human" && input.fromBotId === recipient.id) {
+      throw AppError.badRequest("Bot 不能向自己的邮箱投递消息", "VALIDATION_ERROR", { field: "to" });
     }
 
     const nextHopCount = currentTurnHop + 1;
@@ -1453,30 +1528,37 @@ export class BotRuntimeManager {
     if (isLocked()) {
       throw AppError.locked("Hub 当前处于紧急锁定状态，禁止派发蜂群任务");
     }
-    const assignee = this.store.findBotByIdOrName(input.assignee);
-    if (!assignee) {
-      throw AppError.notFound("BOT_NOT_FOUND", `未找到任务接收方 Bot: ${input.assignee}`);
-    }
 
     let creatorName = "管理员";
+    let callerWorkspaceId = input.workspaceId?.trim() || undefined;
+    let callerBot: BotRecord | null = null;
     if (callerBotId !== "human") {
-      const caller = this.store.getBot(callerBotId);
-      if (!caller) throw AppError.notFound("BOT_NOT_FOUND", `发起方 Bot 不存在: ${callerBotId}`);
-      if (caller.tier === "worker") {
+      callerBot = this.store.getBot(callerBotId);
+      if (!callerBot) throw AppError.notFound("BOT_NOT_FOUND", `发起方 Bot 不存在: ${callerBotId}`);
+      if (callerBot.tier === "worker") {
         throw AppError.forbidden(
           "专职员工（worker）不能向下创建派单任务，请通过 send_message 向直属负责人请求协调",
         );
       }
-      if (caller.tier === "lead" && assignee.id !== caller.id && assignee.reportsTo !== caller.id) {
-        throw AppError.forbidden(
-          `负责人「${caller.name}」仅可向本组直属员工派单（目标「${assignee.name}」不在你的汇报线下，请发信联系对方负责人或上报领导人）`,
-        );
-      }
-      creatorName = caller.name;
+      callerWorkspaceId = callerBot.workspaceId;
+      creatorName = callerBot.name;
+    }
+
+    const assignee = callerWorkspaceId
+      ? this.resolveBotInWorkspaceOrThrow(input.assignee, callerWorkspaceId, "任务接收方 Bot")
+      : this.store.findBotByIdOrName(input.assignee);
+    if (!assignee) {
+      throw AppError.notFound("BOT_NOT_FOUND", `未找到任务接收方 Bot: ${input.assignee}`);
+    }
+    if (callerBot && callerBot.tier === "lead" && assignee.id !== callerBot.id && assignee.reportsTo !== callerBot.id) {
+      throw AppError.forbidden(
+        `负责人「${callerBot.name}」仅可向本组直属员工派单（目标「${assignee.name}」不在你的汇报线下，请发信联系对方负责人或上报领导人）`,
+      );
     }
 
     const guidedDirs = (input.guidedDirs ?? []).map((d) => d.trim()).filter(Boolean);
     const task = this.store.createSwarmTask({
+      workspaceId: assignee.workspaceId,
       title: input.title,
       description: input.description,
       acceptance: input.acceptance,

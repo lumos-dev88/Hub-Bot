@@ -25,24 +25,27 @@ import os from "node:os";
 import path from "node:path";
 import { resolveBotsRootDir, resolveHubDir } from "../core/env.js";
 import { AppError } from "../core/http.js";
-import type {
-  BotBlackboardEntry,
-  BotChannelType,
-  BotDraftInput,
-  BotMailboxMessage,
-  BotMessageRecord,
-  BotProjectRecord,
-  BotRecord,
-  BotRoleTier,
-  BotWorkspaceState,
-  DevTailorDeviceSummary,
-  DevTailorTokenRecord,
-  DingTalkBotCredentials,
-  FeishuBotCredentials,
-  MailboxMessageKind,
-  SwarmTaskRecord,
-  SwarmTaskStatus,
-  WechatBotAccount,
+import {
+  DEFAULT_WORKSPACE_ID,
+  type BotBlackboardEntry,
+  type BotChannelType,
+  type BotDraftInput,
+  type BotMailboxMessage,
+  type BotMessageRecord,
+  type BotProjectRecord,
+  type BotRecord,
+  type BotRoleTier,
+  type BotWorkspaceState,
+  type DevTailorDeviceSummary,
+  type DevTailorTokenRecord,
+  type DingTalkBotCredentials,
+  type FeishuBotCredentials,
+  type MailboxMessageKind,
+  type SwarmTaskRecord,
+  type SwarmTaskStatus,
+  type WechatBotAccount,
+  type WorkspaceDraftInput,
+  type WorkspaceRecord,
 } from "./types.js";
 
 export { resolveHubDir };
@@ -146,11 +149,150 @@ export class BotStore {
     return path.join(this.botDir(botId), "media");
   }
 
+  // ── Top-Level Isolated Workspaces (<HUB_DIR>/state/workspaces.json) ───────
+
+  private workspacesFile(): string {
+    return path.join(this.hubDir, "state", "workspaces.json");
+  }
+
+  private buildDefaultWorkspace(): WorkspaceRecord {
+    const ts = "2026-01-01T00:00:00.000Z";
+    return {
+      id: DEFAULT_WORKSPACE_ID,
+      name: "默认项目",
+      description: "默认独立项目空间",
+      createdAt: ts,
+      updatedAt: ts,
+    };
+  }
+
+  listWorkspaces(): WorkspaceRecord[] {
+    const raw = readJsonSafe<unknown>(this.workspacesFile(), null);
+    if (Array.isArray(raw) && raw.length > 0) {
+      return (raw as WorkspaceRecord[]).map((w) => ({
+        id: String(w.id || DEFAULT_WORKSPACE_ID).trim(),
+        name: String(w.name || "默认项目").trim(),
+        description: typeof w.description === "string" ? w.description.trim() : "",
+        ...(typeof w.rootDir === "string" && w.rootDir.trim() ? { rootDir: w.rootDir.trim() } : {}),
+        createdAt: w.createdAt || "2026-01-01T00:00:00.000Z",
+        updatedAt: w.updatedAt || "2026-01-01T00:00:00.000Z",
+      }));
+    }
+    return [this.buildDefaultWorkspace()];
+  }
+
+  defaultWorkspaceId(): string {
+    return this.listWorkspaces()[0]?.id ?? DEFAULT_WORKSPACE_ID;
+  }
+
+  getWorkspace(workspaceId: string): WorkspaceRecord | null {
+    const trimmed = typeof workspaceId === "string" ? workspaceId.trim() : "";
+    if (!trimmed) return null;
+    return this.listWorkspaces().find((w) => w.id === trimmed) ?? null;
+  }
+
+  resolveWorkspaceOrThrow(workspaceId?: string): WorkspaceRecord {
+    const trimmed = workspaceId?.trim();
+    if (!trimmed) {
+      return this.listWorkspaces()[0] ?? this.buildDefaultWorkspace();
+    }
+    const hit = this.getWorkspace(trimmed);
+    if (!hit) {
+      throw AppError.notFound("WORKSPACE_NOT_FOUND", `顶层项目不存在: ${trimmed}`);
+    }
+    return hit;
+  }
+
+  createWorkspace(input: WorkspaceDraftInput): WorkspaceRecord {
+    const name = (input.name ?? "").trim();
+    if (!name) {
+      throw AppError.badRequest("项目名称不能为空", "VALIDATION_ERROR", { field: "name" });
+    }
+    const existing = this.listWorkspaces();
+    const now = new Date().toISOString();
+    const record: WorkspaceRecord = {
+      id: `ws-${Date.now().toString(36)}-${crypto.randomBytes(3).toString("hex")}`,
+      name,
+      description: (input.description ?? "").trim(),
+      ...(input.rootDir?.trim() ? { rootDir: input.rootDir.trim() } : {}),
+      createdAt: now,
+      updatedAt: now,
+    };
+    writeJsonAtomic(this.workspacesFile(), [...existing, record], 0o600);
+    return record;
+  }
+
+  updateWorkspace(workspaceId: string, patch: Partial<WorkspaceDraftInput>): WorkspaceRecord {
+    const existing = this.listWorkspaces();
+    const idx = existing.findIndex((w) => w.id === workspaceId.trim());
+    if (idx === -1) {
+      throw AppError.notFound("WORKSPACE_NOT_FOUND", `顶层项目不存在: ${workspaceId}`);
+    }
+    const cur = existing[idx]!;
+    const nextName = patch.name !== undefined ? patch.name.trim() : cur.name;
+    if (!nextName) {
+      throw AppError.badRequest("项目名称不能为空", "VALIDATION_ERROR", { field: "name" });
+    }
+    const nextRootDir =
+      patch.rootDir !== undefined ? patch.rootDir.trim() : cur.rootDir ?? "";
+    const updated: WorkspaceRecord = {
+      ...cur,
+      name: nextName,
+      description:
+        patch.description !== undefined ? patch.description.trim() : cur.description,
+      ...(nextRootDir ? { rootDir: nextRootDir } : {}),
+      updatedAt: new Date().toISOString(),
+    };
+    if (!nextRootDir) delete updated.rootDir;
+    existing[idx] = updated;
+    writeJsonAtomic(this.workspacesFile(), existing, 0o600);
+    return updated;
+  }
+
+  deleteWorkspace(workspaceId: string): boolean {
+    const targetId = workspaceId.trim();
+    const existing = this.listWorkspaces();
+    const hit = existing.find((w) => w.id === targetId);
+    if (!hit) return false;
+    if (existing.length <= 1) {
+      throw AppError.conflict("CONFLICT", "至少需要保留一个项目，不能删除最后一个项目");
+    }
+    const botsInWs = this.listBots(targetId);
+    if (botsInWs.length > 0) {
+      throw AppError.conflict(
+        "CONFLICT",
+        `项目「${hit.name}」下仍有 ${botsInWs.length} 个 Agent，请先移除或迁移后再删除该项目`,
+      );
+    }
+    const nextWorkspaces = existing.filter((w) => w.id !== targetId);
+    writeJsonAtomic(this.workspacesFile(), nextWorkspaces, 0o600);
+
+    // Clean up orphaned tasks & blackboard entries belonging to this empty workspace
+    const allTasks = this.listSwarmTasks();
+    const keptTasks = allTasks.filter((t) => t.workspaceId !== targetId);
+    if (keptTasks.length !== allTasks.length) {
+      writeJsonAtomic(this.swarmTasksFile(), keptTasks, 0o600);
+    }
+    const allBb = this.listBlackboardEntries();
+    const keptBb = allBb.filter((e) => e.workspaceId !== targetId);
+    if (keptBb.length !== allBb.length) {
+      writeJsonAtomic(this.blackboardFile(), keptBb, 0o600);
+    }
+    return true;
+  }
+
   // ── Bot CRUD & Three-Tier Hierarchy (Leader -> Lead -> Worker) ────────────
 
-  private normalizeBotRecord(raw: Partial<BotRecord> & { id: string; name: string }): BotRecord {
+  private normalizeBotRecord(
+    raw: Partial<BotRecord> & { id: string; name: string },
+    fallbackWorkspaceId: string,
+  ): BotRecord {
     const tier: BotRoleTier =
       raw.tier && VALID_ROLE_TIERS.has(raw.tier) ? raw.tier : "worker";
+    const workspaceId =
+      typeof raw.workspaceId === "string" && raw.workspaceId.trim()
+        ? raw.workspaceId.trim()
+        : fallbackWorkspaceId;
     const reportsTo =
       tier === "leader"
         ? undefined
@@ -159,6 +301,7 @@ export class BotStore {
           : undefined;
     return {
       ...(raw as BotRecord),
+      workspaceId,
       tier,
       ...(typeof raw.roleTitle === "string" && raw.roleTitle.trim()
         ? { roleTitle: raw.roleTitle.trim() }
@@ -170,6 +313,7 @@ export class BotStore {
   private validateHierarchy(
     existingBots: BotRecord[],
     targetId: string,
+    workspaceId: string,
     tier: BotRoleTier,
     rawReportsTo?: string,
   ): string | undefined {
@@ -197,6 +341,11 @@ export class BotStore {
         field: "reportsTo",
       });
     }
+    if (manager.workspaceId !== workspaceId) {
+      throw AppError.badRequest("汇报上级必须属于同一个顶层项目", "VALIDATION_ERROR", {
+        field: "reportsTo",
+      });
+    }
     // Walk up reporting chain to guarantee zero cycles
     const visited = new Set<string>([targetId]);
     let cursor: string | undefined = reportsTo;
@@ -212,23 +361,26 @@ export class BotStore {
     return reportsTo;
   }
 
-  listBots(): BotRecord[] {
+  listBots(workspaceId?: string): BotRecord[] {
     const raw = readJsonSafe<unknown>(this.botsFile(), []);
     if (!Array.isArray(raw)) return [];
-    return (raw as BotRecord[]).map((b) => this.normalizeBotRecord(b));
+    const fallbackWsId = this.defaultWorkspaceId();
+    const normalized = (raw as BotRecord[]).map((b) => this.normalizeBotRecord(b, fallbackWsId));
+    const filterWs = workspaceId?.trim();
+    return filterWs ? normalized.filter((b) => b.workspaceId === filterWs) : normalized;
   }
 
   getBot(botId: string): BotRecord | null {
     return this.listBots().find((b) => b.id === botId) ?? null;
   }
 
-  findBotByIdOrName(idOrName: string): BotRecord | null {
+  findBotByIdOrName(idOrName: string, workspaceId?: string): BotRecord | null {
     const trimmed = typeof idOrName === "string" ? idOrName.trim() : "";
     if (!trimmed) return null;
-    const all = this.listBots();
+    const pool = this.listBots(workspaceId);
     return (
-      all.find((b) => b.id === trimmed) ??
-      all.find((b) => b.name.toLowerCase() === trimmed.toLowerCase()) ??
+      pool.find((b) => b.id === trimmed) ??
+      pool.find((b) => b.name.toLowerCase() === trimmed.toLowerCase()) ??
       null
     );
   }
@@ -242,22 +394,28 @@ export class BotStore {
       });
     }
 
+    const ws = this.resolveWorkspaceOrThrow(input.workspaceId);
     const existing = this.listBots();
     const now = new Date().toISOString();
     const id = `bot-${Date.now().toString(36)}-${crypto.randomBytes(3).toString("hex")}`;
     const tier: BotRoleTier = input.tier ?? "worker";
-    const reportsTo = this.validateHierarchy(existing, id, tier, input.reportsTo);
+    const reportsTo = this.validateHierarchy(existing, id, ws.id, tier, input.reportsTo);
     const roleTitle = input.roleTitle?.trim();
+    const cfg = { ...(input.frameworkConfig ?? {}) };
+    if (!cfg.workingDir && ws.rootDir && input.framework !== "custom") {
+      cfg.workingDir = ws.rootDir;
+    }
 
     const record: BotRecord = {
       id,
+      workspaceId: ws.id,
       name,
       description: (input.description ?? "").trim(),
       tier,
       ...(roleTitle ? { roleTitle } : {}),
       ...(reportsTo ? { reportsTo } : {}),
       framework: input.framework,
-      frameworkConfig: { ...(input.frameworkConfig ?? {}) },
+      frameworkConfig: cfg,
       enabled: input.enabled ?? true,
       avatarSeed: typeof input.avatarSeed === "number" ? input.avatarSeed : 162,
       avatarShape: input.avatarShape || "flower",
@@ -276,7 +434,7 @@ export class BotStore {
     const idx = all.findIndex((b) => b.id === botId);
     if (idx === -1) throw AppError.notFound("BOT_NOT_FOUND", `Bot 不存在: ${botId}`);
 
-    const current = all[idx];
+    const current = all[idx]!;
     const nextName = patch.name !== undefined ? patch.name.trim() : current.name;
     if (!nextName) throw AppError.badRequest("Bot 名称不能为空", "VALIDATION_ERROR", { field: "name" });
     if (patch.framework !== undefined && !VALID_FRAMEWORKS.has(patch.framework)) {
@@ -285,15 +443,31 @@ export class BotStore {
       });
     }
 
+    const nextWorkspaceId =
+      patch.workspaceId !== undefined
+        ? this.resolveWorkspaceOrThrow(patch.workspaceId).id
+        : current.workspaceId;
+    const workspaceChanged = nextWorkspaceId !== current.workspaceId;
     const nextTier: BotRoleTier = patch.tier ?? current.tier ?? "worker";
     const candidateReportsTo =
-      patch.reportsTo !== undefined ? patch.reportsTo : current.reportsTo;
-    const nextReportsTo = this.validateHierarchy(all, botId, nextTier, candidateReportsTo);
+      patch.reportsTo !== undefined
+        ? patch.reportsTo
+        : workspaceChanged
+          ? undefined
+          : current.reportsTo;
+    const nextReportsTo = this.validateHierarchy(
+      all,
+      botId,
+      nextWorkspaceId,
+      nextTier,
+      candidateReportsTo,
+    );
     const nextRoleTitle =
       patch.roleTitle !== undefined ? patch.roleTitle.trim() : current.roleTitle;
 
     const updated: BotRecord = {
       ...current,
+      workspaceId: nextWorkspaceId,
       name: nextName,
       description: patch.description !== undefined ? patch.description.trim() : current.description,
       tier: nextTier,
@@ -310,6 +484,15 @@ export class BotStore {
     if (!updated.reportsTo) delete updated.reportsTo;
 
     all[idx] = updated;
+    if (workspaceChanged) {
+      for (let i = 0; i < all.length; i++) {
+        if (all[i]!.id !== botId && all[i]!.reportsTo === botId) {
+          const copy = { ...all[i]! };
+          delete copy.reportsTo;
+          all[i] = copy;
+        }
+      }
+    }
     writeJsonAtomic(this.botsFile(), all, 0o600);
     return updated;
   }
@@ -751,18 +934,30 @@ export class BotStore {
     return path.join(this.hubDir, "state", "blackboard", "entries.json");
   }
 
-  listBlackboardEntries(): BotBlackboardEntry[] {
+  listBlackboardEntries(workspaceId?: string): BotBlackboardEntry[] {
     const raw = readJsonSafe<unknown>(this.blackboardFile(), []);
-    return Array.isArray(raw) ? (raw as BotBlackboardEntry[]) : [];
+    if (!Array.isArray(raw)) return [];
+    const fallbackWsId = this.defaultWorkspaceId();
+    const botWsMap = new Map(this.listBots().map((b) => [b.id, b.workspaceId]));
+    const normalized = (raw as BotBlackboardEntry[]).map((e) => ({
+      ...e,
+      workspaceId:
+        typeof e.workspaceId === "string" && e.workspaceId.trim()
+          ? e.workspaceId.trim()
+          : botWsMap.get(e.authorBotId) ?? fallbackWsId,
+    }));
+    const filterWs = workspaceId?.trim();
+    return filterWs ? normalized.filter((e) => e.workspaceId === filterWs) : normalized;
   }
 
-  getBlackboardEntry(key: string): BotBlackboardEntry | null {
+  getBlackboardEntry(key: string, workspaceId?: string): BotBlackboardEntry | null {
     const normalized = key.trim();
     if (!normalized) return null;
-    return this.listBlackboardEntries().find((e) => e.key === normalized) ?? null;
+    return this.listBlackboardEntries(workspaceId).find((e) => e.key === normalized) ?? null;
   }
 
   upsertBlackboardEntry(input: {
+    workspaceId?: string;
     key: string;
     title?: string;
     content: string;
@@ -782,8 +977,13 @@ export class BotStore {
     if (!content) {
       throw AppError.badRequest("黑板内容不能为空", "VALIDATION_ERROR", { field: "content" });
     }
+    const wsId =
+      input.workspaceId?.trim() ||
+      this.getBot(input.authorBotId)?.workspaceId ||
+      this.defaultWorkspaceId();
     const all = this.listBlackboardEntries();
     const entry: BotBlackboardEntry = {
+      workspaceId: wsId,
       key,
       title: (input.title?.trim() || key).slice(0, 120),
       content,
@@ -792,16 +992,19 @@ export class BotStore {
       ...(input.scopedDirs && input.scopedDirs.length > 0 ? { scopedDirs: input.scopedDirs } : {}),
       updatedAt: new Date().toISOString(),
     };
-    const idx = all.findIndex((e) => e.key === key);
+    const idx = all.findIndex((e) => e.workspaceId === wsId && e.key === key);
     const next = idx === -1 ? [entry, ...all] : all.map((e, i) => (i === idx ? entry : e));
     writeJsonAtomic(this.blackboardFile(), next, 0o600);
     return entry;
   }
 
-  deleteBlackboardEntry(key: string): boolean {
+  deleteBlackboardEntry(key: string, workspaceId?: string): boolean {
     const normalized = key.trim();
+    const filterWs = workspaceId?.trim();
     const all = this.listBlackboardEntries();
-    const next = all.filter((e) => e.key !== normalized);
+    const next = all.filter(
+      (e) => !(e.key === normalized && (!filterWs || e.workspaceId === filterWs)),
+    );
     if (next.length === all.length) return false;
     writeJsonAtomic(this.blackboardFile(), next, 0o600);
     return true;
@@ -938,13 +1141,25 @@ export class BotStore {
   }
 
   listSwarmTasks(filter?: {
+    workspaceId?: string;
     assigneeBotId?: string;
     creatorBotId?: string;
     status?: SwarmTaskStatus;
   }): SwarmTaskRecord[] {
     const raw = readJsonSafe<unknown>(this.swarmTasksFile(), []);
     const list = Array.isArray(raw) ? (raw as SwarmTaskRecord[]) : [];
-    return list.filter((t) => {
+    const fallbackWsId = this.defaultWorkspaceId();
+    const botWsMap = new Map(this.listBots().map((b) => [b.id, b.workspaceId]));
+    const normalized = list.map((t) => ({
+      ...t,
+      workspaceId:
+        typeof t.workspaceId === "string" && t.workspaceId.trim()
+          ? t.workspaceId.trim()
+          : botWsMap.get(t.assigneeBotId) ?? botWsMap.get(t.creatorBotId) ?? fallbackWsId,
+    }));
+    const filterWs = filter?.workspaceId?.trim();
+    return normalized.filter((t) => {
+      if (filterWs && t.workspaceId !== filterWs) return false;
       if (filter?.assigneeBotId && t.assigneeBotId !== filter.assigneeBotId) return false;
       if (filter?.creatorBotId && t.creatorBotId !== filter.creatorBotId) return false;
       if (filter?.status && t.status !== filter.status) return false;
@@ -952,13 +1167,14 @@ export class BotStore {
     });
   }
 
-  getSwarmTask(taskId: string): SwarmTaskRecord | null {
+  getSwarmTask(taskId: string, workspaceId?: string): SwarmTaskRecord | null {
     const id = taskId.trim();
     if (!id) return null;
-    return this.listSwarmTasks().find((t) => t.id === id) ?? null;
+    return this.listSwarmTasks({ workspaceId }).find((t) => t.id === id) ?? null;
   }
 
   createSwarmTask(input: {
+    workspaceId?: string;
     title: string;
     description?: string;
     acceptance?: string;
@@ -973,9 +1189,15 @@ export class BotStore {
     if (!title) {
       throw AppError.badRequest("任务标题 title 不能为空", "VALIDATION_ERROR", { field: "title" });
     }
+    const wsId =
+      input.workspaceId?.trim() ||
+      this.getBot(input.assigneeBotId)?.workspaceId ||
+      this.getBot(input.creatorBotId)?.workspaceId ||
+      this.defaultWorkspaceId();
     const now = new Date().toISOString();
     const record: SwarmTaskRecord = {
       id: `task-${Date.now().toString(36)}-${crypto.randomBytes(3).toString("hex")}`,
+      workspaceId: wsId,
       title: title.slice(0, 160),
       description: (input.description ?? "").trim(),
       ...(input.acceptance?.trim() ? { acceptance: input.acceptance.trim() } : {}),
@@ -1005,6 +1227,7 @@ export class BotStore {
       acceptance?: string;
       guidedDirs?: string[];
     },
+    workspaceId?: string,
   ): SwarmTaskRecord {
     const all = this.listSwarmTasks();
     const idx = all.findIndex((t) => t.id === taskId.trim());
@@ -1016,7 +1239,10 @@ export class BotStore {
         field: "status",
       });
     }
-    const cur = all[idx];
+    const cur = all[idx]!;
+    if (workspaceId?.trim() && cur.workspaceId !== workspaceId.trim()) {
+      throw AppError.forbidden("禁止跨项目修改其他隔离项目的任务单");
+    }
     const updated: SwarmTaskRecord = {
       ...cur,
       ...(patch.status !== undefined ? { status: patch.status } : {}),

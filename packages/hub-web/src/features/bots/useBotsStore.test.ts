@@ -5,6 +5,7 @@ import {
   deriveBotsFromViews,
   deriveChannelsByBot,
   resolveSelectedBotId,
+  resolveSelectedWorkspaceId,
   useBotsStore,
 } from "./useBotsStore";
 
@@ -262,5 +263,60 @@ describe("useBotsStore", () => {
     const movedTree = buildOrgSidebarTree(movedBots);
     expect(movedTree.unassignedWorkers).toEqual([]);
     expect(movedTree.departments[1].members.map((m) => m.id)).toEqual(["worker-free"]);
+  });
+
+  test("scopes resolveSelectedWorkspaceId and resolveSelectedBotId strictly to active project single-switch", () => {
+    const vOps = makeServerView("bot-ops-1");
+    vOps.bot.workspaceId = "ws-default";
+    const vHub = makeServerView("bot-hub-1");
+    vHub.bot.workspaceId = "ws-hub";
+
+    const workspaces = [
+      {
+        workspace: {
+          id: "ws-default",
+          name: "ops-server",
+          description: "",
+          createdAt: "2026-12-24T00:00:00.000Z",
+          updatedAt: "2026-12-24T00:00:00.000Z",
+        },
+        botCount: 1,
+        runningBotCount: 1,
+        unreadMailCount: 0,
+      },
+      {
+        workspace: {
+          id: "ws-hub",
+          name: "hub-bot",
+          description: "",
+          createdAt: "2026-12-24T00:00:00.000Z",
+          updatedAt: "2026-12-24T00:00:00.000Z",
+        },
+        botCount: 1,
+        runningBotCount: 1,
+        unreadMailCount: 2,
+      },
+      {
+        workspace: {
+          id: "ws-empty",
+          name: "new-project",
+          description: "",
+          createdAt: "2026-12-24T00:00:00.000Z",
+          updatedAt: "2026-12-24T00:00:00.000Z",
+        },
+        botCount: 0,
+        runningBotCount: 0,
+        unreadMailCount: 0,
+      },
+    ];
+
+    expect(resolveSelectedWorkspaceId(null, workspaces)).toBe("ws-default");
+    expect(resolveSelectedWorkspaceId("ws-missing", workspaces)).toBe("ws-default");
+    expect(resolveSelectedWorkspaceId("ws-hub", workspaces)).toBe("ws-hub");
+
+    // Single-switch into ws-hub only selects bots inside ws-hub
+    expect(resolveSelectedBotId("bot-ops-1", [vOps, vHub], "ws-hub")).toBe("bot-hub-1");
+    // Single-switch into an empty project returns null (never leaks a bot from another project!)
+    expect(resolveSelectedBotId("bot-ops-1", [vOps, vHub], "ws-empty")).toBeNull();
   });
 });

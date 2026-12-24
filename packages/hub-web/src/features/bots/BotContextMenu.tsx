@@ -4,6 +4,7 @@ import {
   ChevronRight,
   Copy,
   FolderInput,
+  Layers,
   Link2,
   Pause,
   Pencil,
@@ -21,6 +22,7 @@ import {
   type BotChannelType,
   type BotConfig,
   type BotRoleTier,
+  type WorkspaceSummary,
 } from "./catalog";
 import { getChannelIcon } from "./channelIcons";
 
@@ -33,6 +35,7 @@ export interface AgentContextMenuTarget {
 interface BotContextMenuProps {
   target: AgentContextMenuTarget | null;
   allBots: BotConfig[];
+  workspaces?: WorkspaceSummary[];
   channels: ServerBotChannel[];
   onClose: () => void;
   onRenameOrIdentity: (bot: BotConfig) => void;
@@ -43,6 +46,7 @@ interface BotContextMenuProps {
     bot: BotConfig,
     patch: { tier: BotRoleTier; reportsTo?: string },
   ) => Promise<void> | void;
+  onMoveToWorkspace?: (bot: BotConfig, workspaceId: string) => Promise<void> | void;
   onToggleStatus: (bot: BotConfig) => void;
   onDelete: (bot: BotConfig) => void;
 }
@@ -56,6 +60,7 @@ export function BotContextMenu(props: BotContextMenuProps) {
 function BotContextMenuBody({
   target,
   allBots,
+  workspaces = [],
   channels,
   onClose,
   onRenameOrIdentity,
@@ -63,11 +68,12 @@ function BotContextMenuBody({
   onOpenChannelBind,
   onOpenFullDetails,
   onMoveTierOrManager,
+  onMoveToWorkspace,
   onToggleStatus,
   onDelete,
 }: Omit<BotContextMenuProps, "target"> & { target: AgentContextMenuTarget }) {
   const menuRef = useRef<HTMLDivElement | null>(null);
-  const [subPanel, setSubPanel] = useState<"none" | "channels" | "dept">("none");
+  const [subPanel, setSubPanel] = useState<"none" | "channels" | "dept" | "workspace">("none");
   const [copied, setCopied] = useState(false);
 
   const vw = typeof window !== "undefined" ? window.innerWidth : 1280;
@@ -284,6 +290,55 @@ function BotContextMenuBody({
               </>
             )}
           </div>
+        )}
+
+        {workspaces.length > 1 && onMoveToWorkspace && (
+          <>
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => setSubPanel((p) => (p === "workspace" ? "none" : "workspace"))}
+              className="flex w-full items-center justify-between rounded-xl px-2.5 py-2 text-left transition-colors hover:bg-white/[.07]"
+            >
+              <span className="flex items-center gap-2.5">
+                <Layers className="size-3.5 text-[var(--text-2)]" />
+                <span>迁移至其他项目</span>
+              </span>
+              <ChevronRight
+                className={`size-3.5 text-[var(--text-3)] transition-transform ${
+                  subPanel === "workspace" ? "rotate-90" : ""
+                }`}
+              />
+            </button>
+
+            {subPanel === "workspace" && (
+              <div className="mx-1 my-1 space-y-1 rounded-xl border border-white/[.06] bg-black/30 p-1.5">
+                <div className="px-1.5 font-mono text-[10px] text-[var(--text-4)]">
+                  选择目标隔离项目
+                </div>
+                {workspaces.map((ws) => {
+                  const isCurrent = bot.workspaceId === ws.workspace.id;
+                  return (
+                    <button
+                      key={ws.workspace.id}
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        if (!isCurrent) {
+                          void onMoveToWorkspace(bot, ws.workspace.id);
+                        }
+                        onClose();
+                      }}
+                      className="flex w-full items-center justify-between rounded-lg px-2 py-1 text-xs transition-colors hover:bg-white/[.07]"
+                    >
+                      <span className="truncate">{ws.workspace.name}</span>
+                      {isCurrent && <Check className="size-3.5 text-sky-400" />}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </>
         )}
 
         <button

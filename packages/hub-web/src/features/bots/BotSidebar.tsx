@@ -10,14 +10,27 @@ import {
   Search,
 } from "lucide-react";
 import { Avatar } from "@/icons";
-import { buildOrgSidebarTree, getFrameworkMeta, type BotConfig } from "./catalog";
+import {
+  buildOrgSidebarTree,
+  getFrameworkMeta,
+  type BotConfig,
+  type WorkspaceRecord,
+  type WorkspaceSummary,
+} from "./catalog";
 import { getChannelIcon } from "./channelIcons";
+import { WorkspaceSwitcher } from "./WorkspaceSwitcher";
 
 interface Props {
+  workspaces: WorkspaceSummary[];
+  selectedWorkspaceId: string;
   bots: BotConfig[];
   selectedBotId: string | null;
   hubVersion: string;
   totalUnreadMails?: number;
+  onSelectWorkspace: (workspaceId: string) => void;
+  onOpenCreateWorkspace: () => void;
+  onOpenEditWorkspace: (workspace: WorkspaceRecord) => void;
+  onDeleteWorkspace: (workspace: WorkspaceRecord) => void;
   onSelect: (id: string) => void;
   onCreate: () => void;
   onOpenSwarmInbox: () => void;
@@ -25,10 +38,16 @@ interface Props {
 }
 
 export function BotSidebar({
+  workspaces,
+  selectedWorkspaceId,
   bots,
   selectedBotId,
   hubVersion,
   totalUnreadMails = 0,
+  onSelectWorkspace,
+  onOpenCreateWorkspace,
+  onOpenEditWorkspace,
+  onDeleteWorkspace,
   onSelect,
   onCreate,
   onOpenSwarmInbox,
@@ -210,8 +229,18 @@ export function BotSidebar({
 
   return (
     <aside className="flex h-full w-[268px] shrink-0 flex-col border-r border-white/[.06] bg-[#0b0b10]">
+      {/* Top-Level Workspace Single-Switch Capsule (100% Isolated Context per Project) */}
+      <WorkspaceSwitcher
+        workspaces={workspaces}
+        selectedWorkspaceId={selectedWorkspaceId}
+        onSelectWorkspace={onSelectWorkspace}
+        onOpenCreateWorkspace={onOpenCreateWorkspace}
+        onOpenEditWorkspace={onOpenEditWorkspace}
+        onDeleteWorkspace={onDeleteWorkspace}
+      />
+
       {/* Top Pill Search + Quick Circular Buttons (Zero Global Mode Switch Tabs) */}
-      <div className="flex items-center gap-2 px-3 pt-3.5 pb-2">
+      <div className="flex items-center gap-2 px-3 pt-1.5 pb-2">
         <div className="relative min-w-0 flex-1">
           <Search className="pointer-events-none absolute left-3 top-1/2 size-3.5 -translate-y-1/2 text-[var(--text-4)]" />
           <input

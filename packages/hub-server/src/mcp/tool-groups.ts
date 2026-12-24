@@ -393,10 +393,16 @@ const HUB_SWARM_MAILBOX_GROUP: BotToolGroup = {
     }
 
     const lockedCheck = ctx.isHubLocked ?? isLocked;
+    const callerWorkspaceId = ctx.manager.store.getBot(ctx.botId)?.workspaceId;
 
     if (name === "get_org_chart") {
       return {
-        content: [{ type: "text", text: JSON.stringify(ctx.manager.getOrgChart(), null, 2) }],
+        content: [
+          {
+            type: "text",
+            text: JSON.stringify(ctx.manager.getOrgChart(callerWorkspaceId), null, 2),
+          },
+        ],
       };
     }
 
@@ -472,7 +478,11 @@ const HUB_SWARM_MAILBOX_GROUP: BotToolGroup = {
       if (!parsed.ok) return parsed.error;
       const rawAssignee = (parsed.data.assigneeBotId ?? "").trim();
       const assigneeBotId = rawAssignee === "me" ? ctx.botId : rawAssignee || undefined;
-      const tasks = ctx.manager.store.listSwarmTasks({ assigneeBotId, status: parsed.data.status });
+      const tasks = ctx.manager.store.listSwarmTasks({
+        workspaceId: callerWorkspaceId,
+        assigneeBotId,
+        status: parsed.data.status,
+      });
       return {
         content: [{ type: "text", text: JSON.stringify({ tasks }, null, 2) }],
       };
@@ -485,10 +495,14 @@ const HUB_SWARM_MAILBOX_GROUP: BotToolGroup = {
       const parsed = UPDATE_TASK_STATUS_ZOD.parseArgs(args);
       if (!parsed.ok) return parsed.error;
       try {
-        const task = ctx.manager.store.updateSwarmTask(parsed.data.taskId, {
-          status: parsed.data.status,
-          resultSummary: parsed.data.resultSummary,
-        });
+        const task = ctx.manager.store.updateSwarmTask(
+          parsed.data.taskId,
+          {
+            status: parsed.data.status,
+            resultSummary: parsed.data.resultSummary,
+          },
+          callerWorkspaceId,
+        );
         return { content: [{ type: "text", text: JSON.stringify({ task }, null, 2) }] };
       } catch (err) {
         return {
@@ -623,19 +637,21 @@ const HUB_COLLAB_GROUP: BotToolGroup = {
     }
 
     const lockedCheck = ctx.isHubLocked ?? isLocked;
+    const callerWorkspaceId = ctx.manager.store.getBot(ctx.botId)?.workspaceId;
 
     if (name === "blackboard_read") {
       const parsed = BLACKBOARD_READ_ZOD.parseArgs(args);
       if (!parsed.ok) return parsed.error;
       const key = (parsed.data.key ?? "").trim();
       if (key) {
-        const entry = ctx.manager.store.getBlackboardEntry(key);
+        const entry = ctx.manager.store.getBlackboardEntry(key, callerWorkspaceId);
         if (!entry) {
-          return { isError: true, content: [{ type: "text", text: `共享黑板中不存在条目: ${key}` }] };
+          return { isError: true, content: [{ type: "text", text: `当前项目共享黑板中不存在条目: ${key}` }] };
         }
         return { content: [{ type: "text", text: JSON.stringify(entry, null, 2) }] };
       }
-      const entries = ctx.manager.store.listBlackboardEntries().map((e) => ({
+      const entries = ctx.manager.store.listBlackboardEntries(callerWorkspaceId).map((e) => ({
+        workspaceId: e.workspaceId,
         key: e.key,
         title: e.title,
         authorBotId: e.authorBotId,
@@ -659,6 +675,7 @@ const HUB_COLLAB_GROUP: BotToolGroup = {
       const author = ctx.manager.store.getBot(ctx.botId);
       try {
         const entry = ctx.manager.store.upsertBlackboardEntry({
+          workspaceId: author?.workspaceId,
           key: parsed.data.key,
           title: parsed.data.title?.trim() || undefined,
           content: parsed.data.content,

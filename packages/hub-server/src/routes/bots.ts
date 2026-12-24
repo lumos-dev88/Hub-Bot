@@ -64,6 +64,7 @@ const optStringArray = (field: string) =>
   );
 
 const CreateBotBodySchema = z.object({
+  workspaceId: optString("workspaceId"),
   name: requiredTrimmedString("Bot 名称"),
   framework: AgentFrameworkSchema,
   description: optString("description"),
@@ -77,6 +78,7 @@ const CreateBotBodySchema = z.object({
 });
 
 const UpdateBotBodySchema = z.object({
+  workspaceId: optString("workspaceId"),
   name: requiredTrimmedString("Bot 名称").optional(),
   description: optString("description"),
   tier: BotRoleTierSchema.optional(),
@@ -98,6 +100,7 @@ const UpdateBotBodySchema = z.object({
 });
 
 const RecruitBotBodySchema = z.object({
+  workspaceId: optString("workspaceId"),
   callerBotId: optString("callerBotId"),
   name: requiredTrimmedString("Agent 名称"),
   tier: RecruitTierSchema,
@@ -110,6 +113,7 @@ const RecruitBotBodySchema = z.object({
 });
 
 const CreateTaskBodySchema = z.object({
+  workspaceId: optString("workspaceId"),
   callerBotId: optString("callerBotId"),
   title: requiredTrimmedString("任务标题"),
   description: optString("description"),
@@ -128,6 +132,7 @@ const UpdateTaskBodySchema = z.object({
 });
 
 const UpsertBlackboardBodySchema = z.object({
+  workspaceId: optString("workspaceId"),
   key: requiredTrimmedString("黑板 key"),
   content: requiredTrimmedString("黑板内容"),
   title: optString("title"),
@@ -259,9 +264,14 @@ export async function handleBotRoutes(
   }
 
   try {
-    // GET /bots
+    // GET /bots(?workspaceId=...)
     if (req.method === "GET" && routePath === "/bots") {
-      return apiOk(requestId, { bots: manager.listBotViews() });
+      const url = new URL(req.url);
+      const workspaceId = url.searchParams.get("workspaceId")?.trim() || undefined;
+      return apiOk(requestId, {
+        bots: manager.listBotViews(workspaceId),
+        workspaces: manager.listWorkspaceSummaries(),
+      });
     }
 
     // POST /bots
@@ -271,15 +281,18 @@ export async function handleBotRoutes(
       return apiOk(requestId, { bot: view }, { status: 201 });
     }
 
-    // GET /bots/org-chart
+    // GET /bots/org-chart(?workspaceId=...)
     if (req.method === "GET" && routePath === "/bots/org-chart") {
-      return apiOk(requestId, manager.getOrgChart());
+      const url = new URL(req.url);
+      const workspaceId = url.searchParams.get("workspaceId")?.trim() || undefined;
+      return apiOk(requestId, manager.getOrgChart(workspaceId));
     }
 
     // POST /bots/recruit (Three-Tier Swarm staff recruitment)
     if (req.method === "POST" && routePath === "/bots/recruit") {
       const body = await parseBodyWithSchema(req, RecruitBotBodySchema);
       const recruited = await manager.recruitAgentStaff(body.callerBotId ?? "human", {
+        workspaceId: body.workspaceId,
         name: body.name,
         tier: body.tier,
         roleTitle: body.roleTitle,
@@ -296,6 +309,7 @@ export async function handleBotRoutes(
     if (routePath === "/bots/tasks" || routePath.startsWith("/bots/tasks/")) {
       if (req.method === "GET" && routePath === "/bots/tasks") {
         const url = new URL(req.url);
+        const workspaceId = url.searchParams.get("workspaceId")?.trim() || undefined;
         const assigneeBotId = url.searchParams.get("assigneeBotId")?.trim() || undefined;
         const statusRaw = url.searchParams.get("status")?.trim() || undefined;
         const status =
@@ -303,12 +317,13 @@ export async function handleBotRoutes(
             ? (statusRaw as SwarmTaskStatus)
             : undefined;
         return apiOk(requestId, {
-          tasks: manager.store.listSwarmTasks({ assigneeBotId, status }),
+          tasks: manager.store.listSwarmTasks({ workspaceId, assigneeBotId, status }),
         });
       }
       if (req.method === "POST" && routePath === "/bots/tasks") {
         const body = await parseBodyWithSchema(req, CreateTaskBodySchema);
         const created = manager.createTeamTask(body.callerBotId ?? "human", {
+          workspaceId: body.workspaceId,
           title: body.title,
           description: body.description,
           acceptance: body.acceptance,
@@ -342,8 +357,10 @@ export async function handleBotRoutes(
     // Shared single-sandbox Blackboard routes: /bots/blackboard...
     if (routePath === "/bots/blackboard" || routePath.startsWith("/bots/blackboard/")) {
       if (req.method === "GET" && routePath === "/bots/blackboard") {
+        const url = new URL(req.url);
+        const workspaceId = url.searchParams.get("workspaceId")?.trim() || undefined;
         return apiOk(requestId, {
-          entries: manager.store.listBlackboardEntries(),
+          entries: manager.store.listBlackboardEntries(workspaceId),
           writeLeases: manager.getLockedWriteDirs(),
         });
       }
@@ -352,6 +369,7 @@ export async function handleBotRoutes(
         const authorBotId = body.authorBotId ?? "dashboard";
         const authorBot = manager.store.getBot(authorBotId);
         const entry = manager.store.upsertBlackboardEntry({
+          workspaceId: body.workspaceId ?? authorBot?.workspaceId,
           key: body.key,
           title: body.title,
           content: body.content,
@@ -362,8 +380,10 @@ export async function handleBotRoutes(
         return apiOk(requestId, { entry });
       }
       if (req.method === "DELETE" && routePath.startsWith("/bots/blackboard/")) {
+        const url = new URL(req.url);
+        const workspaceId = url.searchParams.get("workspaceId")?.trim() || undefined;
         const rawKey = decodeURIComponent(routePath.slice("/bots/blackboard/".length));
-        const deleted = manager.store.deleteBlackboardEntry(rawKey);
+        const deleted = manager.store.deleteBlackboardEntry(rawKey, workspaceId);
         if (!deleted) throw AppError.notFound("BLACKBOARD_ENTRY_NOT_FOUND", `黑板条目不存在: ${rawKey}`);
         return apiOk(requestId, { deleted: true, key: rawKey });
       }

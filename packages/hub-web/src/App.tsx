@@ -10,7 +10,12 @@ import { BotModal } from "@/features/bots/BotModal";
 import { BotsWorkbench } from "@/features/bots/BotsWorkbench";
 import { ChannelBindModal } from "@/features/bots/ChannelBindModal";
 import type { BotChannelType, BotConfig } from "@/features/bots/catalog";
-import { deriveBotsFromViews, resolveSelectedBotId, useBotsStore } from "@/features/bots/useBotsStore";
+import {
+  deriveBotsFromViews,
+  resolveSelectedBotId,
+  resolveSelectedWorkspaceId,
+  useBotsStore,
+} from "@/features/bots/useBotsStore";
 
 class ErrorBoundary extends Component<React.PropsWithChildren, { error: Error | null }> {
   state: { error: Error | null } = { error: null };
@@ -85,6 +90,8 @@ export default function App() {
   const [modalStep, setModalStep] = useState<1 | 2>(1);
   const [bindTarget, setBindTarget] = useState<{ bot: BotConfig; channelType: BotChannelType } | null>(null);
 
+  const workspaces = useBotsStore((s) => s.workspaces);
+  const selectedWorkspaceId = useBotsStore((s) => s.selectedWorkspaceId);
   const serverViews = useBotsStore((s) => s.serverViews);
   const selectedBotId = useBotsStore((s) => s.selectedBotId);
   const startPolling = useBotsStore((s) => s.startPolling);
@@ -93,7 +100,18 @@ export default function App() {
   const upsertServerView = useBotsStore((s) => s.upsertServerView);
   const refreshBots = useBotsStore((s) => s.refreshBots);
 
-  const effectiveBotId = useMemo(() => resolveSelectedBotId(selectedBotId, serverViews), [selectedBotId, serverViews]);
+  const effectiveWorkspaceId = useMemo(
+    () => resolveSelectedWorkspaceId(selectedWorkspaceId, workspaces, serverViews),
+    [selectedWorkspaceId, workspaces, serverViews],
+  );
+  const activeWorkspace = useMemo(
+    () => workspaces.find((w) => w.workspace.id === effectiveWorkspaceId)?.workspace ?? null,
+    [workspaces, effectiveWorkspaceId],
+  );
+  const effectiveBotId = useMemo(
+    () => resolveSelectedBotId(selectedBotId, serverViews, effectiveWorkspaceId),
+    [selectedBotId, serverViews, effectiveWorkspaceId],
+  );
 
   useEffect(() => {
     const handler = (event: Event) => {
@@ -161,7 +179,10 @@ export default function App() {
     );
   }
 
-  const runningBotCount = serverViews.filter((v) => v.runtime.status === "running").length;
+  const workspaceViews = serverViews.filter(
+    (v) => (v.bot.workspaceId || "ws-default") === effectiveWorkspaceId,
+  );
+  const runningBotCount = workspaceViews.filter((v) => v.runtime.status === "running").length;
   const activeChannelSummary = bindTarget
     ? serverViews.find((v) => v.bot.id === bindTarget.bot.id)?.channels.find((c) => c.type === bindTarget.channelType)
     : undefined;
@@ -174,8 +195,16 @@ export default function App() {
           <span className="font-medium text-[var(--text-1)]">Hub-Bot</span>
           <span className="text-[var(--text-4)]">·</span>
           <span>v{health.version}</span>
+          {activeWorkspace && (
+            <>
+              <span className="text-[var(--text-4)]">·</span>
+              <span className="rounded bg-white/[.06] px-1.5 py-0.5 text-[11px] text-sky-300">
+                {activeWorkspace.name}
+              </span>
+            </>
+          )}
           <span className="text-[var(--text-4)]">·</span>
-          <span>{runningBotCount} / {serverViews.length} 个 Bot 运行中</span>
+          <span>{runningBotCount} / {workspaceViews.length} 个 Bot 运行中</span>
         </div>
         <div className="flex items-center gap-2.5 font-mono text-[11px] text-[var(--text-3)]">
           {health.locked && <span>🔒 已锁定</span>}
@@ -203,7 +232,8 @@ export default function App() {
       <BotModal
         open={modalOpen}
         initialBot={editingBot}
-        allBots={deriveBotsFromViews(serverViews, {})}
+        allBots={deriveBotsFromViews(workspaceViews, {})}
+        defaultWorkingDir={activeWorkspace?.rootDir}
         initialStep={modalStep}
         onClose={() => setModalOpen(false)}
         onSave={(draft) => void saveBot(draft, editingBot?.id)}

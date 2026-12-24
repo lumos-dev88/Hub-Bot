@@ -6,6 +6,7 @@ import { BotRuntimeManager } from "./manager.js";
 import { BotStore } from "./store.js";
 import { callToolForBot, listToolsForBot } from "../mcp/tool-groups.js";
 import { handleBotRoutes } from "../routes/bots.js";
+import { handleWorkspaceRoutes } from "../routes/workspaces.js";
 
 const tempDirs: string[] = [];
 
@@ -299,6 +300,182 @@ describe("Three-Tier Hierarchical Swarm (Leader -> Lead -> Worker) & Async Mailb
       // Beta sends hop 4 (> 3) which lands in Alpha's inbox WITHOUT auto-waking!
       expect(wakeExecutions).toBe(3);
       expect(store.countUnreadMailbox(a.bot.id)).toBe(1);
+    } finally {
+      await manager.stopAll();
+    }
+  });
+
+  it("isolates org-chart, mailbox, tasks, and blackboard strictly across top-level workspaces (zero cross-project contamination)", async () => {
+    const hubDir = makeTempDir("hub-ws-isolation-");
+    const store = new BotStore(hubDir);
+    const wokenBots: string[] = [];
+
+    const manager = new BotRuntimeManager({
+      store,
+      createAdapter: (bot) => ({
+        framework: "custom",
+        start: async () => {},
+        stop: async () => {},
+        interrupt: async () => {},
+        health: () => ({ ok: true, status: "running", sessionId: `sess-${bot.id}` }),
+        sendPrompt: async () => {
+          wokenBots.push(`${bot.workspaceId}:${bot.name}`);
+          return { finalText: "ok" };
+        },
+      }),
+      log: () => {},
+      logError: () => {},
+    });
+
+    try {
+      // 1. Default workspace ("ws-default") exists automatically; rename it to "ops-server" and create "hub-bot"
+      expect(manager.listWorkspaces()).toHaveLength(1);
+      expect(manager.listWorkspaces()[0]!.id).toBe("ws-default");
+
+      const renameRes = await handleWorkspaceRoutes(
+        new Request("http://127.0.0.1/workspaces/ws-default", {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ name: "ops-server", rootDir: "/repo/ops-server" }),
+        }),
+        "/workspaces/ws-default",
+        manager,
+      );
+      expect(renameRes!.status).toBe(200);
+
+      const createWsRes = await handleWorkspaceRoutes(
+        new Request("http://127.0.0.1/workspaces", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ name: "hub-bot", rootDir: "/repo/hub-bot" }),
+        }),
+        "/workspaces",
+        manager,
+      );
+      expect(createWsRes!.status).toBe(201);
+      const createdWsBody = (await createWsRes!.json()) as {
+        ok: true;
+        data: { workspace: { id: string; name: string } };
+      };
+      const hubWsId = createdWsBody.data.workspace.id;
+
+      // 2. Create identically-named Agents ("项目架构师" & "前端负责人") in BOTH projects!
+      const opsLeader = await manager.createBot({
+        workspaceId: "ws-default",
+        name: "项目架构师",
+        tier: "leader",
+        framework: "custom",
+        frameworkConfig: { endpointOrCommand: "noop" },
+      });
+      const opsLead = await manager.createBot({
+        workspaceId: "ws-default",
+        name: "前端负责人",
+        tier: "lead",
+        reportsTo: opsLeader.bot.id,
+        framework: "custom",
+        frameworkConfig: { endpointOrCommand: "noop" },
+      });
+
+      const hubLeader = await manager.createBot({
+        workspaceId: hubWsId,
+        name: "项目架构师",
+        tier: "leader",
+        framework: "custom",
+        frameworkConfig: { endpointOrCommand: "noop" },
+      });
+      const hubLead = await manager.createBot({
+        workspaceId: hubWsId,
+        name: "前端负责人",
+        tier: "lead",
+        reportsTo: hubLeader.bot.id,
+        framework: "custom",
+        frameworkConfig: { endpointOrCommand: "noop" },
+      });
+
+      const opsLeaderCtx = {
+        botId: opsLeader.bot.id,
+        manager,
+        restartHandler: () => ({ accepted: false, message: "noop" }),
+        isHubLocked: () => false,
+      };
+      const hubLeaderCtx = {
+        botId: hubLeader.bot.id,
+        manager,
+        restartHandler: () => ({ accepted: false, message: "noop" }),
+        isHubLocked: () => false,
+      };
+
+      // 3. `get_org_chart` called by ops-server Leader ONLY sees ops-server bots (zero leakage)
+      const opsOrgRes = await callToolForBot(opsLeaderCtx, "get_org_chart", {});
+      const opsOrg = JSON.parse(opsOrgRes!.content[0]!.text!) as {
+        workspaceId: string;
+        leaders: Array<{ botId: string }>;
+        leads: Array<{ botId: string }>;
+      };
+      expect(opsOrg.workspaceId).toBe("ws-default");
+      expect(opsOrg.leaders.map((b) => b.botId)).toEqual([opsLeader.bot.id]);
+      expect(opsOrg.leads.map((b) => b.botId)).toEqual([opsLead.bot.id]);
+
+      // 4. Same-name `send_message(to="前端负责人")` routes strictly inside ops-server!
+      const mailRes = await callToolForBot(opsLeaderCtx, "send_message", {
+        to: "前端负责人",
+        body: "请检查 sant-ops 登录页",
+      });
+      expect(mailRes?.isError).toBeUndefined();
+      await manager.waitForIdleMailboxWakes();
+      expect(wokenBots).toEqual(["ws-default:前端负责人"]);
+      expect(store.listMailboxMessages(hubLead.bot.id)).toHaveLength(0);
+
+      // 5. Explicit cross-project ID access (`opsLeader -> hubLead.bot.id`) is blocked with FORBIDDEN!
+      const crossMail = await callToolForBot(opsLeaderCtx, "send_message", {
+        to: hubLead.bot.id,
+        body: "越界投递测试",
+      });
+      expect(crossMail?.isError).toBe(true);
+      expect(crossMail?.content[0]?.text).toContain("禁止跨项目");
+
+      const crossTask = await callToolForBot(opsLeaderCtx, "create_team_task", {
+        title: "越界派单测试",
+        assignee: hubLead.bot.id,
+      });
+      expect(crossTask?.isError).toBe(true);
+      expect(crossTask?.content[0]?.text).toContain("禁止跨项目");
+
+      // 6. Blackboard keys with identical names in two projects never collide or leak
+      await callToolForBot(opsLeaderCtx, "blackboard_write", {
+        key: "contract/api",
+        content: "Go Gin Envelope",
+      });
+      await callToolForBot(hubLeaderCtx, "blackboard_write", {
+        key: "contract/api",
+        content: "Bun ApiEnvelope",
+      });
+
+      const opsBb = await callToolForBot(opsLeaderCtx, "blackboard_read", { key: "contract/api" });
+      const hubBb = await callToolForBot(hubLeaderCtx, "blackboard_read", { key: "contract/api" });
+      expect(opsBb?.content[0]?.text).toContain("Go Gin Envelope");
+      expect(opsBb?.content[0]?.text).not.toContain("Bun ApiEnvelope");
+      expect(hubBb?.content[0]?.text).toContain("Bun ApiEnvelope");
+      expect(hubBb?.content[0]?.text).not.toContain("Go Gin Envelope");
+
+      // 7. Deleting a non-empty workspace is rejected with 409 CONFLICT; succeeds once empty
+      const delBlocked = await handleWorkspaceRoutes(
+        new Request(`http://127.0.0.1/workspaces/${hubWsId}`, { method: "DELETE" }),
+        `/workspaces/${hubWsId}`,
+        manager,
+      );
+      expect(delBlocked!.status).toBe(409);
+
+      await manager.deleteBot(hubLead.bot.id);
+      await manager.deleteBot(hubLeader.bot.id);
+
+      const delOk = await handleWorkspaceRoutes(
+        new Request(`http://127.0.0.1/workspaces/${hubWsId}`, { method: "DELETE" }),
+        `/workspaces/${hubWsId}`,
+        manager,
+      );
+      expect(delOk!.status).toBe(200);
+      expect(manager.listWorkspaces()).toHaveLength(1);
     } finally {
       await manager.stopAll();
     }

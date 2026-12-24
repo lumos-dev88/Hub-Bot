@@ -9,6 +9,7 @@ import { apiError, apiErrorFromUnknown, apiOk, resolveRequestId } from "./core/h
 import { createLogger } from "./core/logger.js";
 import { handleHealth, handleLogs, handleStatus } from "./routes/health.js";
 import { handleBotRoutes, handleBotWsClose, handleBotWsMessage, handleBotWsOpen } from "./routes/bots.js";
+import { handleWorkspaceRoutes } from "./routes/workspaces.js";
 import { getBotManager, type BotRuntimeManager } from "./bots/manager.js";
 import { handleBotMcpRequest } from "./mcp/mcp-endpoint.js";
 import {
@@ -145,6 +146,9 @@ export function startHttpServer(
         // Multi-Bot Streamable HTTP MCP Endpoint & CRUD Routes
         const botMcpRes = await handleBotMcpRequest(req, routePath, manager);
         if (botMcpRes) return finish(botMcpRes);
+
+        const wsRes = await handleWorkspaceRoutes(req, routePath, manager, requestId);
+        if (wsRes) return finish(wsRes);
 
         const botRes = await handleBotRoutes(req, routePath, manager, requestId);
         if (botRes) return finish(botRes);

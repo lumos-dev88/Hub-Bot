@@ -17,6 +17,7 @@ interface BotModalProps {
   open: boolean;
   initialBot?: BotConfig | null;
   allBots?: BotConfig[];
+  defaultWorkingDir?: string;
   initialStep?: 1 | 2;
   onClose: () => void;
   onSave: (draft: BotDraft) => void;
@@ -39,6 +40,7 @@ export function BotModal(props: BotModalProps) {
 function BotModalContent({
   initialBot,
   allBots = [],
+  defaultWorkingDir,
   initialStep = 1,
   onClose,
   onSave,
@@ -52,17 +54,19 @@ function BotModalContent({
   const [framework, setFramework] = useState<AgentFrameworkId>(
     () => initialBot?.framework ?? "antigravity",
   );
-  const [frameworkConfig, setFrameworkConfig] = useState<BotFrameworkConfig>(() =>
-    initialBot
-      ? {
-          model: initialBot.frameworkConfig.model,
-          workingDir: initialBot.frameworkConfig.workingDir,
-          skipPermissions: initialBot.frameworkConfig.skipPermissions,
-          approvalMode: initialBot.frameworkConfig.approvalMode,
-          endpointOrCommand: initialBot.frameworkConfig.endpointOrCommand,
-        }
-      : defaultFrameworkConfig("antigravity"),
-  );
+  const [frameworkConfig, setFrameworkConfig] = useState<BotFrameworkConfig>(() => {
+    if (initialBot) {
+      return {
+        model: initialBot.frameworkConfig.model,
+        workingDir: initialBot.frameworkConfig.workingDir,
+        skipPermissions: initialBot.frameworkConfig.skipPermissions,
+        approvalMode: initialBot.frameworkConfig.approvalMode,
+        endpointOrCommand: initialBot.frameworkConfig.endpointOrCommand,
+      };
+    }
+    const base = defaultFrameworkConfig("antigravity");
+    return defaultWorkingDir ? { ...base, workingDir: defaultWorkingDir } : base;
+  });
   const [avatarSeed, setAvatarSeed] = useState<number>(
     () => initialBot?.avatarSeed ?? PRESET_SEEDS[Math.floor(Math.random() * PRESET_SEEDS.length)],
   );
@@ -87,7 +91,12 @@ function BotModalContent({
 
   function handleFrameworkSelect(next: AgentFrameworkId) {
     setFramework(next);
-    setFrameworkConfig(defaultFrameworkConfig(next));
+    const base = defaultFrameworkConfig(next);
+    setFrameworkConfig(
+      !initialBot && defaultWorkingDir && next !== "custom"
+        ? { ...base, workingDir: defaultWorkingDir }
+        : base,
+    );
     setCustomModelMode(false);
   }
 

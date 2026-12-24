@@ -20,6 +20,7 @@ import type {
 
 interface BlackboardModalProps {
   open: boolean;
+  workspaceId?: string;
   currentBot: BotConfig | null;
   allBots: BotConfig[];
   onClose: () => void;
@@ -32,6 +33,7 @@ export function BlackboardModal(props: BlackboardModalProps) {
 }
 
 function BlackboardModalBody({
+  workspaceId,
   currentBot,
   allBots,
   onClose,
@@ -62,8 +64,8 @@ function BlackboardModalBody({
     setError("");
     try {
       const [bb, taskRes, mailRes] = await Promise.all([
-        apiFetchBlackboard(),
-        apiFetchSwarmTasks(),
+        apiFetchBlackboard(workspaceId),
+        apiFetchSwarmTasks({ workspaceId }),
         currentBot
           ? apiFetchBotMailbox(currentBot.id, "all", 50)
           : Promise.resolve({ unreadCount: 0, messages: [] }),
@@ -77,13 +79,13 @@ function BlackboardModalBody({
     } finally {
       setLoading(false);
     }
-  }, [currentBot]);
+  }, [currentBot, workspaceId]);
 
   useEffect(() => {
     let active = true;
     void Promise.all([
-      apiFetchBlackboard(),
-      apiFetchSwarmTasks(),
+      apiFetchBlackboard(workspaceId),
+      apiFetchSwarmTasks({ workspaceId }),
       currentBot
         ? apiFetchBotMailbox(currentBot.id, "all", 50)
         : Promise.resolve({ unreadCount: 0, messages: [] }),
@@ -105,7 +107,7 @@ function BlackboardModalBody({
     return () => {
       active = false;
     };
-  }, [currentBot]);
+  }, [currentBot, workspaceId]);
 
   async function handleSendMail() {
     if (!currentBot || !mailTo || !mailBody.trim()) return;

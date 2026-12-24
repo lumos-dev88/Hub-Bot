@@ -38,6 +38,7 @@ export interface ApiErrorEnvelope {
 | `INVALID_JSON` | `400` | 请求体无法解析为合法 JSON |
 | `VALIDATION_ERROR` | `400` | 请求体非 JSON 对象、必填字段缺失、类型或枚举值非法（`details.field` 标明字段） |
 | `CHANNEL_NOT_SUPPORTED` | `400` | 渠道类型不在 `"wechat" \| "dingtalk" \| "feishu" \| "devtailor"` 范围内 |
+| `WORKSPACE_NOT_FOUND` | `404` | 指定顶层隔离项目 `workspaceId` 不存在 |
 | `BOT_NOT_FOUND` | `404` | 指定 `botId` 不存在 |
 | `PROJECT_NOT_FOUND` | `404` | 指定 `projectId` 在目标 Bot 下不存在 |
 | `TASK_NOT_FOUND` | `404` | 指定蜂群任务 `taskId` 不存在 |
@@ -63,6 +64,10 @@ export interface ApiErrorEnvelope {
 | `POST /api/dashboard-logout` | 免预先 | 无 | `200` → `{ authenticated: false }` + 清除 Cookie |
 | `POST /api/lock` | 必需 | 无 | `200` → `{ locked: true }` |
 | `POST /api/unlock` | 必需 | 无 | `200` → `{ locked: false }` |
+| `GET /api/workspaces` | 必需 | 无 | `200` → `{ workspaces: WorkspaceSummary[] }` |
+| `POST /api/workspaces` | 必需 | `{ name: string, description?: string, rootDir?: string }` | `201` → `{ workspace: WorkspaceRecord }` |
+| `PATCH /api/workspaces/:workspaceId` | 必需 | `{ name?: string, description?: string, rootDir?: string }` | `200` → `{ workspace: WorkspaceRecord }` |
+| `DELETE /api/workspaces/:workspaceId` | 必需 | 无（非空或最后一个项目返回 `409 CONFLICT`） | `200` → `{ deleted: true, workspaceId }` |
 
 ### 3.2 `BotRuntimeView` 脱敏视图结构
 

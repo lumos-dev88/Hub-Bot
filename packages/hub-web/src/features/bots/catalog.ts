@@ -8,6 +8,30 @@ export type MailboxMessageKind = "assign" | "report" | "ask" | "notice";
 
 export type SwarmTaskStatus = "pending" | "in_progress" | "review" | "completed" | "blocked";
 
+export const DEFAULT_WORKSPACE_ID = "ws-default";
+
+export interface WorkspaceRecord {
+  id: string;
+  name: string;
+  description: string;
+  rootDir?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface WorkspaceSummary {
+  workspace: WorkspaceRecord;
+  botCount: number;
+  runningBotCount: number;
+  unreadMailCount: number;
+}
+
+export interface WorkspaceDraft {
+  name: string;
+  description?: string;
+  rootDir?: string;
+}
+
 export const BOT_ROLE_TIERS: Array<{ id: BotRoleTier; label: string; shortLabel: string; hint: string }> = [
   {
     id: "leader",
@@ -49,6 +73,7 @@ export interface BotMailboxMessage {
 
 export interface SwarmTaskRecord {
   id: string;
+  workspaceId?: string;
   title: string;
   description: string;
   acceptance?: string;
@@ -221,6 +246,7 @@ export interface BotCollabSummary {
 }
 
 export interface BotBlackboardEntry {
+  workspaceId?: string;
   key: string;
   title: string;
   content: string;
@@ -255,6 +281,7 @@ export interface BotProject {
 
 export interface BotConfig {
   id: string;
+  workspaceId: string;
   name: string;
   description: string;
   tier: BotRoleTier;
@@ -282,6 +309,7 @@ export interface BotConfig {
 }
 
 export interface BotDraft {
+  workspaceId?: string;
   name: string;
   description: string;
   tier?: BotRoleTier;

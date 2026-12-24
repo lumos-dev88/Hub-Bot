@@ -16,6 +16,7 @@ export type ApiErrorCode =
   | "FORBIDDEN"
   | "INVALID_JSON"
   | "VALIDATION_ERROR"
+  | "WORKSPACE_NOT_FOUND"
   | "BOT_NOT_FOUND"
   | "PROJECT_NOT_FOUND"
   | "TASK_NOT_FOUND"
@@ -74,6 +75,7 @@ export class AppError extends Error {
 
   static notFound(
     code:
+      | "WORKSPACE_NOT_FOUND"
       | "BOT_NOT_FOUND"
       | "PROJECT_NOT_FOUND"
       | "TASK_NOT_FOUND"

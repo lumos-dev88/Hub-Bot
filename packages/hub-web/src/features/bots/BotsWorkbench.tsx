@@ -10,12 +10,21 @@ import {
   type AgentContextMenuTarget,
 } from "./BotContextMenu";
 import { BotSidebar } from "./BotSidebar";
-import type { BotChannelType, BotConfig, BotRoleTier } from "./catalog";
+import {
+  DEFAULT_WORKSPACE_ID,
+  type BotChannelType,
+  type BotConfig,
+  type BotRoleTier,
+  type WorkspaceDraft,
+  type WorkspaceRecord,
+} from "./catalog";
 import { FolderPickerModal } from "./FolderPickerModal";
+import { WorkspaceModal } from "./WorkspaceSwitcher";
 import {
   deriveBotsFromViews,
   deriveChannelsByBot,
   resolveSelectedBotId,
+  resolveSelectedWorkspaceId,
   useBotsStore,
 } from "./useBotsStore";
 
@@ -36,7 +45,11 @@ export function BotsWorkbench({
   const [blackboardOpen, setBlackboardOpen] = useState(false);
   const [contextMenu, setContextMenu] = useState<AgentContextMenuTarget | null>(null);
   const [inspectorBotId, setInspectorBotId] = useState<string | null>(null);
+  const [workspaceModalOpen, setWorkspaceModalOpen] = useState(false);
+  const [editingWorkspace, setEditingWorkspace] = useState<WorkspaceRecord | null>(null);
 
+  const workspaces = useBotsStore((s) => s.workspaces);
+  const selectedWorkspaceId = useBotsStore((s) => s.selectedWorkspaceId);
   const serverViews = useBotsStore((s) => s.serverViews);
   const selectedBotId = useBotsStore((s) => s.selectedBotId);
   const messagesByBot = useBotsStore((s) => s.messagesByBot);
@@ -44,6 +57,10 @@ export function BotsWorkbench({
   const streamStateByBot = useBotsStore((s) => s.streamStateByBot);
   const connectionStateByBot = useBotsStore((s) => s.connectionStateByBot);
 
+  const selectWorkspace = useBotsStore((s) => s.selectWorkspace);
+  const createWorkspace = useBotsStore((s) => s.createWorkspace);
+  const updateWorkspace = useBotsStore((s) => s.updateWorkspace);
+  const deleteWorkspace = useBotsStore((s) => s.deleteWorkspace);
   const selectBot = useBotsStore((s) => s.selectBot);
   const upsertServerView = useBotsStore((s) => s.upsertServerView);
   const deleteBot = useBotsStore((s) => s.deleteBot);
@@ -58,20 +75,32 @@ export function BotsWorkbench({
   const setSelectedProjects = useBotsStore((s) => s.setSelectedProjects);
   const toggleProjectSelection = useBotsStore((s) => s.toggleProjectSelection);
 
-  const bots = useMemo(
+  const effectiveWorkspaceId = useMemo(
+    () => resolveSelectedWorkspaceId(selectedWorkspaceId, workspaces, serverViews),
+    [selectedWorkspaceId, workspaces, serverViews],
+  );
+  const activeWorkspace = useMemo(
+    () => workspaces.find((w) => w.workspace.id === effectiveWorkspaceId)?.workspace ?? null,
+    [workspaces, effectiveWorkspaceId],
+  );
+  const allBots = useMemo(
     () => deriveBotsFromViews(serverViews, messagesByBot),
     [serverViews, messagesByBot],
   );
+  const bots = useMemo(
+    () => allBots.filter((item) => (item.workspaceId || DEFAULT_WORKSPACE_ID) === effectiveWorkspaceId),
+    [allBots, effectiveWorkspaceId],
+  );
   const channelsByBot = useMemo(() => deriveChannelsByBot(serverViews), [serverViews]);
   const effectiveBotId = useMemo(
-    () => resolveSelectedBotId(selectedBotId, serverViews),
-    [selectedBotId, serverViews],
+    () => resolveSelectedBotId(selectedBotId, serverViews, effectiveWorkspaceId),
+    [selectedBotId, serverViews, effectiveWorkspaceId],
   );
 
   const bot = bots.find((item) => item.id === effectiveBotId) ?? bots[0] ?? null;
   const inspectorBot = useMemo(
-    () => (inspectorBotId ? bots.find((b) => b.id === inspectorBotId) ?? null : null),
-    [bots, inspectorBotId],
+    () => (inspectorBotId ? allBots.find((b) => b.id === inspectorBotId) ?? null : null),
+    [allBots, inspectorBotId],
   );
   const totalUnreadMails = useMemo(
     () => bots.reduce((sum, item) => sum + (item.unreadMailCount ?? 0), 0),
@@ -97,13 +126,42 @@ export function BotsWorkbench({
     await refreshBots();
   }
 
+  async function handleMoveToWorkspace(targetBot: BotConfig, nextWorkspaceId: string) {
+    const updated = await apiUpdateBot(targetBot.id, {
+      workspaceId: nextWorkspaceId,
+      reportsTo: "",
+    });
+    upsertServerView(updated);
+    await refreshBots();
+  }
+
+  async function handleSaveWorkspace(draft: WorkspaceDraft, editingId?: string) {
+    if (editingId) {
+      await updateWorkspace(editingId, draft);
+    } else {
+      await createWorkspace(draft);
+    }
+  }
+
   return (
     <div className="flex h-full w-full overflow-hidden">
       <BotSidebar
+        workspaces={workspaces}
+        selectedWorkspaceId={effectiveWorkspaceId}
         bots={bots}
         selectedBotId={bot?.id ?? null}
         hubVersion={hubVersion}
         totalUnreadMails={totalUnreadMails}
+        onSelectWorkspace={selectWorkspace}
+        onOpenCreateWorkspace={() => {
+          setEditingWorkspace(null);
+          setWorkspaceModalOpen(true);
+        }}
+        onOpenEditWorkspace={(ws) => {
+          setEditingWorkspace(ws);
+          setWorkspaceModalOpen(true);
+        }}
+        onDeleteWorkspace={(ws) => void deleteWorkspace(ws.id)}
         onSelect={selectBot}
         onCreate={onOpenCreate}
         onOpenSwarmInbox={() => setBlackboardOpen(true)}
@@ -112,8 +170,20 @@ export function BotsWorkbench({
 
       <main className="flex min-w-0 flex-1 flex-col bg-background">
         {!bot ? (
-          <div className="grid h-full place-items-center text-xs text-[var(--text-4)]">
-            暂无 Agent，点击左上角「+」创建你的第一个 Agent
+          <div className="flex h-full flex-col items-center justify-center gap-3 px-6 text-center">
+            <div className="text-sm font-medium text-[var(--text-1)]">
+              项目「{activeWorkspace?.name ?? "当前项目"}」暂无 Agent
+            </div>
+            <div className="max-w-sm text-xs leading-relaxed text-[var(--text-4)]">
+              该项目空间与其他项目完全隔离，会话记忆、信箱与任务看板互不串线。
+            </div>
+            <button
+              type="button"
+              onClick={onOpenCreate}
+              className="mt-1 rounded-full bg-[#0071e3] px-4 py-1.5 text-xs font-medium text-white transition-colors hover:bg-[#0077ed]"
+            >
+              + 在此项目创建第一个 Agent
+            </button>
           </div>
         ) : (
           <>
@@ -215,6 +285,7 @@ export function BotsWorkbench({
 
             <BlackboardModal
               open={blackboardOpen}
+              workspaceId={effectiveWorkspaceId}
               currentBot={bot}
               allBots={bots}
               onClose={() => setBlackboardOpen(false)}
@@ -227,9 +298,17 @@ export function BotsWorkbench({
         )}
       </main>
 
+      <WorkspaceModal
+        open={workspaceModalOpen}
+        initialWorkspace={editingWorkspace}
+        onClose={() => setWorkspaceModalOpen(false)}
+        onSave={handleSaveWorkspace}
+      />
+
       <BotContextMenu
         target={contextMenu}
         allBots={bots}
+        workspaces={workspaces}
         channels={contextMenu ? (channelsByBot[contextMenu.bot.id] ?? []) : []}
         onClose={() => setContextMenu(null)}
         onRenameOrIdentity={(targetBot) => onOpenEdit(targetBot, 1)}
@@ -237,6 +316,7 @@ export function BotsWorkbench({
         onOpenChannelBind={(targetBot, type) => onOpenBindChannel(targetBot, type)}
         onOpenFullDetails={(targetBot) => setInspectorBotId(targetBot.id)}
         onMoveTierOrManager={handleMoveTierOrManager}
+        onMoveToWorkspace={handleMoveToWorkspace}
         onToggleStatus={(targetBot) => void toggleBotStatus(targetBot.id)}
         onDelete={(targetBot) => void deleteBot(targetBot.id)}
       />

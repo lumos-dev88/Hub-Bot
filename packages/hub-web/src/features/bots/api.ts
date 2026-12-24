@@ -26,6 +26,9 @@ import type {
   MailboxMessageKind,
   SwarmTaskRecord,
   SwarmTaskStatus,
+  WorkspaceDraft,
+  WorkspaceRecord,
+  WorkspaceSummary,
 } from "./catalog";
 
 export { HubApiClientError, unwrapApiResponse } from "@/lib/auth-api";
@@ -51,6 +54,7 @@ export interface ServerBotChannel {
 
 export interface ServerBotRecord {
   id: string;
+  workspaceId?: string;
   name: string;
   description: string;
   tier?: BotRoleTier;
@@ -133,6 +137,7 @@ export interface InterruptBotResponse {
 }
 
 export interface BotApiDraft {
+  workspaceId?: string;
   name: string;
   description?: string;
   tier?: BotRoleTier;
@@ -231,18 +236,65 @@ async function botFetch<T>(path: string, init?: RequestInit): Promise<T> {
   return await unwrapApiResponse<T>(res);
 }
 
-export async function fetchServerBots(): Promise<{ supported: boolean; bots: ServerBotView[] }> {
+export async function fetchServerBots(): Promise<{
+  supported: boolean;
+  bots: ServerBotView[];
+  workspaces: WorkspaceSummary[];
+}> {
   try {
     const res = await fetch(apiUrl("/bots"), {
       credentials: credentialsMode(),
       headers: authHeaders(),
     });
-    const data = await unwrapApiResponse<{ bots: ServerBotView[] }>(res);
+    const data = await unwrapApiResponse<{
+      bots: ServerBotView[];
+      workspaces?: WorkspaceSummary[];
+    }>(res);
     emitAuthState(false);
-    return { supported: true, bots: data.bots };
+    return {
+      supported: true,
+      bots: data.bots,
+      workspaces: data.workspaces ?? [],
+    };
   } catch {
-    return { supported: false, bots: [] };
+    return { supported: false, bots: [], workspaces: [] };
   }
+}
+
+export async function apiFetchWorkspaces(): Promise<WorkspaceSummary[]> {
+  const data = await botFetch<{ workspaces: WorkspaceSummary[] }>("/workspaces");
+  return data.workspaces;
+}
+
+export async function apiCreateWorkspace(input: WorkspaceDraft): Promise<WorkspaceRecord> {
+  const data = await botFetch<{ workspace: WorkspaceRecord }>("/workspaces", {
+    method: "POST",
+    body: JSON.stringify(input),
+  });
+  return data.workspace;
+}
+
+export async function apiUpdateWorkspace(
+  workspaceId: string,
+  patch: Partial<WorkspaceDraft>,
+): Promise<WorkspaceRecord> {
+  const data = await botFetch<{ workspace: WorkspaceRecord }>(
+    `/workspaces/${encodeURIComponent(workspaceId)}`,
+    {
+      method: "PATCH",
+      body: JSON.stringify(patch),
+    },
+  );
+  return data.workspace;
+}
+
+export async function apiDeleteWorkspace(
+  workspaceId: string,
+): Promise<{ deleted: true; workspaceId: string }> {
+  return await botFetch<{ deleted: true; workspaceId: string }>(
+    `/workspaces/${encodeURIComponent(workspaceId)}`,
+    { method: "DELETE" },
+  );
 }
 
 export async function apiGetBot(botId: string): Promise<ServerBotView> {
@@ -378,8 +430,9 @@ export async function apiSetBotSelectedProjects(
   return data.bot;
 }
 
-export async function apiFetchBlackboard(): Promise<BlackboardResponse> {
-  return await botFetch<BlackboardResponse>("/bots/blackboard");
+export async function apiFetchBlackboard(workspaceId?: string): Promise<BlackboardResponse> {
+  const qs = workspaceId ? `?workspaceId=${encodeURIComponent(workspaceId)}` : "";
+  return await botFetch<BlackboardResponse>(`/bots/blackboard${qs}`);
 }
 
 export async function apiFetchBotMailbox(
@@ -428,10 +481,12 @@ export async function apiMarkBotMailRead(
 }
 
 export async function apiFetchSwarmTasks(filter?: {
+  workspaceId?: string;
   assigneeBotId?: string;
   status?: SwarmTaskStatus;
 }): Promise<{ tasks: SwarmTaskRecord[] }> {
   const params = new URLSearchParams();
+  if (filter?.workspaceId) params.set("workspaceId", filter.workspaceId);
   if (filter?.assigneeBotId) params.set("assigneeBotId", filter.assigneeBotId);
   if (filter?.status) params.set("status", filter.status);
   const qs = params.toString();
@@ -439,6 +494,7 @@ export async function apiFetchSwarmTasks(filter?: {
 }
 
 export async function apiCreateSwarmTask(input: {
+  workspaceId?: string;
   callerBotId?: string;
   title: string;
   description?: string;

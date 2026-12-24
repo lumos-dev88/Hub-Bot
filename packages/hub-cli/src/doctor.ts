@@ -46,9 +46,22 @@ export interface CliBotChannelSummary {
   lastError?: string;
 }
 
+export interface CliWorkspaceSummary {
+  workspace: {
+    id: string;
+    name: string;
+    description?: string;
+    rootDir?: string;
+  };
+  botCount: number;
+  runningBotCount: number;
+  unreadMailCount: number;
+}
+
 export interface CliBotView {
   bot: {
     id: string;
+    workspaceId?: string;
     name: string;
     description?: string;
     tier?: "leader" | "lead" | "worker";
@@ -81,6 +94,7 @@ export type ApiErrorCode =
   | "FORBIDDEN"
   | "INVALID_JSON"
   | "VALIDATION_ERROR"
+  | "WORKSPACE_NOT_FOUND"
   | "BOT_NOT_FOUND"
   | "PROJECT_NOT_FOUND"
   | "TASK_NOT_FOUND"
@@ -223,6 +237,7 @@ export type BotsParseResult =
   | {
       kind: "ok";
       bots: CliBotView[];
+      workspaces?: CliWorkspaceSummary[];
       requestId?: string;
     }
   | {
@@ -309,7 +324,7 @@ export function parseHealthResponse(status: number, body: string): HealthParseRe
 }
 
 export function parseBotsResponse(status: number, body: string): BotsParseResult {
-  const envRes = parseApiEnvelope<{ bots?: unknown }>(status, body);
+  const envRes = parseApiEnvelope<{ bots?: unknown; workspaces?: unknown }>(status, body);
 
   if (envRes.kind === "api_error") {
     if (status === 401 || status === 403 || envRes.code === "UNAUTHORIZED") {
@@ -334,6 +349,9 @@ export function parseBotsResponse(status: number, body: string): BotsParseResult
   return {
     kind: "ok",
     bots: normalizeBotViews(data.bots as CliBotView[]),
+    ...(Array.isArray(data.workspaces)
+      ? { workspaces: data.workspaces as CliWorkspaceSummary[] }
+      : {}),
     ...(envRes.requestId ? { requestId: envRes.requestId } : {}),
   };
 }
@@ -767,7 +785,14 @@ export function formatHubProbeReport(
   lines.push("");
   if (report.botsResult.kind === "ok") {
     const bots = report.botsResult.bots;
-    lines.push(`已配置 Bot (${bots.length}):`);
+    const workspaces = report.botsResult.workspaces ?? [];
+    const wsNameMap = new Map(workspaces.map((w) => [w.workspace.id, w.workspace.name]));
+    const showWsTag = workspaces.length > 1;
+    lines.push(
+      workspaces.length > 1
+        ? `已配置 Bot (${bots.length} · 跨 ${workspaces.length} 个隔离项目):`
+        : `已配置 Bot (${bots.length}):`,
+    );
     if (bots.length === 0) {
       lines.push("  (暂无已配置的 Bot，可在 Web 控制台创建)");
     } else {
@@ -783,9 +808,11 @@ export function formatHubProbeReport(
         const projectDir = resolveActiveProjectDir(view);
         const channelsText = formatBoundChannelsSummary(view.channels, { onlyBound: true });
         const tierBadge = view.bot.tier ? ` (${view.bot.tier})` : "";
+        const wsName = view.bot.workspaceId ? wsNameMap.get(view.bot.workspaceId) : undefined;
+        const wsPrefix = showWsTag && wsName ? `[${wsName}] ` : "";
         const mailTip = view.runtime.unreadMailCount ? ` · 未读邮件:${view.runtime.unreadMailCount}` : "";
         lines.push(
-          `  • ${view.bot.name}${tierBadge} (${view.bot.id}) [${view.bot.framework}] — ${runtimeIcon}${mailTip}`,
+          `  • ${wsPrefix}${view.bot.name}${tierBadge} (${view.bot.id}) [${view.bot.framework}] — ${runtimeIcon}${mailTip}`,
         );
         lines.push(`    项目目录: ${projectDir}`);
         lines.push(`    绑定渠道: ${channelsText}`);

@@ -10,6 +10,30 @@ export type AgentFrameworkId = "antigravity" | "claude-code" | "codex" | "custom
 
 export type BotChannelType = "wechat" | "dingtalk" | "feishu" | "devtailor";
 
+export const DEFAULT_WORKSPACE_ID = "ws-default";
+
+export interface WorkspaceRecord {
+  id: string;
+  name: string;
+  description: string;
+  rootDir?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface WorkspaceDraftInput {
+  name: string;
+  description?: string;
+  rootDir?: string;
+}
+
+export interface WorkspaceSummary {
+  workspace: WorkspaceRecord;
+  botCount: number;
+  runningBotCount: number;
+  unreadMailCount: number;
+}
+
 /**
  * Three-Tier Hierarchical Swarm Role:
  *   - `leader` (L1 领导人): Global orchestrator; can dynamically recruit/assign `lead` & `worker` bots
@@ -42,6 +66,7 @@ export type SwarmTaskStatus = "pending" | "in_progress" | "review" | "completed"
 
 export interface SwarmTaskRecord {
   id: string;
+  workspaceId: string;
   title: string;
   description: string;
   acceptance?: string;
@@ -90,6 +115,7 @@ export interface BotWorkspaceState {
 }
 
 export interface BotBlackboardEntry {
+  workspaceId: string;
   key: string;
   title: string;
   content: string;
@@ -112,6 +138,7 @@ export interface BotCollabSummary {
 
 export interface BotRecord {
   id: string;
+  workspaceId: string;
   name: string;
   description: string;
   tier: BotRoleTier;
@@ -164,6 +191,7 @@ export interface BotRuntimeView {
 }
 
 export interface BotDraftInput {
+  workspaceId?: string;
   name: string;
   description?: string;
   tier?: BotRoleTier;
