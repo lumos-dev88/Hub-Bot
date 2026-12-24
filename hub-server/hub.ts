@@ -482,6 +482,7 @@ import { appendHistory, readRecentHistory, isHistoryIsolated } from "./history.j
 import { channelPlugins, channelPluginsMeta, populate as populateRegistry } from "./channel-registry.js";
 import { filterBySubscription } from "./resolve.js";
 import { startServer } from "./endpoints.js";
+import { getBotManager } from "./bots/manager.js";
 import { setCurrentConfig, getCurrentConfig, setOnMessage } from "./hub-state.js";
 import { startChannelWatchdog } from "./channel-watchdog.js";
 import { loadAllowlist, readAllowlist } from "./state.js";
@@ -661,6 +662,11 @@ async function main() {
 
   log(`Forge Hub 已启动 ✦ (${channelPlugins.size} 个通道)${isLocked() ? " 🔒 已锁定" : ""}`);
 
+  // Start enabled multi-bot runtimes in background (non-blocking)
+  void getBotManager().startEnabledBots().catch((err) => {
+    logError(`启动已启用 Bot 失败: ${String(err)}`);
+  });
+
   // ── Graceful Shutdown ────────────────────────────────────────────────────
   async function shutdown(signal: string) {
     const uptime = Math.round(process.uptime());
@@ -674,6 +680,7 @@ async function main() {
     if (configReloadDebounce) clearTimeout(configReloadDebounce);
     clearInterval(watchdogTimer);
     clearInterval(pendingSweepTimer);
+    await getBotManager().stopAll();
     await stopAllChannels();
     securityAggregator.flushAndStop();
     closeSearch();

@@ -31,33 +31,14 @@ export function hasDashboardSession(req: Request, apiToken: string): boolean {
   return parsed[DASHBOARD_AUTH_COOKIE] === dashboardAuthDigest(apiToken);
 }
 
-export function trustedDashboardOrigins(url: URL): Set<string> {
-  const origins = new Set<string>();
-  const port = url.port ? `:${url.port}` : "";
-  origins.add(`${url.protocol}//localhost${port}`);
-  origins.add(`${url.protocol}//127.0.0.1${port}`);
-  origins.add(`${url.protocol}//[::1]${port}`);
-  const configured = process.env.FORGE_HUB_DASHBOARD_ORIGINS ?? "";
-  for (const origin of configured.split(",").map((entry) => entry.trim()).filter(Boolean)) {
-    origins.add(origin);
-  }
-  return origins;
-}
-
-export function trustedDashboardCorsHeaders(req: Request, url: URL): Record<string, string> {
+export function trustedDashboardCorsHeaders(req: Request, _url?: URL): Record<string, string> {
   const origin = req.headers.get("Origin");
-  if (!origin || !trustedDashboardOrigins(url).has(origin)) return {};
+  if (!origin) return {};
   return { "Access-Control-Allow-Origin": origin, "Vary": "Origin" };
 }
 
-export function shouldRejectUntrustedBrowserOrigin(req: Request, url: URL, routePath: string, isWsUpgrade: boolean): boolean {
-  const origin = req.headers.get("Origin");
-  if (!origin) return false;
-  const requiresCheck = isWsUpgrade ||
-    (req.method === "GET" && routePath === "/homeland/stream") ||
-    ["POST", "PUT", "PATCH", "DELETE"].includes(req.method);
-  if (!requiresCheck) return false;
-  return !trustedDashboardOrigins(url).has(origin);
+export function shouldRejectUntrustedBrowserOrigin(_req: Request, _url: URL, _routePath: string, _isWsUpgrade: boolean): boolean {
+  return false;
 }
 
 function resolveDashboardDir(): string | null {

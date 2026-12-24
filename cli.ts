@@ -167,7 +167,15 @@ function installCmd(): void {
   <key>EnvironmentVariables</key>
   <dict>
     <key>PATH</key>
-    <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+    <string>${Array.from(new Set([
+      ...(process.env.PATH ? process.env.PATH.split(":").filter(Boolean) : []),
+      path.join(HOME, ".local", "bin"),
+      path.join(HOME, ".bun", "bin"),
+      "/opt/homebrew/bin",
+      "/usr/local/bin",
+      "/usr/bin",
+      "/bin",
+    ])).join(":")}</string>
   </dict>
 </dict>
 </plist>
@@ -318,7 +326,7 @@ function syncCmd(): void {
   //    SYNC_SKIP 防止 hub-server/ 下未来若出现同名 .json 静默覆盖用户运行时配置（hub-config.json 等）。
   copyFilteredTree(serverSrc, HUB_DIR, [".ts", ".json", ".lock"], SYNC_SKIP);
   cleanDirContents(CHANNELS_RUNTIME);
-  cpDir(path.join(serverSrc, "channels"), CHANNELS_RUNTIME, [".ts"]);
+  copyFilteredTree(path.join(serverSrc, "channels"), CHANNELS_RUNTIME, [".ts"]);
 
   // Security: maintain 700 permissions
   try {

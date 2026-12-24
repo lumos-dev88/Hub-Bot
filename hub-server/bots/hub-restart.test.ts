@@ -1,0 +1,461 @@
+import { afterEach, describe, expect, it } from "bun:test";
+import fs from "node:fs";
+import net from "node:net";
+import os from "node:os";
+import path from "node:path";
+import { spawn } from "node:child_process";
+import { handleBotMcpRequest } from "./mcp-endpoint.js";
+import { BotRuntimeManager } from "./manager.js";
+import { BotStore } from "./store.js";
+import {
+  consumePendingPostRestartHook,
+  requestHubRestart,
+  type LastRestartRecord,
+} from "./hub-restart.js";
+import type { BotAgentAdapter, BotStreamEvent } from "./types.js";
+
+const tempDirs: string[] = [];
+const spawnedPids = new Set<number>();
+
+function makeTempDir(prefix: string): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+async function getFreePort(): Promise<number> {
+  return await new Promise((resolve, reject) => {
+    const srv = net.createServer();
+    srv.unref();
+    srv.on("error", reject);
+    srv.listen(0, "127.0.0.1", () => {
+      const addr = srv.address();
+      const port = typeof addr === "object" && addr ? addr.port : 0;
+      srv.close(() => resolve(port));
+    });
+  });
+}
+
+function writeMockHubScript(filePath: string, version: string, crashOnBoot = false): void {
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  const body = crashOnBoot
+    ? `console.error("simulated boot crash for ${version}"); process.exit(1);\n`
+    : `
+const port = Number(process.env.FORGE_HUB_PORT || 0);
+const server = Bun.serve({
+  hostname: "127.0.0.1",
+  port,
+  fetch(req) {
+    const url = new URL(req.url);
+    if (url.pathname === "/health") {
+      return Response.json({ ok: true, version: ${JSON.stringify(version)}, pid: process.pid });
+    }
+    return new Response("not found", { status: 404 });
+  },
+});
+process.on("SIGTERM", () => { server.stop(true); process.exit(0); });
+`;
+  fs.writeFileSync(filePath, body, "utf-8");
+}
+
+async function waitForHealthJson(port: number, timeoutMs = 5_000): Promise<{ ok: boolean; version: string; pid: number }> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try {
+      const res = await fetch(`http://127.0.0.1:${port}/health`, { signal: AbortSignal.timeout(1_000) });
+      if (res.ok) {
+        return (await res.json()) as { ok: boolean; version: string; pid: number };
+      }
+    } catch {
+      // retry
+    }
+    await Bun.sleep(100);
+  }
+  throw new Error(`Mock hub on port ${port} did not become healthy within ${timeoutMs}ms`);
+}
+
+async function waitForLastRestart(hubDir: string, jobId: string, timeoutMs = 10_000): Promise<LastRestartRecord> {
+  const filePath = path.join(hubDir, "last-restart.json");
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (fs.existsSync(filePath)) {
+      try {
+        const rec = JSON.parse(fs.readFileSync(filePath, "utf-8")) as LastRestartRecord;
+        if (rec.jobId === jobId) return rec;
+      } catch {
+        // partial write
+      }
+    }
+    await Bun.sleep(100);
+  }
+  throw new Error(`Timed out waiting for last-restart.json (${jobId})`);
+}
+
+function startMockHub(hubDir: string, port: number): number {
+  const child = spawn(process.execPath, [path.join(hubDir, "hub.ts")], {
+    cwd: hubDir,
+    env: { ...process.env, FORGE_HUB_DIR: hubDir, FORGE_HUB_PORT: String(port) },
+    detached: true,
+    stdio: "ignore",
+  });
+  child.unref();
+  if (!child.pid) throw new Error("Failed to spawn mock hub");
+  spawnedPids.add(child.pid);
+  return child.pid;
+}
+
+afterEach(() => {
+  for (const pid of spawnedPids) {
+    try { process.kill(pid, "SIGKILL"); } catch { /* already gone */ }
+  }
+  spawnedPids.clear();
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop()!;
+    try { fs.rmSync(dir, { recursive: true, force: true }); } catch { /* ignore */ }
+  }
+});
+
+describe("restart_hub MCP tool & watchdog", () => {
+  it("exposes restart_hub in tools/list and enforces confirm + reason guardrails", async () => {
+    const dir = makeTempDir("forge-restart-mcp-");
+    const store = new BotStore(dir);
+    const manager = new BotRuntimeManager({ store, log: () => {}, logError: () => {} });
+    const bot = store.createBot({ name: "运维助手", framework: "antigravity" });
+
+    const listRes = await handleBotMcpRequest(
+      new Request("http://127.0.0.1/mcp/bots/" + bot.id, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+      }),
+      `/mcp/bots/${bot.id}`,
+      manager,
+    );
+    const listJson = (await listRes!.json()) as { result: { tools: Array<{ name: string }> } };
+    expect(listJson.result.tools.some((t) => t.name === "restart_hub")).toBe(true);
+
+    // Missing confirm: true -> rejected
+    const noConfirmRes = await handleBotMcpRequest(
+      new Request("http://127.0.0.1/mcp/bots/" + bot.id, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 2,
+          method: "tools/call",
+          params: { name: "restart_hub", arguments: { confirm: false, reason: "test" } },
+        }),
+      }),
+      `/mcp/bots/${bot.id}`,
+      manager,
+    );
+    const noConfirmJson = (await noConfirmRes!.json()) as { result: { isError?: boolean; content: Array<{ text: string }> } };
+    expect(noConfirmJson.result.isError).toBe(true);
+    expect(noConfirmJson.result.content[0].text).toContain("confirm: true");
+
+    // Empty reason -> rejected
+    const noReasonRes = await handleBotMcpRequest(
+      new Request("http://127.0.0.1/mcp/bots/" + bot.id, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 3,
+          method: "tools/call",
+          params: { name: "restart_hub", arguments: { confirm: true, reason: "   " } },
+        }),
+      }),
+      `/mcp/bots/${bot.id}`,
+      manager,
+    );
+    const noReasonJson = (await noReasonRes!.json()) as { result: { isError?: boolean; content: Array<{ text: string }> } };
+    expect(noReasonJson.result.isError).toBe(true);
+    expect(noReasonJson.result.content[0].text).toContain("reason");
+  });
+
+  it("rejects sync restart during preflight when source has syntax errors without stopping Hub", () => {
+    const hubDir = makeTempDir("forge-restart-preflight-hub-");
+    const sourceDir = makeTempDir("forge-restart-preflight-src-");
+    fs.mkdirSync(path.join(sourceDir, "hub-server"), { recursive: true });
+    fs.writeFileSync(path.join(sourceDir, "hub-server", "hub.ts"), "export const broken = (((;\n", "utf-8");
+
+    const res = requestHubRestart({
+      confirm: true,
+      reason: "bad code test",
+      sync: true,
+      sourceDir,
+      hubDir,
+      useLaunchd: false,
+      enableWechatFallbackScript: false,
+    });
+
+    expect(res.accepted).toBe(false);
+    expect(res.message).toContain("源码预检失败");
+  });
+
+  it("performs detached sync restart, verifies new version via /health, and enforces cooldown", async () => {
+    const hubDir = makeTempDir("forge-restart-ok-hub-");
+    const sourceDir = makeTempDir("forge-restart-ok-src-");
+    const port = await getFreePort();
+
+    writeMockHubScript(path.join(hubDir, "hub.ts"), "v1");
+    writeMockHubScript(path.join(sourceDir, "hub-server", "hub.ts"), "v2");
+
+    const oldPid = startMockHub(hubDir, port);
+    const before = await waitForHealthJson(port);
+    expect(before.version).toBe("v1");
+    expect(before.pid).toBe(oldPid);
+
+    const accepted = requestHubRestart({
+      confirm: true,
+      reason: "upgrade to v2",
+      sync: true,
+      sourceDir,
+      hubDir,
+      port,
+      targetPid: oldPid,
+      delayMs: 50,
+      healthTimeoutMs: 5_000,
+      cooldownMs: 30_000,
+      useLaunchd: false,
+      enableWechatFallbackScript: false,
+    });
+    expect(accepted.accepted).toBe(true);
+    expect(accepted.jobId).toBeTruthy();
+
+    const record = await waitForLastRestart(hubDir, accepted.jobId!);
+    if (record.newPid) spawnedPids.add(record.newPid);
+    expect(record.status).toBe("restarted");
+
+    const after = await waitForHealthJson(port);
+    spawnedPids.add(after.pid);
+    expect(after.version).toBe("v2");
+    expect(after.pid).not.toBe(oldPid);
+
+    // Immediate second restart must be blocked by cooldown
+    const blocked = requestHubRestart({
+      confirm: true,
+      reason: "too soon",
+      hubDir,
+      port,
+      cooldownMs: 30_000,
+      useLaunchd: false,
+      enableWechatFallbackScript: false,
+    });
+    expect(blocked.accepted).toBe(false);
+    expect(blocked.message).toContain("冷却中");
+  });
+
+  it("automatically rolls back to backed-up v1 when new Hub crashes on startup", async () => {
+    const hubDir = makeTempDir("forge-restart-rb-hub-");
+    const sourceDir = makeTempDir("forge-restart-rb-src-");
+    const port = await getFreePort();
+
+    writeMockHubScript(path.join(hubDir, "hub.ts"), "v1-stable");
+    // Valid syntax (passes preflight), but exits immediately at runtime
+    writeMockHubScript(path.join(sourceDir, "hub-server", "hub.ts"), "v2-crash", true);
+
+    const oldPid = startMockHub(hubDir, port);
+    const before = await waitForHealthJson(port);
+    expect(before.version).toBe("v1-stable");
+
+    const accepted = requestHubRestart({
+      confirm: true,
+      reason: "broken v2 rollback test",
+      sync: true,
+      sourceDir,
+      hubDir,
+      port,
+      targetPid: oldPid,
+      delayMs: 50,
+      healthTimeoutMs: 1_500,
+      cooldownMs: 0,
+      useLaunchd: false,
+      enableWechatFallbackScript: false,
+    });
+    expect(accepted.accepted).toBe(true);
+
+    const record = await waitForLastRestart(hubDir, accepted.jobId!, 10_000);
+    if (record.newPid) spawnedPids.add(record.newPid);
+    expect(record.status).toBe("rolled_back");
+    expect(record.rolledBack).toBe(true);
+
+    const recovered = await waitForHealthJson(port);
+    spawnedPids.add(recovered.pid);
+    expect(recovered.version).toBe("v1-stable");
+  });
+
+  it("runs one-shot post-restart resume hook as an internal turn without persisting or emitting a userMessage", async () => {
+    const hubDir = makeTempDir("forge-restart-hook-");
+    const store = new BotStore(hubDir);
+    const bot = store.createBot({ name: "续跑助手", framework: "antigravity" });
+    store.saveWechatAccount(bot.id, {
+      token: "wx-tok",
+      baseUrl: "https://ilink.test",
+      accountId: "acc-hook",
+      userId: "user-hook",
+      savedAt: new Date().toISOString(),
+    });
+
+    const receivedPrompts: string[] = [];
+    const mockAdapter: BotAgentAdapter = {
+      framework: "antigravity",
+      health: () => ({ ok: true, status: "running", sessionId: "sess-hook" }),
+      start: async () => {},
+      sendPrompt: async (input, onEvent) => {
+        receivedPrompts.push(input.text);
+        onEvent?.({ type: "delta", text: "已完成重启后验证" });
+        onEvent?.({ type: "done", finalText: "已完成重启后验证", sessionId: "sess-hook" });
+        return { finalText: "已完成重启后验证", sessionId: "sess-hook" };
+      },
+      interrupt: async () => {},
+      stop: async () => {},
+    };
+
+    const manager = new BotRuntimeManager({
+      store,
+      createAdapter: () => mockAdapter,
+      log: () => {},
+      logError: () => {},
+    });
+
+    // Write pending post-restart hook + matching last-restart record
+    fs.writeFileSync(
+      path.join(hubDir, ".pending-post-restart.json"),
+      JSON.stringify({
+        jobId: "rst-hook-1",
+        botId: bot.id,
+        channel: "wechat",
+        resumePrompt: "请检查工具分组是否生效并汇报",
+        reason: "hook test",
+        createdAt: Date.now(),
+        notifyWechat: {
+          baseUrl: "https://ilink.test",
+          token: "wx-tok",
+          toUserId: "user-hook",
+          contextToken: "ctx-123",
+        },
+      }),
+      "utf-8",
+    );
+    fs.writeFileSync(
+      path.join(hubDir, "last-restart.json"),
+      JSON.stringify({
+        jobId: "rst-hook-1",
+        reason: "hook test",
+        sync: true,
+        status: "restarted",
+        detail: "Hub restarted and passed /health check",
+        startedAt: new Date().toISOString(),
+        finishedAt: new Date().toISOString(),
+      }),
+      "utf-8",
+    );
+
+    const wsEvents: BotStreamEvent[] = [];
+    const unsubscribe = manager.subscribeEvents(bot.id, (ev) => wsEvents.push(ev));
+    const sentWechat: Array<{ to: string; text: string; ctx: string }> = [];
+
+    try {
+      const ran = await manager.runPendingPostRestartHook({
+        sendWechatText: async (_base, _tok, to, text, ctx) => {
+          sentWechat.push({ to, text, ctx });
+        },
+      });
+      expect(ran).toBe(true);
+
+      // One-shot: file must already be deleted, second call does nothing
+      expect(fs.existsSync(path.join(hubDir, ".pending-post-restart.json"))).toBe(false);
+      expect(consumePendingPostRestartHook(hubDir)).toBeNull();
+
+      // Prompt was wrapped as post_restart_hook and delivered to adapter
+      expect(receivedPrompts.length).toBe(1);
+      expect(receivedPrompts[0]).toContain('event="post_restart_hook"');
+      expect(receivedPrompts[0]).toContain("请检查工具分组是否生效并汇报");
+
+      // WS turn_start must NOT include userMessage (so UI renders no user bubble),
+      // and carries explicit internal + statusLabel intermediate metadata
+      const turnStart = wsEvents.find((e) => e.type === "turn_start");
+      expect(turnStart).toBeDefined();
+      expect(turnStart && "userMessage" in turnStart ? turnStart.userMessage : undefined).toBeUndefined();
+      expect(turnStart && "internal" in turnStart ? turnStart.internal : undefined).toBe(true);
+      expect(turnStart && "statusLabel" in turnStart ? turnStart.statusLabel : undefined).toContain("自动续跑");
+
+      // Persisted messages must NOT contain any role="user" hook entry
+      const saved = store.listMessages(bot.id, 50);
+      expect(saved.some((m) => m.role === "user")).toBe(false);
+      expect(saved.length).toBe(1);
+      expect(saved[0].role).toBe("bot");
+      expect(saved[0].text).toBe("已完成重启后验证");
+
+      // WeChat reply sink delivered the result with preserved contextToken
+      expect(sentWechat).toEqual([{ to: "user-hook", text: "已完成重启后验证", ctx: "ctx-123" }]);
+    } finally {
+      unsubscribe();
+    }
+  });
+
+  it("retries post-restart resume hook once on transient adapter error", async () => {
+    const hubDir = makeTempDir("forge-restart-hook-retry-");
+    const store = new BotStore(hubDir);
+    const bot = store.createBot({ name: "重试助手", framework: "antigravity" });
+
+    let attempts = 0;
+    const mockAdapter: BotAgentAdapter = {
+      framework: "antigravity",
+      health: () => ({ ok: true, status: "running", sessionId: "sess-retry" }),
+      start: async () => {},
+      sendPrompt: async (_input, onEvent) => {
+        attempts++;
+        if (attempts === 1) throw new Error("transient warmup error");
+        onEvent?.({ type: "done", finalText: "第二次尝试成功", sessionId: "sess-retry" });
+        return { finalText: "第二次尝试成功", sessionId: "sess-retry" };
+      },
+      interrupt: async () => {},
+      stop: async () => {},
+    };
+
+    const manager = new BotRuntimeManager({
+      store,
+      createAdapter: () => mockAdapter,
+      log: () => {},
+      logError: () => {},
+    });
+
+    fs.writeFileSync(
+      path.join(hubDir, ".pending-post-restart.json"),
+      JSON.stringify({
+        jobId: "rst-retry-1",
+        botId: bot.id,
+        channel: "dashboard",
+        resumePrompt: "确认恢复",
+        reason: "retry test",
+        createdAt: Date.now(),
+      }),
+      "utf-8",
+    );
+
+    const ran = await manager.runPendingPostRestartHook({ retryDelayMs: 20, readyTimeoutMs: 500 });
+    expect(ran).toBe(true);
+    expect(attempts).toBe(2);
+  });
+
+  it("ignores and deletes expired post-restart hooks beyond TTL", () => {
+    const hubDir = makeTempDir("forge-restart-hook-ttl-");
+    fs.writeFileSync(
+      path.join(hubDir, ".pending-post-restart.json"),
+      JSON.stringify({
+        jobId: "rst-old",
+        botId: "bot-1",
+        channel: "wechat",
+        resumePrompt: "stale",
+        reason: "old",
+        createdAt: Date.now() - 300_000,
+      }),
+      "utf-8",
+    );
+
+    expect(consumePendingPostRestartHook(hubDir, 120_000)).toBeNull();
+    expect(fs.existsSync(path.join(hubDir, ".pending-post-restart.json"))).toBe(false);
+  });
+});

@@ -67,7 +67,7 @@ export const CHANNELS_DIR = process.env.FORGE_HUB_CHANNELS_DIR || path.resolve(i
 // ── Defaults ────────────────────────────────────────────────────────────────
 
 export const DEFAULT_PORT = 9900;
-export const DEFAULT_HOST = "127.0.0.1";
+export const DEFAULT_HOST = "0.0.0.0";
 
 // ── Allowlist Permission Audit ──────────────────────────────────────────────
 //

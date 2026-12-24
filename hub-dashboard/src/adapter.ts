@@ -93,7 +93,7 @@ export function adaptInstance(inst: Instance, index: number, allLoadedChannelIds
 }
 
 export function adaptChannel(id: string, health: ChannelHealth): DesignChannel {
-  const names: Record<string, string> = { wechat: "微信", telegram: "Telegram", feishu: "飞书", imessage: "iMessage", homeland: "Homeland" };
+  const names: Record<string, string> = { wechat: "微信", telegram: "Telegram", feishu: "飞书", imessage: "iMessage", homeland: "Homeland", devtailor: "DevTailor" };
   const lastInbound = ago(health.lastMessageIn);
   const lastOutbound = ago(health.lastMessageOut);
   return {

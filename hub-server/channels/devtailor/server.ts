@@ -15,7 +15,9 @@
 
 import http from "node:http";
 import type { IncomingMessage, ServerResponse } from "node:http";
+import type { Duplex } from "node:stream";
 import { randomUUID } from "node:crypto";
+import { WebSocketServer } from "ws";
 
 import { SessionStore } from "../../devtailor-store/session-store.js";
 import type { StoredMessage } from "../../devtailor-store/session-store.js";
@@ -25,12 +27,13 @@ import { ApprovalRouter } from "./approval-router.js";
 import type { ApprovalEvent } from "./approval-router.js";
 import { QuestionRouter } from "./question-router.js";
 import type { QuestionAnswerInput, QuestionEvent, QuestionRequestPayload } from "./question-router.js";
-import { formatDenyLog, guardRequest } from "./guard.js";
+import { DEVTAILOR_TOKEN_HEADER, formatDenyLog, guardRequest } from "./guard.js";
 import { isLocalElementAction, runLocalElementAction } from "./element-local.js";
 import { DisplaySessions } from "./sessions.js";
 import type { ReviewPayloadLike } from "./sessions.js";
 import { imagesDir as defaultImagesDir } from "./images.js";
 import { buildReviewContent } from "./review-content.js";
+import type { BotMessageContext } from "../../bots/types.js";
 import type { ReviewPromptPayload } from "./prompt-builder.js";
 import type { DesignDocs } from "./design-docs.js";
 
@@ -70,6 +73,40 @@ export interface DevTailorReview {
 export interface DevTailorServerOptions {
   /** 0 = random free port (tests). Default 34781 (the extension hardcodes it). */
   port?: number;
+  host?: string;
+  allowLan?: boolean;
+  exchangePairCode?: (
+    code: string,
+    deviceLabel?: string,
+  ) => { botId: string; botToken: string; tokenId: string; botName?: string } | null;
+  verifyBotToken?: (token: string) => { botId: string; tokenId: string; label?: string; botName?: string } | null;
+  getBotHistory?: (
+    botId: string,
+    limit?: number,
+  ) => {
+    botId: string;
+    botName: string;
+    messages: Array<{
+      id: string;
+      role: "user" | "assistant";
+      type: "text";
+      content: string;
+      marks?: Array<{ index: number; selector: string; desc?: string; comment?: string }>;
+      context?: BotMessageContext;
+      timestamp: number;
+    }>;
+  };
+  onBotReview?: (review: {
+    botId: string;
+    turnId: string;
+    clientId: string;
+    sessionId: string;
+    content: string;
+    displayText: string;
+    context?: BotMessageContext;
+    onToolStatus: (toolStatus: string) => void;
+    replySink: (text: string, messageId?: string) => void;
+  }) => Promise<void>;
   log?: (msg: string) => void;
   /** Session store. Omitted -> private in-memory store (closed on stop). */
   store?: SessionStore;
@@ -129,9 +166,30 @@ export interface DevTailorRouteContext {
 }
 export type DevTailorRouteHandler = (ctx: DevTailorRouteContext) => void | Promise<void>;
 
-interface SseClient {
+const CLIENT_HEARTBEAT_MS = 20_000;
+/** Custom WebSocket close code when the same device+tab replaces its own previous socket. */
+export const WS_CLOSE_REPLACED = 4001;
+
+export interface DeviceViewport {
+  width: number;
+  height: number;
+  dpr?: number;
+}
+
+interface StreamClient {
   id: string;
-  res: ServerResponse;
+  rawTabId: string;
+  botId?: string;
+  deviceId?: string;
+  deviceLabel?: string;
+  platform?: string;
+  url?: string;
+  viewport?: DeviceViewport;
+  connectedAt: string;
+  lastSeenAt: number;
+  sendJson: (msg: Record<string, unknown>) => boolean;
+  close: (code?: number, reason?: string) => void;
+  heartbeat?: ReturnType<typeof setInterval>;
 }
 
 /** Which SSE clients a sidebar card event may reach (no global broadcast, ever). */
@@ -189,8 +247,9 @@ export class DevTailorServer {
   readonly sessions: DisplaySessions;
   private readonly ownsStore: boolean;
   private server: http.Server | null = null;
+  private wss: WebSocketServer | null = null;
   private port: number;
-  private clients = new Map<string, SseClient>();
+  private clients = new Map<string, StreamClient>();
   /** turn_id -> routing target of recent reviews (insertion order = age; capped at MAX_REVIEW_TARGETS). */
   private reviewTargets = new Map<string, ReviewTarget>();
   /** Last instance that actually received a review from each SSE client. */
@@ -204,6 +263,9 @@ export class DevTailorServer {
   private patternRoutes: Array<{ method: string; segments: string[]; handler: DevTailorRouteHandler }> = [];
   private releaseTimers = new Set<ReturnType<typeof setTimeout>>();
   private allowedOrigins = new WeakMap<ServerResponse, string>();
+  private readonly host: string;
+  private readonly allowLan: boolean;
+  private readonly pairAttempts = new Map<string, number[]>();
   private readonly log: (msg: string) => void;
   private readonly graceMs: number;
   private readonly resolveInstance: (instanceId?: string) => { instanceId: string } | null;
@@ -220,6 +282,8 @@ export class DevTailorServer {
 
   constructor(private readonly options: DevTailorServerOptions = {}) {
     this.port = options.port ?? DEFAULT_DEVTAILOR_PORT;
+    this.host = options.host ?? "127.0.0.1";
+    this.allowLan = options.allowLan ?? false;
     this.log = options.log ?? (() => {});
     this.graceMs = options.activeClientGraceMs ?? ACTIVE_CLIENT_GRACE_MS;
     this.resolveInstance = options.resolveInstance ?? ((instanceId) => ({ instanceId: instanceId || "default" }));
@@ -321,13 +385,18 @@ export class DevTailorServer {
           else res.end();
         });
       });
+      const wss = new WebSocketServer({ noServer: true });
+      server.on("upgrade", (req, socket, head) => {
+        this.handleWsUpgrade(wss, req, socket, head);
+      });
       server.once("error", reject);
-      // Loopback only. Never bind 0.0.0.0 / ::.
-      server.listen(this.port, "127.0.0.1", () => {
+      // Loopback only unless allowLan is explicitly enabled.
+      server.listen(this.port, this.host, () => {
         server.off("error", reject);
         const addr = server.address();
         if (addr && typeof addr === "object") this.port = addr.port;
         this.server = server;
+        this.wss = wss;
         resolve(this.port);
       });
     });
@@ -342,14 +411,33 @@ export class DevTailorServer {
     this.questions.stop();
     this.approvalCards.clear();
     this.questionCards.clear();
-    for (const c of this.clients.values()) c.res.end();
+    for (const c of this.clients.values()) {
+      if (c.heartbeat) clearInterval(c.heartbeat);
+      c.close();
+    }
     this.clients.clear();
+    const wss = this.wss;
+    this.wss = null;
+    if (wss) {
+      for (const client of wss.clients) {
+        try { client.terminate(); } catch { /* ignore */ }
+      }
+      try { wss.close(); } catch { /* ignore */ }
+    }
     this.reviewTargets.clear();
     const server = this.server;
     this.server = null;
     if (server) {
       await new Promise<void>((resolve) => {
-        server.close(() => resolve());
+        let settled = false;
+        const done = () => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          resolve();
+        };
+        const timer = setTimeout(done, 200);
+        server.close(done);
         server.closeAllConnections?.();
       });
     }
@@ -365,45 +453,180 @@ export class DevTailorServer {
   async runBrowserAction(action: BrowserActionName, params: Record<string, unknown> = {}): Promise<BrowserActionResult> {
     const requestId = `tool_${randomUUID()}`;
     const startedAt = Date.now();
-    this.emitToolStatus({ toolName: action, requestId, toolStatus: "running" });
+    const deviceQuery = typeof params.device === "string" ? params.device.trim() : "";
+    let resolvedTargetClientId: string | undefined;
+    if (deviceQuery && action !== "list_devices" && !isLocalElementAction(action)) {
+      const resolved = this.resolveDeviceTarget(deviceQuery);
+      if (!resolved.ok) {
+        return { requestId, ok: false, error: resolved.error };
+      }
+      resolvedTargetClientId = resolved.clientId;
+    }
+
+    this.emitToolStatus({ toolName: action, requestId, toolStatus: "running" }, resolvedTargetClientId);
     try {
-      const result = await this.dispatchBrowserAction(action, params, requestId);
+      const result = await this.dispatchBrowserAction(action, params, requestId, resolvedTargetClientId);
       const failed = !result.ok;
       const code = result.error?.code;
-      this.emitToolStatus({
-        toolName: action,
-        requestId: result.requestId || requestId,
-        toolStatus: failed ? (code === "ACTION_TIMEOUT" ? "timeout" : "error") : "success",
-        ...(failed ? { errorCode: code || "ACTION_FAILED" } : {}),
-        durationMs: Math.max(0, Date.now() - startedAt),
-      });
+      this.emitToolStatus(
+        {
+          toolName: action,
+          requestId: result.requestId || requestId,
+          toolStatus: failed ? (code === "ACTION_TIMEOUT" ? "timeout" : "error") : "success",
+          ...(failed ? { errorCode: code || "ACTION_FAILED" } : {}),
+          durationMs: Math.max(0, Date.now() - startedAt),
+        },
+        resolvedTargetClientId,
+      );
       return result;
     } catch (err) {
-      this.emitToolStatus({
-        toolName: action,
-        requestId,
-        toolStatus: "error",
-        errorCode: "ACTION_FAILED",
-        durationMs: Math.max(0, Date.now() - startedAt),
-      });
+      this.emitToolStatus(
+        {
+          toolName: action,
+          requestId,
+          toolStatus: "error",
+          errorCode: "ACTION_FAILED",
+          durationMs: Math.max(0, Date.now() - startedAt),
+        },
+        resolvedTargetClientId,
+      );
       throw err;
     }
   }
 
-  /** Route one browser tool call: element library (global store) or the SSE round-trip. */
+  /** Connected DevTailor browser devices/tabs snapshot (for `list_devices` and diagnostics). */
+  listConnectedDevices(): {
+    activeClientId: string | null;
+    activeDeviceId: string | null;
+    devices: Array<{
+      clientId: string;
+      deviceId: string | null;
+      deviceLabel: string;
+      platform: string | null;
+      tabId: string;
+      url: string | null;
+      viewport: DeviceViewport | null;
+      active: boolean;
+      connectedAt: string;
+    }>;
+  } {
+    const activeClientId = this.router.activeClientId;
+    const activeClient = activeClientId ? this.clients.get(activeClientId) : undefined;
+    const devices = [...this.clients.values()]
+      .filter((c) => !c.rawTabId.startsWith("panel_"))
+      .map((c) => ({
+        clientId: c.id,
+        deviceId: c.deviceId ?? null,
+        deviceLabel: c.deviceLabel || c.deviceId || c.rawTabId,
+        platform: c.platform ?? null,
+        tabId: c.rawTabId,
+        url: c.url ?? null,
+        viewport: c.viewport ?? null,
+        active: c.id === activeClientId,
+        connectedAt: c.connectedAt,
+      }));
+    return {
+      activeClientId,
+      activeDeviceId: activeClient?.deviceId ?? null,
+      devices,
+    };
+  }
+
+  /**
+   * Resolve a caller-supplied `device` selector (clientId, deviceId/tokenId, or case-insensitive
+   * substring of deviceLabel) to one connected StreamClient key.
+   */
+  private resolveDeviceTarget(
+    query: string,
+  ):
+    | { ok: true; clientId: string }
+    | { ok: false; error: { code: string; message: string; detail?: unknown } } {
+    const connected = [...this.clients.values()];
+    if (connected.length === 0) {
+      return {
+        ok: false,
+        error: { code: "NO_ACTIVE_TAB", message: "No DevTailor device is currently connected" },
+      };
+    }
+
+    const pickPreferred = (matches: StreamClient[]): StreamClient => {
+      const active = matches.find((c) => c.id === this.router.activeClientId);
+      if (active) return active;
+      return matches.sort((a, b) => b.lastSeenAt - a.lastSeenAt)[0]!;
+    };
+
+    // 1. Exact clientId match
+    const exactClient = this.clients.get(query);
+    if (exactClient) return { ok: true, clientId: exactClient.id };
+
+    // 2. Exact deviceId (tokenId) match
+    const byDeviceId = connected.filter((c) => c.deviceId === query);
+    if (byDeviceId.length > 0) return { ok: true, clientId: pickPreferred(byDeviceId).id };
+
+    // 3. Case-insensitive substring match on deviceLabel / platform (or rawTabId for unpaired dev)
+    const lower = query.toLowerCase();
+    const byLabel = connected.filter(
+      (c) =>
+        (c.deviceLabel && c.deviceLabel.toLowerCase().includes(lower)) ||
+        (c.platform && c.platform.toLowerCase().includes(lower)) ||
+        c.rawTabId.toLowerCase() === lower,
+    );
+    if (byLabel.length > 0) {
+      const distinctDeviceIds = new Set(byLabel.map((c) => c.deviceId || c.id));
+      if (distinctDeviceIds.size > 1) {
+        return {
+          ok: false,
+          error: {
+            code: "AMBIGUOUS_DEVICE",
+            message: `Multiple devices match "${query}". Specify an exact deviceId from list_devices.`,
+            detail: {
+              matches: byLabel.map((c) => ({
+                clientId: c.id,
+                deviceId: c.deviceId ?? null,
+                deviceLabel: c.deviceLabel || c.rawTabId,
+              })),
+            },
+          },
+        };
+      }
+      return { ok: true, clientId: pickPreferred(byLabel).id };
+    }
+
+    return {
+      ok: false,
+      error: {
+        code: "DEVICE_NOT_FOUND",
+        message: `No connected DevTailor device matches "${query}".`,
+        detail: this.listConnectedDevices(),
+      },
+    };
+  }
+
+  /** Route one browser tool call: list_devices, element library (global store), or the WS round-trip. */
   private dispatchBrowserAction(
     action: BrowserActionName,
     params: Record<string, unknown>,
     requestId: string,
+    targetClientId?: string,
   ): Promise<BrowserActionResult> {
+    if (action === "list_devices") {
+      return Promise.resolve({ requestId, ok: true, result: this.listConnectedDevices() });
+    }
     if (isLocalElementAction(action)) {
       return Promise.resolve(runLocalElementAction(this.store, action, params, requestId));
     }
-    return this.router.run(action, params, requestId);
+    // Strip Hub-only `device` selector before forwarding to the browser extension.
+    let forwardParams = params;
+    if ("device" in params) {
+      const { device: _omitted, ...rest } = params;
+      forwardParams = rest;
+    }
+    return this.router.run(action, forwardParams, requestId, targetClientId);
   }
 
-  /** SSE clients that should see a tool_status event ([] = nobody: emit is a no-op). */
-  private toolStatusTargets(): string[] {
+  /** SSE/WS clients that should see a tool_status event ([] = nobody: emit is a no-op). */
+  private toolStatusTargets(explicitTarget?: string): string[] {
+    if (explicitTarget && this.clients.has(explicitTarget)) return [explicitTarget];
     const active = this.router.activeClientId;
     if (active) return [active];
     return [...this.clients.keys()];
@@ -414,20 +637,24 @@ export class DevTailorServer {
    * error code and duration only). Fire-and-forget by design: no target client and any exception
    * (e.g. a dead SSE stream) are swallowed after logging, so a tool result is never affected.
    */
-  private emitToolStatus(ev: {
-    toolName: BrowserActionName;
-    requestId: string;
-    toolStatus: ToolStatusValue;
-    errorCode?: string;
-    durationMs?: number;
-  }): void {
+  private emitToolStatus(
+    ev: {
+      toolName: BrowserActionName;
+      requestId: string;
+      toolStatus: ToolStatusValue;
+      errorCode?: string;
+      durationMs?: number;
+    },
+    explicitTarget?: string,
+  ): void {
     try {
-      const targets = this.toolStatusTargets();
+      const targets = this.toolStatusTargets(explicitTarget);
       for (const clientId of targets) {
         try {
+          const client = this.clients.get(clientId);
           const payload: Record<string, unknown> = {
             type: "tool_status",
-            tabId: clientId,
+            tabId: client?.rawTabId ?? clientId,
             toolName: ev.toolName,
             requestId: ev.requestId,
             toolStatus: ev.toolStatus,
@@ -782,14 +1009,15 @@ export class DevTailorServer {
   /** stream / tool_status / error / display_message: always carry sessionId + activeSessionId. */
   private sendRuntimeEvent(clientId: string, msg: Record<string, unknown>): void {
     const sessionId = (typeof msg.sessionId === "string" && msg.sessionId) || this.sessions.activeId();
-    this.send(clientId, { ...msg, sessionId, ...this.runtimeState() });
+    const activeSessionId = (typeof msg.activeSessionId === "string" && msg.activeSessionId) || this.sessions.activeId();
+    this.send(clientId, { ...msg, sessionId, activeSessionId });
   }
 
   // ── Routing ──────────────────────────────────────────────────────────────
 
   private async handleRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
     const url = new URL(req.url || "/", `http://127.0.0.1:${this.port}`);
-    const guard = guardRequest(req, url.pathname, this.port);
+    const guard = guardRequest(req, url.pathname, this.port, this.allowLan);
     if (!guard.allowed) {
       this.log(formatDenyLog(req, url.pathname, guard.reason));
       res.writeHead(guard.status, { "Content-Type": "application/json", Vary: "Origin" });
@@ -805,7 +1033,7 @@ export class DevTailorServer {
     if (origin) {
       res.setHeader("Access-Control-Allow-Origin", origin);
       res.setHeader("Access-Control-Allow-Methods", "GET,POST,DELETE,OPTIONS");
-      res.setHeader("Access-Control-Allow-Headers", "Content-Type, X-DevTailor-Client, X-DevTailor-Project, X-DevTailor-Instance");
+      res.setHeader("Access-Control-Allow-Headers", "Content-Type, X-DevTailor-Client, X-DevTailor-Project, X-DevTailor-Instance, X-DevTailor-Token");
     }
 
     if (req.method === "OPTIONS") {
@@ -816,8 +1044,8 @@ export class DevTailorServer {
 
     const route = `${req.method} ${url.pathname}`;
     switch (route) {
-      case "GET /events":
-        return this.handleEvents(url, req, res);
+      case "POST /pair":
+        return this.handlePair(req, res);
       case "POST /review":
         return this.handleReview(req, res, url);
       case "POST /cancel":
@@ -869,51 +1097,172 @@ export class DevTailorServer {
       return;
     }
     const instances = this.options.listInstances?.() ?? [];
+    const rawToken = this.extractBotToken(req, url);
+    const pairedBot = rawToken ? this.options.verifyBotToken?.(rawToken) ?? null : null;
+    const activeSessionId = this.options.getBotHistory
+      ? (pairedBot ? `bot:${pairedBot.botId}` : "unpaired")
+      : this.sessions.activeId();
     this.sendJson(res, 200, {
       ok: true,
       protocolVersion: DEVTAILOR_PROTOCOL_VERSION,
       hubInstanceId: this.instanceId,
-      activeClientId: this.router.activeClientId,
-      activeSessionId: this.sessions.activeId(),
+      activeClientId: this.publicActiveClientIdFor(pairedBot?.tokenId),
+      activeDeviceId: this.activeDeviceId(),
+      activeSessionId,
       instances,
       defaultInstanceId: instances[0]?.instanceId ?? "",
     });
   }
 
 
-  private handleEvents(url: URL, req: IncomingMessage, res: ServerResponse): void {
-    const clientId = url.searchParams.get("clientId") || "default";
-    // Legacy `projectId` (query / header) is accepted and ignored; there is one global scope.
-    res.writeHead(200, {
-      "Content-Type": "text/event-stream",
-      "Cache-Control": "no-cache, no-transform",
-      Connection: "keep-alive",
-      "X-Accel-Buffering": "no",
-    });
-    res.write(": connected\n\n");
+  private handleWsUpgrade(
+    wss: WebSocketServer,
+    req: IncomingMessage,
+    socket: Duplex,
+    head: Buffer,
+  ): void {
+    const url = new URL(req.url || "/", `http://127.0.0.1:${this.port}`);
+    if (url.pathname !== "/ws") {
+      socket.write("HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n");
+      socket.destroy();
+      return;
+    }
 
-    const previous = this.clients.get(clientId);
-    if (previous) previous.res.end();
-    this.clients.set(clientId, { id: clientId, res });
-    this.log(`[SSE] Client connected: ${clientId}`);
-    const activeDisplay = this.sessions.current();
-    this.send(clientId, {
-      type: "connected",
-      tabId: clientId,
-      activeClientId: this.router.activeClientId,
-      isActiveClient: this.router.activeClientId === clientId,
-      hubInstanceId: this.instanceId,
-      activeSessionId: activeDisplay?.id ?? null,
-      activeSessionTitle: activeDisplay?.title ?? null,
-    });
+    const guard = guardRequest(req, url.pathname, this.port, this.allowLan);
+    if (!guard.allowed) {
+      this.log(formatDenyLog(req, url.pathname, guard.reason));
+      socket.write(`HTTP/1.1 ${guard.status} Forbidden\r\nConnection: close\r\n\r\n`);
+      socket.destroy();
+      return;
+    }
 
-    req.on("close", () => {
-      const current = this.clients.get(clientId);
-      if (current?.res !== res) return;
-      this.clients.delete(clientId);
-      this.broadcastActiveClient();
-      this.log(`[SSE] Client disconnected: ${clientId}`);
-      this.scheduleActiveClientRelease(clientId);
+    const rawTabId = url.searchParams.get("clientId") || "default";
+    const wsToken = this.extractBotToken(req, url);
+    const wsPairedBot = wsToken ? this.options.verifyBotToken?.(wsToken) ?? null : null;
+    if (this.options.verifyBotToken && !wsPairedBot) {
+      this.log(`[WS] Rejected unpaired/invalid token connection for ${rawTabId}`);
+      socket.write("HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n");
+      socket.destroy();
+      return;
+    }
+    const clientId = this.resolveClientKey(rawTabId, wsPairedBot?.tokenId);
+    const deviceLabel = wsPairedBot?.label || undefined;
+    const rawPlatform = (url.searchParams.get("platform") || "").trim().slice(0, 24);
+    const platform = /^[A-Za-z0-9 _.-]+$/.test(rawPlatform) ? rawPlatform : undefined;
+    const initialUrl = this.sanitizeUrlMeta(url.searchParams.get("url"));
+    const initialViewport = this.normalizeViewport(url.searchParams.get("viewport"));
+    wss.handleUpgrade(req, socket, head, (ws) => {
+      const client: StreamClient = {
+        id: clientId,
+        rawTabId,
+        botId: wsPairedBot?.botId,
+        deviceId: wsPairedBot?.tokenId,
+        deviceLabel,
+        ...(platform ? { platform } : {}),
+        ...(initialUrl ? { url: initialUrl } : {}),
+        ...(initialViewport ? { viewport: initialViewport } : {}),
+        connectedAt: new Date().toISOString(),
+        lastSeenAt: Date.now(),
+        sendJson: (msg) => {
+          if (ws.readyState !== 1) return false;
+          try {
+            ws.send(JSON.stringify(msg));
+            return true;
+          } catch {
+            return false;
+          }
+        },
+        close: (code?: number, reason?: string) => {
+          try {
+            if (typeof code === "number" && ws.readyState === 1) {
+              ws.close(code, reason || "");
+              return;
+            }
+            ws.terminate();
+          } catch {
+            try { ws.terminate(); } catch { /* ignore */ }
+          }
+        },
+      };
+
+      const previous = this.clients.get(clientId);
+      // Register the new client BEFORE closing the previous socket so the old
+      // socket's `close` handler sees `this.clients.get(clientId) !== previous`
+      // and never tears down or logs a false disconnect for the replacement.
+      this.clients.set(clientId, client);
+      if (previous) {
+        if (previous.heartbeat) clearInterval(previous.heartbeat);
+        previous.close(WS_CLOSE_REPLACED, "replaced");
+      }
+      this.log(
+        `[WS] Client connected: ${clientId}${deviceLabel ? ` (${deviceLabel})` : ""}${previous ? " (replaced previous)" : ""}`,
+      );
+
+      const activeDisplay = this.sessions.current();
+      const connectedSessionId = this.options.getBotHistory
+        ? (wsPairedBot ? `bot:${wsPairedBot.botId}` : "unpaired")
+        : (activeDisplay?.id ?? null);
+      const connectedSessionTitle = this.options.getBotHistory
+        ? (wsPairedBot?.botName ?? null)
+        : (activeDisplay?.title ?? null);
+      this.send(clientId, {
+        type: "connected",
+        tabId: rawTabId,
+        clientId: rawTabId,
+        ...(wsPairedBot?.tokenId ? { deviceId: wsPairedBot.tokenId } : {}),
+        ...(deviceLabel ? { deviceLabel } : {}),
+        activeClientId: this.publicActiveClientIdFor(wsPairedBot?.tokenId),
+        activeDeviceId: this.activeDeviceId(),
+        isActiveClient: this.router.activeClientId === clientId,
+        hubInstanceId: this.instanceId,
+        activeSessionId: connectedSessionId,
+        activeSessionTitle: connectedSessionTitle,
+      });
+
+      client.heartbeat = setInterval(() => {
+        if (ws.readyState !== 1) return;
+        try {
+          ws.ping();
+          ws.send(JSON.stringify({ type: "ping", ts: Date.now() }));
+        } catch {
+          // close event will clean up
+        }
+      }, CLIENT_HEARTBEAT_MS);
+
+      ws.on("message", (raw: unknown) => {
+        try {
+          const text = typeof raw === "string" ? raw : Buffer.isBuffer(raw) ? raw.toString("utf8") : String(raw);
+          const parsed = JSON.parse(text) as { type?: string; url?: unknown; viewport?: unknown };
+          if (parsed.type === "ping") {
+            client.sendJson({ type: "pong", ts: Date.now() });
+          } else if (parsed.type === "tab_meta") {
+            const nextUrl = this.sanitizeUrlMeta(parsed.url);
+            const nextVp = this.normalizeViewport(parsed.viewport);
+            if (nextUrl) client.url = nextUrl;
+            if (nextVp) client.viewport = nextVp;
+            client.lastSeenAt = Date.now();
+          }
+        } catch {
+          // ignore malformed client frames
+        }
+      });
+
+      const cleanup = (code?: number, reason?: Buffer) => {
+        if (client.heartbeat) {
+          clearInterval(client.heartbeat);
+          client.heartbeat = undefined;
+        }
+        if (this.clients.get(clientId) !== client) return;
+        this.clients.delete(clientId);
+        this.broadcastActiveClient();
+        const reasonStr = reason && reason.length > 0 ? ` reason=${reason.toString("utf8")}` : "";
+        const codeStr = typeof code === "number" ? ` (code=${code}${reasonStr})` : "";
+        this.log(`[WS] Client disconnected: ${clientId}${codeStr}`);
+        this.scheduleActiveClientRelease(clientId);
+      };
+
+      ws.on("close", (code: number, reason: Buffer) => cleanup(code, reason));
+      ws.on("error", () => cleanup());
     });
   }
 
@@ -934,19 +1283,38 @@ export class DevTailorServer {
 
   private async handleActivate(req: IncomingMessage, res: ServerResponse, url: URL): Promise<void> {
     try {
-      const msg = (await this.readJson(req)) as { clientId?: string; tabId?: string };
-      const clientId = msg.clientId || msg.tabId || "default";
-      if (!this.clients.has(clientId)) {
+      const msg = (await this.readJson(req)) as { clientId?: string; tabId?: string; url?: unknown; viewport?: unknown };
+      const rawClientId = msg.clientId || msg.tabId || "default";
+      const rawToken = this.extractBotToken(req, url);
+      const pairedBot = rawToken ? this.options.verifyBotToken?.(rawToken) ?? null : null;
+      if (this.options.verifyBotToken && !pairedBot) {
+        const code = rawToken ? "bot_token_invalid" : "bot_not_paired";
+        this.sendJson(res, 401, { ok: false, error: code, code });
+        return;
+      }
+      const clientId = this.resolveClientKey(rawClientId, pairedBot?.tokenId);
+      const client = this.clients.get(clientId);
+      if (!client) {
         this.sendJson(res, 409, { ok: false, error: "SSE client is not connected" });
         return;
       }
+      const nextUrl = this.sanitizeUrlMeta(msg.url);
+      const nextVp = this.normalizeViewport(msg.viewport);
+      if (nextUrl) client.url = nextUrl;
+      if (nextVp) client.viewport = nextVp;
+      client.lastSeenAt = Date.now();
       // Legacy `projectId` in the body/query/header is accepted and ignored.
       this.router.activate(clientId);
       this.broadcastActiveClient();
       // Bridge behaviour: a (re)connecting / activated tab gets the cards still awaiting an answer.
       this.approvals.resendPending(clientId);
       this.questions.resendPending(clientId);
-      this.sendJson(res, 200, { ok: true, activeClientId: clientId });
+      this.sendJson(res, 200, {
+        ok: true,
+        activeClientId: client.rawTabId,
+        scopedClientId: clientId,
+        deviceId: client.deviceId ?? null,
+      });
     } catch (err) {
       this.sendBodyError(res, err, "Invalid request");
     }
@@ -1041,11 +1409,145 @@ export class DevTailorServer {
         this.sendJson(res, 400, { error: "Missing review payload" });
         return;
       }
-      const clientId = msg.clientId || msg.tabId || "default";
-      if (!this.clients.has(clientId)) {
+      const rawClientId = msg.clientId || msg.tabId || "default";
+      const rawToken = this.extractBotToken(req, url);
+      const pairedBot = rawToken ? this.options.verifyBotToken?.(rawToken) ?? null : null;
+
+      // Paired per-Bot routing: when Bot mode is enabled (`onBotReview`), enforce paired token
+      // immediately with no unpaired fallback.
+      if (this.options.onBotReview && !pairedBot) {
+        const code = rawToken ? "bot_token_invalid" : "bot_not_paired";
+        const message = rawToken
+          ? "当前 Bot 绑定已失效或被撤销，请重新生成对接码并绑定。"
+          : "尚未绑定 Bot：请点击顶部「绑定 Bot」粘贴对接码后再发送。";
+        this.sendJson(res, 401, { ok: false, error: code, code, message });
+        return;
+      }
+
+      const clientId = this.resolveClientKey(rawClientId, pairedBot?.tokenId);
+      const client = this.clients.get(clientId);
+      if (!client) {
         this.sendJson(res, 409, { error: "SSE client is not connected" });
         return;
       }
+      client.lastSeenAt = Date.now();
+      const reviewUrl = this.sanitizeUrlMeta(msg.payload.pageUrl);
+      if (reviewUrl) client.url = reviewUrl;
+      // Whoever sends a review becomes the default active device for follow-up browser tools.
+      if (this.router.activeClientId !== clientId) {
+        this.router.activate(clientId);
+        this.broadcastActiveClient();
+      }
+
+      if (this.options.onBotReview && pairedBot) {
+        const botSessionId = `bot:${pairedBot.botId}`;
+        const turnId = randomUUID().replace(/-/g, "").slice(0, 12);
+        const { content: rawContent, referencesAccepted } = await this.reviewContent(msg.payload, turnId, clientId);
+        const baseLabel = pairedBot.label || client.deviceLabel || "Chrome DevTailor";
+        const displayDevice =
+          client.platform && !baseLabel.toLowerCase().includes(client.platform.toLowerCase())
+            ? `${client.platform} · ${baseLabel}`
+            : baseLabel;
+        const deviceHeader = `## Source Device\n${displayDevice} (${pairedBot.tokenId})\n\n`;
+        const content = `${deviceHeader}${rawContent}`;
+        const rawPayload = msg.payload as Record<string, unknown>;
+        const displayText = typeof rawPayload.intent === "string"
+          ? rawPayload.intent.trim()
+          : (typeof rawPayload.text === "string" ? rawPayload.text.trim() : "");
+        const pageUrl = typeof rawPayload.pageUrl === "string" ? rawPayload.pageUrl.trim() : "";
+        const rawItems = Array.isArray(rawPayload.items) ? rawPayload.items : [];
+        const marks = rawItems
+          .filter((it): it is Record<string, unknown> => Boolean(it && typeof it === "object"))
+          .map((it, idx) => ({
+            index: typeof it.index === "number" ? it.index : idx + 1,
+            selector: typeof it.selector === "string" ? it.selector : "",
+            ...(typeof it.text === "string" && it.text.trim() ? { desc: it.text.trim().slice(0, 120) } : {}),
+            ...(typeof it.annotation === "string" && it.annotation.trim() ? { annotation: it.annotation.trim() } : {}),
+          }))
+          .filter((mk) => Boolean(mk.selector || mk.desc || mk.annotation));
+        const rawRefs = Array.isArray(rawPayload.references) ? rawPayload.references : [];
+        const references = rawRefs
+          .filter((rf): rf is Record<string, unknown> => Boolean(rf && typeof rf === "object"))
+          .map((rf) => ({
+            ...(typeof rf.url === "string" && rf.url.trim() ? { url: rf.url.trim() } : {}),
+            ...(typeof rf.title === "string" && rf.title.trim() ? { title: rf.title.trim() } : {}),
+            ...(typeof rf.selector === "string" && rf.selector.trim() ? { selector: rf.selector.trim() } : {}),
+            ...(typeof rf.note === "string" && rf.note.trim() ? { note: rf.note.trim() } : {}),
+          }))
+          .filter((rf) => Boolean(rf.selector || rf.note || rf.url));
+        const imageCount = Array.isArray(rawPayload.screenshots)
+          ? rawPayload.screenshots.length
+          : (rawPayload.screenshot ? 1 : 0);
+        const context: BotMessageContext | undefined =
+          pageUrl || marks.length > 0 || references.length > 0 || imageCount > 0
+            ? {
+                ...(pageUrl ? { pageUrl } : {}),
+                ...(marks.length > 0 ? { marks } : {}),
+                ...(references.length > 0 ? { references } : {}),
+                ...(imageCount > 0 ? { imageCount } : {}),
+              }
+            : undefined;
+        this.rememberReview(turnId, { clientId, instanceId: pairedBot.botId, sessionId: botSessionId });
+        this.sendJson(res, 202, { ok: true, turnId, sessionId: botSessionId, referencesAccepted, botId: pairedBot.botId });
+        void this.options.onBotReview({
+          botId: pairedBot.botId,
+          turnId,
+          clientId,
+          sessionId: botSessionId,
+          content,
+          displayText,
+          context,
+          onToolStatus: (toolStatus) => {
+            this.sendRuntimeEvent(clientId, {
+              type: "tool_status",
+              tabId: client.rawTabId,
+              sessionId: botSessionId,
+              activeSessionId: botSessionId,
+              toolStatus,
+            });
+          },
+          replySink: (replyText, messageId) => {
+            const trimmed = replyText?.trim();
+            if (!trimmed) return;
+            // Push live reply bubble over WS using the Hub BotStore's authoritative messageId
+            // so WS push and GET /sessions/active reconcile 1-to-1 without vanishing or duplicating.
+            const liveMessage = {
+              id: messageId || `dt-a-${turnId}-${Date.now().toString(36)}`,
+              role: "assistant",
+              type: "text",
+              content: trimmed,
+              timestamp: Date.now(),
+            };
+            const targets = new Set<string>([clientId]);
+            for (const [cid, c] of this.clients.entries()) {
+              if (c.botId === pairedBot.botId) targets.add(cid);
+            }
+            for (const targetId of targets) {
+              this.sendRuntimeEvent(targetId, {
+                type: "stream",
+                tabId: this.clients.get(targetId)?.rawTabId ?? targetId,
+                turnId,
+                sessionId: botSessionId,
+                activeSessionId: botSessionId,
+                delta: trimmed,
+                appendAssistantDelta: true,
+                displayMessage: liveMessage,
+              });
+            }
+          },
+        }).catch((err) => {
+          this.log(`onBotReview failed (${pairedBot.botId}): ${err instanceof Error ? err.message : String(err)}`);
+          this.sendRuntimeEvent(clientId, {
+            type: "error",
+            turnId,
+            sessionId: botSessionId,
+            activeSessionId: botSessionId,
+            message: `Bot 执行失败: ${err instanceof Error ? err.message : String(err)}`,
+          });
+        });
+        return;
+      }
+
       // Legacy `projectId` (body / query / header) is accepted and ignored; instance selection is
       // body > query > X-DevTailor-Instance, else the most recently active subscribed instance.
       const requestedInstanceId = requestInstanceId(req, url, msg);
@@ -1086,7 +1588,60 @@ export class DevTailorServer {
     }
   }
 
+  private isLoopbackAddress(addr: string | undefined): boolean {
+    if (!addr) return true;
+    return addr === "127.0.0.1" || addr === "::1" || addr === "::ffff:127.0.0.1";
+  }
+
+  private extractBotToken(req: IncomingMessage, url: URL): string {
+    const headerVal = req.headers[DEVTAILOR_TOKEN_HEADER];
+    if (typeof headerVal === "string" && headerVal.trim()) return headerVal.trim();
+    return (url.searchParams.get("token") || "").trim();
+  }
+
+  private async handlePair(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    if (!this.options.exchangePairCode) {
+      this.sendJson(res, 501, { ok: false, error: "pairing_not_enabled" });
+      return;
+    }
+    const ip = req.socket.remoteAddress || "local";
+    const now = Date.now();
+    const recent = (this.pairAttempts.get(ip) ?? []).filter((ts) => now - ts < 60_000);
+    if (recent.length >= 10) {
+      this.sendJson(res, 429, { ok: false, error: "too_many_attempts", message: "尝试过于频繁，请 1 分钟后再试" });
+      return;
+    }
+    recent.push(now);
+    this.pairAttempts.set(ip, recent);
+
+    try {
+      const body = (await this.readJson(req)) as { code?: string; deviceLabel?: string };
+      const code = typeof body.code === "string" ? body.code.trim() : "";
+      if (!code) {
+        this.sendJson(res, 400, { ok: false, error: "missing_code" });
+        return;
+      }
+      const exchanged = this.options.exchangePairCode(code, body.deviceLabel);
+      if (!exchanged) {
+        this.sendJson(res, 401, { ok: false, error: "invalid_or_expired_code", message: "对接码无效或已过期" });
+        return;
+      }
+      this.sendJson(res, 200, { ok: true, ...exchanged });
+    } catch (err) {
+      this.sendBodyError(res, err, "Invalid pair request");
+    }
+  }
+
   private async handleCancel(req: IncomingMessage, res: ServerResponse, url: URL): Promise<void> {
+    if (this.options.onBotReview) {
+      this.sendJson(res, 410, {
+        ok: false,
+        error: "gone",
+        code: "gone",
+        message: "DevTailor 不提供停止控制，请在 Hub Web 端停止 Bot。",
+      });
+      return;
+    }
     try {
       const msg = (await this.readJson(req)) as { clientId?: string; tabId?: string };
       const clientId = msg.clientId || msg.tabId || "default";
@@ -1117,6 +1672,10 @@ export class DevTailorServer {
   // ── Display sessions ─────────────────────────────────────────────────────
 
   private async handleNewSession(req: IncomingMessage, res: ServerResponse, url: URL): Promise<void> {
+    if (this.options.getBotHistory) {
+      this.sendJson(res, 410, { ok: false, error: "gone", code: "gone", message: "DevTailor 不维护独立会话历史，历史由 Hub Bot 统一管理。" });
+      return;
+    }
     try {
       const msg = (await this.readJson(req)) as { clientId?: string; tabId?: string };
       const clientId = msg.clientId || msg.tabId || "default";
@@ -1135,6 +1694,10 @@ export class DevTailorServer {
   }
 
   private handleSessionsList(url: URL, req: IncomingMessage, res: ServerResponse): void {
+    if (this.options.getBotHistory) {
+      this.sendJson(res, 410, { ok: false, error: "gone", code: "gone", message: "DevTailor 不维护独立会话列表，历史由 Hub Bot 统一管理。" });
+      return;
+    }
     // Legacy `projectId` (query / header) is accepted and ignored.
     const activeSessionId = this.sessions.getOrCreate().id;
     const sessions = this.sessions.list().map((s) => this.sessions.publicSession(s));
@@ -1142,6 +1705,37 @@ export class DevTailorServer {
   }
 
   private handleActiveSession(url: URL, req: IncomingMessage, res: ServerResponse): void {
+    if (this.options.getBotHistory) {
+      const rawToken = this.extractBotToken(req, url);
+      const pairedBot = rawToken ? this.options.verifyBotToken?.(rawToken) ?? null : null;
+      if (!pairedBot) {
+        this.sendJson(res, 200, {
+          ok: true,
+          source: "hub_bot",
+          session: { id: "unpaired", sessionId: "unpaired", title: "未绑定 Bot", messageCount: 0 },
+          messages: [],
+          activeSessionId: "unpaired",
+        });
+        return;
+      }
+      const limitRaw = Number(url.searchParams.get("limit"));
+      const limit = Number.isFinite(limitRaw) && limitRaw > 0 ? Math.min(limitRaw, 500) : 200;
+      const history = this.options.getBotHistory(pairedBot.botId, limit);
+      const botSessionId = `bot:${pairedBot.botId}`;
+      this.sendJson(res, 200, {
+        ok: true,
+        source: "hub_bot",
+        session: {
+          id: botSessionId,
+          sessionId: botSessionId,
+          title: history.botName || pairedBot.botName || pairedBot.botId,
+          messageCount: history.messages.length,
+        },
+        messages: history.messages,
+        activeSessionId: botSessionId,
+      });
+      return;
+    }
     const display = this.sessions.getOrCreate();
     this.sendJson(res, 200, {
       ok: true,
@@ -1152,6 +1746,10 @@ export class DevTailorServer {
   }
 
   private async handleDeleteSession(req: IncomingMessage, res: ServerResponse, url: URL): Promise<void> {
+    if (this.options.getBotHistory) {
+      this.sendJson(res, 410, { ok: false, error: "gone", code: "gone", message: "DevTailor 不维护独立会话历史，历史由 Hub Bot 统一管理。" });
+      return;
+    }
     try {
       const msg = (await this.readJson(req)) as { clientId?: string; tabId?: string; sessionId?: string };
       const clientId = msg.clientId || msg.tabId || "default";
@@ -1188,13 +1786,79 @@ export class DevTailorServer {
 
   // ── Helpers ──────────────────────────────────────────────────────────────
 
+  /**
+   * Scope a browser-supplied `clientId` (which is only unique per Chrome profile, e.g. "default"
+   * or a numeric tab id) by the server-verified `tokenId` so Mac and Windows browsers never collide.
+   */
+  private resolveClientKey(rawClientId: string, tokenId?: string): string {
+    // Strip any stale `dev-<hex>:` prefix from an older session so a client can never double-prefix.
+    const stripped = (rawClientId || "default").replace(/^(?:dev-[a-f0-9]+:)+/i, "") || "default";
+    if (!tokenId) return stripped;
+    return `${tokenId}:${stripped}`;
+  }
+
+  private activeDeviceId(): string | null {
+    const active = this.router.activeClientId;
+    if (!active) return null;
+    return this.clients.get(active)?.deviceId ?? null;
+  }
+
+  /**
+   * Return the local `tabId` that an extension on `viewerDeviceId` should treat as its activeClientId.
+   * Returning another device's scoped ID would make this device's sidepanel open a bogus duplicate WS.
+   */
+  private publicActiveClientIdFor(viewerDeviceId?: string): string | null {
+    const activeId = this.router.activeClientId;
+    if (!activeId) return null;
+    const activeClient = this.clients.get(activeId);
+    if (!activeClient) return activeId;
+    if (viewerDeviceId) {
+      return activeClient.deviceId === viewerDeviceId ? activeClient.rawTabId : null;
+    }
+    return activeClient.rawTabId;
+  }
+
+  private sanitizeUrlMeta(raw: unknown): string | undefined {
+    if (typeof raw !== "string") return undefined;
+    const trimmed = raw.trim();
+    if (!trimmed || trimmed.length > 512) return undefined;
+    return trimmed;
+  }
+
+  private normalizeViewport(raw: unknown): DeviceViewport | undefined {
+    if (typeof raw === "string") {
+      const m = /^(\d{2,5})x(\d{2,5})(?:@(\d+(?:\.\d+)?))?$/.exec(raw.trim());
+      if (!m) return undefined;
+      const width = Number(m[1]);
+      const height = Number(m[2]);
+      const dpr = m[3] ? Number(m[3]) : undefined;
+      if (width > 0 && height > 0) return dpr && dpr > 0 ? { width, height, dpr } : { width, height };
+      return undefined;
+    }
+    if (raw && typeof raw === "object") {
+      const o = raw as Record<string, unknown>;
+      const width = Number(o.width);
+      const height = Number(o.height);
+      const dpr = o.dpr !== undefined ? Number(o.dpr) : undefined;
+      if (Number.isFinite(width) && width > 0 && Number.isFinite(height) && height > 0) {
+        return dpr && Number.isFinite(dpr) && dpr > 0
+          ? { width: Math.round(width), height: Math.round(height), dpr }
+          : { width: Math.round(width), height: Math.round(height) };
+      }
+    }
+    return undefined;
+  }
+
   private broadcastActiveClient(): void {
     const activeClientId = this.router.activeClientId;
-    for (const clientId of this.clients.keys()) {
+    const activeDeviceId = this.activeDeviceId();
+    for (const [clientId, client] of this.clients.entries()) {
       this.send(clientId, {
         type: "active_client",
-        tabId: clientId,
-        activeClientId,
+        tabId: client.rawTabId,
+        clientId: client.rawTabId,
+        activeClientId: this.publicActiveClientIdFor(client.deviceId),
+        activeDeviceId,
         isActiveClient: activeClientId === clientId,
       });
     }
@@ -1203,9 +1867,8 @@ export class DevTailorServer {
   /** Returns false when the client is absent (router maps that to NO_ACTIVE_TAB). */
   private send(clientId: string, msg: Record<string, unknown>): boolean {
     const client = this.clients.get(clientId);
-    if (!client || client.res.destroyed) return false;
-    client.res.write(`data: ${JSON.stringify(msg)}\n\n`);
-    return true;
+    if (!client) return false;
+    return client.sendJson(msg);
   }
 
   private sendJson(res: ServerResponse, status: number, body: unknown): void {

@@ -46,7 +46,51 @@ const LOCATOR_DESCRIPTION =
 // Per-action definitions
 // ---------------------------------------------------------------------------
 
+const LOCAL_TOOL_NAMES: ReadonlySet<BrowserActionName> = new Set([
+  'list_devices',
+  'get_element_targets',
+  'save_element_target',
+  'delete_element_target',
+]);
+
+const DEVICE_PROPERTY = {
+  type: 'string',
+  description:
+    'Optional target device selector when multiple DevTailor browsers are connected: deviceId (e.g. "dev-a1b2c3d4"), deviceLabel substring (e.g. "win", "mac"), or clientId. Omit to target the active device.',
+};
+
+function withDeviceParam(def: BrowserToolDefinition): BrowserToolDefinition {
+  if (LOCAL_TOOL_NAMES.has(def.name)) return def;
+  const params = def.parameters as {
+    type?: string;
+    properties?: Record<string, unknown>;
+    required?: string[];
+    additionalProperties?: boolean;
+  };
+  return {
+    ...def,
+    parameters: {
+      ...params,
+      properties: {
+        ...(params.properties ?? {}),
+        device: DEVICE_PROPERTY,
+      },
+    },
+  };
+}
+
 const DEFINITIONS: Record<BrowserActionName, BrowserToolDefinition> = {
+  list_devices: {
+    name: 'list_devices',
+    description:
+      'List all currently connected DevTailor browser devices/tabs (deviceId, deviceLabel, active status). Use this to inspect available devices before targeting a specific one with the optional `device` parameter on other browser tools.',
+    parameters: {
+      type: 'object',
+      properties: {},
+      additionalProperties: false,
+    },
+  },
+
   get_page_snapshot: {
     name: 'get_page_snapshot',
     description:
@@ -513,7 +557,7 @@ const DEFINITIONS: Record<BrowserActionName, BrowserToolDefinition> = {
  * Order matches BrowserActionName union declaration.
  */
 export function createBrowserToolDefinitions(): BrowserToolDefinition[] {
-  return Object.values(DEFINITIONS);
+  return Object.values(DEFINITIONS).map(withDeviceParam);
 }
 
 /**
@@ -523,7 +567,8 @@ export function createBrowserToolDefinitions(): BrowserToolDefinition[] {
 export function getBrowserToolDefinition(
   name: string,
 ): BrowserToolDefinition | undefined {
-  return DEFINITIONS[name as BrowserActionName];
+  const def = DEFINITIONS[name as BrowserActionName];
+  return def ? withDeviceParam(def) : undefined;
 }
 
 /**

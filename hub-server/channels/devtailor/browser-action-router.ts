@@ -68,14 +68,20 @@ export class BrowserActionRouter {
   /**
    * `requestId` lets the caller own the correlation id (the hub-server emits `tool_status` events
    * keyed by the same id for the start and the end of one call). Omitted -> `browser_<uuid>`.
+   * `targetClientId` routes to a specific connected client without changing the active tab.
    */
-  async run(action: BrowserActionName, params: Record<string, unknown> = {}, callerRequestId?: string): Promise<BrowserActionResult> {
+  async run(
+    action: BrowserActionName,
+    params: Record<string, unknown> = {},
+    callerRequestId?: string,
+    targetClientId?: string,
+  ): Promise<BrowserActionResult> {
     // Bridge-local actions: handle directly without SSE round-trip to Extension
     if (LOCAL_ACTIONS.has(action) && this.localHandler) {
       return this.localHandler(action, params);
     }
 
-    const clientId = this.context.activeClientId;
+    const clientId = targetClientId || this.context.activeClientId;
     const requestId = callerRequestId || `browser_${randomUUID()}`;
     if (!clientId) {
       return {

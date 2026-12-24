@@ -16,8 +16,11 @@ import { handleInstances, handleChannels, handleSetTag, handleSetDescription, ha
 import { handleHomelandSend, handleHomelandStream, handleHomelandPresence } from "./routes/homeland.js";
 import { handleSearch } from "./routes/search.js";
 import { handleDevTailorTools, handleDevTailorTool, handleDevTailorReply } from "./routes/devtailor.js";
+import { handleBotRoutes, handleBotWsClose, handleBotWsMessage, handleBotWsOpen } from "./routes/bots.js";
+import { getBotManager } from "./bots/manager.js";
+import { handleBotMcpRequest } from "./bots/mcp-endpoint.js";
 import {
-  hasDashboardSession, shouldRejectUntrustedBrowserOrigin, trustedDashboardOrigins, trustedDashboardCorsHeaders,
+  hasDashboardSession, trustedDashboardCorsHeaders,
   isDashboardStaticRequest, serveDashboardStaticOrSpa,
   handleDashboardAuth, handleDashboardLogout,
 } from "./routes/dashboard.js";
@@ -35,9 +38,27 @@ export function startServer(config: HubConfig): void {
     idleTimeout: 0,
 
     websocket: {
-      open(ws) { handleWsOpen(ws); },
-      message(ws, msg) { handleWsMessage(ws, msg); },
-      close(ws) { handleWsClose(ws); },
+      open(ws) {
+        if (ws.data.kind === "bot") {
+          handleBotWsOpen(ws);
+        } else {
+          handleWsOpen(ws);
+        }
+      },
+      message(ws, msg) {
+        if (ws.data.kind === "bot") {
+          handleBotWsMessage(ws, msg);
+        } else {
+          handleWsMessage(ws, msg);
+        }
+      },
+      close(ws) {
+        if (ws.data.kind === "bot") {
+          handleBotWsClose(ws);
+        } else {
+          handleWsClose(ws);
+        }
+      },
       sendPings: true,
     },
 
@@ -54,10 +75,6 @@ export function startServer(config: HubConfig): void {
       const isDashboardLogoutReq = req.method === "POST" && routePath === "/dashboard-logout";
       const hasDashboardCookie = hasDashboardSession(req, apiToken);
 
-      if (shouldRejectUntrustedBrowserOrigin(req, url, routePath, isWsUpgrade)) {
-        return Response.json({ success: false, error: "forbidden_origin" }, { status: 403 });
-      }
-
       if (apiToken && !isPublicHealthCheck && !isDashboardStatic && !isDashboardAuthReq && !isDashboardLogoutReq) {
         let providedToken = "";
         if (isWsUpgrade || (req.method === "GET" && routePath === "/homeland/stream")) {
@@ -70,26 +87,24 @@ export function startServer(config: HubConfig): void {
         if (!hasBearerToken && !hasDashboardCookie) {
           return Response.json({ success: false, error: "unauthorized" }, { status: 401 });
         }
-        if (!hasBearerToken && hasDashboardCookie) {
-          const requiresCheck = isWsUpgrade ||
-            (req.method === "GET" && routePath === "/homeland/stream") ||
-            ["POST", "PUT", "PATCH", "DELETE"].includes(req.method);
-          const origin = req.headers.get("Origin");
-          if (requiresCheck && origin) {
-            if (!trustedDashboardOrigins(url).has(origin)) {
-              return Response.json({ success: false, error: "forbidden_origin" }, { status: 403 });
-            }
-          }
-        }
       }
 
       // ── Routes ──────────────────────────────────────────────────────────
       try {
         // WebSocket
         if (isWsUpgrade) {
+          const botId = url.searchParams.get("bot");
+          if (botId) {
+            if (!getBotManager().getBotView(botId)) {
+              return Response.json({ success: false, error: "bot_not_found" }, { status: 404 });
+            }
+            const ok = server.upgrade(req, { data: { instanceId: "", kind: "bot", botId } });
+            if (ok) return undefined as unknown as Response;
+            return new Response("WebSocket upgrade failed", { status: 500 });
+          }
           const instanceId = url.searchParams.get("instance");
           if (!instanceId) return new Response("missing instance parameter", { status: 400 });
-          const ok = server.upgrade(req, { data: { instanceId } });
+          const ok = server.upgrade(req, { data: { instanceId, kind: "instance" } });
           if (ok) return undefined as unknown as Response;
           return new Response("WebSocket upgrade failed", { status: 500 });
         }
@@ -137,6 +152,12 @@ export function startServer(config: HubConfig): void {
         if (req.method === "GET" && routePath === "/devtailor/tools") return handleDevTailorTools();
         if (req.method === "POST" && routePath === "/devtailor/tool") return await handleDevTailorTool(req);
         if (req.method === "POST" && routePath === "/devtailor/reply") return await handleDevTailorReply(req);
+
+        // Multi-Bot management API & Streamable HTTP MCP endpoint
+        const botMcpRes = await handleBotMcpRequest(req, routePath);
+        if (botMcpRes) return botMcpRes;
+        const botRes = await handleBotRoutes(req, routePath);
+        if (botRes) return botRes;
 
         // Send
         if (req.method === "POST" && routePath === "/send") return await handleSend(req);

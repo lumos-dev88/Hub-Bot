@@ -299,12 +299,12 @@ describe("tool_status: 元素库本地工具与隔离", () => {
     await nextOfType(sse, "active_client");
 
     // 只让 tool_status 帧写入失败：browser_action / 其它帧照常走
-    const clients = (h.server as any).clients as Map<string, { res: any }>;
+    const clients = (h.server as any).clients as Map<string, { sendJson: (msg: Record<string, unknown>) => boolean }>;
     const client = clients.get("tab_x")!;
-    const originalWrite = client.res.write.bind(client.res);
-    client.res.write = (chunk: any, ...rest: any[]) => {
-      if (typeof chunk === "string" && chunk.includes('"tool_status"')) throw new Error("sse write boom");
-      return originalWrite(chunk, ...rest);
+    const originalSend = client.sendJson.bind(client);
+    client.sendJson = (msg: Record<string, unknown>) => {
+      if (msg.type === "tool_status") throw new Error("ws send boom");
+      return originalSend(msg);
     };
 
     const pending = h.server.runBrowserAction("reload_page");

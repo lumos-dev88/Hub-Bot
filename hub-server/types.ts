@@ -297,6 +297,9 @@ export interface SendResult {
 /** WebSocket upgrade 时附带的连接数据 */
 export interface WsData {
   instanceId: string;
+  kind?: "instance" | "bot";
+  botId?: string;
+  unsubscribeBot?: () => void;
 }
 
 /** Client → Hub（WebSocket 消息） */

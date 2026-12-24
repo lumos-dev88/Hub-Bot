@@ -15,6 +15,8 @@ import type { IncomingMessage } from "node:http";
 export const EXTENSION_ID_ENV = "DEVTAILOR_EXTENSION_ID";
 /** Lower-case header name the extension service worker sends (value: chrome.runtime.id). */
 export const EXTENSION_CLIENT_HEADER = "x-devtailor-client";
+/** Lower-case header name for per-Bot paired DevTailor token (exchanged via POST /pair). */
+export const DEVTAILOR_TOKEN_HEADER = "x-devtailor-token";
 
 export type GuardResult =
   | { allowed: true; origin: string | null; trusted: boolean }
@@ -42,17 +44,29 @@ export function validateExtensionOrigin(origin: string): string | null {
   return null;
 }
 
+function isAllowedHost(host: string, port: number, allowLan: boolean): boolean {
+  if (host === `127.0.0.1:${port}` || host === `localhost:${port}`) return true;
+  if (!allowLan) return false;
+  // In LAN mode, allow literal IPv4:<port> (e.g. 192.168.1.10:34781) to still block DNS rebinding via arbitrary hostnames.
+  const match = /^(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}):(\d+)$/.exec(host);
+  if (!match) return false;
+  if (Number(match[2]) !== port) return false;
+  return match[1].split(".").every((octet) => Number(octet) <= 255);
+}
+
 /**
- * - Host must be the loopback address with our port (anti DNS rebinding).
- * - Everything except GET|OPTIONS /health requires an extension Origin.
- * - Origin-less requests are trusted only with a valid X-DevTailor-Client header
- *   (Chrome service-worker GETs carry no Origin; pages cannot send custom headers
- *   without a preflight, and the preflight carries the page Origin and is refused).
+ * - Host must be loopback:<port> (or literal IPv4:<port> when allowLan is true, blocking DNS rebinding).
+ * - Everything except GET|OPTIONS /health requires an extension Origin or valid X-DevTailor-Client header.
  * - Page Origins never ride on the client header.
  */
-export function guardRequest(req: IncomingMessage, pathname: string, port: number): GuardResult {
+export function guardRequest(
+  req: IncomingMessage,
+  pathname: string,
+  port: number,
+  allowLan = false,
+): GuardResult {
   const host = String(req.headers.host || "").toLowerCase();
-  if (host !== `127.0.0.1:${port}` && host !== `localhost:${port}`) {
+  if (!isAllowedHost(host, port, allowLan)) {
     return { allowed: false, reason: "bad_host", status: 403 };
   }
 

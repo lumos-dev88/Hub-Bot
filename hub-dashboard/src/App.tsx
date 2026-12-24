@@ -1,5 +1,4 @@
 import React, { useEffect, useState, useMemo, Component } from "react";
-import type { DesignAI } from "./adapter";
 import type { DashboardSystemInfo } from "./ops_mode";
 
 class ErrorBoundary extends Component<React.PropsWithChildren, { error: Error | null }> {
@@ -28,24 +27,37 @@ import { requestNotificationPermission } from "./utils/notify";
 import { adaptInstance, adaptChannel } from "./adapter";
 import { isNativeApp, bridge, onSessionsUpdated, initNativeBridgeHandlers } from "./native-bridge";
 import { adaptNativeSession } from "./native-adapter";
-import { ChatMode } from "./chat_mode";
+import { BotsWorkbench, type BotStreamViewState, type BotWsConnectionState } from "./features/bots/BotsWorkbench";
+import { BotModal } from "./bot_modal";
+import { ChannelBindModal } from "./channel_bind_modal";
+import {
+  apiActivateBotProject,
+  apiAddBotProject,
+  apiCreateBot,
+  apiDeleteBot,
+  apiDeleteBotProject,
+  connectBotWs,
+  apiFetchBotMessages,
+  apiInterruptBot,
+  apiStartBot,
+  apiStopBot,
+  apiStreamBotMessage,
+  apiUnbindChannel,
+  apiUpdateBot,
+  fetchServerBots,
+  type BotChannelType,
+  type BotWsHandle,
+  type ServerBotChannel,
+  type ServerBotMessage,
+  type ServerBotView,
+} from "./bot_api";
+import type { BotConfig, BotDraft, BotMessage } from "./bot_store";
 import { OpsMode } from "./ops_mode";
-import { IconHome, IconGauge, IconSettings } from "./icons";
-
-interface ConversationMessage {
-  id: string;
-  dir: "approval";
-  tool: string;
-  intent: string;
-  command: string;
-  risk: "unknown";
-  time: string;
-  request_id: string;
-}
+import { IconHome, IconGauge } from "./icons";
 
 // ── Mode Switch (from Design handoff app.jsx) ────────────────────────────
 
-function ModeSwitch({ mode, onChange }: { mode: "chat" | "ops"; onChange: (next: "chat" | "ops") => void }) {
+function ModeSwitch({ mode, onChange }: { mode: "bots" | "ops"; onChange: (next: "bots" | "ops") => void }) {
   const ref = React.useRef<HTMLDivElement | null>(null);
   const [slider, setSlider] = React.useState({ left: 2, width: 0 });
 
@@ -62,62 +74,12 @@ function ModeSwitch({ mode, onChange }: { mode: "chat" | "ops"; onChange: (next:
   return (
     <div className="mode-switch" ref={ref}>
       <div className="mode-slider" style={{ left: slider.left, width: slider.width }}/>
-      <button className={`mode-btn ${mode === 'chat' ? 'active' : ''}`} onClick={() => onChange('chat')}>
-        <IconHome size={13}/> 聊天
+      <button className={`mode-btn ${mode === 'bots' ? 'active' : ''}`} onClick={() => onChange('bots')}>
+        <IconHome size={13}/> Bots
       </button>
       <button className={`mode-btn ${mode === 'ops' ? 'active' : ''}`} onClick={() => onChange('ops')}>
         <IconGauge size={13}/> 运维
       </button>
-    </div>
-  );
-}
-
-function pickDefaultAI(ais: DesignAI[]) {
-  return ais.find((ai) => ai.isChannel)?.id ?? ais[0]?.id ?? null;
-}
-
-function defaultConversationSource(ai: DesignAI, nativeMode: boolean) {
-  if (nativeMode) return "jsonl";
-  return ai.channels[0] ?? "jsonl";
-}
-
-function availabilityPreview(ai: DesignAI) {
-  if (ai.status !== "online") return "离线";
-  if (!ai.isChannel) return `在线 · ${ai.uptime}`;
-  return `在线 · ${ai.uptime}`;
-}
-
-function HubStateCard({ title, description, detail }: { title: string; description: string; detail: string }) {
-  return (
-    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', height: '100%', padding: '28px' }}>
-      <div style={{
-        width: 'min(560px, 100%)',
-        padding: '24px 26px',
-        borderRadius: 22,
-        background: 'linear-gradient(180deg, rgba(24,24,34,0.92) 0%, rgba(15,15,22,0.98) 100%)',
-        border: '1px solid var(--border)',
-        boxShadow: '0 24px 80px rgba(0,0,0,0.28)',
-      }}>
-        <div style={{ fontSize: 12, color: 'var(--text-4)', fontFamily: 'var(--mono)', textTransform: 'uppercase', letterSpacing: '0.12em' }}>
-          Forge Hub
-        </div>
-        <div style={{ marginTop: 10, fontSize: 22, fontWeight: 600, color: 'var(--text-0)', letterSpacing: '-0.02em' }}>
-          {title}
-        </div>
-        <div style={{ marginTop: 10, fontSize: 14, color: 'var(--text-2)', lineHeight: 1.7 }}>
-          {description}
-        </div>
-        <div style={{
-          marginTop: 16,
-          paddingTop: 14,
-          borderTop: '1px solid var(--border-subtle)',
-          fontSize: 12,
-          color: 'var(--text-3)',
-          fontFamily: 'var(--mono)',
-        }}>
-          {detail}
-        </div>
-      </div>
     </div>
   );
 }
@@ -216,13 +178,205 @@ function HubAuthCard({
 // ── App ──────────────────────────────────────────────────────────────────
 
 export default function App() {
-  const [mode, setMode] = useState<"chat" | "ops">('chat');
-  const [activeAI, setActiveAI] = useState<string | null>(null);
+  const [mode, setMode] = useState<"bots" | "ops">('bots');
+  const [modalOpen, setModalOpen] = useState(false);
+  const [editingBot, setEditingBot] = useState<BotConfig | null>(null);
+  const [modalStep, setModalStep] = useState<1 | 2 | 3>(1);
+  const [bindTarget, setBindTarget] = useState<{ bot: BotConfig; channelType: BotChannelType } | null>(null);
+  const [selectedBotId, selectBot] = useState<string | null>(null);
+  const [serverViews, setServerViews] = useState<ServerBotView[]>([]);
+  const [serverMessages, setServerMessages] = useState<Record<string, BotMessage[]>>({});
+  const [refetchingMessagesByBot, setRefetchingMessagesByBot] = useState<Record<string, boolean>>({});
+  const [streamStateByBot, setStreamStateByBot] = useState<Record<string, BotStreamViewState>>({});
+  const [connectionStateByBot, setConnectionStateByBot] = useState<Record<string, BotWsConnectionState>>({});
+  const botWsRef = React.useRef<{ botId: string; handle: BotWsHandle } | null>(null);
+  const streamAbortRefs = React.useRef<Record<string, AbortController>>({});
   const [authRequired, setAuthRequired] = useState(false);
   const [authError, setAuthError] = useState("");
   const [authToken, setAuthToken] = useState("");
   const [authBusy, setAuthBusy] = useState(false);
   const [nativeAuthReady, setNativeAuthReady] = useState(() => !isNativeApp());
+
+  useEffect(() => {
+    if (!nativeAuthReady || authRequired) return;
+    let cancelled = false;
+    const load = () => {
+      void fetchServerBots().then((res) => {
+        if (cancelled) return;
+        if (res.supported) setServerViews(res.bots);
+      });
+    };
+    load();
+    const timer = setInterval(load, 8_000);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
+  }, [nativeAuthReady, authRequired]);
+
+  const serverChannelsByBot = useMemo(() => {
+    const map: Record<string, ServerBotChannel[]> = {};
+    for (const v of serverViews) map[v.bot.id] = v.channels;
+    return map;
+  }, [serverViews]);
+
+  const effectiveSelectedBotId = useMemo(() => {
+    if (selectedBotId && serverViews.some((v) => v.bot.id === selectedBotId)) return selectedBotId;
+    return serverViews[0]?.bot.id ?? null;
+  }, [selectedBotId, serverViews]);
+
+  function mapServerMessages(list: ServerBotMessage[]): BotMessage[] {
+    return list.map((m) => ({
+      id: m.id,
+      role: m.role,
+      text: m.text,
+      ...(m.context ? { context: m.context } : {}),
+      ...(m.reasoning ? { reasoning: m.reasoning } : {}),
+      time: new Date(m.ts).toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" }),
+      ts: m.ts,
+      meta: m.meta || m.channel,
+      ...(m.tools && m.tools.length > 0 ? { tools: m.tools } : {}),
+    }));
+  }
+
+  async function refetchBotMessages(botId: string): Promise<void> {
+    setRefetchingMessagesByBot((prev) => ({ ...prev, [botId]: true }));
+    try {
+      const list = await apiFetchBotMessages(botId, 200);
+      setServerMessages((prev) => ({ ...prev, [botId]: mapServerMessages(list) }));
+    } finally {
+      setRefetchingMessagesByBot((prev) => ({ ...prev, [botId]: false }));
+    }
+  }
+
+  useEffect(() => {
+    if (!effectiveSelectedBotId) return;
+    const botId = effectiveSelectedBotId;
+    let cancelled = false;
+    const upsertMessage = (message: ServerBotMessage) => {
+      const mapped = mapServerMessages([message])[0];
+      setServerMessages((prev) => {
+        const current = prev[botId] ?? [];
+        const index = current.findIndex((item) => item.id === mapped.id);
+        const next = index < 0 ? [...current, mapped] : current.map((item, i) => i === index ? mapped : item);
+        return { ...prev, [botId]: next };
+      });
+    };
+    void apiFetchBotMessages(botId, 200)
+      .then((list) => {
+        if (!cancelled) setServerMessages((prev) => ({ ...prev, [botId]: mapServerMessages(list) }));
+      })
+      .catch(() => {
+        if (!cancelled) setServerMessages((prev) => (botId in prev ? prev : { ...prev, [botId]: [] }));
+      });
+    const handle = connectBotWs(botId, {
+      onConnectionChange: (state) => setConnectionStateByBot((prev) => ({ ...prev, [botId]: state })),
+      onEvent: (event) => {
+        if (event.type === "connected") {
+          const turn = event.activeTurn;
+          setStreamStateByBot((prev) => ({
+            ...prev,
+            [botId]: turn
+              ? {
+                  isStreaming: true,
+                  text: turn.text,
+                  reasoning: turn.reasoning ?? "",
+                  tools: turn.tools,
+                  statusLabel: turn.statusLabel,
+                }
+              : { isStreaming: false, text: "", reasoning: "", tools: [] },
+          }));
+        } else if (event.type === "turn_start") {
+          if (event.userMessage) upsertMessage(event.userMessage);
+          setStreamStateByBot((prev) => ({
+            ...prev,
+            [botId]: {
+              isStreaming: true,
+              text: "",
+              reasoning: "",
+              tools: [],
+              ...(event.statusLabel ? { statusLabel: event.statusLabel } : {}),
+            },
+          }));
+        } else if (event.type === "delta") {
+          setStreamStateByBot((prev) => { const current = prev[botId] ?? { isStreaming: true, text: "", reasoning: "", tools: [] }; return { ...prev, [botId]: { ...current, isStreaming: true, text: current.text + event.text } }; });
+        } else if (event.type === "reasoning_delta") {
+          setStreamStateByBot((prev) => { const current = prev[botId] ?? { isStreaming: true, text: "", reasoning: "", tools: [] }; return { ...prev, [botId]: { ...current, isStreaming: true, reasoning: (current.reasoning ?? "") + event.text } }; });
+        } else if (event.type === "tool_start") {
+          setStreamStateByBot((prev) => { const current = prev[botId] ?? { isStreaming: true, text: "", tools: [] }; const exists = current.tools.some((tool) => tool.toolId === event.toolId); return { ...prev, [botId]: { ...current, isStreaming: true, tools: exists ? current.tools : [...current.tools, { toolId: event.toolId, name: event.name, status: "running" }] } }; });
+        } else if (event.type === "tool_update") {
+          setStreamStateByBot((prev) => {
+            const current = prev[botId] ?? { isStreaming: true, text: "", tools: [] };
+            const exists = current.tools.some((tool) => tool.toolId === event.toolId);
+            const nextTools = exists
+              ? current.tools.map((tool) => tool.toolId === event.toolId ? { ...tool, name: event.name, summary: event.summary } : tool)
+              : [...current.tools, { toolId: event.toolId, name: event.name, status: "running" as const, summary: event.summary }];
+            return { ...prev, [botId]: { ...current, isStreaming: true, tools: nextTools } };
+          });
+        } else if (event.type === "tool_end") {
+          setStreamStateByBot((prev) => {
+            const current = prev[botId] ?? { isStreaming: true, text: "", tools: [] };
+            const exists = current.tools.some((tool) => tool.toolId === event.toolId);
+            const nextTools = exists
+              ? current.tools.map((tool) => tool.toolId === event.toolId ? { ...tool, name: event.name, status: event.ok ? "done" as const : "error" as const, summary: event.summary ?? tool.summary, durationMs: event.durationMs } : tool)
+              : [...current.tools, { toolId: event.toolId, name: event.name, status: event.ok ? "done" as const : "error" as const, summary: event.summary, durationMs: event.durationMs }];
+            return { ...prev, [botId]: { ...current, tools: nextTools } };
+          });
+        } else if (event.type === "turn_end") {
+          upsertMessage(event.botMessage);
+          setStreamStateByBot((prev) => ({ ...prev, [botId]: { isStreaming: false, text: "", tools: [] } }));
+        } else if (event.type === "project_switched") {
+          setServerViews((prev) =>
+            prev.map((v) =>
+              v.bot.id === botId
+                ? { ...v, activeProjectId: event.activeProjectId, projects: event.projects }
+                : v,
+            ),
+          );
+          void apiFetchBotMessages(botId, 200, event.activeProjectId)
+            .then((list) => {
+              if (!cancelled) setServerMessages((prev) => ({ ...prev, [botId]: mapServerMessages(list) }));
+            })
+            .catch(() => {});
+        }
+      },
+    });
+    botWsRef.current = { botId, handle };
+    return () => {
+      cancelled = true;
+      handle.close();
+      if (botWsRef.current?.handle === handle) botWsRef.current = null;
+    };
+  }, [effectiveSelectedBotId]);
+
+  const loadingMessagesByBot = useMemo(() => {
+    const map: Record<string, boolean> = {};
+    for (const v of serverViews) {
+      map[v.bot.id] = !(v.bot.id in serverMessages) || Boolean(refetchingMessagesByBot[v.bot.id]);
+    }
+    return map;
+  }, [serverViews, serverMessages, refetchingMessagesByBot]);
+
+  const bots: BotConfig[] = useMemo(() => {
+    return serverViews.map((v) => ({
+      id: v.bot.id,
+      name: v.bot.name,
+      description: v.bot.description,
+      framework: v.bot.framework,
+      frameworkConfig: v.bot.frameworkConfig,
+      channels: v.channels.filter((c) => c.configured).map((c) => c.type),
+      status: v.bot.enabled ? "running" : "paused",
+      avatarSeed: v.bot.avatarSeed,
+      avatarShape: v.bot.avatarShape,
+      createdAt: v.bot.createdAt,
+      updatedAt: v.bot.updatedAt,
+      currentModelId: v.runtime.currentModelId,
+      availableModels: v.runtime.availableModels,
+      projects: v.projects,
+      activeProjectId: v.activeProjectId,
+      messages: serverMessages[v.bot.id] ?? [],
+    }));
+  }, [serverViews, serverMessages]);
 
   const instances = useHubStore((s) => s.instances);
   const channelHealth = useHubStore((s) => s.channelHealth);
@@ -299,42 +453,6 @@ export default function App() {
     [channelHealth]
   );
 
-  const lastMessages = useMemo(() => {
-    const m: Record<string, { from: "ai"; text: string; unread: number }> = {};
-    ais.forEach(ai => {
-      m[ai.id] = { from: 'ai', text: availabilityPreview(ai), unread: 0 };
-    });
-    return m;
-  }, [ais]);
-
-  const conversations = useMemo(() => {
-    const c: Record<string, ConversationMessage[]> = {};
-    ais.forEach(ai => {
-      c[`${ai.id}::${defaultConversationSource(ai, nativeMode)}`] = [];
-    });
-    // 把 pending approvals 注入为审批消息（带 request_id 供 handleApproval 使用）
-    pendingApprovals.forEach(a => {
-      const targetId = nativeMode ? (hubToSessionMap[a.from_instance] ?? a.from_instance) : a.from_instance;
-      const targetAI = ais.find(ai => ai.id === targetId);
-      if (!targetAI) return;
-      const source = defaultConversationSource(targetAI, nativeMode);
-      const targetConvo = c[`${targetId}::${source}`];
-      if (targetConvo) {
-        targetConvo.push({
-          id: a.request_id,
-          dir: 'approval',
-          tool: a.tool_name,
-          intent: a.description,
-          command: a.tool_name,
-          risk: 'unknown',
-          time: `${Math.floor(a.waited_seconds / 60)}m`,
-          request_id: a.request_id,
-        });
-      }
-    });
-    return c;
-  }, [ais, pendingApprovals, nativeMode, hubToSessionMap]);
-
   const approvalQueue = useMemo(() =>
     pendingApprovals.map(a => {
       const aiId = nativeMode ? (hubToSessionMap[a.from_instance] ?? a.from_instance) : a.from_instance;
@@ -366,16 +484,152 @@ export default function App() {
     };
   }, [hubInfo]);
 
-  // Auto-select first AI — computed, not in useEffect, to avoid null on first render
-  const effectiveActiveAI = activeAI && ais.some(a => a.id === activeAI)
-    ? activeAI
-    : pickDefaultAI(ais);
-
   useKeyboard({
     instances,
-    onToggleMode: () => setMode((prev) => prev === 'chat' ? 'ops' : 'chat'),
-    onSelectInstance: setActiveAI,
+    onToggleMode: () => setMode((prev) => prev === 'bots' ? 'ops' : 'bots'),
+    onSelectInstance: () => {},
   });
+
+  function openCreateModal() {
+    setEditingBot(null);
+    setModalStep(1);
+    setModalOpen(true);
+  }
+
+  function openEditModal(bot: BotConfig, step: 1 | 2 | 3 = 1) {
+    setEditingBot(bot);
+    setModalStep(step);
+    setModalOpen(true);
+  }
+
+  async function refreshServerBots() {
+    const res = await fetchServerBots();
+    if (res.supported) setServerViews(res.bots);
+  }
+
+  function handleSaveBot(draft: BotDraft) {
+    void (async () => {
+      if (editingBot) {
+        await apiUpdateBot(editingBot.id, draft);
+      } else {
+        const created = await apiCreateBot(draft);
+        selectBot(created.bot.id);
+        setMode('bots');
+      }
+      await refreshServerBots();
+    })();
+  }
+
+  function handleDeleteBot(id: string) {
+    void apiDeleteBot(id).then(refreshServerBots);
+  }
+
+  function handleToggleStatus(id: string) {
+    const target = serverViews.find((v) => v.bot.id === id);
+    if (!target) return;
+    const req = target.bot.enabled ? apiStopBot(id) : apiStartBot(id);
+    void req.then(refreshServerBots);
+  }
+
+  function handleUnbindChannel(botId: string, channelType: BotChannelType) {
+    void apiUnbindChannel(botId, channelType).then(refreshServerBots);
+  }
+
+  async function handleAddProject(
+    botId: string,
+    project: { name: string; workingDir: string; activate: boolean },
+  ) {
+    const updated = await apiAddBotProject(botId, project);
+    setServerViews((prev) => prev.map((v) => (v.bot.id === botId ? updated : v)));
+    if (project.activate) {
+      await refetchBotMessages(botId);
+    }
+  }
+
+  async function handleDeleteProject(botId: string, projectId: string) {
+    const updated = await apiDeleteBotProject(botId, projectId);
+    setServerViews((prev) => prev.map((v) => (v.bot.id === botId ? updated : v)));
+    await refetchBotMessages(botId);
+  }
+
+  async function handleSwitchProject(botId: string, projectId: string) {
+    const updated = await apiActivateBotProject(botId, projectId);
+    setServerViews((prev) => prev.map((v) => (v.bot.id === botId ? updated : v)));
+    const list = await apiFetchBotMessages(botId, 200, projectId);
+    setServerMessages((prev) => ({ ...prev, [botId]: mapServerMessages(list) }));
+  }
+
+  function handleSendTestMessage(botId: string, text: string) {
+    if (botWsRef.current?.botId === botId && botWsRef.current.handle.send(text)) return;
+    const now = new Date().toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" });
+    setServerMessages((prev) => ({
+      ...prev,
+      [botId]: [...(prev[botId] ?? []), { id: `u-${Date.now()}`, role: "user", text, time: now, meta: "dashboard" }],
+    }));
+
+    const controller = new AbortController();
+    streamAbortRefs.current[botId] = controller;
+    setStreamStateByBot((prev) => ({
+      ...prev,
+      [botId]: { isStreaming: true, text: "", tools: [] },
+    }));
+
+    void apiStreamBotMessage(
+      botId,
+      text,
+      (ev) => {
+        if (ev.type === "delta") {
+          setStreamStateByBot((prev) => {
+            const cur = prev[botId] ?? { isStreaming: true, text: "", tools: [] };
+            return { ...prev, [botId]: { ...cur, isStreaming: true, text: cur.text + ev.text } };
+          });
+        } else if (ev.type === "tool_start") {
+          setStreamStateByBot((prev) => {
+            const cur = prev[botId] ?? { isStreaming: true, text: "", tools: [] };
+            return {
+              ...prev,
+              [botId]: { ...cur, tools: [...cur.tools, { toolId: ev.toolId, name: ev.name, status: "running" }] },
+            };
+          });
+        } else if (ev.type === "tool_end") {
+          setStreamStateByBot((prev) => {
+            const cur = prev[botId] ?? { isStreaming: true, text: "", tools: [] };
+            return {
+              ...prev,
+              [botId]: {
+                ...cur,
+                tools: cur.tools.map((t) =>
+                  t.toolId === ev.toolId ? { ...t, status: ev.ok ? "done" : "error" } : t,
+                ),
+              },
+            };
+          });
+        }
+      },
+      controller.signal,
+    )
+      .catch(() => {
+        // Error or abort: message persisted on server side will be loaded right below
+      })
+      .finally(() => {
+        delete streamAbortRefs.current[botId];
+        setStreamStateByBot((prev) => ({
+          ...prev,
+          [botId]: { isStreaming: false, text: "", tools: [] },
+        }));
+        void apiFetchBotMessages(botId, 200)
+          .then((list) => {
+            setServerMessages((prev) => ({ ...prev, [botId]: mapServerMessages(list) }));
+          })
+          .catch(() => {});
+      });
+  }
+
+  function handleInterruptBot(botId: string) {
+    streamAbortRefs.current[botId]?.abort();
+    if (botWsRef.current?.botId === botId && botWsRef.current.handle.interrupt()) return;
+    void apiInterruptBot(botId).catch(() => {});
+  }
 
   async function handleDashboardAuth(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -425,15 +679,15 @@ export default function App() {
         </div>
         <div style={{ textAlign: 'center' }}>
           <div style={{ fontSize: 18, fontWeight: 600, color: 'var(--text-0)' }}>Forge Hub</div>
-          <div style={{ fontSize: 13, color: 'var(--text-3)', marginTop: 4 }}>正在连接 localhost:9900…</div>
+          <div style={{ fontSize: 13, color: 'var(--text-3)', marginTop: 4 }}>
+            正在连接 {typeof window !== 'undefined' && window.location.host ? window.location.host : 'localhost:9900'}…
+          </div>
         </div>
       </div>
     );
   }
 
-  const hasChannels = channels.length > 0;
-  const hasActiveAI = Boolean(effectiveActiveAI);
-  const onlineCount = ais.filter(a => a.status === 'online').length;
+  const runningBotCount = bots.filter((b) => b.status === 'running').length;
 
   return (
     <>
@@ -445,59 +699,55 @@ export default function App() {
             <span style={{ color: 'var(--text-4)' }}>·</span>
             <span>v{hubInfo.version}</span>
             <span style={{ color: 'var(--text-4)' }}>·</span>
-            <span>{onlineCount} 位 AI 在线</span>
+            <span>{runningBotCount} / {bots.length} 个 Bot 运行中</span>
           </div>
         </div>
         <ModeSwitch mode={mode} onChange={setMode}/>
         <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 11, color: 'var(--text-3)', fontFamily: 'var(--mono)' }}>
           <span>{hubInfo.locked ? '🔒 已锁定' : ''}</span>
-          <button className="hoverable" style={{ padding: 6, borderRadius: 6, color: 'var(--text-3)' }}>
-            <IconSettings size={13}/>
+          <button
+            type="button"
+            onClick={openCreateModal}
+            style={{
+              padding: '5px 11px',
+              borderRadius: 7,
+              fontSize: 12,
+              fontWeight: 600,
+              fontFamily: 'var(--font)',
+              color: 'white',
+              background: 'var(--indigo)',
+            }}
+          >
+            + 创建 Bot
           </button>
         </div>
       </div>
 
       <div className="mode-content">
         <ErrorBoundary>
-          {!hasChannels && (
-            <div style={{
-              margin: '18px 22px 0',
-              padding: '12px 16px',
-              borderRadius: 14,
-              border: '1px solid rgba(248, 113, 113, 0.28)',
-              background: 'linear-gradient(90deg, rgba(127, 29, 29, 0.26) 0%, rgba(69, 10, 10, 0.12) 100%)',
-              color: 'var(--text-1)',
-            }}>
-              <div style={{ fontSize: 13, fontWeight: 600 }}>当前没有任何已加载通道</div>
-              <div style={{ marginTop: 4, fontSize: 12, color: 'var(--text-3)' }}>
-                Hub 本身已经连上，不是 loading。切到运维视图还能继续看实例、审批和系统状态。
-              </div>
-            </div>
-          )}
-          <div className={`mode-pane ${mode === 'chat' ? 'enter' : 'exit'}`}>
-            {!hasChannels ? (
-              <HubStateCard
-                title="Hub 已连接，但当前没有可用通道"
-                description="这通常表示通道插件全都被跳过、启动失败，或者这台机器当前没有任何可加载通道。面板不会再伪装成“等待实例连接”。"
-                detail={`${ais.length} 个已知实例 · ${pendingApprovals.length} 个待处理审批 · Forge Hub v${hubInfo.version}`}
-              />
-            ) : hasActiveAI ? (
-              <ChatMode
-                activeId={effectiveActiveAI}
-                hubVersion={hubInfo.version}
-                ais={ais}
-                lastMessages={lastMessages}
-                conversations={conversations}
-                channels={channels}
-                onSelect={setActiveAI}
-              />
-            ) : (
-              <HubStateCard
-                title="Hub 已连接，但还没有实例接入"
-                description="通道已经就绪，只是当前还没有 Claude Code 实例出现在 roster 里。启动一个带 Hub 通道的实例后，这里会自动刷新。"
-                detail={`当前已加载 ${channels.length} 个通道 · ${pendingApprovals.length} 个待处理审批`}
-              />
-            )}
+          <div className={`mode-pane ${mode === 'bots' ? 'enter' : 'exit'}`}>
+            <BotsWorkbench
+              bots={bots}
+              selectedBotId={effectiveSelectedBotId}
+              hubVersion={hubInfo.version}
+              serverChannelsByBot={serverChannelsByBot}
+              loadingMessagesByBot={loadingMessagesByBot}
+              streamStateByBot={streamStateByBot}
+              connectionStateByBot={connectionStateByBot}
+              onSelectBot={selectBot}
+              onOpenCreate={openCreateModal}
+              onOpenEdit={openEditModal}
+              onDeleteBot={handleDeleteBot}
+              onToggleStatus={handleToggleStatus}
+              onOpenBindChannel={(bot, channelType) => setBindTarget({ bot, channelType })}
+              onUnbindChannel={handleUnbindChannel}
+              onSendTestMessage={handleSendTestMessage}
+              onInterruptBot={handleInterruptBot}
+              onRefetchMessages={refetchBotMessages}
+              onAddProject={handleAddProject}
+              onDeleteProject={handleDeleteProject}
+              onSwitchProject={handleSwitchProject}
+            />
           </div>
           <div className={`mode-pane ${mode === 'ops' ? 'enter' : 'exit'}`}>
             <OpsMode
@@ -510,6 +760,35 @@ export default function App() {
           </div>
         </ErrorBoundary>
       </div>
+
+      <BotModal
+        open={modalOpen}
+        initialBot={editingBot}
+        initialStep={modalStep}
+        hubChannels={channels}
+        onClose={() => setModalOpen(false)}
+        onSave={handleSaveBot}
+      />
+
+      <ChannelBindModal
+        open={Boolean(bindTarget)}
+        botId={bindTarget?.bot.id ?? ""}
+        botName={bindTarget?.bot.name ?? ""}
+        channelType={bindTarget?.channelType ?? "wechat"}
+        pairedDevices={
+          bindTarget
+            ? serverChannelsByBot[bindTarget.bot.id]?.find((c) => c.type === "devtailor")?.pairedDevices
+            : undefined
+        }
+        onClose={() => setBindTarget(null)}
+        onUpdated={(view) => {
+          if (view) {
+            setServerViews((prev) => prev.map((v) => (v.bot.id === view.bot.id ? view : v)));
+          } else {
+            void refreshServerBots();
+          }
+        }}
+      />
     </>
   );
 }

@@ -172,7 +172,7 @@ describe("devtailor reply / cancel / tools", () => {
 
   it("lists tools and runs a browser tool end to end through the SSE client", async () => {
     const list = (await handleDevTailorTools().json()) as any;
-    assert.strictEqual(list.tools.length, 19);
+    assert.strictEqual(list.tools.length, 20);
     await rawRequest(port, {
       method: "POST", path: "/activate",
       headers: { Host: `127.0.0.1:${port}`, Origin: TEST_EXTENSION_ORIGIN },

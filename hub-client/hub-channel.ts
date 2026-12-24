@@ -1030,6 +1030,10 @@ async function main() {
     } else {
       await startToolMode(SESSION_CONFIG, "不注册 peer");
     }
+  } else if (process.env.ANTIGRAVITY_AGENT || process.env.ANTIGRAVITY_LS_ADDRESS) {
+    // Antigravity 不使用 Claude Code 的 notifications/claude/channel；
+    // 入站由 agy-sidecar 负责，这里直接进工具模式，避免空等 10s Claude 日志超时。
+    await startToolMode(null, "Antigravity 环境：直接启用工具模式");
   } else {
     log("无 session config，检测 CC channel handler...");
     if (await waitForChannelHandlerReady(10_000)) {

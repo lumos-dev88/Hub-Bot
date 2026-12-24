@@ -120,6 +120,194 @@ describe("devtailor server", () => {
     assert.strictEqual((await post("/browser-action-result", {})).status, 400);
     assert.strictEqual((await rawRequest(port, { method: "POST", path: "/activate", headers: headers(), body: "{not json" })).status, 400);
   });
+
+  it("WebSocket /ws connects with connected event, replies pong to ping, and delivers review replies", async () => {
+    const { WebSocket: WsClient } = await import("ws");
+    const ws = new WsClient(`ws://127.0.0.1:${port}/ws?clientId=tab_ws_1`, {
+      headers: { Origin: "chrome-extension://abcdefghijklmnopabcdefghijklmnop" },
+    });
+    const received: Array<Record<string, unknown>> = [];
+    const waitMsg = (type: string) =>
+      new Promise<Record<string, unknown>>((resolve, reject) => {
+        const hit = received.find((m) => m.type === type);
+        if (hit) return resolve(hit);
+        const timer = setTimeout(() => reject(new Error(`timeout waiting for WS ${type}`)), 2000);
+        const onMsg = (raw: unknown) => {
+          const parsed = JSON.parse(String(raw)) as Record<string, unknown>;
+          if (parsed.type === type) {
+            clearTimeout(timer);
+            ws.off("message", onMsg);
+            resolve(parsed);
+          }
+        };
+        ws.on("message", onMsg);
+      });
+    ws.on("message", (raw: unknown) => {
+      received.push(JSON.parse(String(raw)) as Record<string, unknown>);
+    });
+
+    try {
+      const connected = await waitMsg("connected");
+      assert.strictEqual(connected.tabId, "tab_ws_1");
+      assert.strictEqual(server.hasClient("tab_ws_1"), true);
+
+      ws.send(JSON.stringify({ type: "ping" }));
+      const pong = await waitMsg("pong");
+      assert.strictEqual(pong.type, "pong");
+
+      const rev = await post("/review", {
+        type: "review",
+        clientId: "tab_ws_1",
+        payload: { pageUrl: "http://localhost:3000/ws", userIntent: "WS 测试", items: [] },
+      });
+      assert.strictEqual(rev.status, 202);
+      const { turnId } = rev.json();
+      const replyRes = server.handleReply({ turnId, text: "来自 WS 的回复" });
+      assert.strictEqual(replyRes.ok, true);
+      const streamMsg = await waitMsg("stream");
+      assert.strictEqual(streamMsg.delta, "来自 WS 的回复");
+    } finally {
+      ws.close();
+      await sleep(50);
+    }
+  });
+
+  it("isolates multiple paired devices sharing clientId=default, closes same-device replacements with 4001, and routes by device", async () => {
+    const { WebSocket: WsClient } = await import("ws");
+    const { WS_CLOSE_REPLACED } = await import("./server.js");
+    const tokens = new Map([
+      ["tok_mac", { botId: "bot-1", tokenId: "dev-mac001", label: "MacBook Chrome", botName: "OpsBot" }],
+      ["tok_win", { botId: "bot-1", tokenId: "dev-win002", label: "Windows Chrome", botName: "OpsBot" }],
+    ]);
+    const botReviews: Array<{ clientId: string; content: string }> = [];
+    const multiServer = new DevTailorServer({
+      port: 0,
+      activeClientGraceMs: 80,
+      browserActionTimeoutMs: 2000,
+      verifyBotToken: (t) => tokens.get(t) ?? null,
+      onBotReview: async ({ clientId, content }) => {
+        botReviews.push({ clientId, content });
+      },
+    });
+    const mPort = await multiServer.start();
+    const mHeaders = (token: string) => ({
+      Host: `127.0.0.1:${mPort}`,
+      Origin: TEST_EXTENSION_ORIGIN,
+      "X-DevTailor-Token": token,
+    });
+    const openDeviceWs = (token: string, rawClientId = "default") =>
+      new Promise<{
+        ws: InstanceType<typeof WsClient>;
+        nextOf: (type: string) => Promise<Record<string, unknown>>;
+        closed: Promise<{ code: number; reason: string }>;
+      }>((resolve, reject) => {
+        const ws = new WsClient(
+          `ws://127.0.0.1:${mPort}/ws?clientId=${encodeURIComponent(rawClientId)}&token=${encodeURIComponent(token)}`,
+          { headers: { Origin: TEST_EXTENSION_ORIGIN } },
+        );
+        const queue: Array<Record<string, unknown>> = [];
+        const waiters: Array<{ type: string; resolve: (m: Record<string, unknown>) => void }> = [];
+        ws.on("message", (raw: unknown) => {
+          const msg = JSON.parse(String(raw)) as Record<string, unknown>;
+          if (msg.type === "ping" || msg.type === "pong") return;
+          const idx = waiters.findIndex((w) => w.type === msg.type);
+          if (idx >= 0) waiters.splice(idx, 1)[0]!.resolve(msg);
+          else queue.push(msg);
+        });
+        const closed = new Promise<{ code: number; reason: string }>((res) => {
+          ws.once("close", (code: number, reason: Buffer) => res({ code, reason: reason.toString("utf8") }));
+        });
+        ws.once("open", () => {
+          resolve({
+            ws,
+            closed,
+            nextOf: (type: string) => {
+              const idx = queue.findIndex((m) => m.type === type);
+              if (idx >= 0) return Promise.resolve(queue.splice(idx, 1)[0]!);
+              return new Promise((res, rej) => {
+                const timer = setTimeout(() => rej(new Error(`timeout waiting for ${type}`)), 2000);
+                waiters.push({
+                  type,
+                  resolve: (m) => { clearTimeout(timer); res(m); },
+                });
+              });
+            },
+          });
+        });
+        ws.once("error", reject);
+      });
+
+    let mac: Awaited<ReturnType<typeof openDeviceWs>> | null = null;
+    let mac2: Awaited<ReturnType<typeof openDeviceWs>> | null = null;
+    let win: Awaited<ReturnType<typeof openDeviceWs>> | null = null;
+    try {
+      // Both Mac and Windows connect with the same raw clientId="default" — neither kicks the other
+      mac = await openDeviceWs("tok_mac", "default");
+      const macConn = await mac.nextOf("connected");
+      assert.strictEqual(macConn.deviceId, "dev-mac001");
+      assert.strictEqual(macConn.tabId, "default");
+
+      win = await openDeviceWs("tok_win", "default");
+      const winConn = await win.nextOf("connected");
+      assert.strictEqual(winConn.deviceId, "dev-win002");
+      assert.strictEqual(winConn.tabId, "default");
+
+      // Both clients stay connected simultaneously and report url/viewport via tab_meta & review
+      win.ws.send(JSON.stringify({
+        type: "tab_meta",
+        url: "https://192.168.66.193:5173/node",
+        viewport: { width: 2560, height: 1323, dpr: 1 },
+      }));
+      await sleep(30);
+
+      const tools = createBrowserTools({ run: (a, p) => multiServer.runBrowserAction(a, p) });
+      const listRes = JSON.parse((await tools.call("list_devices", {})).content[0].text);
+      assert.strictEqual(listRes.ok, true);
+      assert.strictEqual(listRes.result.devices.length, 2);
+      const winDev = listRes.result.devices.find((d: Record<string, unknown>) => d.deviceId === "dev-win002");
+      assert.strictEqual(winDev.url, "https://192.168.66.193:5173/node");
+      assert.deepStrictEqual(winDev.viewport, { width: 2560, height: 1323, dpr: 1 });
+
+      // Review from Windows auto-activates Windows and prepends Source Device header
+      const winRev = await rawRequest(mPort, {
+        method: "POST",
+        path: "/review",
+        headers: mHeaders("tok_win"),
+        body: { type: "review", clientId: "default", payload: { pageUrl: "https://localhost:5173/node", intent: "check win" } },
+      });
+      assert.strictEqual(winRev.status, 202);
+      assert.strictEqual(multiServer.router.activeClientId, "dev-win002:default");
+      assert.strictEqual(botReviews.length, 1);
+      assert.ok(botReviews[0]!.content.includes("Windows Chrome (dev-win002)"));
+
+      // Explicit device="mac" routes to Mac WITHOUT changing active device from Windows
+      const macPending = tools.call("take_visible_screenshot", { device: "mac" });
+      const macAction = await mac.nextOf("browser_action");
+      assert.strictEqual(macAction.action, "take_visible_screenshot");
+      assert.strictEqual("device" in (macAction.params as Record<string, unknown>), false);
+      await rawRequest(mPort, {
+        method: "POST",
+        path: "/browser-action-result",
+        headers: mHeaders("tok_mac"),
+        body: { requestId: macAction.requestId, ok: true, result: { from: "mac" } },
+      });
+      const macOut = JSON.parse((await macPending).content[0].text);
+      assert.deepStrictEqual(macOut, { ok: true, result: { from: "mac" } });
+      assert.strictEqual(multiServer.router.activeClientId, "dev-win002:default");
+
+      // Same device reconnecting replaces its own old socket with WS close code 4001 (replaced)
+      mac2 = await openDeviceWs("tok_mac", "default");
+      await mac2.nextOf("connected");
+      const closedInfo = await mac.closed;
+      assert.strictEqual(closedInfo.code, WS_CLOSE_REPLACED);
+      assert.strictEqual(closedInfo.reason, "replaced");
+    } finally {
+      mac?.ws.close();
+      mac2?.ws.close();
+      win?.ws.close();
+      await multiServer.stop();
+    }
+  });
 });
 
 /** Next SSE event of a type (active_client broadcasts from other tests may interleave). */

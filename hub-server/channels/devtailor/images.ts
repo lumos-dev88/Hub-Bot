@@ -12,6 +12,8 @@ import { getHubDir } from "../../config.js";
 
 export const MAX_IMAGE_BYTES = 8 * 1024 * 1024;
 export const MAX_IMAGES_PER_RESULT = 8;
+export const MAX_STORED_IMAGES = 200;
+export const IMAGE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 
 const EXT_BY_MIME: Record<string, string> = {
   "image/png": "png",
@@ -48,8 +50,57 @@ export function saveDataImage(dataUrl: string, dir: string = imagesDir()): SaveI
     const target = path.resolve(root, name);
     if (path.dirname(target) !== root) return { ok: false, reason: "path escapes images dir" };
     fs.writeFileSync(target, buf, { mode: 0o600 });
+    pruneOldImages(root);
     return { ok: true, path: target };
   } catch (err) {
     return { ok: false, reason: `write failed: ${err instanceof Error ? err.message : String(err)}` };
   }
+}
+
+/**
+ * Best-effort cleanup of old `shot-*` files in the images directory so screenshots
+ * never accumulate unboundedly. Never throws.
+ */
+export function pruneOldImages(
+  dir: string = imagesDir(),
+  opts: { maxFiles?: number; maxAgeMs?: number; now?: number } = {},
+): number {
+  const maxFiles = opts.maxFiles ?? MAX_STORED_IMAGES;
+  const maxAgeMs = opts.maxAgeMs ?? IMAGE_TTL_MS;
+  const now = opts.now ?? Date.now();
+  let removed = 0;
+  try {
+    const entries: Array<{ fullPath: string; mtimeMs: number }> = [];
+    for (const name of fs.readdirSync(dir)) {
+      if (!/^shot-[A-Za-z0-9_-]+\.[a-z]+$/.test(name)) continue;
+      const fullPath = path.join(dir, name);
+      try {
+        const stat = fs.statSync(fullPath);
+        if (!stat.isFile()) continue;
+        if (now - stat.mtimeMs > maxAgeMs) {
+          fs.unlinkSync(fullPath);
+          removed++;
+        } else {
+          entries.push({ fullPath, mtimeMs: stat.mtimeMs });
+        }
+      } catch {
+        // ignore races on individual files
+      }
+    }
+    if (entries.length > maxFiles) {
+      entries.sort((a, b) => a.mtimeMs - b.mtimeMs);
+      const excess = entries.length - maxFiles;
+      for (let i = 0; i < excess; i++) {
+        try {
+          fs.unlinkSync(entries[i]!.fullPath);
+          removed++;
+        } catch {
+          // ignore
+        }
+      }
+    }
+  } catch {
+    // ignore missing dir or permission issues
+  }
+  return removed;
 }

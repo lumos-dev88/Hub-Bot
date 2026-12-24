@@ -1,4 +1,5 @@
 export type BrowserActionName =
+  | 'list_devices'
   | 'take_visible_screenshot'
   | 'get_page_snapshot'
   | 'find_elements'

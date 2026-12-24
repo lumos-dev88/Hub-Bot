@@ -1,5 +1,5 @@
 import { Avatar, IconGauge, IconSparkle, IconRoute, IconCheck, IconActivity, IconTerminal, IconSettings, IconMore } from "./icons";
-import { CHANNEL_ICON } from "./channel_icons";
+import { getChannelIcon } from "./channel_icons";
 import { approveFromDashboard, denyFromDashboard } from "./api";
 import type { DesignAI, DesignApproval, DesignChannel } from "./adapter";
 
@@ -281,7 +281,7 @@ function OpsMode({ ais, channels, routerLog, approvalQueue, system }: OpsModePro
                         {ai.channels.map(cid => {
                           const chan = channels.find(c => c.id === cid);
                           if (!chan) return null;
-                          const ChanIcon = CHANNEL_ICON[chan.icon];
+                          const ChanIcon = getChannelIcon(chan.icon);
                           return <ChanIcon key={cid} size={13} style={{ color: 'var(--text-2)' }}/>;
                         })}
 	                        {ai.channels.length === 0 && <span style={{ color: 'var(--text-4)' }}>{ai.isChannel ? '全部' : '—'}</span>}
@@ -318,7 +318,7 @@ function OpsMode({ ais, channels, routerLog, approvalQueue, system }: OpsModePro
               </thead>
               <tbody>
                 {channels.map((c, i) => {
-                  const ChanIcon = CHANNEL_ICON[c.icon];
+                  const ChanIcon = getChannelIcon(c.icon);
                   const hc = healthColor(c.health);
                   return (
                     <tr key={c.id} style={{ ...opsStyles.tr, animation: `rowIn 300ms ease-out ${i * 40}ms both` }} className="hoverable">
@@ -371,9 +371,9 @@ function OpsMode({ ais, channels, routerLog, approvalQueue, system }: OpsModePro
               <tbody>
                 {routerLog.map((r, i) => {
                   const chan = channels.find(c => c.id === r.via);
-                  const ChanIcon = chan ? CHANNEL_ICON[chan.icon] : null;
+                  const ChanIcon = getChannelIcon(chan?.icon);
                   const ai = ais.find(a => a.id === r.ai);
-                  if (!chan || !ChanIcon || !ai) return null;
+                  if (!chan || !ai) return null;
                   return (
                     <tr key={i} style={opsStyles.tr} className="hoverable">
                       <td style={opsStyles.td}>{r.t}</td>

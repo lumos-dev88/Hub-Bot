@@ -4,9 +4,9 @@ import { createBrowserTools, listBrowserTools, NO_ACTIVE_TAB_HINT } from "./brow
 import { createBrowserToolDefinitions, isBrowserToolName } from "./browser-tool-definitions.js";
 
 describe("browser tools", () => {
-  it("lists 19 tools as MCP descriptors", () => {
+  it("lists 20 tools as MCP descriptors", () => {
     const tools = listBrowserTools();
-    assert.strictEqual(tools.length, 19);
+    assert.strictEqual(tools.length, 20);
     assert.strictEqual(tools.length, createBrowserToolDefinitions().length);
     for (const t of tools) {
       assert.ok(isBrowserToolName(t.name));

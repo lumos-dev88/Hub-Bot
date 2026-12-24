@@ -4,10 +4,11 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { spawn, type ChildProcess } from "node:child_process";
-import { shouldRejectUntrustedBrowserOrigin, trustedDashboardOrigins } from "./routes/dashboard.js";
+import { DEFAULT_HOST } from "./config.js";
+import { shouldRejectUntrustedBrowserOrigin, trustedDashboardCorsHeaders } from "./routes/dashboard.js";
 
 const HUB_SERVER_PATH = path.join(import.meta.dir, "hub.ts");
-const EVIL_ORIGIN = "https://evil.example";
+const LAN_ORIGIN = "http://192.168.66.193:9900";
 
 interface TestHub {
   child: ChildProcess;
@@ -36,7 +37,7 @@ async function getFreePort(): Promise<number> {
 
 async function startHub(token?: string): Promise<TestHub> {
   const port = await getFreePort();
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "forge-hub-origin-"));
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "forge-hub-lan-"));
   const channelsDir = path.join(tmpDir, "channels");
   fs.mkdirSync(channelsDir, { recursive: true });
   fs.writeFileSync(
@@ -94,62 +95,38 @@ afterEach(async () => {
   }
 });
 
-async function expectForbiddenFromEvilOrigin(hub: TestHub, pathname: string, init: RequestInit = {}): Promise<void> {
-  const headers = new Headers(init.headers);
-  headers.set("Origin", EVIL_ORIGIN);
-  if (hub.token) headers.set("Authorization", `Bearer ${hub.token}`);
-  const res = await fetch(`${hub.url}${pathname}`, { ...init, headers });
-  expect(res.status).toBe(403);
-  expect(await res.json()).toEqual({ success: false, error: "forbidden_origin" });
-}
-
-describe("browser Origin guard", () => {
-  test("does not trust arbitrary Host-derived origins", () => {
-    const req = new Request("http://evil.example:9900/lock", {
+describe("LAN access & unconstrained browser Origin", () => {
+  test("defaults to 0.0.0.0 and does not block LAN browser origins", () => {
+    expect(DEFAULT_HOST).toBe("0.0.0.0");
+    const req = new Request(`${LAN_ORIGIN}/lock`, {
       method: "POST",
-      headers: { Origin: "http://evil.example:9900" },
+      headers: { Origin: LAN_ORIGIN },
     });
     const url = new URL(req.url);
-
-    expect(trustedDashboardOrigins(url).has("http://evil.example:9900")).toBe(false);
-    expect(shouldRejectUntrustedBrowserOrigin(req, url, "/lock", false)).toBe(true);
+    expect(shouldRejectUntrustedBrowserOrigin(req, url, "/lock", false)).toBe(false);
+    expect(trustedDashboardCorsHeaders(req, url)).toEqual({
+      "Access-Control-Allow-Origin": LAN_ORIGIN,
+      "Vary": "Origin",
+    });
   });
 
-  test("rejects malicious browser origins in no-token mode", async () => {
+  test("allows LAN browser POST requests without Origin 403 block", async () => {
     const hub = await startHub();
-
-    await expectForbiddenFromEvilOrigin(hub, "/ws?instance=evil");
-    await expectForbiddenFromEvilOrigin(hub, "/homeland/stream");
-    await expectForbiddenFromEvilOrigin(hub, "/pending/not-there/approve", { method: "POST" });
-    await expectForbiddenFromEvilOrigin(hub, "/lock", { method: "POST" });
-  });
-
-  test("rejects malicious browser origins in token mode even with a valid token", async () => {
-    const hub = await startHub("test-token");
-
-    await expectForbiddenFromEvilOrigin(hub, "/ws?instance=evil");
-    await expectForbiddenFromEvilOrigin(hub, "/homeland/stream");
-    await expectForbiddenFromEvilOrigin(hub, "/pending/not-there/deny", { method: "POST" });
-    await expectForbiddenFromEvilOrigin(hub, "/unlock", { method: "POST" });
-  });
-
-  test("keeps no-Origin localhost calls available for CLI/curl compatibility", async () => {
-    const hub = await startHub();
-
-    const res = await fetch(`${hub.url}/lock`, { method: "POST" });
+    const res = await fetch(`${hub.url}/lock`, {
+      method: "POST",
+      headers: { Origin: LAN_ORIGIN },
+    });
     expect(res.status).toBe(200);
     expect(await res.json()).toMatchObject({ success: true, locked: true });
   });
 
-  test("echoes trusted dashboard origin for Homeland SSE", async () => {
+  test("echoes LAN Origin for Homeland SSE", async () => {
     const hub = await startHub();
-    const origin = `http://localhost:${new URL(hub.url).port}`;
-
     const res = await fetch(`${hub.url}/homeland/stream`, {
-      headers: { Origin: origin },
+      headers: { Origin: LAN_ORIGIN },
     });
     expect(res.status).toBe(200);
-    expect(res.headers.get("Access-Control-Allow-Origin")).toBe(origin);
+    expect(res.headers.get("Access-Control-Allow-Origin")).toBe(LAN_ORIGIN);
     expect(res.headers.get("Vary")).toBe("Origin");
     await res.body?.cancel();
   });

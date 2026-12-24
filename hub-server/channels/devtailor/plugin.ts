@@ -7,6 +7,7 @@
 import path from "node:path";
 import { ChannelStartSkipError } from "../../types.js";
 import { getHubDir, isLocked } from "../../config.js";
+import { getBotManager } from "../../bots/manager.js";
 import { getInstances, touchInstance } from "../../instance-manager.js";
 import { filterBySubscription } from "../../resolve.js";
 import { sendPermissionVerdict } from "../../approval.js";
@@ -95,6 +96,8 @@ function subscribedToDevTailor(instanceId: string): boolean {
 
 export interface DevTailorPluginOptions {
   port?: number;
+  host?: string;
+  allowLan?: boolean;
   /** Directory of sessions.db; default <FORGE_HUB_DIR>/devtailor. */
   dataDir?: string;
   /** Test hook: explicit instance selection, or newest when omitted. */
@@ -149,12 +152,84 @@ export function createDevTailorPlugin(opts: DevTailorPluginOptions = {}): DevTai
         return r.instanceId;
       };
       const isSubscribed = opts.isSubscribed ?? subscribedToDevTailor;
+      const botManager = getBotManager();
+      const bindHost = opts.host ?? process.env.DEVTAILOR_HOST ?? "0.0.0.0";
+      const allowLan = opts.allowLan ?? (bindHost !== "127.0.0.1");
       const serverOpts: DevTailorServerOptions = {
         store,
         listInstances: listDevTailorInstances,
         resolveInstance: (instanceId) => !isLocked() ? resolveInstance(instanceId) : null,
         isSubscribed: (instanceId) => !isLocked() && isSubscribed(instanceId),
         port: opts.port ?? (Number(process.env.DEVTAILOR_PORT) || DEFAULT_DEVTAILOR_PORT),
+        host: bindHost,
+        allowLan,
+        exchangePairCode: (code, deviceLabel) => {
+          const exchanged = botManager.store.exchangeDevTailorPairCode(code, deviceLabel);
+          if (!exchanged) return null;
+          const bot = botManager.store.getBot(exchanged.botId);
+          return { ...exchanged, botName: bot?.name };
+        },
+        verifyBotToken: (token) => {
+          const hit = botManager.store.verifyDevTailorToken(token);
+          if (!hit) return null;
+          const bot = botManager.store.getBot(hit.botId);
+          return { ...hit, botName: bot?.name };
+        },
+        getBotHistory: (botId, limit = 200) => {
+          const bot = botManager.store.getBot(botId);
+          const records = botManager.store.listMessages(botId, limit);
+          const messages = records
+            .map((m) => {
+              const marks = m.context?.marks?.map((mk) => ({
+                index: mk.index,
+                selector: mk.selector,
+                desc: mk.desc || mk.selector,
+                comment: mk.annotation || "",
+              }));
+              const markCount = marks?.length ?? 0;
+              const refCount = m.context?.references?.length ?? 0;
+              const imgCount = m.context?.imageCount ?? 0;
+              const text = (m.text || "").trim();
+              const content =
+                text ||
+                (markCount > 0
+                  ? `发送 ${markCount} 个标记${refCount > 0 ? ` · 参考 ${refCount}` : ""}`
+                  : refCount > 0
+                    ? `发送参考 ${refCount}`
+                    : imgCount > 0
+                      ? `发送 ${imgCount} 张图片`
+                      : "");
+              return {
+                id: m.id,
+                role: (m.role === "user" ? "user" : "assistant") as "user" | "assistant",
+                type: "text" as const,
+                content,
+                ...(marks && marks.length > 0 ? { marks } : {}),
+                ...(m.context ? { context: m.context } : {}),
+                timestamp: Date.parse(m.ts) || Date.now(),
+              };
+            })
+            .filter((m) => m.content.length > 0 || Boolean(m.marks?.length));
+          return {
+            botId,
+            botName: bot?.name || botId,
+            messages,
+          };
+        },
+        onBotReview: async ({ botId, clientId, content, displayText, context, onToolStatus, replySink }) => {
+          await botManager.dispatchPrompt(
+            botId,
+            content,
+            "devtailor",
+            clientId,
+            (ev) => {
+              if (ev.type === "tool_start") onToolStatus(ev.name ? `running:${ev.name}` : "running");
+              else if (ev.type === "tool_end") onToolStatus("idle");
+            },
+            replySink,
+            { displayText, context },
+          );
+        },
         activeClientGraceMs: opts.activeClientGraceMs,
         browserActionTimeoutMs: opts.browserActionTimeoutMs,
         approvalTimeoutMs: opts.approvalTimeoutMs,
@@ -164,9 +239,6 @@ export function createDevTailorPlugin(opts: DevTailorPluginOptions = {}): DevTai
         log: (m) => hub.log(m),
         onReview: (review) => {
           hub.pushMessage(inbound("review", review.turnId, review.clientId, review.pageUrl, review.content, target(review.instanceId), review.meta));
-        },
-        onCancel: ({ turnId, clientId, instanceId }) => {
-          hub.pushMessage(inbound("cancel", turnId, clientId, "", CANCEL_CONTENT, target(instanceId)));
         },
         // Sidebar approval verdict -> the hub-client instance that raised it (the same
         // `permission_response` relay the IM approval uses; see hub-server/approval.ts).
@@ -197,7 +269,7 @@ export function createDevTailorPlugin(opts: DevTailorPluginOptions = {}): DevTai
         const port = await s.start();
         server = s;
         setActiveDevTailorPlugin(plugin);
-        hub.log(`listening on 127.0.0.1:${port}`);
+        hub.log(`listening on ${bindHost}:${port}${allowLan ? " (LAN enabled)" : ""}`);
         hub.reportReady();
       } catch (err) {
         const code = (err as NodeJS.ErrnoException)?.code;

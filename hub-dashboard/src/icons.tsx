@@ -47,6 +47,21 @@ export const IconHomeland = ({ size = 16, ...p }: { size?: number; [k: string]: 
     <path d="M4 2 L16 2 L10 10 L16 10 L6 18 L10 10 L4 10 Z" fill="currentColor"/>
   </svg>
 );
+export const IconDevtailor = ({ size = 16, ...p }: { size?: number; [k: string]: unknown }) => (
+  <svg width={size} height={size} viewBox="0 0 24 24" fill="none" {...p}>
+    <path d="M5 4h6.5a8 8 0 0 1 0 16H5V4zm4 4v8h2.5a4 4 0 0 0 0-8H9z" fill="currentColor"/>
+    <path d="m16.5 3 1 2 2 1-2 1-1 2-1-2-2-1 2-1 1-2z" fill="currentColor" opacity=".65"/>
+  </svg>
+);
+export const IconChannel = ({ size = 16, ...p }: { size?: number; [k: string]: unknown }) => (
+  <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" {...p}>
+    <circle cx="12" cy="12" r="3"/>
+    <circle cx="5" cy="6" r="2"/>
+    <circle cx="19" cy="6" r="2"/>
+    <circle cx="12" cy="20" r="2"/>
+    <path d="m6.7 7.2 3 2.8m7.6-2.8-3 2.8M12 15v3"/>
+  </svg>
+);
 
 // Avatar with unique per-agent shapes
 interface AvatarAI {
