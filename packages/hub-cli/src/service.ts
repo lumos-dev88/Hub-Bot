@@ -581,11 +581,10 @@ export function syncHubService(opts: ServiceCommandOptions = {}): StagedPackageP
       if (fs.existsSync(plistPath)) {
         const uid = String(process.getuid?.() ?? os.userInfo().uid);
         try {
-          execCmd("launchctl", ["bootout", `gui/${uid}/${LAUNCHD_LABEL}`]);
+          execCmd("launchctl", ["kickstart", "-k", `gui/${uid}/${LAUNCHD_LABEL}`]);
         } catch {
-          // ignore
+          execCmd("launchctl", ["bootstrap", `gui/${uid}`, plistPath]);
         }
-        execCmd("launchctl", ["bootstrap", `gui/${uid}`, plistPath]);
         log("✓ Hub-Bot 服务已重启 (launchd)");
       }
     } else if (platform === "linux") {

@@ -549,6 +549,27 @@ describe("service unit renderers & isolated install/sync/uninstall", () => {
     expect(fs.readFileSync(synced.serverEntry, "utf-8")).toContain("server v2");
     expect(fs.existsSync(stagedNodeModule)).toBe(true);
 
+    // Verify darwin restart uses atomic `launchctl kickstart -k` and falls back to `bootstrap` if unloaded
+    const darwinCmds: string[] = [];
+    syncHubService({
+      cwd: fakeRepo,
+      homeDir: fakeHome,
+      hubDir: fakeHubDir,
+      launchAgentsDir: fakeLaunchAgents,
+      platform: "darwin",
+      manageOsService: true,
+      installDepsAndBuildWeb: false,
+      execCommand: (cmd, args) => {
+        darwinCmds.push(`${cmd} ${args.join(" ")}`);
+        if (args[0] === "kickstart") {
+          throw new Error("not loaded");
+        }
+      },
+      log: () => {},
+    });
+    expect(darwinCmds[0]).toContain("launchctl kickstart -k gui/");
+    expect(darwinCmds[1]).toContain("launchctl bootstrap gui/");
+
     // Uninstall removes package, service plist, and symlink while keeping state & api-token
     const uninstalled = uninstallHubService({
       homeDir: fakeHome,
