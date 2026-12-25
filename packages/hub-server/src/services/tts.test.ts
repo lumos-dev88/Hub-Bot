@@ -20,6 +20,7 @@ import {
   prepareTextForSpeech,
   resolveDashScopeTtsUrl,
   splitSpeechChunks,
+  stripLeadingId3v2,
   type ChannelVoiceTranscoder,
 } from "./tts.js";
 
@@ -766,5 +767,52 @@ describe("Three-channel sendVoice (WeChat / DingTalk / Feishu) & MCP send_channe
     expect(lockedToolRes?.content[0]?.text).toContain("Hub 已锁定");
 
     await manager.stopAll();
+  });
+
+  it("cleans file:// links, strips subsequent MP3 ID3v2 headers on concurrent chunk concat, and retries transient 5xx once", async () => {
+    const cleaned = prepareTextForSpeech(
+      "请查看 [tts.ts](file:///Users/demo/packages/hub-server/src/services/tts.ts#L10) 和 file:///tmp/a.log。",
+    );
+    expect(cleaned).toBe("请查看 tts.ts 和 链接。");
+
+    // Build synthetic MP3 frame with a 10+4=14 byte ID3v2 header ("ID3", ver 3.0, flags 0, size 4)
+    const id3Chunk1 = Buffer.concat([
+      Buffer.from([0x49, 0x44, 0x33, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x01, 0x02, 0x03, 0x04]),
+      Buffer.from("FRAME_A"),
+    ]);
+    const id3Chunk2 = Buffer.concat([
+      Buffer.from([0x49, 0x44, 0x33, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x05, 0x06, 0x07, 0x08]),
+      Buffer.from("FRAME_B"),
+    ]);
+    expect(stripLeadingId3v2(id3Chunk2).toString("utf8")).toBe("FRAME_B");
+
+    const dir = makeTempDir("hub-tts-retry-");
+    let calls = 0;
+    let failedOnce = false;
+    const tts = new TtsService({
+      hubDir: dir,
+      fetchImpl: async (_url, init) => {
+        calls += 1;
+        const body = JSON.parse(String(init?.body ?? "{}")) as { input?: { text?: string } };
+        const txt = body.input?.text ?? "";
+        // Simulate transient 502 on first chunk attempt -> must auto-retry once and succeed
+        if (txt.includes("第一段") && !failedOnce) {
+          failedOnce = true;
+          return new Response("gateway hiccup", { status: 502 });
+        }
+        const payload = txt.includes("第一段") ? id3Chunk1 : id3Chunk2;
+        const sse = `id:1\nevent:result\ndata:${JSON.stringify({ output: { audio: { data: payload.toString("base64") } } })}\n\n`;
+        return new Response(sse, { status: 200, headers: { "Content-Type": "text/event-stream" } });
+      },
+    });
+    tts.saveConfig({ enabled: true, apiKey: "test-key-retry" });
+
+    // 2 paragraphs each 160 chars (>200 total -> cleanly splits into 2 chunks)
+    const text = `${"第一段测试文本。".repeat(20)}\n${"第二段测试文本。".repeat(20)}`;
+    const res = await tts.synthesize({ text, format: "mp3" });
+    expect(res.chunks).toBe(2);
+    expect(calls).toBe(3); // 1 fail + 1 retry + 1 second chunk
+    // Result keeps ID3 header on first chunk, strips ID3 header on second chunk, preserves order!
+    expect(res.audio.equals(Buffer.concat([id3Chunk1, Buffer.from("FRAME_B")]))).toBe(true);
   });
 });

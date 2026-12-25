@@ -8,6 +8,7 @@ import {
   apiErrorFromUnknown,
   resolveRequestId,
 } from "../core/http.js";
+import { createLogger, redactSensitiveText } from "../core/logger.js";
 import {
   nullishToUndefined,
   parseBodyWithSchema,
@@ -17,6 +18,8 @@ import {
 } from "../core/schema.js";
 import { getBotManager, type BotRuntimeManager } from "../bots/manager.js";
 import { TTS_MAX_TEXT_LENGTH } from "../services/tts.js";
+
+const ttsRouteLogger = createLogger({ module: "tts" });
 
 const DEFAULT_TEST_TEXT = "你好，语音朗读已配置就绪。";
 
@@ -127,6 +130,15 @@ export async function handleTtsRoutes(
 
     return apiError(requestId, 404, "ROUTE_NOT_FOUND", `未找到路由: ${req.method} ${routePath}`);
   } catch (err) {
+    const code = err instanceof AppError ? err.code : "INTERNAL_ERROR";
+    const status = err instanceof AppError ? err.status : 500;
+    ttsRouteLogger.warn("TTS 路由请求失败", {
+      requestId,
+      path: routePath,
+      status,
+      code,
+      err: redactSensitiveText(err instanceof Error ? err.message : String(err), 240),
+    });
     return apiErrorFromUnknown(requestId, err);
   }
 }

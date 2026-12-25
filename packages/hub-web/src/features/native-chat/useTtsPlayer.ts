@@ -1,11 +1,15 @@
 /**
- * Hub-Bot Web — Global Single-Instance Chat TTS Player (`contract/tts-voice-v1`)
+ * Hub-Bot Web — Global Single-Instance Streaming Chat TTS Player (`contract/tts-voice-v1`)
  *
- * Guarantees:
- *   - Strictly one active audio playback across the entire workspace
- *   - Switching messages cancels any in-flight synthesis request and stops previous audio
- *   - Bounded client-side Blob URL LRU cache (max 12 entries) with deterministic `revokeObjectURL`
- *   - Pure controller class exported for deterministic unit testing without DOM hacks
+ * Upgrades long-reply playback from blocking full-buffer wait to true low-latency
+ * streaming sentence-queue playback:
+ *   - First segment is kept short (<= 70 chars) so playback begins in ~1.5-2.5s
+ *   - Subsequent segments (<= 160 chars) are prefetched in the background while current
+ *     segment plays, transitioning seamlessly on `ended`
+ *   - Strictly one active playback globally; switching/stopping aborts all in-flight fetches
+ *   - Per-segment LRU Blob URL cache (max 36 entries) with deterministic `revokeObjectURL`
+ *   - Granular selector hooks (`useIsTtsMessageActive`, `useTtsMessageState`) keep sibling rows
+ *     from re-rendering on 250ms `timeupdate` ticks
  */
 
 import { useCallback, useSyncExternalStore } from "react";
@@ -19,6 +23,8 @@ export interface TtsPlayerSnapshot {
   status: TtsPlaybackStatus;
   currentTime: number;
   duration: number;
+  segmentIndex: number;
+  segmentCount: number;
   errorMessage: string | null;
   errorCode: string | null;
 }
@@ -35,13 +41,18 @@ export interface MinimalAudioElement {
 
 export interface TtsPlayerControllerOptions {
   maxCacheEntries?: number;
+  firstSegmentMaxLen?: number;
+  nextSegmentMaxLen?: number;
   speakFn?: (input: TtsSpeakInput) => Promise<TtsAudioResult>;
   createAudio?: () => MinimalAudioElement;
   createObjectUrl?: (blob: Blob) => string;
   revokeObjectUrl?: (url: string) => void;
 }
 
-const DEFAULT_MAX_CACHE_ENTRIES = 12;
+const DEFAULT_MAX_CACHE_ENTRIES = 36;
+const DEFAULT_FIRST_SEGMENT_MAX_LEN = 70;
+const DEFAULT_NEXT_SEGMENT_MAX_LEN = 160;
+const MAX_STREAMING_TOTAL_CHARS = 6000;
 
 export function formatAudioTime(seconds: number): string {
   if (!Number.isFinite(seconds) || seconds <= 0) return "0:00";
@@ -51,9 +62,151 @@ export function formatAudioTime(seconds: number): string {
   return `${mins}:${String(secs).padStart(2, "0")}`;
 }
 
-function buildCacheKey(messageId: string, text: string): string {
-  const normalized = text.trim();
-  return `${messageId}::${normalized.length}::${normalized.slice(0, 80)}::${normalized.slice(-40)}`;
+export function cleanTextForClientSpeech(rawText: string): string {
+  let text = String(rawText ?? "").replace(/\r\n/g, "\n");
+  text = text.replace(/```[\s\S]*?```/g, "\n此处包含代码片段，请查看屏幕。\n");
+  text = text.replace(/```[\s\S]*$/g, "\n此处包含代码片段，请查看屏幕。\n");
+  text = text.replace(/`([^`\n]+)`/g, "$1");
+  text = text.replace(/!\[([^\]]*)\]\([^)]*\)/g, "$1");
+  text = text.replace(
+    /\[([^\]]+)\]\((?:https?:\/\/|file:\/\/|conversation:\/\/|\/|#)[^)]*\)/gi,
+    "$1",
+  );
+  text = text.replace(/(?:https?|file):\/\/[^\s<>()[\]"'）】》，。！？；、]+/gi, "链接");
+
+  const lines = text.split("\n").map((line) => {
+    const trimmed = line.trim();
+    if (!trimmed) return "";
+    if (/^([-*_])\1{2,}$/.test(trimmed)) return "";
+    if (/^\|?[\s:-]+\|[\s|:-]*$/.test(trimmed)) return "";
+    let cleaned = line;
+    cleaned = cleaned.replace(/^\s*#{1,6}\s+/, "");
+    cleaned = cleaned.replace(/^\s*(?:>\s?)+/, "");
+    cleaned = cleaned.replace(/^\s*[-*+•]\s+(?:\[[ xX]\]\s+)?/, "");
+    cleaned = cleaned.replace(/^\s*\d+[.)]\s+/, "");
+    if (cleaned.includes("|")) {
+      cleaned = cleaned
+        .replace(/^\s*\|/, "")
+        .replace(/\|\s*$/, "")
+        .replace(/\s*\|\s*/g, "，");
+    }
+    return cleaned;
+  });
+
+  text = lines.join("\n");
+  text = text.replace(/\*\*([^*]+)\*\*/g, "$1");
+  text = text.replace(/__([^_]+)__/g, "$1");
+  text = text.replace(/~~([^~]+)~~/g, "$1");
+  text = text
+    .replace(/[ \t]+/g, " ")
+    .replace(/\n{3,}/g, "\n\n")
+    .split("\n")
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0)
+    .join("\n")
+    .trim();
+
+  if (text.length > MAX_STREAMING_TOTAL_CHARS) {
+    text = text.slice(0, MAX_STREAMING_TOTAL_CHARS);
+  }
+  return text;
+}
+
+function splitLongUnit(text: string, maxLen: number): string[] {
+  const trimmed = text.trim();
+  if (!trimmed) return [];
+  if (trimmed.length <= maxLen) return [trimmed];
+
+  const clauses = trimmed.match(/[^，,、：:]+[，,、：:]*/g) ?? [trimmed];
+  const out: string[] = [];
+  let buf = "";
+
+  for (const raw of clauses) {
+    const c = raw.trim();
+    if (!c) continue;
+    if (c.length > maxLen) {
+      if (buf.trim()) {
+        out.push(buf.trim());
+        buf = "";
+      }
+      for (let i = 0; i < c.length; i += maxLen) {
+        const piece = c.slice(i, i + maxLen).trim();
+        if (piece) out.push(piece);
+      }
+      continue;
+    }
+    if (buf && buf.length + c.length > maxLen) {
+      out.push(buf.trim());
+      buf = c;
+    } else {
+      buf = buf ? `${buf}${c}` : c;
+    }
+  }
+  if (buf.trim()) out.push(buf.trim());
+  return out;
+}
+
+/**
+ * Splits cleaned text into low-latency streaming segments:
+ *   - First segment is kept compact (`firstMaxLen`, default 70) for fast first-audio start
+ *   - Subsequent segments pack naturally up to `nextMaxLen` (default 160) for smooth continuity
+ */
+export function splitTextForStreamingSpeech(
+  rawText: string,
+  firstMaxLen = DEFAULT_FIRST_SEGMENT_MAX_LEN,
+  nextMaxLen = DEFAULT_NEXT_SEGMENT_MAX_LEN,
+): string[] {
+  const cleaned = cleanTextForClientSpeech(rawText);
+  if (!cleaned) return [];
+  if (cleaned.length <= firstMaxLen) return [cleaned];
+
+  const sentences: string[] = [];
+  for (const para of cleaned.split(/\n+/)) {
+    const p = para.trim();
+    if (!p) continue;
+    const parts = p.match(/[^。！？；.!?;…\n]+[。！？；.!?;…]*["'”’）)]*/g) ?? [p];
+    for (const part of parts) {
+      const s = part.trim();
+      if (s) sentences.push(s);
+    }
+  }
+
+  const segments: string[] = [];
+  let current = "";
+  const currentLimit = () => (segments.length === 0 ? firstMaxLen : nextMaxLen);
+
+  const flush = () => {
+    if (current.trim()) {
+      segments.push(current.trim());
+      current = "";
+    }
+  };
+
+  for (const sentence of sentences) {
+    const limit = currentLimit();
+    if (sentence.length > limit) {
+      flush();
+      const subUnits = splitLongUnit(sentence, currentLimit());
+      for (const u of subUnits) {
+        segments.push(u);
+      }
+      continue;
+    }
+    if (current && current.length + sentence.length > limit) {
+      flush();
+      current = sentence;
+    } else {
+      current = current ? `${current}${sentence}` : sentence;
+    }
+  }
+  flush();
+
+  return segments;
+}
+
+function buildSegmentCacheKey(segmentText: string): string {
+  const normalized = segmentText.trim();
+  return `${normalized.length}::${normalized.slice(0, 60)}::${normalized.slice(-40)}`;
 }
 
 const IDLE_SNAPSHOT: TtsPlayerSnapshot = {
@@ -61,6 +214,8 @@ const IDLE_SNAPSHOT: TtsPlayerSnapshot = {
   status: "idle",
   currentTime: 0,
   duration: 0,
+  segmentIndex: 0,
+  segmentCount: 0,
   errorMessage: null,
   errorCode: null,
 };
@@ -70,17 +225,21 @@ export class TtsPlayerController {
   private readonly listeners = new Set<() => void>();
   private readonly cache = new Map<string, string>();
   private readonly maxCacheEntries: number;
+  private readonly firstSegmentMaxLen: number;
+  private readonly nextSegmentMaxLen: number;
   private readonly speakFn: (input: TtsSpeakInput) => Promise<TtsAudioResult>;
   private readonly createAudio: () => MinimalAudioElement;
   private readonly createObjectUrl: (blob: Blob) => string;
   private readonly revokeObjectUrl: (url: string) => void;
 
   private audio: MinimalAudioElement | null = null;
-  private abortController: AbortController | null = null;
+  private activeAbortControllers = new Set<AbortController>();
   private runSeq = 0;
 
   constructor(opts: TtsPlayerControllerOptions = {}) {
     this.maxCacheEntries = Math.max(1, opts.maxCacheEntries ?? DEFAULT_MAX_CACHE_ENTRIES);
+    this.firstSegmentMaxLen = Math.max(20, opts.firstSegmentMaxLen ?? DEFAULT_FIRST_SEGMENT_MAX_LEN);
+    this.nextSegmentMaxLen = Math.max(40, opts.nextSegmentMaxLen ?? DEFAULT_NEXT_SEGMENT_MAX_LEN);
     this.speakFn = opts.speakFn ?? apiSpeakTts;
     this.createAudio =
       opts.createAudio ??
@@ -121,12 +280,16 @@ export class TtsPlayerController {
     this.audio = null;
   }
 
+  private abortAllFetches(): void {
+    for (const controller of this.activeAbortControllers) {
+      controller.abort();
+    }
+    this.activeAbortControllers.clear();
+  }
+
   stop(): void {
     this.runSeq += 1;
-    if (this.abortController) {
-      this.abortController.abort();
-      this.abortController = null;
-    }
+    this.abortAllFetches();
     this.detachAudio();
     if (
       this.snapshot.activeMessageId !== null ||
@@ -176,9 +339,42 @@ export class TtsPlayerController {
     }
   }
 
+  private fetchSegmentUrl(segmentText: string, mySeq: number): Promise<string | null> {
+    const cacheKey = buildSegmentCacheKey(segmentText);
+    const cached = this.getCachedUrl(cacheKey);
+    if (cached) {
+      return Promise.resolve(cached);
+    }
+
+    const controller = new AbortController();
+    this.activeAbortControllers.add(controller);
+
+    return this.speakFn({ text: segmentText, signal: controller.signal })
+      .then((result) => {
+        this.activeAbortControllers.delete(controller);
+        if (mySeq !== this.runSeq || controller.signal.aborted) {
+          return null;
+        }
+        const url = this.createObjectUrl(result.blob);
+        this.putCachedUrl(cacheKey, url);
+        return url;
+      })
+      .catch((err) => {
+        this.activeAbortControllers.delete(controller);
+        if (mySeq !== this.runSeq || controller.signal.aborted) {
+          return null;
+        }
+        throw err;
+      });
+  }
+
   async toggleSpeak(messageId: string, text: string): Promise<void> {
-    const trimmed = text.trim();
-    if (!trimmed) return;
+    const segments = splitTextForStreamingSpeech(
+      text,
+      this.firstSegmentMaxLen,
+      this.nextSegmentMaxLen,
+    );
+    if (segments.length === 0) return;
 
     // Clicking the currently loading or playing message stops it immediately
     if (
@@ -189,143 +385,157 @@ export class TtsPlayerController {
       return;
     }
 
-    // Cancel previous synthesis & stop previous playback before starting new one
     this.stop();
     const mySeq = ++this.runSeq;
-    const cacheKey = buildCacheKey(messageId, trimmed);
-    const cachedUrl = this.getCachedUrl(cacheKey);
+    const prefetched = new Map<number, Promise<string | null>>();
 
-    let audioUrl = cachedUrl;
-    if (!audioUrl) {
-      const controller = new AbortController();
-      this.abortController = controller;
+    const ensureSegmentPromise = (idx: number): Promise<string | null> => {
+      let existing = prefetched.get(idx);
+      if (!existing) {
+        existing = this.fetchSegmentUrl(segments[idx]!, mySeq);
+        // Prevent unhandled rejections if a background prefetch fails before it becomes active
+        existing.catch(() => {});
+        prefetched.set(idx, existing);
+      }
+      return existing;
+    };
+
+    const failRun = (err: unknown) => {
+      if (mySeq !== this.runSeq) return;
+      this.abortAllFetches();
+      this.detachAudio();
+      const errorCode = err instanceof HubApiClientError ? err.code : null;
+      const errorMessage =
+        err instanceof Error && err.message ? err.message : "语音合成失败，请稍后重试";
       this.setSnapshot({
         activeMessageId: messageId,
-        status: "loading",
+        status: "error",
         currentTime: 0,
         duration: 0,
+        segmentIndex: 0,
+        segmentCount: segments.length,
+        errorMessage,
+        errorCode,
+      });
+    };
+
+    const playSegmentAt = async (idx: number): Promise<void> => {
+      if (mySeq !== this.runSeq) return;
+      if (idx >= segments.length) {
+        this.audio = null;
+        this.setSnapshot({ ...IDLE_SNAPSHOT });
+        return;
+      }
+
+      const segmentText = segments[idx]!;
+      const cacheHit = this.getCachedUrl(buildSegmentCacheKey(segmentText));
+      if (!cacheHit) {
+        this.setSnapshot({
+          activeMessageId: messageId,
+          status: "loading",
+          currentTime: 0,
+          duration: 0,
+          segmentIndex: idx,
+          segmentCount: segments.length,
+          errorMessage: null,
+          errorCode: null,
+        });
+      }
+
+      let audioUrl: string | null;
+      try {
+        audioUrl = await ensureSegmentPromise(idx);
+      } catch (err) {
+        failRun(err);
+        return;
+      }
+
+      if (!audioUrl || mySeq !== this.runSeq) return;
+
+      // Kick off prefetch for the next segment while the current segment plays
+      if (idx + 1 < segments.length) {
+        ensureSegmentPromise(idx + 1);
+      }
+
+      let audio: MinimalAudioElement;
+      try {
+        audio = this.createAudio();
+      } catch (err) {
+        failRun(err);
+        return;
+      }
+
+      this.detachAudio();
+      this.audio = audio;
+      audio.src = audioUrl;
+
+      const cleanupListeners = () => {
+        audio.removeEventListener("loadedmetadata", onMetadata);
+        audio.removeEventListener("timeupdate", onTimeUpdate);
+        audio.removeEventListener("ended", onEnded);
+        audio.removeEventListener("error", onError);
+      };
+
+      const onMetadata = () => {
+        if (mySeq !== this.runSeq || this.audio !== audio) return;
+        const dur = Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : 0;
+        this.setSnapshot({ ...this.snapshot, duration: dur });
+      };
+
+      const onTimeUpdate = () => {
+        if (mySeq !== this.runSeq || this.audio !== audio) return;
+        const cur = Number.isFinite(audio.currentTime) && audio.currentTime >= 0 ? audio.currentTime : 0;
+        const dur =
+          Number.isFinite(audio.duration) && audio.duration > 0
+            ? audio.duration
+            : this.snapshot.duration;
+        this.setSnapshot({ ...this.snapshot, currentTime: cur, duration: dur });
+      };
+
+      const onEnded = () => {
+        cleanupListeners();
+        if (mySeq !== this.runSeq || this.audio !== audio) return;
+        this.audio = null;
+        if (idx + 1 < segments.length) {
+          void playSegmentAt(idx + 1);
+        } else {
+          this.setSnapshot({ ...IDLE_SNAPSHOT });
+        }
+      };
+
+      const onError = () => {
+        cleanupListeners();
+        if (mySeq !== this.runSeq || this.audio !== audio) return;
+        failRun(new Error("音频播放失败，请重试"));
+      };
+
+      audio.addEventListener("loadedmetadata", onMetadata);
+      audio.addEventListener("timeupdate", onTimeUpdate);
+      audio.addEventListener("ended", onEnded);
+      audio.addEventListener("error", onError);
+
+      this.setSnapshot({
+        activeMessageId: messageId,
+        status: "playing",
+        currentTime: 0,
+        duration: Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : 0,
+        segmentIndex: idx,
+        segmentCount: segments.length,
         errorMessage: null,
         errorCode: null,
       });
 
       try {
-        const result = await this.speakFn({ text: trimmed, signal: controller.signal });
-        if (mySeq !== this.runSeq || controller.signal.aborted) {
-          return;
-        }
-        this.abortController = null;
-        audioUrl = this.createObjectUrl(result.blob);
-        this.putCachedUrl(cacheKey, audioUrl);
+        await audio.play();
       } catch (err) {
-        if (mySeq !== this.runSeq || controller.signal.aborted) {
-          return;
-        }
-        this.abortController = null;
-        const errorCode = err instanceof HubApiClientError ? err.code : null;
-        const errorMessage =
-          err instanceof Error && err.message ? err.message : "语音合成失败，请稍后重试";
-        this.setSnapshot({
-          activeMessageId: messageId,
-          status: "error",
-          currentTime: 0,
-          duration: 0,
-          errorMessage,
-          errorCode,
-        });
-        return;
+        cleanupListeners();
+        failRun(
+          err instanceof Error && err.message ? err : new Error("浏览器阻止了音频播放"),
+        );
       }
-    }
-
-    if (mySeq !== this.runSeq) return;
-
-    let audio: MinimalAudioElement;
-    try {
-      audio = this.createAudio();
-    } catch (err) {
-      this.setSnapshot({
-        activeMessageId: messageId,
-        status: "error",
-        currentTime: 0,
-        duration: 0,
-        errorMessage: err instanceof Error ? err.message : "无法初始化音频播放器",
-        errorCode: null,
-      });
-      return;
-    }
-
-    this.audio = audio;
-    audio.src = audioUrl;
-
-    const cleanupListeners = () => {
-      audio.removeEventListener("loadedmetadata", onMetadata);
-      audio.removeEventListener("timeupdate", onTimeUpdate);
-      audio.removeEventListener("ended", onEnded);
-      audio.removeEventListener("error", onError);
     };
 
-    const onMetadata = () => {
-      if (mySeq !== this.runSeq || this.audio !== audio) return;
-      const dur = Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : 0;
-      this.setSnapshot({ ...this.snapshot, duration: dur });
-    };
-
-    const onTimeUpdate = () => {
-      if (mySeq !== this.runSeq || this.audio !== audio) return;
-      const cur = Number.isFinite(audio.currentTime) && audio.currentTime >= 0 ? audio.currentTime : 0;
-      const dur = Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : this.snapshot.duration;
-      this.setSnapshot({ ...this.snapshot, currentTime: cur, duration: dur });
-    };
-
-    const onEnded = () => {
-      cleanupListeners();
-      if (mySeq !== this.runSeq || this.audio !== audio) return;
-      this.audio = null;
-      this.setSnapshot({ ...IDLE_SNAPSHOT });
-    };
-
-    const onError = () => {
-      cleanupListeners();
-      if (mySeq !== this.runSeq || this.audio !== audio) return;
-      this.audio = null;
-      this.setSnapshot({
-        activeMessageId: messageId,
-        status: "error",
-        currentTime: 0,
-        duration: 0,
-        errorMessage: "音频播放失败，请重试",
-        errorCode: null,
-      });
-    };
-
-    audio.addEventListener("loadedmetadata", onMetadata);
-    audio.addEventListener("timeupdate", onTimeUpdate);
-    audio.addEventListener("ended", onEnded);
-    audio.addEventListener("error", onError);
-
-    this.setSnapshot({
-      activeMessageId: messageId,
-      status: "playing",
-      currentTime: 0,
-      duration: Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : 0,
-      errorMessage: null,
-      errorCode: null,
-    });
-
-    try {
-      await audio.play();
-    } catch (err) {
-      cleanupListeners();
-      if (mySeq !== this.runSeq) return;
-      this.audio = null;
-      this.setSnapshot({
-        activeMessageId: messageId,
-        status: "error",
-        currentTime: 0,
-        duration: 0,
-        errorMessage: err instanceof Error && err.message ? err.message : "浏览器阻止了音频播放",
-        errorCode: null,
-      });
-    }
+    await playSegmentAt(0);
   }
 }
 
@@ -336,6 +546,8 @@ export interface MessageTtsState {
   status: TtsPlaybackStatus;
   currentTime: number;
   duration: number;
+  segmentIndex: number;
+  segmentCount: number;
   errorMessage: string | null;
   errorCode: string | null;
 }
@@ -345,6 +557,8 @@ const INACTIVE_MESSAGE_TTS_STATE: MessageTtsState = Object.freeze({
   status: "idle",
   currentTime: 0,
   duration: 0,
+  segmentIndex: 0,
+  segmentCount: 0,
   errorMessage: null,
   errorCode: null,
 });
@@ -394,6 +608,8 @@ export function useTtsMessageState(messageId: string): MessageTtsState & {
     status: activeSnap.status,
     currentTime: activeSnap.currentTime,
     duration: activeSnap.duration,
+    segmentIndex: activeSnap.segmentIndex,
+    segmentCount: activeSnap.segmentCount,
     errorMessage: activeSnap.errorMessage,
     errorCode: activeSnap.errorCode,
     toggleSpeak,

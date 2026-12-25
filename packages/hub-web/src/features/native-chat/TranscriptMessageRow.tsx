@@ -169,6 +169,8 @@ function MessageSpeakControl({
     status: myStatus,
     currentTime,
     duration,
+    segmentIndex,
+    segmentCount,
     errorMessage,
     errorCode,
     toggleSpeak,
@@ -204,17 +206,24 @@ function MessageSpeakControl({
         {myStatus === "loading" ? (
           <>
             <Loader2 className="size-3 animate-spin text-[#0071E3]" />
-            <span>合成中</span>
+            <span>
+              {segmentCount > 1 ? `缓冲 ${segmentIndex + 1}/${segmentCount}` : "合成中"}
+            </span>
           </>
         ) : myStatus === "playing" ? (
           <>
             <Square className="size-2.5 fill-current" />
             <span>停止</span>
-            {duration > 0 && (
+            {segmentCount > 1 ? (
+              <span className="tabular-nums opacity-80">
+                {segmentIndex + 1}/{segmentCount}
+                {duration > 0 ? ` · ${formatAudioTime(currentTime)}` : ""}
+              </span>
+            ) : duration > 0 ? (
               <span className="tabular-nums opacity-80">
                 {formatAudioTime(currentTime)} / {formatAudioTime(duration)}
               </span>
-            )}
+            ) : null}
           </>
         ) : (
           <Volume2 className="size-3.5" />

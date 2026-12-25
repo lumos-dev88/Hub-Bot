@@ -153,7 +153,9 @@ export const DEFAULT_TTS_CONFIG: Readonly<TtsConfig> = {
 };
 
 export const TTS_MAX_TEXT_LENGTH = 6000;
-export const TTS_CHUNK_MAX_LENGTH = 450;
+export const TTS_CHUNK_MAX_LENGTH = 200;
+const TTS_CONCURRENCY = 2;
+const TTS_IDLE_TIMEOUT_MS = 30_000;
 const TTS_MAX_AUDIO_BYTES = 25 * 1024 * 1024;
 const TTS_LRU_MAX_ENTRIES = 40;
 const TTS_LRU_MAX_BYTES = 32 * 1024 * 1024;
@@ -424,12 +426,12 @@ export function prepareTextForSpeech(rawText: string): string {
   // 2. Unwrap inline code backticks
   text = text.replace(/`([^`\n]+)`/g, "$1");
 
-  // 3. Markdown images & links -> keep readable text
+  // 3. Markdown images & links -> keep readable text (covers http/https/file/conversation/relative/anchor)
   text = text.replace(/!\[([^\]]*)\]\([^)]*\)/g, "$1");
-  text = text.replace(/\[([^\]]+)\]\((?:https?:\/\/|\/|#)[^)]*\)/g, "$1");
+  text = text.replace(/\[([^\]]+)\]\((?:https?:\/\/|file:\/\/|conversation:\/\/|\/|#)[^)]*\)/gi, "$1");
 
-  // 4. Bare URLs -> "链接"
-  text = text.replace(/https?:\/\/[^\s<>()[\]"'）】》]+/gi, "链接");
+  // 4. Bare URLs & file URLs -> "链接" (never swallow trailing CJK punctuation)
+  text = text.replace(/(?:https?|file):\/\/[^\s<>()[\]"'）】》，。！？；、]+/gi, "链接");
 
   // 5. Process line-oriented Markdown syntax (tables, headings, blockquotes, hr, list markers)
   const lines = text.split("\n").map((line) => {
@@ -603,6 +605,32 @@ function contentTypeForFormat(format: TtsAudioFormat): string {
     default:
       return "audio/mpeg";
   }
+}
+
+/**
+ * Strip leading ID3v2 tag header from subsequent MP3 chunks before concatenation so
+ * browsers and decoders see a single clean MP3 stream without mid-stream ID3 frames.
+ */
+export function stripLeadingId3v2(buf: Buffer): Buffer {
+  if (buf.length < 10) return buf;
+  if (buf[0] !== 0x49 || buf[1] !== 0x44 || buf[2] !== 0x33) return buf; // "ID3"
+  const flags = buf[5]!;
+  const tagSize =
+    ((buf[6]! & 0x7f) << 21) |
+    ((buf[7]! & 0x7f) << 14) |
+    ((buf[8]! & 0x7f) << 7) |
+    (buf[9]! & 0x7f);
+  const footerSize = (flags & 0x10) !== 0 ? 10 : 0;
+  const totalHeader = 10 + tagSize + footerSize;
+  if (totalHeader >= buf.length) return buf;
+  return buf.subarray(totalHeader);
+}
+
+function concatAudioBuffers(buffers: Buffer[], format: TtsAudioFormat): Buffer {
+  if (buffers.length === 1) return buffers[0]!;
+  if (format !== "mp3") return Buffer.concat(buffers);
+  const normalized = buffers.map((b, idx) => (idx === 0 ? b : stripLeadingId3v2(b)));
+  return Buffer.concat(normalized);
 }
 
 function clampNumber(value: unknown, min: number, max: number, fallback: number): number {
@@ -920,37 +948,62 @@ export class TtsService {
 
     if (builtinReady) {
       provider = cfg.providerType;
-      const buffers: Buffer[] = [];
+      const results = new Array<Buffer>(chunks.length);
+      let nextIdx = 0;
       let totalSize = 0;
 
-      for (const chunk of chunks) {
-        if (opts.signal?.aborted) {
-          throw new AppError(502, "TTS_UPSTREAM_ERROR", "语音合成请求已取消");
+      const synthesizeOne = async (chunk: string): Promise<Buffer> => {
+        let lastErr: unknown;
+        for (let attempt = 0; attempt < 2; attempt += 1) {
+          if (opts.signal?.aborted) {
+            throw new AppError(502, "TTS_UPSTREAM_ERROR", "语音合成请求已取消");
+          }
+          try {
+            return cfg.providerType === "dashscope"
+              ? await this.synthesizeDashScopeChunk(cfg, {
+                  text: chunk,
+                  voice,
+                  speechRate,
+                  format,
+                  signal: opts.signal,
+                })
+              : await this.synthesizeOpenAiChunk(cfg, {
+                  text: chunk,
+                  voice,
+                  speechRate,
+                  format,
+                  signal: opts.signal,
+                });
+          } catch (err) {
+            lastErr = err;
+            if (opts.signal?.aborted || attempt >= 1) throw err;
+            // Retry once on transient upstream 5xx / timeout errors
+            const isRetryable =
+              err instanceof AppError &&
+              err.code === "TTS_UPSTREAM_ERROR" &&
+              !/HTTP 4\d\d/.test(err.message);
+            if (!isRetryable) throw err;
+          }
         }
-        const chunkAudio =
-          cfg.providerType === "dashscope"
-            ? await this.synthesizeDashScopeChunk(cfg, {
-                text: chunk,
-                voice,
-                speechRate,
-                format,
-                signal: opts.signal,
-              })
-            : await this.synthesizeOpenAiChunk(cfg, {
-                text: chunk,
-                voice,
-                speechRate,
-                format,
-                signal: opts.signal,
-              });
-        totalSize += chunkAudio.length;
-        if (totalSize > TTS_MAX_AUDIO_BYTES) {
-          throw new AppError(502, "TTS_UPSTREAM_ERROR", "合成音频体积超过 25MB 安全上限");
-        }
-        buffers.push(chunkAudio);
-      }
+        throw lastErr;
+      };
 
-      audio = buffers.length === 1 ? buffers[0]! : Buffer.concat(buffers);
+      const workerCount = Math.min(TTS_CONCURRENCY, chunks.length);
+      const workers = Array.from({ length: workerCount }, async () => {
+        while (true) {
+          const idx = nextIdx++;
+          if (idx >= chunks.length) return;
+          const chunkAudio = await synthesizeOne(chunks[idx]!);
+          totalSize += chunkAudio.length;
+          if (totalSize > TTS_MAX_AUDIO_BYTES) {
+            throw new AppError(502, "TTS_UPSTREAM_ERROR", "合成音频体积超过 25MB 安全上限");
+          }
+          results[idx] = chunkAudio;
+        }
+      });
+
+      await Promise.all(workers);
+      audio = concatAudioBuffers(results, format);
     } else {
       if (format !== "mp3") {
         throw new AppError(
@@ -1054,15 +1107,34 @@ export class TtsService {
     this.cacheTotalBytes += size;
   }
 
-  private createTimeoutSignal(timeoutSeconds: number, external?: AbortSignal): {
+  private createTimeoutSignal(
+    timeoutSeconds: number,
+    external?: AbortSignal,
+    opts?: { slidingIdleMs?: number },
+  ): {
     signal: AbortSignal;
+    touch: () => void;
     cleanup: () => void;
   } {
     const controller = new AbortController();
-    const timer = setTimeout(() => {
-      controller.abort(new Error(`TTS 上游请求超时 (${timeoutSeconds}s)`));
-    }, Math.max(5, timeoutSeconds) * 1000);
-    if (typeof timer.unref === "function") timer.unref();
+    const totalMs = Math.max(5, timeoutSeconds) * 1000;
+    const idleMs = opts?.slidingIdleMs ? Math.min(opts.slidingIdleMs, totalMs) : totalMs;
+    const hardCapMs = opts?.slidingIdleMs ? Math.max(totalMs, 120_000) : totalMs;
+
+    let idleTimer: ReturnType<typeof setTimeout> | null = null;
+    const armIdle = () => {
+      if (idleTimer) clearTimeout(idleTimer);
+      idleTimer = setTimeout(() => {
+        controller.abort(new Error(`TTS 上游响应空闲超时 (${Math.round(idleMs / 1000)}s)`));
+      }, idleMs);
+      if (typeof idleTimer.unref === "function") idleTimer.unref();
+    };
+    armIdle();
+
+    const hardTimer = setTimeout(() => {
+      controller.abort(new Error(`TTS 上游请求总时长超时 (${Math.round(hardCapMs / 1000)}s)`));
+    }, hardCapMs);
+    if (typeof hardTimer.unref === "function") hardTimer.unref();
 
     const onExternalAbort = () => {
       controller.abort(external?.reason ?? new Error("TTS 请求已取消"));
@@ -1077,13 +1149,44 @@ export class TtsService {
 
     return {
       signal: controller.signal,
+      touch: () => {
+        if (!controller.signal.aborted) {
+          armIdle();
+        }
+      },
       cleanup: () => {
-        clearTimeout(timer);
+        if (idleTimer) clearTimeout(idleTimer);
+        clearTimeout(hardTimer);
         if (external) {
           external.removeEventListener("abort", onExternalAbort);
         }
       },
     };
+  }
+
+  private async readResponseTextWithActivity(res: Response, touch: () => void): Promise<string> {
+    if (!res.body || typeof res.body.getReader !== "function") {
+      const txt = await res.text();
+      touch();
+      return txt;
+    }
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let out = "";
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value && value.byteLength > 0) {
+          touch();
+          out += decoder.decode(value, { stream: true });
+        }
+      }
+      out += decoder.decode();
+      return out;
+    } finally {
+      reader.releaseLock();
+    }
   }
 
   private async synthesizeDashScopeChunk(
@@ -1097,7 +1200,11 @@ export class TtsService {
     },
   ): Promise<Buffer> {
     const endpoint = resolveDashScopeTtsUrl(cfg.baseUrl);
-    const { signal, cleanup } = this.createTimeoutSignal(cfg.requestTimeoutSeconds, req.signal);
+    const { signal, touch, cleanup } = this.createTimeoutSignal(
+      cfg.requestTimeoutSeconds,
+      req.signal,
+      { slidingIdleMs: TTS_IDLE_TIMEOUT_MS },
+    );
 
     try {
       const res = await this.fetchImpl(endpoint, {
@@ -1120,6 +1227,8 @@ export class TtsService {
         signal,
       });
 
+      touch();
+
       if (!res.ok) {
         const errText = redactSensitiveText(await res.text().catch(() => ""), 280);
         throw new AppError(
@@ -1138,7 +1247,7 @@ export class TtsService {
         return audio;
       }
 
-      const rawBody = await res.text();
+      const rawBody = await this.readResponseTextWithActivity(res, touch);
       if (contentType.includes("text/event-stream") || /^\s*(?:id:|event:|data:)/m.test(rawBody)) {
         return await this.parseDashScopeSse(rawBody, cfg.requestTimeoutSeconds, req.signal);
       }

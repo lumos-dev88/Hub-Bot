@@ -7,7 +7,9 @@ import {
   apiTestTts,
 } from "./ttsApi";
 import {
+  cleanTextForClientSpeech,
   formatAudioTime,
+  splitTextForStreamingSpeech,
   TtsPlayerController,
   type MinimalAudioElement,
 } from "./useTtsPlayer";
@@ -324,5 +326,67 @@ describe("HUB-13 — Global Single-Instance TtsPlayerController & formatAudioTim
     player.clearCache();
     expect(player.cacheSize).toBe(0);
     expect(revokedUrls).toEqual(["blob:tts-2", "blob:tts-3", "blob:tts-1"]);
+  });
+
+  it("streams long replies by splitting a short first segment, prefetching segment 2 during playback, and advancing seamlessly on ended", async () => {
+    const cleaned = cleanTextForClientSpeech(
+      "查看 [tts.ts](file:///Users/demo/packages/hub-server/src/services/tts.ts) 与 `prepareTextForSpeech`。",
+    );
+    expect(cleaned).toBe("查看 tts.ts 与 prepareTextForSpeech。");
+
+    const longReply = [
+      "第一句话尽量短，确保两秒内开声。",
+      "第二句详细展开后端语音合成的并发与滑动空闲超时策略，保证长回复不再卡在四十五秒。",
+      "第三句介绍前端分段预取队列机制，在播放当前短句的同时静默拉取下一段音频并在播完后无缝衔接。",
+    ].join("");
+    const segs = splitTextForStreamingSpeech(longReply, 35, 65);
+    expect(segs.length).toBeGreaterThanOrEqual(3);
+    expect(segs[0]!.length).toBeLessThanOrEqual(35);
+
+    const fetchedTexts: string[] = [];
+    const createdAudios: FakeAudioElement[] = [];
+    let urlSeq = 0;
+
+    const player = new TtsPlayerController({
+      firstSegmentMaxLen: 35,
+      nextSegmentMaxLen: 65,
+      createAudio: () => {
+        const a = new FakeAudioElement();
+        createdAudios.push(a);
+        return a;
+      },
+      createObjectUrl: () => `blob:stream-${++urlSeq}`,
+      revokeObjectUrl: () => {},
+      speakFn: async ({ text }) => {
+        fetchedTexts.push(text);
+        return {
+          blob: new Blob([text], { type: "audio/mpeg" }),
+          cached: false,
+          voice: "longanlingxin",
+        };
+      },
+    });
+
+    await player.toggleSpeak("msg-long", longReply);
+    // Segment 1 is already playing AND segment 2 has been prefetched in background
+    expect(player.getSnapshot().status).toBe("playing");
+    expect(player.getSnapshot().segmentIndex).toBe(0);
+    expect(player.getSnapshot().segmentCount).toBe(segs.length);
+    expect(fetchedTexts).toEqual([segs[0]!, segs[1]!]);
+
+    // When segment 1 ends, segment 2 starts playing immediately and segment 3 prefetches
+    createdAudios[0]!.emit("ended");
+    await new Promise((r) => setTimeout(r, 10));
+    expect(player.getSnapshot().status).toBe("playing");
+    expect(player.getSnapshot().segmentIndex).toBe(1);
+    expect(fetchedTexts[2]).toBe(segs[2]);
+
+    // Finish remaining segments -> returns cleanly to idle
+    for (let i = 1; i < segs.length; i++) {
+      createdAudios.at(-1)!.emit("ended");
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    expect(player.getSnapshot().status).toBe("idle");
+    expect(player.getSnapshot().activeMessageId).toBeNull();
   });
 });
