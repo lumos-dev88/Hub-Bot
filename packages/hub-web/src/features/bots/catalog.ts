@@ -387,7 +387,8 @@ export type BotWakeSource =
   | "action-reply"
   | "announcement"
   | "peer-bot"
-  | "handoff";
+  | "handoff"
+  | "group-mention";
 
 export type BotHandoffMode = "handoff" | "clean";
 

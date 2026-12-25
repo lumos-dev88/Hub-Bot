@@ -48,6 +48,21 @@ const UpsertAnnouncementBodySchema = z.object({
   autoWake: z.boolean({ error: "字段 autoWake 必须是布尔值" }).optional(),
 });
 
+const PostGroupMessageBodySchema = z.object({
+  text: requiredTrimmedString("群消息内容"),
+  kind: z
+    .enum(["update", "decision", "question", "notice"] as const, {
+      error: "字段 kind 必须是 update / decision / question / notice",
+    })
+    .optional(),
+  mentions: z.array(z.string({ error: "字段 mentions 必须是字符串数组" })).optional(),
+  blackboardRefs: z
+    .array(z.string({ error: "字段 blackboardRefs 必须是字符串数组" }))
+    .optional(),
+  taskId: nullishToUndefined(z.string({ error: "字段 taskId 必须是字符串" })),
+  senderName: nullishToUndefined(z.string({ error: "字段 senderName 必须是字符串" })),
+});
+
 function safeDecodeSegment(raw: string, field: string): string {
   try {
     return decodeURIComponent(raw);
@@ -85,6 +100,40 @@ export async function handleWorkspaceRoutes(
     const workspaceId = segments[1] ? safeDecodeSegment(segments[1], "workspaceId") : "";
     if (!workspaceId) {
       throw AppError.badRequest("缺少 workspaceId", "VALIDATION_ERROR", { field: "workspaceId" });
+    }
+
+    // GET /workspaces/:workspaceId/group/messages
+    if (req.method === "GET" && segments.length === 4 && segments[2] === "group" && segments[3] === "messages") {
+      const url = new URL(req.url);
+      const sinceSeqRaw = url.searchParams.get("sinceSeq");
+      const limitRaw = url.searchParams.get("limit");
+      const sinceSeq =
+        sinceSeqRaw !== null && sinceSeqRaw.trim() !== "" && Number.isFinite(Number(sinceSeqRaw))
+          ? Math.max(0, Math.floor(Number(sinceSeqRaw)))
+          : undefined;
+      const limit =
+        limitRaw !== null && limitRaw.trim() !== "" && Number.isFinite(Number(limitRaw))
+          ? Math.min(200, Math.max(1, Math.floor(Number(limitRaw))))
+          : undefined;
+      const result = manager.listWorkspaceGroupMessages(workspaceId, { sinceSeq, limit });
+      return apiOk(requestId, result);
+    }
+
+    // POST /workspaces/:workspaceId/group/messages
+    if (req.method === "POST" && segments.length === 4 && segments[2] === "group" && segments[3] === "messages") {
+      const body = await parseBodyWithSchema(req, PostGroupMessageBodySchema);
+      const result = manager.postWorkspaceGroupMessage({
+        workspaceId,
+        senderType: "human",
+        senderId: "human",
+        senderName: body.senderName?.trim() || "老板",
+        kind: body.kind,
+        text: body.text,
+        mentions: body.mentions,
+        blackboardRefs: body.blackboardRefs,
+        taskId: body.taskId,
+      });
+      return apiOk(requestId, result, { status: 201 });
     }
 
     // GET /workspaces/:workspaceId/announcements

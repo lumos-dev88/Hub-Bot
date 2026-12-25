@@ -82,6 +82,8 @@ describe("Bot MCP tool groups (auto-mounted by channel binding)", () => {
       "get_chat_history",
       "blackboard_read",
       "blackboard_write",
+      "post_group_message",
+      "read_group_messages",
       "send_message",
       "check_mailbox",
       "get_org_chart",
@@ -128,6 +130,8 @@ describe("Bot MCP tool groups (auto-mounted by channel binding)", () => {
       "get_chat_history",
       "blackboard_read",
       "blackboard_write",
+      "post_group_message",
+      "read_group_messages",
       "send_message",
       "check_mailbox",
       "get_org_chart",
@@ -158,7 +162,7 @@ describe("Bot MCP tool groups (auto-mounted by channel binding)", () => {
       restartHandler: () => ({ accepted: false, message: "noop" }),
     });
     expect(summaryBound.find((g) => g.id === "hub-core")).toMatchObject({ enabled: true, toolCount: 3 });
-    expect(summaryBound.find((g) => g.id === "hub-collab")).toMatchObject({ enabled: true, toolCount: 2 });
+    expect(summaryBound.find((g) => g.id === "hub-collab")).toMatchObject({ enabled: true, toolCount: 4 });
     expect(summaryBound.find((g) => g.id === "hub-swarm")).toMatchObject({ enabled: true, toolCount: 5 });
     expect(summaryBound.find((g) => g.id === "hub-schedule")).toMatchObject({ enabled: true, toolCount: 3 });
     expect(summaryBound.find((g) => g.id === "hub-inbox")).toMatchObject({ enabled: true, toolCount: 2 });
@@ -188,6 +192,8 @@ describe("Bot MCP tool groups (auto-mounted by channel binding)", () => {
       "get_chat_history",
       "blackboard_read",
       "blackboard_write",
+      "post_group_message",
+      "read_group_messages",
       "send_message",
       "check_mailbox",
       "get_org_chart",

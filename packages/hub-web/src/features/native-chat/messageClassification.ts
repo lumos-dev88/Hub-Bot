@@ -37,6 +37,9 @@ function inferWakeSourceFromMeta(meta?: string, hasCollab?: boolean): BotWakeSou
   if (normalized === "timer" || normalized.startsWith("timer:")) return "timer";
   if (normalized === "announcement" || normalized.startsWith("announcement:")) return "announcement";
   if (normalized === "handoff" || normalized.startsWith("handoff:")) return "handoff";
+  if (normalized === "group" || normalized === "group-mention" || normalized.startsWith("group:")) {
+    return "group-mention";
+  }
   return undefined;
 }
 
@@ -90,6 +93,7 @@ function eventKindForWakeSource(source: BotWakeSource): BotMessageEventKind {
     case "mailbox":
     case "peer-bot":
     case "action-reply":
+    case "group-mention":
       return "relay";
     case "scout":
     case "timer":
@@ -204,6 +208,8 @@ export function formatEventSourceLabel(
       return "项目公告";
     case "handoff":
       return "会话交接";
+    case "group-mention":
+      return "群聊点名";
     default:
       return eventKind === "relay" ? "协作转达" : eventKind === "notice" ? "系统通知" : "用户消息";
   }

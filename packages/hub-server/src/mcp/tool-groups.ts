@@ -140,6 +140,39 @@ const BLACKBOARD_WRITE_ZOD = defineZodMcpTool({
   }),
 });
 
+const POST_GROUP_MESSAGE_ZOD = defineZodMcpTool({
+  name: "post_group_message",
+  description:
+    "向当前项目的「# 项目同步群」发送一条简短的进展同步、拍板结论或提问（≤2000 字，长文档请写共享黑板并通过 blackboardRefs 贴指针）。默认全员闭麦零消耗，仅正文中 @Bot名 或 mentions 指定的同项目 Bot 会被唤醒开麦，其余倾听者下次干活时按游标自动增量同频。",
+  schema: z.object({
+    text: requiredTrimmedString("text").describe("简短发言正文（≤2000 字；可内联 @Bot名 点名开麦）"),
+    kind: z
+      .enum(["update", "decision", "question", "notice"] as const)
+      .optional()
+      .describe("可选：发言类型（update=进展默认、decision=拍板、question=提问、notice=公告）"),
+    mentions: z
+      .array(z.string())
+      .optional()
+      .describe("可选：额外显式点名开麦的同项目 Bot ID 或精确名称列表（上限 5 个）"),
+    blackboardRefs: z
+      .array(z.string())
+      .optional()
+      .describe("可选：关联的共享黑板 key 指针列表（上限 8 个）"),
+    taskId: z.string().optional().describe("可选：关联的蜂群任务单 ID"),
+  }),
+});
+
+const READ_GROUP_MESSAGES_ZOD = defineZodMcpTool({
+  name: "read_group_messages",
+  description:
+    "只读拉取当前项目「# 项目同步群」的历史或未读消息（不修改游标，锁定态可用）。适合需要回溯更早群讨论时按需调用。",
+  schema: z.object({
+    sinceSeq: z.number().int().min(0).optional().describe("可选：仅拉取 seq 大于该值的增量消息"),
+    limit: z.number().int().min(1).max(100).optional().describe("可选：返回条数（1..100，默认 30）"),
+    unreadOnly: z.boolean().optional().describe("可选：为 true 时仅返回当前 Bot 未读的群消息"),
+  }),
+});
+
 const SEND_MESSAGE_ZOD = defineZodMcpTool({
   name: "send_message",
   description:
@@ -672,6 +705,8 @@ export const SEND_CHANNEL_REPLY_TOOL: BotMcpToolDefinition = SEND_CHANNEL_REPLY_
 export const GET_CHAT_HISTORY_TOOL: BotMcpToolDefinition = GET_CHAT_HISTORY_ZOD.definition;
 export const BLACKBOARD_READ_TOOL: BotMcpToolDefinition = BLACKBOARD_READ_ZOD.definition;
 export const BLACKBOARD_WRITE_TOOL: BotMcpToolDefinition = BLACKBOARD_WRITE_ZOD.definition;
+export const POST_GROUP_MESSAGE_TOOL: BotMcpToolDefinition = POST_GROUP_MESSAGE_ZOD.definition;
+export const READ_GROUP_MESSAGES_TOOL: BotMcpToolDefinition = READ_GROUP_MESSAGES_ZOD.definition;
 export const SEND_MESSAGE_TOOL: BotMcpToolDefinition = SEND_MESSAGE_ZOD.definition;
 export const WAIT_MAILBOX_TOOL: BotMcpToolDefinition = WAIT_MAILBOX_ZOD.definition;
 export const CHECK_MAILBOX_TOOL: BotMcpToolDefinition = CHECK_MAILBOX_ZOD.definition;
@@ -1189,11 +1224,21 @@ const HUB_SWARM_MAILBOX_GROUP: BotToolGroup = {
 
 const HUB_COLLAB_GROUP: BotToolGroup = {
   id: "hub-collab",
-  label: "跨 Bot 共享黑板",
+  label: "跨 Bot 共享黑板与项目同步群",
   alwaysEnabled: true,
-  listTools: () => [BLACKBOARD_READ_TOOL, BLACKBOARD_WRITE_TOOL],
+  listTools: () => [
+    BLACKBOARD_READ_TOOL,
+    BLACKBOARD_WRITE_TOOL,
+    POST_GROUP_MESSAGE_TOOL,
+    READ_GROUP_MESSAGES_TOOL,
+  ],
   async callTool(ctx, name, args) {
-    if (name !== "blackboard_read" && name !== "blackboard_write") {
+    if (
+      name !== "blackboard_read" &&
+      name !== "blackboard_write" &&
+      name !== "post_group_message" &&
+      name !== "read_group_messages"
+    ) {
       return null;
     }
 
@@ -1249,6 +1294,55 @@ const HUB_COLLAB_GROUP: BotToolGroup = {
         return {
           isError: true,
           content: [{ type: "text", text: `写入共享黑板失败: ${err instanceof Error ? err.message : String(err)}` }],
+        };
+      }
+    }
+
+    if (name === "post_group_message") {
+      if (lockedCheck()) {
+        return { isError: true, content: [{ type: "text", text: MCP_LOCKED_ERROR_TEXT }] };
+      }
+      const parsed = POST_GROUP_MESSAGE_ZOD.parseArgs(args);
+      if (!parsed.ok) return parsed.error;
+      const author = ctx.manager.store.getBot(ctx.botId);
+      if (!author) {
+        return { isError: true, content: [{ type: "text", text: `发言方 Bot 不存在: ${ctx.botId}` }] };
+      }
+      try {
+        const res = ctx.manager.postWorkspaceGroupMessage({
+          workspaceId: author.workspaceId,
+          senderType: "bot",
+          senderId: author.id,
+          senderName: author.name,
+          kind: parsed.data.kind,
+          text: parsed.data.text,
+          mentions: parsed.data.mentions,
+          blackboardRefs: parsed.data.blackboardRefs,
+          taskId: parsed.data.taskId,
+        });
+        return { content: [{ type: "text", text: JSON.stringify(res, null, 2) }] };
+      } catch (err) {
+        return {
+          isError: true,
+          content: [{ type: "text", text: `向项目同步群发言失败: ${err instanceof Error ? err.message : String(err)}` }],
+        };
+      }
+    }
+
+    if (name === "read_group_messages") {
+      const parsed = READ_GROUP_MESSAGES_ZOD.parseArgs(args);
+      if (!parsed.ok) return parsed.error;
+      try {
+        const res = ctx.manager.readBotGroupMessages(ctx.botId, {
+          sinceSeq: parsed.data.sinceSeq,
+          limit: parsed.data.limit,
+          unreadOnly: parsed.data.unreadOnly,
+        });
+        return { content: [{ type: "text", text: JSON.stringify(res, null, 2) }] };
+      } catch (err) {
+        return {
+          isError: true,
+          content: [{ type: "text", text: `读取项目同步群失败: ${err instanceof Error ? err.message : String(err)}` }],
         };
       }
     }
@@ -2261,6 +2355,7 @@ export const READ_ONLY_MCP_TOOLS: ReadonlySet<string> = new Set([
   "get_org_chart",
   "list_team_tasks",
   "blackboard_read",
+  "read_group_messages",
   "list_action_items",
   "list_todos",
   "list_reminders",

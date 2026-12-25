@@ -564,6 +564,171 @@ export interface CommentProjectTableRowResult {
   comment: ProjectRowComment;
 }
 
+// ── Workspace Project Sync Group (`/api/workspaces/:wsId/group/messages`) ───
+
+export type GroupMessageSenderType = "human" | "bot" | "system";
+export type GroupMessageKind = "update" | "decision" | "question" | "notice";
+
+export const MAX_GROUP_MESSAGE_LEN = 2000;
+export const MAX_GROUP_MENTIONS = 5;
+
+export interface GroupMessageRecord {
+  id: string;
+  seq: number;
+  workspaceId: string;
+  senderType: GroupMessageSenderType;
+  senderId: string;
+  senderName: string;
+  senderTier?: BotRoleTier | "human";
+  kind: GroupMessageKind;
+  text: string;
+  mentions: string[];
+  mentionNames: string[];
+  blackboardRefs?: string[];
+  taskId?: string;
+  hopCount: number;
+  ts: string;
+}
+
+export interface GroupBotCursorStatus {
+  botId: string;
+  botName: string;
+  tier: BotRoleTier;
+  enabled: boolean;
+  lastReadSeq: number;
+  unreadCount: number;
+  synced: boolean;
+}
+
+export interface ListGroupMessagesResult {
+  workspaceId: string;
+  latestSeq: number;
+  messages: GroupMessageRecord[];
+  members: GroupBotCursorStatus[];
+}
+
+export interface PostGroupMessageInput {
+  text: string;
+  kind?: GroupMessageKind;
+  mentions?: string[];
+  blackboardRefs?: string[];
+  taskId?: string;
+  senderName?: string;
+}
+
+export interface PostGroupMessageResult {
+  message: GroupMessageRecord;
+  latestSeq: number;
+  wokenBotIds: string[];
+  wakeSkipped: Array<{ botId: string; reason: string }>;
+}
+
+export interface GroupMentionTrigger {
+  query: string;
+  triggerIndex: number;
+}
+
+export interface GroupMessageSegment {
+  type: "text" | "mention";
+  value: string;
+}
+
+const GROUP_MENTION_TRIGGER_RE = /(?:^|[\s,，。！？!?;；:：([（【])@([^\s@]{0,40})$/;
+const GROUP_MENTION_TOKEN_RE = /(^|[\s,，。！？!?;；:：([（【])@([\u4e00-\u9fa5A-Za-z0-9_-]{1,40})/g;
+
+export function detectGroupMentionTrigger(
+  value: string,
+  cursor: number,
+): GroupMentionTrigger | null {
+  const safeCursor = Math.max(0, Math.min(cursor, value.length));
+  const before = value.slice(0, safeCursor);
+  const match = GROUP_MENTION_TRIGGER_RE.exec(before);
+  if (!match) return null;
+  const query = match[1] ?? "";
+  const triggerIndex = before.lastIndexOf("@");
+  if (triggerIndex < 0) return null;
+  return { query, triggerIndex };
+}
+
+export function applyGroupMentionSelection(
+  value: string,
+  cursor: number,
+  triggerIndex: number,
+  botName: string,
+): { nextValue: string; nextCursor: number } {
+  const safeCursor = Math.max(triggerIndex, Math.min(cursor, value.length));
+  const before = value.slice(0, triggerIndex);
+  const after = value.slice(safeCursor);
+  const insertion = `@${botName} `;
+  return {
+    nextValue: `${before}${insertion}${after}`,
+    nextCursor: before.length + insertion.length,
+  };
+}
+
+export function extractGroupMentionNames(
+  text: string,
+  workspaceBots: ReadonlyArray<{ id: string; name: string; enabled?: boolean; status?: string }>,
+): Array<{ id: string; name: string }> {
+  if (!text.trim() || workspaceBots.length === 0) return [];
+  const enabledBots = workspaceBots.filter(
+    (b) => b.enabled !== false && b.status !== "paused",
+  );
+  if (enabledBots.length === 0) return [];
+
+  const matched: Array<{ id: string; name: string }> = [];
+  const seenIds = new Set<string>();
+  const re = new RegExp(GROUP_MENTION_TOKEN_RE.source, "g");
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(text)) !== null) {
+    const token = (m[2] ?? "").trim().toLowerCase();
+    if (!token) continue;
+    const hit = enabledBots.find(
+      (b) => b.id.toLowerCase() === token || b.name.trim().toLowerCase() === token,
+    );
+    if (hit && !seenIds.has(hit.id)) {
+      seenIds.add(hit.id);
+      matched.push({ id: hit.id, name: hit.name });
+      if (matched.length >= MAX_GROUP_MENTIONS) break;
+    }
+  }
+  return matched;
+}
+
+export function tokenizeGroupMessageText(
+  text: string,
+  mentionNames?: readonly string[],
+): GroupMessageSegment[] {
+  if (!text) return [];
+  const knownLower = new Set(
+    (mentionNames ?? []).map((n) => n.trim().toLowerCase()).filter(Boolean),
+  );
+  const segments: GroupMessageSegment[] = [];
+  const re = new RegExp(GROUP_MENTION_TOKEN_RE.source, "g");
+  let lastIndex = 0;
+  let m: RegExpExecArray | null;
+
+  while ((m = re.exec(text)) !== null) {
+    const leading = m[1] ?? "";
+    const token = m[2] ?? "";
+    const atIndex = m.index + leading.length;
+    const shouldHighlight =
+      knownLower.size === 0 || knownLower.has(token.toLowerCase());
+    if (!shouldHighlight) continue;
+
+    if (atIndex > lastIndex) {
+      segments.push({ type: "text", value: text.slice(lastIndex, atIndex) });
+    }
+    segments.push({ type: "mention", value: `@${token}` });
+    lastIndex = atIndex + 1 + token.length;
+  }
+
+  if (lastIndex < text.length) {
+    segments.push({ type: "text", value: text.slice(lastIndex) });
+  }
+  return segments;
+}
+
 // ── Global Real-Time SSE Events (`/api/events`) ─────────────────────────────
 
 export type HubGlobalEvent =
@@ -610,6 +775,15 @@ export type HubGlobalEvent =
         | "row_updated"
         | "row_commented"
         | "row_deleted";
+    }
+  | {
+      type: "group_message_created";
+      ts: string;
+      workspaceId: string;
+      messageId: string;
+      seq: number;
+      senderName: string;
+      mentions: string[];
     };
 
 export type GlobalEventsConnectionState =
@@ -1118,6 +1292,42 @@ export async function apiDeleteProjectTableRow(
     tableId: string;
     rowId: string;
   }>(res);
+}
+
+// ── Workspace Project Sync Group REST API ───────────────────────────────────
+
+export async function apiFetchGroupMessages(
+  workspaceId: string,
+  opts?: { sinceSeq?: number; limit?: number },
+): Promise<ListGroupMessagesResult> {
+  const qs = buildQuery({
+    sinceSeq: opts?.sinceSeq,
+    limit: opts?.limit,
+  });
+  const res = await fetch(
+    apiUrl(`/workspaces/${encodeURIComponent(workspaceId)}/group/messages${qs}`),
+    {
+      credentials: credentialsMode(),
+      headers: authHeaders(),
+    },
+  );
+  return unwrapApiResponse<ListGroupMessagesResult>(res);
+}
+
+export async function apiPostGroupMessage(
+  workspaceId: string,
+  input: PostGroupMessageInput,
+): Promise<PostGroupMessageResult> {
+  const res = await fetch(
+    apiUrl(`/workspaces/${encodeURIComponent(workspaceId)}/group/messages`),
+    {
+      method: "POST",
+      credentials: credentialsMode(),
+      headers: authHeaders({ "Content-Type": "application/json" }),
+      body: JSON.stringify(input),
+    },
+  );
+  return unwrapApiResponse<PostGroupMessageResult>(res);
 }
 
 // ── Global SSE Stream (`GET /api/events?workspaceId=<id>`) ──────────────────

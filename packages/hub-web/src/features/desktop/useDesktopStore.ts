@@ -21,6 +21,7 @@ import {
   apiDeleteProjectTableRow,
   apiDeleteTodo,
   apiFetchActions,
+  apiFetchGroupMessages,
   apiFetchProjectTableRows,
   apiFetchProjectTables,
   apiFetchQuietHours,
@@ -31,6 +32,7 @@ import {
   apiGetAction,
   apiGetProjectTableRow,
   apiPatchProjectTableRow,
+  apiPostGroupMessage,
   apiPutProjectTable,
   apiReplyAction,
   apiUpdateAction,
@@ -47,10 +49,14 @@ import {
   type DefineProjectTableInput,
   type GlobalEventsConnectionState,
   type GlobalEventsHandle,
+  type GroupBotCursorStatus,
+  type GroupMessageRecord,
   type HubGlobalEvent,
   type ListActionsParams,
   type MyDayTodosView,
   type PatchProjectTableRowInput,
+  type PostGroupMessageInput,
+  type PostGroupMessageResult,
   type ProjectTableRowDetailResult,
   type ProjectTableRowView,
   type ProjectTableSchema,
@@ -68,7 +74,7 @@ import {
   type WorkspaceAnnouncementRecord,
 } from "./api";
 
-export type DesktopView = "chat" | "actions" | "my-day" | "tables";
+export type DesktopView = "chat" | "group" | "actions" | "my-day" | "tables";
 
 export type ActionFilterTab =
   | "all"
@@ -88,6 +94,7 @@ export interface DesktopSidebarCounts {
   activeTableRowCount: number;
   scheduledTimerCount: number;
   announcementCount: number;
+  groupUnreadCount: number;
 }
 
 export interface DesktopDataSlice {
@@ -99,9 +106,16 @@ export interface DesktopDataSlice {
   loadingTodos: boolean;
   loadingTables: boolean;
   loadingRowDetail: boolean;
+  loadingGroup: boolean;
   lastError: string | null;
 
   counts: DesktopSidebarCounts;
+
+  // Project Sync Group (`# 项目同步群` · HUB-18)
+  groupMessages: GroupMessageRecord[];
+  groupLatestSeq: number;
+  groupMembers: GroupBotCursorStatus[];
+  groupUnreadCount: number;
 
   // Screen 02 / 02b — Actions
   actionsFilter: ActionFilterTab;
@@ -199,6 +213,13 @@ export interface DesktopStore extends DesktopDataSlice {
   ) => Promise<ProjectTableSchema>;
   deleteTable: (workspaceId: string, tableId: string) => Promise<void>;
 
+  // Project Sync Group (HUB-18)
+  refreshGroupMessages: (workspaceId: string) => Promise<void>;
+  postGroupMessage: (
+    workspaceId: string,
+    input: PostGroupMessageInput,
+  ) => Promise<PostGroupMessageResult>;
+
   // Overview & SSE
   refreshWorkspaceOverview: (workspaceId: string) => Promise<void>;
   refreshActions: (workspaceId: string, opts?: { q?: string; filter?: ActionFilterTab }) => Promise<void>;
@@ -225,6 +246,7 @@ const EMPTY_COUNTS: DesktopSidebarCounts = {
   activeTableRowCount: 0,
   scheduledTimerCount: 0,
   announcementCount: 0,
+  groupUnreadCount: 0,
 };
 
 const INITIAL_STATE: DesktopDataSlice = {
@@ -236,8 +258,13 @@ const INITIAL_STATE: DesktopDataSlice = {
   loadingTodos: false,
   loadingTables: false,
   loadingRowDetail: false,
+  loadingGroup: false,
   lastError: null,
   counts: { ...EMPTY_COUNTS },
+  groupMessages: [],
+  groupLatestSeq: 0,
+  groupMembers: [],
+  groupUnreadCount: 0,
   actionsFilter: "all",
   actionsSearchQuery: "",
   actionCounts: null,
@@ -319,6 +346,7 @@ interface DesktopSliceGenerations {
   selectTable: number;
   actionDetail: number;
   rowDetail: number;
+  group: number;
 }
 
 const sliceGen: DesktopSliceGenerations = {
@@ -332,6 +360,7 @@ const sliceGen: DesktopSliceGenerations = {
   selectTable: 0,
   actionDetail: 0,
   rowDetail: 0,
+  group: 0,
 };
 
 function resetSliceGenerations(): void {
@@ -345,12 +374,27 @@ function resetSliceGenerations(): void {
   sliceGen.selectTable = 0;
   sliceGen.actionDetail = 0;
   sliceGen.rowDetail = 0;
+  sliceGen.group = 0;
 }
 
 export const useDesktopStore = create<DesktopStore>((set, get) => ({
   ...INITIAL_STATE,
 
-  setActiveView: (view) => set({ activeView: view }),
+  setActiveView: (view) => {
+    if (view === "group") {
+      const wsId = get().activeWorkspaceId;
+      set((state) => ({
+        activeView: view,
+        groupUnreadCount: 0,
+        counts: { ...state.counts, groupUnreadCount: 0 },
+      }));
+      if (wsId) {
+        void get().refreshGroupMessages(wsId);
+      }
+      return;
+    }
+    set({ activeView: view });
+  },
 
   selectTable: async (workspaceId, tableId) => {
     const gen = ++sliceGen.selectTable;
@@ -875,9 +919,47 @@ export const useDesktopStore = create<DesktopStore>((set, get) => ({
     }
   },
 
+  refreshGroupMessages: async (workspaceId) => {
+    const gen = ++sliceGen.group;
+    set({ loadingGroup: true });
+    try {
+      const res = await apiFetchGroupMessages(workspaceId, { limit: 100 });
+      if (sliceGen.group !== gen) return;
+      if (get().activeWorkspaceId && get().activeWorkspaceId !== workspaceId) return;
+      set({
+        loadingGroup: false,
+        groupMessages: res.messages,
+        groupLatestSeq: res.latestSeq,
+        groupMembers: res.members,
+      });
+    } catch (err) {
+      if (sliceGen.group !== gen) return;
+      set({
+        loadingGroup: false,
+        lastError: err instanceof Error ? err.message : String(err),
+      });
+    }
+  },
+
+  postGroupMessage: async (workspaceId, input) => {
+    const res = await apiPostGroupMessage(workspaceId, input);
+    set((state) => {
+      const exists = state.groupMessages.some((m) => m.id === res.message.id);
+      const nextMessages = exists
+        ? state.groupMessages.map((m) => (m.id === res.message.id ? res.message : m))
+        : [...state.groupMessages, res.message].sort((a, b) => a.seq - b.seq);
+      return {
+        groupMessages: nextMessages,
+        groupLatestSeq: Math.max(state.groupLatestSeq, res.latestSeq),
+      };
+    });
+    void get().refreshGroupMessages(workspaceId);
+    return res;
+  },
+
   refreshWorkspaceOverview: async (workspaceId) => {
     const isWorkspaceSwitch = get().activeWorkspaceId !== workspaceId;
-    set({
+    set((state) => ({
       activeWorkspaceId: workspaceId,
       loadingOverview: true,
       lastError: null,
@@ -891,9 +973,14 @@ export const useDesktopStore = create<DesktopStore>((set, get) => ({
             selectedTableRows: [],
             selectedRowId: null,
             selectedRowDetail: null,
+            groupMessages: [],
+            groupLatestSeq: 0,
+            groupMembers: [],
+            groupUnreadCount: 0,
+            counts: { ...state.counts, groupUnreadCount: 0 },
           }
         : {}),
-    });
+    }));
 
     await Promise.all([
       get().refreshActions(workspaceId),
@@ -902,6 +989,7 @@ export const useDesktopStore = create<DesktopStore>((set, get) => ({
       get().refreshTimers(workspaceId),
       get().refreshTables(workspaceId),
       get().refreshAnnouncements(workspaceId),
+      get().refreshGroupMessages(workspaceId),
       get().refreshQuietHours(),
     ]);
 
@@ -931,6 +1019,20 @@ export const useDesktopStore = create<DesktopStore>((set, get) => ({
     }
     if (event.type === "table_updated") {
       void get().refreshTables(workspaceId);
+      return;
+    }
+    if (event.type === "group_message_created") {
+      if (event.workspaceId !== workspaceId) return;
+      if (get().activeView !== "group") {
+        set((state) => {
+          const nextUnread = state.groupUnreadCount + 1;
+          return {
+            groupUnreadCount: nextUnread,
+            counts: { ...state.counts, groupUnreadCount: nextUnread },
+          };
+        });
+      }
+      void get().refreshGroupMessages(workspaceId);
       return;
     }
     if (event.type === "workspace_updated") {

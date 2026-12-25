@@ -2,6 +2,7 @@ import { useMemo, useState } from "react";
 import {
   ChevronDown,
   ChevronRight,
+  Hash,
   Inbox,
   LayoutList,
   MoreHorizontal,
@@ -96,6 +97,7 @@ export function BotSidebar({
     { id: "actions", label: "待我处理", count: desktopCounts.unreadActionCount, icon: Inbox },
     { id: "my-day", label: "我的一天", count: desktopCounts.openTodoCount, icon: Sun },
     { id: "tables", label: "项目规划", count: desktopCounts.activeTableRowCount, icon: LayoutList },
+    { id: "group", label: "项目同步群", count: desktopCounts.groupUnreadCount, icon: Hash },
   ];
 
   function renderAgentNode(

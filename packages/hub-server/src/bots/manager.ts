@@ -34,6 +34,13 @@ import { consumePendingPostRestartHook } from "./hub-restart.js";
 import { ActionQueueStore, type ActionReplyWakeResult } from "./action-queue.js";
 import { WorkspaceAnnouncementStore } from "./announcements.js";
 import {
+  WorkspaceGroupChatStore,
+  resolveGroupMentions,
+  type GroupBotCursorStatus,
+  type GroupMessageKind,
+  type GroupMessageRecord,
+} from "./group-chat.js";
+import {
   MAX_IMAGES_PER_MESSAGE,
   buildBotMediaUrl,
   resolveBotMediaFile,
@@ -356,8 +363,8 @@ export function buildWorkspaceOnboardingBlock(params: {
     ...identityParts,
     bbSection,
     "建议摸底顺序：",
-    "1. 先阅读随本轮附带的项目全局公告及关键黑板契约（blackboard_read）。",
-    "2. 查阅团队组织架构与当前任务板（get_org_chart / list_team_tasks）。",
+    "1. 先阅读随本轮附带的项目全局公告、同步群动态及关键黑板契约（blackboard_read）。",
+    "2. 查阅团队组织架构与当前任务板（get_org_chart / list_team_tasks）；关键里程碑进展或跨端同步可发简短消息至项目同步群（post_group_message，默认闭麦仅 @ 点名开麦）。",
     step3,
     "注意：若本轮只是普通寒暄、简单问答或明确单点指令，请直接回复，无需主动扫描代码库。",
     `</workspace_onboarding>`,
@@ -764,6 +771,7 @@ export class BotRuntimeManager {
   readonly actions: ActionQueueStore;
   readonly todos: TodoStore;
   readonly announcements: WorkspaceAnnouncementStore;
+  readonly groupChat: WorkspaceGroupChatStore;
   readonly tables: ProjectTableStore;
   readonly memory: BotMemoryStore;
   readonly handoffs: BotHandoffStore;
@@ -784,6 +792,10 @@ export class BotRuntimeManager {
   private readonly pendingMailboxWakes = new Set<string>();
   private readonly mailboxWaiters = new Map<string, Set<ActiveMailboxWaiter>>();
   private readonly pendingAnnouncementWakes = new Set<string>();
+  private readonly pendingGroupMentionWakes = new Map<
+    string,
+    { workspaceId: string; triggers: GroupMessageRecord[] }
+  >();
   private readonly mailboxWakePromises = new Set<Promise<void>>();
   private readonly pendingTaskRetryTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly taskWatchdogConfig: ResolvedTaskWatchdogConfig;
@@ -878,6 +890,11 @@ export class BotRuntimeManager {
       now: () => this.nowFn(),
     });
     this.announcements = new WorkspaceAnnouncementStore({
+      hubDir: this.store.hubDir,
+      now: () => this.nowFn(),
+      hasWorkspace: (workspaceId) => Boolean(this.store.getWorkspace(workspaceId)),
+    });
+    this.groupChat = new WorkspaceGroupChatStore({
       hubDir: this.store.hubDir,
       now: () => this.nowFn(),
       hasWorkspace: (workspaceId) => Boolean(this.store.getWorkspace(workspaceId)),
@@ -1630,6 +1647,7 @@ export class BotRuntimeManager {
       if (
         this.pendingMailboxWakes.has(botId) ||
         this.pendingAnnouncementWakes.has(botId) ||
+        this.pendingGroupMentionWakes.has(botId) ||
         (this.mailboxWaiters.get(botId)?.size ?? 0) > 0
       ) {
         continue;
@@ -1665,6 +1683,7 @@ export class BotRuntimeManager {
             slot.queuedMessages.length > 0 ||
             this.pendingMailboxWakes.has(botId) ||
             this.pendingAnnouncementWakes.has(botId) ||
+            this.pendingGroupMentionWakes.has(botId) ||
             (this.mailboxWaiters.get(botId)?.size ?? 0) > 0
           ) {
             return false;
@@ -1801,6 +1820,7 @@ export class BotRuntimeManager {
     this.todos.purgeWorkspace(workspaceId);
     this.timers.purgeWorkspace(workspaceId);
     this.announcements.purgeWorkspace(workspaceId);
+    this.groupChat.purgeWorkspace(workspaceId);
     this.tables.purgeWorkspace(workspaceId);
     this.cancelPendingTaskRetriesForWorkspace(workspaceId);
     this.scout.onWorkspaceDeleted(workspaceId);
@@ -4568,6 +4588,7 @@ export class BotRuntimeManager {
       channel === "action-reply" ||
       channel === "scout" ||
       channel === "announcement" ||
+      channel === "group" ||
       channel === "recovery";
     const isExternalChannel = channel !== "dashboard" && !isPeerBotChannel;
     const channelEvent = isInternal ? "post_restart_hook" : "message";
@@ -4633,9 +4654,11 @@ export class BotRuntimeManager {
       let pendingHandoffToConsume: BotHandoffRecord | null = null;
       let onboardingBlock = "";
       let announcementsBlock = "";
+      let groupSyncBlock = "";
       let passiveMailboxBlock = "";
       let pendingSilentAnnouncements: { workspaceId: string; items: Array<{ key: string; version: number }> } | null =
         null;
+      let pendingGroupCursorAdvance: { workspaceId: string; seq: number } | null = null;
       if (!isInternal && channel !== "scout" && channel !== "announcement") {
         const memInjection = this.memory.buildPromptInjection(botId);
         if (!memInjection.empty) {
@@ -4705,6 +4728,24 @@ export class BotRuntimeManager {
           });
           passiveMailboxBlock = buildPassiveMailboxUpdatesBlock(passiveMails);
         }
+
+        // HUB-18 Project Sync Group listener piggyback: inject incremental unread group updates
+        // on any normal turn (skip `group` channel since group-mention wake builds its own prompt).
+        if (channel !== "group") {
+          const unreadGroup = this.groupChat.peekUnreadForBot(latestBot.workspaceId, botId, {
+            botCreatedAt: latestBot.createdAt,
+          });
+          if (unreadGroup.messages.length > 0) {
+            groupSyncBlock = this.groupChat.buildSyncPromptBlock(
+              workspace?.name || latestBot.workspaceId,
+              unreadGroup,
+            );
+            pendingGroupCursorAdvance = {
+              workspaceId: latestBot.workspaceId,
+              seq: unreadGroup.latestSeq,
+            };
+          }
+        }
       }
 
       const promptText = [
@@ -4714,6 +4755,7 @@ export class BotRuntimeManager {
         pendingHandoffBlock,
         onboardingBlock,
         announcementsBlock,
+        groupSyncBlock,
         passiveMailboxBlock,
         channelBody,
       ]
@@ -5023,6 +5065,13 @@ export class BotRuntimeManager {
             pendingSilentAnnouncements.workspaceId,
             botId,
             pendingSilentAnnouncements.items,
+          );
+        }
+        if (pendingGroupCursorAdvance) {
+          this.groupChat.advanceBotCursor(
+            pendingGroupCursorAdvance.workspaceId,
+            botId,
+            pendingGroupCursorAdvance.seq,
           );
         }
         if (res.sessionId) this.store.saveSessionId(bot.id, res.sessionId, primaryWorkingDir);
@@ -6173,6 +6222,305 @@ export class BotRuntimeManager {
 
     this.announcements.deleteAnnouncement(input.workspaceId, input.key);
     return { deleted: true, workspaceId: input.workspaceId, key: input.key };
+  }
+
+  // ── HUB-18 Workspace Project Sync Group (Speaker/Listener + @Mention Wake) ─
+
+  listWorkspaceGroupMessages(
+    workspaceId: string,
+    opts?: { sinceSeq?: number; limit?: number },
+  ): {
+    workspaceId: string;
+    latestSeq: number;
+    messages: GroupMessageRecord[];
+    members: GroupBotCursorStatus[];
+  } {
+    const cleanWsId = workspaceId.trim();
+    if (!this.store.getWorkspace(cleanWsId)) {
+      throw AppError.notFound("WORKSPACE_NOT_FOUND", `顶层项目不存在: ${cleanWsId}`);
+    }
+    const listed = this.groupChat.listMessages(cleanWsId, opts);
+    const members = this.groupChat.listCursorStatuses(cleanWsId, this.store.listBots(cleanWsId));
+    return {
+      workspaceId: listed.workspaceId,
+      latestSeq: listed.latestSeq,
+      messages: listed.messages,
+      members,
+    };
+  }
+
+  readBotGroupMessages(
+    botId: string,
+    opts?: { sinceSeq?: number; limit?: number; unreadOnly?: boolean },
+  ): {
+    workspaceId: string;
+    latestSeq: number;
+    myLastReadSeq: number;
+    unreadCount: number;
+    messages: GroupMessageRecord[];
+  } {
+    const bot = this.store.getBot(botId);
+    if (!bot) {
+      throw AppError.notFound("BOT_NOT_FOUND", `Bot 不存在: ${botId}`);
+    }
+    const workspaceId = bot.workspaceId;
+    const myLastReadSeq = this.groupChat.getBotCursor(workspaceId, bot.id);
+    const unreadInfo = this.groupChat.peekUnreadForBot(workspaceId, bot.id, {
+      botCreatedAt: bot.createdAt,
+      maxMessages: Math.min(200, Math.max(1, opts?.limit ?? 30)),
+    });
+
+    if (opts?.unreadOnly) {
+      return {
+        workspaceId,
+        latestSeq: unreadInfo.latestSeq,
+        myLastReadSeq,
+        unreadCount: unreadInfo.totalUnread,
+        messages: unreadInfo.messages,
+      };
+    }
+
+    const listed = this.groupChat.listMessages(workspaceId, {
+      sinceSeq: opts?.sinceSeq,
+      limit: Math.min(100, Math.max(1, opts?.limit ?? 30)),
+    });
+    return {
+      workspaceId,
+      latestSeq: listed.latestSeq,
+      myLastReadSeq,
+      unreadCount: unreadInfo.totalUnread,
+      messages: listed.messages,
+    };
+  }
+
+  postWorkspaceGroupMessage(input: {
+    workspaceId: string;
+    senderType: "human" | "bot" | "system";
+    senderId: string;
+    senderName?: string;
+    kind?: GroupMessageKind;
+    text: string;
+    mentions?: string[];
+    blackboardRefs?: string[];
+    taskId?: string;
+  }): {
+    message: GroupMessageRecord;
+    latestSeq: number;
+    wokenBotIds: string[];
+    wakeSkipped: Array<{ botId: string; reason: string }>;
+  } {
+    if (this.isHubLockedFn()) {
+      throw AppError.locked("Hub 当前处于紧急锁定状态，禁止向项目同步群发言");
+    }
+
+    const cleanWsId = input.workspaceId.trim();
+    if (!this.store.getWorkspace(cleanWsId)) {
+      throw AppError.notFound("WORKSPACE_NOT_FOUND", `顶层项目不存在: ${cleanWsId}`);
+    }
+
+    let senderName = input.senderName?.trim() || "老板";
+    let senderTier: BotRoleTier | "human" = "human";
+    let hopCount = 1;
+    let excludeBotId: string | undefined;
+
+    if (input.senderType === "bot") {
+      const senderBot = this.store.getBot(input.senderId);
+      if (!senderBot) {
+        throw AppError.notFound("BOT_NOT_FOUND", `发言方 Bot 不存在: ${input.senderId}`);
+      }
+      if (senderBot.workspaceId !== cleanWsId) {
+        throw AppError.forbidden("禁止跨项目向其他项目的同步群发言");
+      }
+      senderName = senderBot.name;
+      senderTier = senderBot.tier;
+      const currentTurnHop = this.slots.get(senderBot.id)?.activeTurn?.mailHopCount ?? 0;
+      hopCount = currentTurnHop + 1;
+      excludeBotId = senderBot.id;
+    } else if (input.senderType === "system") {
+      senderName = input.senderName?.trim() || "系统";
+      senderTier = "human";
+    }
+
+    const workspaceBots = this.store.listBots(cleanWsId);
+    const resolved = resolveGroupMentions({
+      text: input.text,
+      explicitMentions: input.mentions,
+      workspaceBots,
+      workspaceId: cleanWsId,
+      excludeBotId,
+    });
+
+    const message = this.groupChat.appendMessage(cleanWsId, {
+      senderType: input.senderType,
+      senderId: input.senderId,
+      senderName,
+      senderTier,
+      kind: input.kind ?? "update",
+      text: input.text,
+      mentions: resolved.mentions,
+      mentionNames: resolved.mentionNames,
+      blackboardRefs: input.blackboardRefs,
+      taskId: input.taskId,
+      hopCount,
+    });
+
+    this.emitGlobalEvent({
+      type: "group_message_created",
+      ts: message.ts,
+      workspaceId: message.workspaceId,
+      messageId: message.id,
+      seq: message.seq,
+      senderName: message.senderName,
+      mentions: message.mentions,
+    });
+
+    // Speaker/Listener policy: unmentioned listeners stay muted (zero tokens);
+    // ONLY explicitly @mentioned Bots within hop budget are woken to speak.
+    const wokenBotIds: string[] = [];
+    const wakeSkipped: Array<{ botId: string; reason: string }> = [];
+
+    for (const targetBotId of message.mentions) {
+      const targetBot = this.store.getBot(targetBotId);
+      if (!targetBot || !targetBot.enabled) {
+        wakeSkipped.push({ botId: targetBotId, reason: "recipient_paused" });
+        continue;
+      }
+      if (this.shuttingDown || this.isHubLockedFn()) {
+        wakeSkipped.push({ botId: targetBotId, reason: "hub_shutting_down_or_locked" });
+        continue;
+      }
+      if (hopCount > this.maxAutoWakeHops) {
+        this.logInfo(
+          `项目同步群 @点名 触达防乒乓跳数预算 (hop=${hopCount}/${this.maxAutoWakeHops})，消息已入群但暂停自动开麦唤醒`,
+          { module: "group-chat", workspaceId: cleanWsId, botId: targetBotId, seq: message.seq },
+        );
+        wakeSkipped.push({ botId: targetBotId, reason: "hop_budget_exceeded" });
+        continue;
+      }
+
+      this.scheduleGroupMentionWakeup(cleanWsId, targetBotId, message);
+      wokenBotIds.push(targetBotId);
+    }
+
+    return {
+      message,
+      latestSeq: message.seq,
+      wokenBotIds,
+      wakeSkipped,
+    };
+  }
+
+  private scheduleGroupMentionWakeup(
+    workspaceId: string,
+    botId: string,
+    trigger: GroupMessageRecord,
+  ): void {
+    if (this.shuttingDown || this.isHubLockedFn()) return;
+
+    const existing = this.pendingGroupMentionWakes.get(botId);
+    if (existing) {
+      existing.triggers.push(trigger);
+      return;
+    }
+
+    this.pendingGroupMentionWakes.set(botId, { workspaceId, triggers: [trigger] });
+
+    const task = (async () => {
+      let cleared = false;
+      try {
+        await Promise.resolve();
+        const slot = this.getOrCreateSlot(botId);
+        await slot.queue.catch(() => {});
+
+        const entry = this.pendingGroupMentionWakes.get(botId);
+        this.pendingGroupMentionWakes.delete(botId);
+        cleared = true;
+        if (!entry || entry.triggers.length === 0) return;
+
+        if (this.shuttingDown || this.isHubLockedFn()) return;
+        const latestBot = this.store.getBot(botId);
+        if (!latestBot || !latestBot.enabled || latestBot.workspaceId !== entry.workspaceId) return;
+
+        const triggers = entry.triggers;
+        const latestTrigger = triggers[triggers.length - 1]!;
+        const maxHop = triggers.reduce((acc, m) => Math.max(acc, m.hopCount || 1), 1);
+        const workspace = this.store.getWorkspace(entry.workspaceId);
+        const workspaceName = workspace?.name || entry.workspaceId;
+
+        const unread = this.groupChat.peekUnreadForBot(entry.workspaceId, botId, {
+          botCreatedAt: latestBot.createdAt,
+        });
+        const syncContextBlock =
+          unread.messages.length > 0
+            ? this.groupChat.buildSyncPromptBlock(workspaceName, unread)
+            : "";
+
+        const triggerLines = triggers.map((m) => {
+          const refs =
+            m.blackboardRefs && m.blackboardRefs.length > 0
+              ? ` [黑板: ${m.blackboardRefs.join(", ")}]`
+              : "";
+          return `- [#${m.seq} | ${m.senderName} · ${m.kind}] ${m.text}${refs}`;
+        });
+
+        const wakePrompt = [
+          syncContextBlock,
+          `<project_group_mention workspace=${JSON.stringify(workspaceName)} trigger_seq=${JSON.stringify(String(latestTrigger.seq))} from=${JSON.stringify(latestTrigger.senderName)}>`,
+          `你在项目同步群中被 @ 点名开麦：`,
+          ...triggerLines,
+          `（系统提示：你在本回合的普通文本输出不会自动发送到项目同步群；如需向群里公开回复同步进展或点名下一位成员，请调用 post_group_message，无需公开回复时直接结束回合。）`,
+          `</project_group_mention>`,
+        ]
+          .filter(Boolean)
+          .join("\n\n");
+
+        const summaryText = latestTrigger.text.replace(/\s+/g, " ").trim().slice(0, 60);
+        const displaySummary =
+          triggers.length === 1
+            ? `@ [项目同步群 · ${latestTrigger.senderName}] ${summaryText}`
+            : `@ [项目同步群 · ${triggers.length} 次点名] 最新来自 ${latestTrigger.senderName}: ${summaryText}`;
+
+        await this.dispatchPrompt(
+          botId,
+          wakePrompt,
+          "group",
+          latestTrigger.senderName,
+          undefined,
+          undefined,
+          {
+            displayText: displaySummary,
+            statusLabel: `项目同步群「${latestTrigger.senderName}」点名你开麦…`,
+            eventKind: "relay",
+            wakeSource: "group-mention",
+            ...(latestTrigger.taskId ? { threadTaskId: latestTrigger.taskId } : {}),
+            sourceMeta: {
+              fromBotId: latestTrigger.senderId,
+              fromBotName: latestTrigger.senderName,
+              subject: summaryText,
+              count: triggers.length,
+            },
+            mailHopCount: maxHop,
+          },
+        );
+
+        const advanceToSeq = Math.max(unread.latestSeq, latestTrigger.seq);
+        this.groupChat.advanceBotCursor(entry.workspaceId, botId, advanceToSeq);
+      } catch (err) {
+        this.logErr(`Bot ${botId} 项目同步群 @点名 唤醒执行失败: ${String(err)}`, {
+          module: "group-chat",
+          botId,
+        });
+      } finally {
+        if (!cleared) {
+          this.pendingGroupMentionWakes.delete(botId);
+        }
+      }
+    })();
+
+    this.mailboxWakePromises.add(task);
+    void task.finally(() => {
+      this.mailboxWakePromises.delete(task);
+    });
   }
 
   private scheduleAnnouncementWakeup(workspaceId: string, botId: string, headline: string): void {

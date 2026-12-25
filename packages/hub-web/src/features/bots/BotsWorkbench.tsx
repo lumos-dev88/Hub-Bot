@@ -3,6 +3,7 @@ import { Check, FolderGit2, Layers, PanelRight, Plus, Volume2 } from "lucide-rea
 import { Avatar } from "@/icons";
 import { ActionsView } from "@/features/desktop/ActionsView";
 import { MyDayView } from "@/features/desktop/MyDayView";
+import { ProjectGroupView } from "@/features/desktop/ProjectGroupView";
 import { ProjectTablesView } from "@/features/desktop/ProjectTablesView";
 import { useDesktopStore } from "@/features/desktop/useDesktopStore";
 import { BotContextDrawer } from "@/features/native-chat/BotContextDrawer";
@@ -310,6 +311,18 @@ export function BotsWorkbench({
               setActiveView("chat");
             }}
             onOpenBlackboard={() => setBlackboardOpen(true)}
+          />
+        ) : activeView === "group" ? (
+          <ProjectGroupView
+            workspaceId={effectiveWorkspaceId}
+            workspaceName={activeWorkspace?.name ?? "当前项目"}
+            bots={bots}
+            hubLocked={hubLocked}
+            onOpenBlackboard={() => setBlackboardOpen(true)}
+            onNavigateToBot={(botId) => {
+              selectBot(botId);
+              setActiveView("chat");
+            }}
           />
         ) : !bot ? (
           <div className="flex h-full flex-col items-center justify-center gap-3 px-6 text-center">

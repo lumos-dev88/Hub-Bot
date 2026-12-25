@@ -263,6 +263,15 @@ export type HubGlobalEvent =
         | "row_updated"
         | "row_commented"
         | "row_deleted";
+    }
+  | {
+      type: "group_message_created";
+      ts: string;
+      workspaceId: string;
+      messageId: string;
+      seq: number;
+      senderName: string;
+      mentions: string[];
     };
 
 export interface TableRowRef {
@@ -934,7 +943,8 @@ export type BotWakeSource =
   | "action-reply"
   | "announcement"
   | "peer-bot"
-  | "handoff";
+  | "handoff"
+  | "group-mention";
 
 export interface BotMessageSourceMeta {
   fromBotId?: string;
@@ -1061,3 +1071,11 @@ export interface WsBotSocketData {
   botId: string;
   unsubscribeBot?: () => void;
 }
+
+export type {
+  GroupBotCursorStatus,
+  GroupMessageKind,
+  GroupMessageRecord,
+  GroupMessageSenderType,
+  WorkspaceGroupStateFile,
+} from "./group-chat.js";
