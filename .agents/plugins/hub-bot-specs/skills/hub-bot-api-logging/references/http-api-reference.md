@@ -55,6 +55,7 @@ export interface ApiErrorEnvelope {
 | `BLACKBOARD_ENTRY_NOT_FOUND` | `404` | 指定共享黑板 `key` 不存在 |
 | `MEDIA_NOT_FOUND` | `404` | 指定 Bot 聊天图片媒体文件不存在 |
 | `MEMORY_NOT_FOUND` | `404` | 指定 Bot 长期记忆事实或变更历史记录不存在 |
+| `HANDOFF_NOT_FOUND` | `404` | 指定 Bot 会话交接文档 `handoffId` 不存在 |
 | `TOKEN_NOT_FOUND` | `404` | 待吊销的 DevTailor 设备 `tokenId` 不存在 |
 | `ROUTE_NOT_FOUND` | `404` | 请求的 HTTP 方法或 API 路径未注册 |
 | `CONFLICT` | `409` | 资源状态冲突（如尝试删除最后一个保留项目或渠道未运行） |
@@ -258,6 +259,17 @@ interface BotRuntimeView {
 | `POST /api/bots/:botId/memory/sleep` | `{ force?: boolean }`（默认 `force: true`；复用 `hub-scout` 合规模型与 `localOnly` 边界，不满足自动降级 `decay_only`，内置 25% 熔断与 `pinned`/`source=user` 保护） | `200` → `{ report: BotMemorySleepReport, snapshot: BotMemorySnapshot }` |
 | `POST /api/bots/:botId/memory/history/:historyId/undo` | 无（原子恢复 `soul` / `facts` / `rejectedEntries` / 睡眠水位） | `200` → `{ undoneId, snapshot: BotMemorySnapshot }` |
 
+### 3.8 上下文清理、`/new` 规范交接文档与 `/compact` (`/api/bots/:botId/context/*` & `/handoffs`, `HUB-12`)
+
+规范交接文档持久化于 `<HUB_BOT_DIR>/state/bots/<botId>/handoffs/`（`0700/0600` 原子写，`index.json` 最近 30 条 + `<handoffId>.md`）。写接口受 `423 HUB_LOCKED` 与回合执行中 `409 CONFLICT` 保护。
+
+| 方法与路径 | 请求参数 / Body | 状态码与 Response `data` |
+| :--- | :--- | :--- |
+| `POST /api/bots/:botId/context/new` | `{ mode?: "handoff" \| "clean", note?: string (<=2000) }`（默认 `handoff`；生成 7 段规范交接文档 + 确定性文件/任务块、联动 `HUB-11` 日记、清底层 `sessionId` 与记忆指纹、追加时间线分隔消息并广播 `context_reset`） | `200` → `{ handoff?: BotHandoffRecord, message: BotMessageRecord, bot: BotRuntimeView }` |
+| `POST /api/bots/:botId/context/compact` | `{ instructions?: string (<=2000) }`（按底层适配器真实能力透传 `/compact`；不支持框架如 Claude/Codex 非交互模式诚实返回 `compacted: false` 与 `unsupportedReason`；成功即清零记忆指纹防压缩失忆） | `200` → `{ compacted: boolean, reply: string, unsupportedReason?: string, bot: BotRuntimeView }` |
+| `GET /api/bots/:botId/handoffs` | Query: `?limit=20`（纯只读，零建目录） | `200` → `{ botId, pendingHandoffId?, handoffs: BotHandoffSummary[] }` |
+| `GET /api/bots/:botId/handoffs/:handoffId` | 无（不存在返回 `404 HANDOFF_NOT_FOUND`） | `200` → `{ handoff: BotHandoffRecord }` |
+
 ## 4. SSE、WebSocket 与 Streamable HTTP MCP 协议
 
 1. **对话 SSE (`POST /api/bots/:botId/chat/stream`)**：
@@ -269,7 +281,7 @@ interface BotRuntimeView {
    - 事件帧 `HubGlobalEvent`：`connected`、`action_updated`（`pushed | updated | replied | deleted | snooze_resurfaced`）、`todo_updated`（`created | updated | deleted`）、`timer_updated`（`created | updated | fired | cancelled | deleted | deferred`）、`workspace_updated`（`created | updated | deleted`）。
 3. **Per-Bot WebSocket (`GET /ws?bot=:botId`)**：
    - 握手前校验鉴权与 `botId`（失败返回 401/400/404 `ApiErrorEnvelope`）。
-   - 下行帧（内置 60ms 后端 delta 合批与单调递增 `seq`）：`connected`（含进行中回合 `activeTurn` 含 `turnId`/`startedAt`/`blocks`/`stopping` 与 `queuedMessages`/`queuePausedReason`/`seq` 恢复快照）、`turn_start`、`reasoning_delta`、`delta`、`tool_start`、`tool_update`、`tool_end`、`turn_stopping`、`turn_end`（`botMessage` 附带向后兼容有序 `blocks[]` 与 `turnMeta`）、`queue_updated`、`project_switched`、`mailbox_updated`、`memory_updated`、`error`、`pong`。
+   - 下行帧（内置 60ms 后端 delta 合批与单调递增 `seq`）：`connected`（含进行中回合 `activeTurn` 含 `turnId`/`startedAt`/`blocks`/`stopping` 与 `queuedMessages`/`queuePausedReason`/`seq` 恢复快照）、`turn_start`、`reasoning_delta`、`delta`、`tool_start`、`tool_update`、`tool_end`、`turn_stopping`、`turn_end`（`botMessage` 附带向后兼容有序 `blocks[]` 与 `turnMeta`）、`queue_updated`、`project_switched`、`mailbox_updated`、`memory_updated`、`context_usage`、`context_reset`、`error`、`pong`。
    - 上行帧：`{ type: "ping" }`、`{ type: "send", text?, deliveryMode?: "queue" | "steer", directPolicy?: "report_first" | "direct_execute", images?: BotMessageImageInputRef[] }`、`{ type: "interrupt" }`、`{ type: "queue_cancel", queueId }`、`{ type: "queue_clear" }`、`{ type: "queue_resume" }`、`{ type: "queue_send_now", queueId }`。
 4. **Per-Bot Streamable HTTP MCP (`POST /mcp/bots/:botId`, 协议版本 `2025-03-26`)**：
    - 鉴权：`Authorization: Bearer <api-token>`。

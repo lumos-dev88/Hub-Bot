@@ -386,16 +386,127 @@ export type BotWakeSource =
   | "timer"
   | "action-reply"
   | "announcement"
-  | "peer-bot";
+  | "peer-bot"
+  | "handoff";
+
+export type BotHandoffMode = "handoff" | "clean";
+
+export type BotHandoffGeneratorMode = "llm" | "deterministic_fallback" | "clean";
+
+export interface BotContextUsage {
+  usedTokens: number;
+  windowTokens?: number;
+  percentage?: number;
+  updatedAt: string;
+}
+
+export interface BotHandoffSummary {
+  id: string;
+  botId: string;
+  workspaceId: string;
+  mode: BotHandoffMode;
+  generatorMode: BotHandoffGeneratorMode;
+  summary: string;
+  note?: string;
+  focusedDirs: string[];
+  touchedFiles: string[];
+  openTaskIds: string[];
+  messageCountSummarized: number;
+  modelUsed?: string;
+  fallbackReason?: string;
+  createdAt: string;
+  consumedAt?: string;
+}
+
+export interface BotHandoffRecord extends BotHandoffSummary {
+  markdown: string;
+}
+
+export interface BotContextUsageBadge {
+  percentage?: number;
+  label: string;
+  isHigh: boolean;
+  tooltip: string;
+}
+
+export function formatCompactTokenCount(tokens: number): string {
+  const safe = Math.max(0, Math.round(tokens));
+  if (safe >= 1_000_000) {
+    const val = (safe / 1_000_000).toFixed(1).replace(/\.0$/, "");
+    return `${val}M`;
+  }
+  if (safe >= 100_000) {
+    return `${Math.round(safe / 1_000)}k`;
+  }
+  if (safe >= 1_000) {
+    const val = (safe / 1_000).toFixed(1).replace(/\.0$/, "");
+    return `${val}k`;
+  }
+  return String(safe);
+}
+
+export function formatContextUsageBadge(
+  usage?: BotContextUsage | null,
+  opts?: { supportsCompact?: boolean },
+): BotContextUsageBadge | null {
+  if (!usage) return null;
+
+  const hasValidUsed = Number.isFinite(usage.usedTokens) && usage.usedTokens >= 0;
+  const roundedUsed = hasValidUsed ? Math.round(usage.usedTokens) : 0;
+  const used = roundedUsed.toLocaleString("en-US");
+  const hasWindow =
+    usage.windowTokens !== undefined &&
+    Number.isFinite(usage.windowTokens) &&
+    usage.windowTokens > 0;
+  const windowStr = hasWindow
+    ? Math.round(usage.windowTokens!).toLocaleString("en-US")
+    : null;
+
+  if (usage.percentage !== undefined && Number.isFinite(usage.percentage)) {
+    const percentage = Math.max(0, Math.min(100, Math.round(usage.percentage)));
+    const isHigh = percentage >= 80;
+    const actionHint = isHigh
+      ? opts?.supportsCompact
+        ? "建议点击「新开上下文」或执行 /compact"
+        : "建议点击「新开上下文」生成规范交接文档"
+      : "点击可新开上下文";
+    const detail = windowStr ? `${used} / ${windowStr} tokens` : `${used} tokens`;
+    const tooltip = isHigh
+      ? `上下文已达 ${percentage}%（${detail}）· ${actionHint}`
+      : `上下文占用 ${percentage}% · ${detail}（${actionHint}）`;
+
+    return {
+      percentage,
+      label: `${percentage}%`,
+      isHigh,
+      tooltip,
+    };
+  }
+
+  // Graceful token-count fallback when a CLI (e.g. Codex exec --json) omits context_window
+  if (roundedUsed > 0) {
+    return {
+      label: formatCompactTokenCount(roundedUsed),
+      isHigh: false,
+      tooltip: `最近单轮输入 ${used} tokens（当前框架未上报窗口上限 · 点击可新开上下文）`,
+    };
+  }
+
+  return null;
+}
 
 export interface BotMessageSourceMeta {
   fromBotId?: string;
   fromBotName?: string;
   subject?: string;
+  summary?: string;
   count?: number;
   batchId?: string;
   timerTitle?: string;
   actionId?: string;
+  handoffId?: string;
+  handoffMode?: BotHandoffMode;
+  generatorMode?: BotHandoffGeneratorMode;
 }
 
 export interface BotMessage {
@@ -455,6 +566,8 @@ export interface BotConfig {
   unreadMailCount?: number;
   queuedCount?: number;
   activeProjectId?: string;
+  contextUsage?: BotContextUsage;
+  supportsCompact?: boolean;
   messages: BotMessage[];
 }
 

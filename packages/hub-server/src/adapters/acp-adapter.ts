@@ -18,6 +18,7 @@ import type {
   AdapterStartContext,
   AgentFrameworkId,
   BotAgentAdapter,
+  BotContextUsage,
   BotFrameworkConfig,
   BotModelOption,
   NormalizedAgentEvent,
@@ -217,6 +218,10 @@ export class AcpAdapter implements BotAgentAdapter {
   private currentModelId: string | undefined;
   private availableModels: BotModelOption[] | undefined;
   private promptCapabilities: AcpPromptCapabilities | undefined;
+  private supportsCompact: boolean | undefined;
+  private contextUsage: BotContextUsage | undefined;
+  private knownContextWindowTokens: number | undefined;
+  private compactionUsageIsStale = false;
   private lastError: string | undefined;
   private resolvedCommand: string | undefined;
   private nextRpcId = 1;
@@ -238,6 +243,8 @@ export class AcpAdapter implements BotAgentAdapter {
       ...(this.currentModelId ? { currentModelId: this.currentModelId } : {}),
       ...(this.availableModels?.length ? { availableModels: this.availableModels } : {}),
       ...(this.promptCapabilities ? { promptCapabilities: { ...this.promptCapabilities } } : {}),
+      ...(this.contextUsage ? { contextUsage: { ...this.contextUsage } } : {}),
+      ...(this.supportsCompact !== undefined ? { supportsCompact: this.supportsCompact } : {}),
     };
   }
 
@@ -287,6 +294,10 @@ export class AcpAdapter implements BotAgentAdapter {
 
     try {
       this.promptCapabilities = undefined;
+      this.supportsCompact = undefined;
+      this.contextUsage = undefined;
+      this.knownContextWindowTokens = undefined;
+      this.compactionUsageIsStale = false;
       const initRes = (await this.rpcCall(
         "initialize",
         {
@@ -542,6 +553,8 @@ export class AcpAdapter implements BotAgentAdapter {
     }
 
     this.ctx.workingDir = resolvedCwd;
+    this.contextUsage = undefined;
+    this.compactionUsageIsStale = false;
     const desiredModel = (opts.model ?? this.ctx.config.model)?.trim();
     if (desiredModel && this.sessionId && desiredModel !== this.currentModelId) {
       try {
@@ -558,6 +571,95 @@ export class AcpAdapter implements BotAgentAdapter {
 
     this.ctx.log(`[acp:${this.framework}] switched session live (cwd=${resolvedCwd}, session=${this.sessionId ?? "unknown"})`);
     return { sessionId: this.sessionId };
+  }
+
+  async resetSession(): Promise<void> {
+    const oldSessionId = this.sessionId;
+    this.contextUsage = undefined;
+    this.compactionUsageIsStale = false;
+
+    if (!this.proc || this.status !== "running" || !this.ctx) {
+      this.sessionId = undefined;
+      this.loadedSessions.clear();
+      return;
+    }
+
+    if (oldSessionId) {
+      this.loadedSessions.delete(oldSessionId);
+      await this.rpcCall("session/close", { sessionId: oldSessionId }, 5_000).catch(() => {});
+    }
+
+    this.sessionId = undefined;
+    const cwd = resolveWorkingDir(this.ctx.workingDir || this.ctx.config.workingDir);
+    const mcpServers = this.ctx.mcpServers ?? [];
+    const sessRes = (await this.rpcCall(
+      "session/new",
+      { cwd, mcpServers },
+      RPC_INIT_TIMEOUT_MS,
+    )) as {
+      sessionId?: string;
+      models?: {
+        currentModelId?: string;
+        availableModels?: Array<{ modelId?: string; name?: string }>;
+      };
+    } | null;
+
+    this.sessionId = sessRes?.sessionId;
+    if (this.sessionId) {
+      this.loadedSessions.add(this.sessionId);
+    }
+    if (typeof sessRes?.models?.currentModelId === "string" && sessRes.models.currentModelId) {
+      this.currentModelId = sessRes.models.currentModelId;
+    }
+
+    const desiredModel = this.ctx.config.model?.trim();
+    if (desiredModel && this.sessionId && desiredModel !== this.currentModelId) {
+      try {
+        await this.rpcCall(
+          "session/set_model",
+          { sessionId: this.sessionId, modelId: desiredModel },
+          RPC_INIT_TIMEOUT_MS,
+        );
+        this.currentModelId = desiredModel;
+      } catch (err) {
+        this.ctx.log(`[acp:${this.framework}] 重置会话后恢复模型失败: ${String(err)}`);
+      }
+    }
+    this.ctx.log(`[acp:${this.framework}] reset session (new session=${this.sessionId ?? "unknown"})`);
+  }
+
+  async compactSession(
+    instructions?: string,
+    onEvent?: (ev: NormalizedAgentEvent) => void,
+  ): Promise<{ ok: boolean; reply?: string; unsupportedReason?: string }> {
+    if (!this.proc || this.status !== "running" || !this.sessionId) {
+      throw new Error(`ACP adapter not running (status=${this.status})`);
+    }
+    if (this.supportsCompact === false) {
+      return {
+        ok: false,
+        unsupportedReason: "当前 ACP Agent 未暴露 /compact 命令，建议使用 /new 生成规范交接文档重置上下文",
+      };
+    }
+
+    this.compactionUsageIsStale = true;
+    const trimmed = instructions?.trim();
+    const promptText = trimmed ? `/compact ${trimmed}` : "/compact";
+    try {
+      const res = await this.sendPrompt({ text: promptText }, onEvent);
+      this.contextUsage = undefined;
+      onEvent?.({
+        type: "context_compacted",
+        source: "acp_compact",
+        ...(res.finalText ? { summary: res.finalText.slice(0, 200) } : {}),
+      });
+      return {
+        ok: true,
+        reply: res.finalText || "底层 ACP 会话已完成上下文压缩",
+      };
+    } finally {
+      this.compactionUsageIsStale = false;
+    }
   }
 
   async interrupt(): Promise<void> {
@@ -578,6 +680,8 @@ export class AcpAdapter implements BotAgentAdapter {
     this.proc = null;
     this.startPromise = null;
     this.loadedSessions.clear();
+    this.contextUsage = undefined;
+    this.compactionUsageIsStale = false;
     this.rejectAllPending(new Error("ACP adapter stopped"));
 
     if (!proc) {
@@ -737,6 +841,79 @@ export class AcpAdapter implements BotAgentAdapter {
     if (!update) return;
 
     const kind = String(update.sessionUpdate ?? update.type ?? "");
+    if (kind === "available_commands_update") {
+      const rawCommands = (update.availableCommands ?? update.available_commands ?? update.commands) as
+        | Array<{ name?: unknown }>
+        | undefined;
+      if (Array.isArray(rawCommands)) {
+        const names = rawCommands
+          .map((c) => (typeof c?.name === "string" ? c.name.trim().replace(/^\//, "").toLowerCase() : ""))
+          .filter(Boolean);
+        this.supportsCompact = names.includes("compact");
+      }
+      return;
+    }
+
+    if (kind === "usage_update") {
+      const rawSize =
+        typeof update.size === "number"
+          ? update.size
+          : typeof update.windowTokens === "number"
+            ? update.windowTokens
+            : typeof update.limit === "number"
+              ? update.limit
+              : undefined;
+      if (rawSize !== undefined && Number.isFinite(rawSize) && rawSize > 0) {
+        this.knownContextWindowTokens = Math.round(rawSize);
+      }
+      if (this.compactionUsageIsStale) {
+        // Ignore pre-compaction stale `used` snapshots during active `/compact`
+        return;
+      }
+      const rawUsed =
+        typeof update.used === "number"
+          ? update.used
+          : typeof update.usedTokens === "number"
+            ? update.usedTokens
+            : undefined;
+      if (rawUsed !== undefined && Number.isFinite(rawUsed) && rawUsed >= 0) {
+        const usedTokens = Math.round(rawUsed);
+        const windowTokens = this.knownContextWindowTokens;
+        const percentage =
+          windowTokens && windowTokens > 0
+            ? Math.min(100, Math.max(0, Math.round((usedTokens / windowTokens) * 100)))
+            : undefined;
+        this.contextUsage = {
+          usedTokens,
+          ...(windowTokens ? { windowTokens } : {}),
+          ...(percentage !== undefined ? { percentage } : {}),
+          updatedAt: new Date().toISOString(),
+        };
+        this.activePromptListener?.({
+          type: "context_usage",
+          usedTokens,
+          ...(windowTokens ? { windowTokens } : {}),
+        });
+      }
+      return;
+    }
+
+    if (kind.toLowerCase().includes("compact")) {
+      this.contextUsage = undefined;
+      const summary =
+        typeof update.summary === "string"
+          ? update.summary
+          : typeof update.message === "string"
+            ? update.message
+            : undefined;
+      this.activePromptListener?.({
+        type: "context_compacted",
+        source: "acp_compact",
+        ...(summary ? { summary } : {}),
+      });
+      return;
+    }
+
     if (kind === "agent_thought_chunk" || kind === "thought_chunk") {
       const content = update.content as { type?: string; text?: string } | undefined;
       const chunk = typeof content?.text === "string"

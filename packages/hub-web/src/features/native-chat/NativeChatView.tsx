@@ -4,6 +4,8 @@ import { ArrowDown } from "lucide-react";
 import { Skeleton } from "@/components/ui/skeleton";
 import type {
   BotConfig,
+  BotContextUsage,
+  BotHandoffMode,
   BotMessage,
   BotMessageImage,
   BotProject,
@@ -11,7 +13,11 @@ import type {
 } from "../bots/catalog";
 import { EMPTY_QUEUE, useBotsStore } from "../bots/useBotsStore";
 import { isNearBottom } from "./autoscroll";
-import { computeThreadContinuity, resolveMessageEvent } from "./messageClassification";
+import {
+  computeThreadContinuity,
+  isHandoffMessage,
+  resolveMessageEvent,
+} from "./messageClassification";
 import { NativeComposer } from "./NativeComposer";
 import { QueuedMessageStrip } from "./QueuedMessageStrip";
 import { LiveTurnRow, TranscriptMessageRow } from "./TranscriptMessageRow";
@@ -35,6 +41,8 @@ export interface NativeChatViewProps {
   botRoleSubtitle?: string;
   superiorName?: string;
   modelLabel?: string;
+  contextUsage?: BotContextUsage;
+  supportsCompact?: boolean;
   messages: BotMessage[];
   projects?: BotProject[];
   selectedProjectIds?: string[];
@@ -47,6 +55,10 @@ export interface NativeChatViewProps {
     directPolicy?: DirectChatPolicy,
     images?: BotMessageImage[],
   ) => void;
+  onResetContext?: (input: { mode: BotHandoffMode; note?: string }) => Promise<unknown>;
+  onCompactContext?: (input?: {
+    instructions?: string;
+  }) => Promise<{ compacted: boolean; reply?: string; unsupportedReason?: string } | void>;
   onInterrupt: () => void;
   onToggleProject?: (projectId: string) => void;
   onClearProjects?: () => void;
@@ -66,6 +78,8 @@ export function NativeChatView({
   botRoleSubtitle,
   superiorName,
   modelLabel,
+  contextUsage,
+  supportsCompact = false,
   messages,
   projects = [],
   selectedProjectIds = [],
@@ -73,6 +87,8 @@ export function NativeChatView({
   isLoading = false,
   isDisabled = false,
   onSend,
+  onResetContext,
+  onCompactContext,
   onInterrupt,
   onToggleProject,
   onClearProjects,
@@ -108,6 +124,7 @@ export function NativeChatView({
     estimateSize: (index) => {
       const msg = messages[index];
       if (!msg) return 120;
+      if (isHandoffMessage(msg)) return 56;
       if (msg.role === "user") {
         const kind = resolveMessageEvent(msg).eventKind;
         if (kind !== "user") return 48;
@@ -384,6 +401,8 @@ export function NativeChatView({
             botName={botName}
             superiorName={superiorName}
             modelLabel={modelLabel}
+            contextUsage={contextUsage}
+            supportsCompact={supportsCompact}
             isDisabled={isDisabled}
             isStreaming={isStreaming}
             isStopping={isStopping}
@@ -391,6 +410,8 @@ export function NativeChatView({
             selectedProjectIds={selectedProjectIds}
             teammates={teammates}
             onSend={handleSendWithScroll}
+            onResetContext={onResetContext}
+            onCompactContext={onCompactContext}
             onInterrupt={onInterrupt}
             onToggleProject={onToggleProject}
             onClearProjects={onClearProjects}

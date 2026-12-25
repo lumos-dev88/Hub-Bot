@@ -82,6 +82,8 @@ export function BotsWorkbench({
   const unbindChannel = useBotsStore((s) => s.unbindChannel);
   const sendMessage = useBotsStore((s) => s.sendMessage);
   const interruptBot = useBotsStore((s) => s.interruptBot);
+  const resetBotContext = useBotsStore((s) => s.resetBotContext);
+  const compactBotContext = useBotsStore((s) => s.compactBotContext);
   const refetchMessages = useBotsStore((s) => s.refetchMessages);
   const refreshBots = useBotsStore((s) => s.refreshBots);
   const addProject = useBotsStore((s) => s.addProject);
@@ -439,6 +441,8 @@ export function BotsWorkbench({
                   botRoleSubtitle={botSubtitle}
                   superiorName={escalationSuperior?.name}
                   modelLabel={activeBotModelLabel}
+                  contextUsage={bot.contextUsage}
+                  supportsCompact={bot.supportsCompact}
                   messages={bot.messages}
                   projects={projects}
                   selectedProjectIds={selectedProjectIds}
@@ -446,6 +450,8 @@ export function BotsWorkbench({
                   isLoading={!(bot.id in messagesByBot) || Boolean(loadingMessagesByBot[bot.id])}
                   isDisabled={bot.status !== "running"}
                   onSend={handleSendToBot}
+                  onResetContext={(input) => resetBotContext(bot.id, input)}
+                  onCompactContext={(input) => compactBotContext(bot.id, input)}
                   onInterrupt={() => interruptBot(bot.id)}
                   onToggleProject={(projectId) => void toggleProjectSelection(bot.id, projectId)}
                   onClearProjects={() => void setSelectedProjects(bot.id, [])}

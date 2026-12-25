@@ -251,6 +251,27 @@ const TriggerBotMemorySleepBodySchema = z.object({
   force: optBoolean("force"),
 });
 
+const ResetBotContextBodySchema = z.object({
+  mode: nullishToUndefined(
+    z.enum(["handoff", "clean"] as const, {
+      error: "不支持的重置模式（仅支持 handoff 或 clean）",
+    }),
+  ),
+  note: nullishToUndefined(
+    z
+      .string({ error: "字段 note 必须是字符串" })
+      .max(2000, "note 长度不能超过 2000 字符"),
+  ),
+});
+
+const CompactBotContextBodySchema = z.object({
+  instructions: nullishToUndefined(
+    z
+      .string({ error: "字段 instructions 必须是字符串" })
+      .max(2000, "instructions 长度不能超过 2000 字符"),
+  ),
+});
+
 const ChatTextBodySchema = z
   .object({
     text: z
@@ -716,6 +737,74 @@ export async function handleBotRoutes(
         deliveryMode: body.deliveryMode,
       });
       return apiOk(requestId, result, { status: 201 });
+    }
+
+    // Per-Bot Context Reset / Compact & Handoffs routes (HUB-12)
+    if (segments[2] === "context") {
+      if (!manager.store.getBot(botId)) {
+        throw AppError.notFound("BOT_NOT_FOUND", `Bot 不存在: ${botId}`);
+      }
+      if (req.method === "POST" && segments.length === 4 && segments[3] === "new") {
+        let mode: "handoff" | "clean" | undefined;
+        let note: string | undefined;
+        const contentLength = req.headers.get("content-length");
+        const contentType = (req.headers.get("content-type") ?? "").toLowerCase();
+        if (contentType.includes("application/json") || (contentLength && Number(contentLength) > 0)) {
+          const rawText = await req.text();
+          if (rawText.trim()) {
+            const parsed = await parseBodyWithSchema(
+              new Request(req.url, {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: rawText,
+              }),
+              ResetBotContextBodySchema,
+            );
+            mode = parsed.mode;
+            note = parsed.note;
+          }
+        }
+        const result = await manager.resetBotContext(botId, { mode, note });
+        return apiOk(requestId, result);
+      }
+      if (req.method === "POST" && segments.length === 4 && segments[3] === "compact") {
+        let instructions: string | undefined;
+        const contentLength = req.headers.get("content-length");
+        const contentType = (req.headers.get("content-type") ?? "").toLowerCase();
+        if (contentType.includes("application/json") || (contentLength && Number(contentLength) > 0)) {
+          const rawText = await req.text();
+          if (rawText.trim()) {
+            const parsed = await parseBodyWithSchema(
+              new Request(req.url, {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: rawText,
+              }),
+              CompactBotContextBodySchema,
+            );
+            instructions = parsed.instructions;
+          }
+        }
+        const result = await manager.compactBotContext(botId, { instructions });
+        return apiOk(requestId, result);
+      }
+    }
+
+    if (segments[2] === "handoffs") {
+      if (!manager.store.getBot(botId)) {
+        throw AppError.notFound("BOT_NOT_FOUND", `Bot 不存在: ${botId}`);
+      }
+      if (req.method === "GET" && segments.length === 3) {
+        const url = new URL(req.url);
+        const limitRaw = Number.parseInt(url.searchParams.get("limit") ?? "20", 10);
+        const list = manager.listBotHandoffs(botId, Number.isFinite(limitRaw) ? limitRaw : 20);
+        return apiOk(requestId, list);
+      }
+      if (req.method === "GET" && segments.length === 4 && segments[3]) {
+        const handoffId = decodeURIComponent(segments[3]);
+        const handoff = manager.getBotHandoff(botId, handoffId);
+        return apiOk(requestId, { handoff });
+      }
     }
 
     // Per-Bot Bionic Memory routes: /bots/:botId/memory...

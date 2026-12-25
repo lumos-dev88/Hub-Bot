@@ -17,7 +17,11 @@ import {
   type BotBlackboardEntry,
   type BotChannelType,
   type BotCollabSummary,
+  type BotContextUsage,
   type BotFrameworkConfig,
+  type BotHandoffMode,
+  type BotHandoffRecord,
+  type BotHandoffSummary,
   type BotMailboxMessage,
   type BotMessageBlock,
   type BotMessageContext,
@@ -95,6 +99,8 @@ export interface ServerBotView {
     lockedWriteDirs?: string[];
     unreadMailCount?: number;
     queuedCount?: number;
+    contextUsage?: BotContextUsage;
+    supportsCompact?: boolean;
   };
   projects?: ServerBotProject[];
   selectedProjectIds?: string[];
@@ -721,6 +727,15 @@ export type BotWsEvent =
       seq?: number;
     }
   | { type: "mailbox_updated"; botId: string; unreadMailCount: number; seq?: number }
+  | { type: "context_usage"; botId: string; usage: BotContextUsage | null; seq?: number }
+  | {
+      type: "context_reset";
+      botId: string;
+      message: ServerBotMessage;
+      handoff?: BotHandoffSummary;
+      seq?: number;
+    }
+  | { type: "memory_updated"; botId: string; seq?: number }
   | { type: "error"; botId: string; code: string; message: string; seq?: number }
   | { type: "pong" };
 
@@ -1359,4 +1374,78 @@ export async function apiUndoBotMemoryHistory(
     `/bots/${encodeURIComponent(botId)}/memory/history/${encodeURIComponent(historyId)}/undo`,
     { method: "POST" },
   );
+}
+
+// ── Per-Bot Context Reset, Compact & Session Handoff APIs (`contract/session-handoff-v1`) ──
+
+export interface ResetBotContextResponse {
+  handoff?: BotHandoffRecord;
+  message: ServerBotMessage;
+  bot: ServerBotView;
+}
+
+export interface CompactBotContextResponse {
+  compacted: boolean;
+  reply: string;
+  unsupportedReason?: string;
+  bot: ServerBotView;
+}
+
+export interface BotHandoffsListResponse {
+  botId: string;
+  pendingHandoffId?: string;
+  handoffs: BotHandoffSummary[];
+}
+
+export async function apiResetBotContext(
+  botId: string,
+  input?: { mode?: BotHandoffMode; note?: string },
+): Promise<ResetBotContextResponse> {
+  return await botFetch<ResetBotContextResponse>(
+    `/bots/${encodeURIComponent(botId)}/context/new`,
+    {
+      method: "POST",
+      body: JSON.stringify({
+        ...(input?.mode ? { mode: input.mode } : {}),
+        ...(input?.note !== undefined && input.note.trim() ? { note: input.note.trim() } : {}),
+      }),
+    },
+  );
+}
+
+export async function apiCompactBotContext(
+  botId: string,
+  input?: { instructions?: string },
+): Promise<CompactBotContextResponse> {
+  return await botFetch<CompactBotContextResponse>(
+    `/bots/${encodeURIComponent(botId)}/context/compact`,
+    {
+      method: "POST",
+      body: JSON.stringify({
+        ...(input?.instructions !== undefined && input.instructions.trim()
+          ? { instructions: input.instructions.trim() }
+          : {}),
+      }),
+    },
+  );
+}
+
+export async function apiFetchBotHandoffs(
+  botId: string,
+  limit?: number,
+): Promise<BotHandoffsListResponse> {
+  const qs = limit !== undefined ? `?limit=${encodeURIComponent(String(limit))}` : "";
+  return await botFetch<BotHandoffsListResponse>(
+    `/bots/${encodeURIComponent(botId)}/handoffs${qs}`,
+  );
+}
+
+export async function apiFetchBotHandoffDetail(
+  botId: string,
+  handoffId: string,
+): Promise<BotHandoffRecord> {
+  const data = await botFetch<{ handoff: BotHandoffRecord }>(
+    `/bots/${encodeURIComponent(botId)}/handoffs/${encodeURIComponent(handoffId)}`,
+  );
+  return data.handoff;
 }

@@ -46,6 +46,7 @@ import {
   type BotMemorySearchResult,
 } from "./bot-memory.js";
 import { runBotMemorySleepConsolidation } from "./bot-memory-sleep.js";
+import { BotHandoffStore } from "./bot-handoff.js";
 import { QuietHoursStore, isInQuietHours } from "./quiet-hours.js";
 import {
   ProjectTableStore,
@@ -82,8 +83,12 @@ import type {
   BotChannelSummary,
   BotChannelType,
   BotCollabSummary,
+  BotContextUsage,
   BotDraftInput,
   BotFrameworkConfig,
+  BotHandoffMode,
+  BotHandoffRecord,
+  BotHandoffSummary,
   BotLiveToolState,
   BotMailboxMessage,
   BotMemoryActor,
@@ -95,6 +100,7 @@ import type {
   BotMessageEventKind,
   BotMessageImage,
   BotMessageImageInputRef,
+  BotMessageRecord,
   BotMessageSourceMeta,
   BotMessageToolCall,
   BotQueuedMessageRecord,
@@ -668,6 +674,7 @@ interface BotSlot {
   lastError?: string;
   lastMemorySessionId?: string;
   lastMemoryFingerprint?: string;
+  contextUsage?: BotContextUsage;
 }
 
 function buildBotMcpServers(botId: string, hubDir: string): AcpHttpMcpServer[] {
@@ -720,6 +727,7 @@ export class BotRuntimeManager {
   readonly announcements: WorkspaceAnnouncementStore;
   readonly tables: ProjectTableStore;
   readonly memory: BotMemoryStore;
+  readonly handoffs: BotHandoffStore;
   private readonly slots = new Map<string, BotSlot>();
   private readonly activeSleepBots = new Set<string>();
   private readonly eventListeners = new Map<string, Set<(ev: BotStreamEvent) => void>>();
@@ -794,6 +802,10 @@ export class BotRuntimeManager {
       onMemoryChanged: (botId) => {
         this.emitBotEvent(botId, { type: "memory_updated", botId });
       },
+    });
+    this.handoffs = new BotHandoffStore({
+      getHandoffsDir: (botId) => this.store.handoffsDir(botId),
+      now: () => this.nowFn(),
     });
     this.announcements = new WorkspaceAnnouncementStore({
       hubDir: this.store.hubDir,
@@ -1258,6 +1270,7 @@ export class BotRuntimeManager {
       slot.adapter = this.createAdapter(bot);
       slot.lastMemorySessionId = undefined;
       slot.lastMemoryFingerprint = undefined;
+      slot.contextUsage = undefined;
     }
     if (slot.adapter && !slot.adapter.health().ok) {
       try {
@@ -1335,6 +1348,7 @@ export class BotRuntimeManager {
       slot.drainingQueue = false;
       slot.lastMemorySessionId = undefined;
       slot.lastMemoryFingerprint = undefined;
+      slot.contextUsage = undefined;
       slot.wechat?.stop();
       slot.wechat = null;
       if (slot.dingtalk) {
@@ -1873,6 +1887,40 @@ export class BotRuntimeManager {
       const reply = `已将当前作用文件夹设为「${target.name}」（${target.workingDir || "~/"}），Agent 会话与记忆保持连续。`;
       if (channelReplySink) await channelReplySink(reply);
       return { finalText: reply, stopReason: "command" };
+    }
+
+    // HUB-12: /clear -> clean context reset
+    if (/^\/clear$/i.test(trimmed)) {
+      const res = await this.resetBotContext(botId, { mode: "clean", fromSlashCommand: true });
+      const reply = res.message.sourceMeta?.subject || "上下文已空白重置 · 长期记忆保持连贯。";
+      if (channelReplySink) await channelReplySink(reply);
+      return { finalText: reply, stopReason: "command" };
+    }
+
+    // HUB-12: /new [note | --clean] -> normative handoff or clean reset
+    const newMatch = /^\/new(?:\s+([\s\S]+))?$/i.exec(trimmed);
+    if (newMatch) {
+      const arg = (newMatch[1] ?? "").trim();
+      const isClean = /^(--clean|clean)$/i.test(arg);
+      const res = await this.resetBotContext(botId, {
+        mode: isClean ? "clean" : "handoff",
+        ...(arg && !isClean ? { note: arg } : {}),
+        fromSlashCommand: true,
+      });
+      const reply = isClean
+        ? "上下文已空白重置 · 长期记忆保持连贯。"
+        : `已生成规范交接文档（${res.handoff?.id ?? ""}）并重置底层会话：${res.handoff?.summary ?? "新会话首轮将自动接力。"}`;
+      if (channelReplySink) await channelReplySink(reply);
+      return { finalText: reply, stopReason: "command" };
+    }
+
+    // HUB-12: /compact [instructions] -> adapter-native compaction when supported
+    const compactMatch = /^\/compact(?:\s+([\s\S]+))?$/i.exec(trimmed);
+    if (compactMatch) {
+      const instructions = (compactMatch[1] ?? "").trim() || undefined;
+      const res = await this.compactBotContext(botId, { instructions, fromSlashCommand: true });
+      if (channelReplySink) await channelReplySink(res.reply);
+      return { finalText: res.reply, stopReason: "command" };
     }
 
     return null;
@@ -3546,6 +3594,206 @@ export class BotRuntimeManager {
     return null;
   }
 
+  // ── Session Handoff, Context Reset & Compaction (HUB-12) ──────────────────
+
+  listBotHandoffs(
+    botId: string,
+    limit = 20,
+  ): { botId: string; pendingHandoffId?: string; handoffs: BotHandoffSummary[] } {
+    this.requireBotForMemory(botId);
+    return this.handoffs.listHandoffs(botId, limit);
+  }
+
+  getBotHandoff(botId: string, handoffId: string): BotHandoffRecord {
+    this.requireBotForMemory(botId);
+    const rec = this.handoffs.getHandoff(botId, handoffId);
+    if (!rec) {
+      throw AppError.notFound("HANDOFF_NOT_FOUND", `交接文档不存在: ${handoffId}`);
+    }
+    return rec;
+  }
+
+  async resetBotContext(
+    botId: string,
+    opts?: { mode?: BotHandoffMode; note?: string; fromSlashCommand?: boolean },
+  ): Promise<{ handoff?: BotHandoffRecord; message: BotMessageRecord; bot: BotRuntimeView }> {
+    const bot = this.requireBotForMemory(botId);
+    if (this.isHubLockedFn()) {
+      throw AppError.locked("Hub 当前处于紧急锁定状态，禁止重置会话上下文");
+    }
+
+    const slot = this.getOrCreateSlot(botId);
+    if (!opts?.fromSlashCommand && slot.activeTurns > 0) {
+      throw AppError.conflict("CONFLICT", "当前 Bot 正在执行回合，请先等待当前回合完成或停止后再新开上下文");
+    }
+
+    const mode: BotHandoffMode = opts?.mode === "clean" ? "clean" : "handoff";
+    const allMessages = this.store.listMessages(botId, 1000);
+    const openTasks = this.store
+      .listSwarmTasks({ workspaceId: bot.workspaceId })
+      .filter((t) => t.status !== "completed" && (t.assigneeBotId === botId || t.creatorBotId === botId));
+    const focusedDirs = this.store.getSelectedDirs(botId);
+
+    const handoff = await this.handoffs.createHandoff({
+      botId,
+      workspaceId: bot.workspaceId,
+      mode,
+      note: opts?.note,
+      focusedDirs,
+      allMessages,
+      openTasks,
+      scout: this.scout,
+    });
+
+    // Link with HUB-11 bionic memory journal (never block reset on journal error)
+    if (mode === "handoff") {
+      try {
+        this.memory.appendJournal(botId, `[会话交接 ${handoff.id}] ${handoff.summary}`, "bot");
+      } catch (err) {
+        this.logInfo(`会话交接联动写入记忆日记失败（已忽略）: ${String(err)}`, {
+          module: "bot-handoff",
+          botId,
+        });
+      }
+    }
+
+    // Clear persisted session handle & reset active adapter session
+    this.store.clearSessionId(botId);
+    if (slot.adapter?.resetSession) {
+      try {
+        await slot.adapter.resetSession();
+        const freshSid = slot.adapter.health().sessionId;
+        if (freshSid) {
+          const baseCwd =
+            focusedDirs[0] ||
+            bot.frameworkConfig.workingDir ||
+            this.store.getActiveProject(bot.id).workingDir ||
+            "";
+          this.store.saveSessionId(bot.id, freshSid, baseCwd);
+        }
+      } catch (err) {
+        this.logErr(`重置 Bot ${botId} 底层会话失败: ${String(err)}`, { botId });
+      }
+    }
+
+    // Always wipe memory fingerprint & context usage so next turn re-injects full <bot_memory>
+    slot.lastMemoryFingerprint = undefined;
+    slot.lastMemorySessionId = undefined;
+    slot.contextUsage = undefined;
+
+    const { markdown: _md, ...handoffSummary } = handoff;
+    const message = this.store.appendMessage(botId, {
+      role: "bot",
+      channel: "dashboard",
+      sender: bot.name,
+      text: handoff.markdown,
+      eventKind: "notice",
+      wakeSource: "handoff",
+      meta: mode === "clean" ? "handoff:clean" : "handoff",
+      sourceMeta: {
+        subject: handoff.summary,
+        handoffId: handoff.id,
+        handoffMode: handoff.mode,
+        generatorMode: handoff.generatorMode,
+      },
+    });
+
+    this.emitBotEvent(botId, { type: "context_usage", botId, usage: null });
+    this.emitBotEvent(botId, {
+      type: "context_reset",
+      botId,
+      message,
+      ...(mode === "handoff" ? { handoff: handoffSummary } : {}),
+    });
+
+    return {
+      ...(mode === "handoff" ? { handoff } : {}),
+      message,
+      bot: this.getBotView(botId)!,
+    };
+  }
+
+  async compactBotContext(
+    botId: string,
+    opts?: { instructions?: string; fromSlashCommand?: boolean },
+  ): Promise<{ compacted: boolean; reply: string; unsupportedReason?: string; bot: BotRuntimeView }> {
+    const bot = this.requireBotForMemory(botId);
+    if (this.isHubLockedFn()) {
+      throw AppError.locked("Hub 当前处于紧急锁定状态，禁止执行上下文压缩");
+    }
+    if (!bot.enabled) {
+      throw AppError.conflict("BOT_PAUSED", `Bot「${bot.name}」当前已暂停，请先启动`);
+    }
+
+    const slot = this.getOrCreateSlot(botId);
+    if (!opts?.fromSlashCommand && slot.activeTurns > 0) {
+      throw AppError.conflict("CONFLICT", "当前 Bot 正在执行回合，请等待完成后再执行上下文压缩");
+    }
+
+    if (!slot.adapter) {
+      slot.adapter = this.createAdapter(bot);
+    }
+    if (!slot.adapter || !slot.adapter.compactSession) {
+      return {
+        compacted: false,
+        reply: "当前底层框架暂不支持原地 /compact，请直接使用 /new 生成规范交接文档并新开上下文。",
+        unsupportedReason: "unsupported_framework",
+        bot: this.getBotView(botId)!,
+      };
+    }
+
+    if (!slot.adapter.health().ok) {
+      await this.startBot(botId);
+    }
+    if (!slot.adapter.health().ok) {
+      throw new AppError(502, "ADAPTER_ERROR", `Bot「${bot.name}」底层适配器未就绪，无法执行压缩`);
+    }
+
+    const res = await slot.adapter.compactSession(opts?.instructions, (ev) => {
+      if (ev.type === "context_compacted") {
+        slot.lastMemoryFingerprint = undefined;
+        slot.lastMemorySessionId = undefined;
+        slot.contextUsage = undefined;
+        this.emitBotEvent(botId, { type: "context_usage", botId, usage: null });
+      }
+    });
+
+    if (!res.ok) {
+      return {
+        compacted: false,
+        reply:
+          res.unsupportedReason ||
+          res.reply ||
+          "当前底层框架未暴露 /compact 能力，请使用 /new 生成规范交接文档并新开上下文。",
+        unsupportedReason: res.unsupportedReason || "unsupported_command",
+        bot: this.getBotView(botId)!,
+      };
+    }
+
+    slot.lastMemoryFingerprint = undefined;
+    slot.lastMemorySessionId = undefined;
+    slot.contextUsage = undefined;
+    this.emitBotEvent(botId, { type: "context_usage", botId, usage: null });
+
+    const reply = res.reply || "底层会话已完成上下文压缩，下一轮将自动重新注入长期记忆。";
+    const compactNotice = this.store.appendMessage(botId, {
+      role: "bot",
+      channel: "dashboard",
+      sender: bot.name,
+      text: reply,
+      eventKind: "notice",
+      meta: "compact",
+      sourceMeta: { subject: "底层会话上下文已压缩" },
+    });
+    this.emitBotEvent(botId, { type: "turn_end", botId, botMessage: compactNotice });
+
+    return {
+      compacted: true,
+      reply,
+      bot: this.getBotView(botId)!,
+    };
+  }
+
   // ── Per-Bot Chat Image Media (Save / Resolve / Cross-Bot Isolation) ──────
 
   async saveBotMedia(botId: string, input: SaveBotUploadedImageInput): Promise<BotMessageImage> {
@@ -3898,6 +4146,8 @@ export class BotRuntimeManager {
 
       let memoryBlock = "";
       let pendingMemoryFingerprint: string | null = null;
+      let pendingHandoffBlock = "";
+      let pendingHandoffToConsume: BotHandoffRecord | null = null;
       let onboardingBlock = "";
       let announcementsBlock = "";
       let passiveMailboxBlock = "";
@@ -3915,6 +4165,11 @@ export class BotRuntimeManager {
             memoryBlock = memInjection.updatedBlock;
             pendingMemoryFingerprint = memInjection.fingerprint;
           }
+        }
+        const pendingHo = this.handoffs.peekPendingHandoff(botId);
+        if (pendingHo) {
+          pendingHandoffToConsume = pendingHo;
+          pendingHandoffBlock = this.handoffs.buildPendingHandoffPromptBlock(pendingHo);
         }
         const latestBot = this.store.getBot(botId) ?? bot;
         const workspace = this.store.getWorkspace(latestBot.workspaceId);
@@ -3973,6 +4228,7 @@ export class BotRuntimeManager {
         scopeBlock,
         directChatOrgBlock,
         memoryBlock,
+        pendingHandoffBlock,
         onboardingBlock,
         announcementsBlock,
         passiveMailboxBlock,
@@ -4066,9 +4322,34 @@ export class BotRuntimeManager {
         });
       }
 
+      let compactedDuringTurn = false;
       const handleEvent = (ev: NormalizedAgentEvent): void => {
         const eventNow = this.nowFn().getTime();
-        if (ev.type === "delta" && ev.text) {
+        if (ev.type === "context_compacted") {
+          compactedDuringTurn = true;
+          slot.lastMemoryFingerprint = undefined;
+          slot.lastMemorySessionId = undefined;
+          slot.contextUsage = undefined;
+          this.emitBotEvent(botId, { type: "context_usage", botId, usage: null });
+          this.logInfo(`检测到上下文压缩边界，已清零记忆指纹防止压缩失忆`, {
+            botId,
+            source: ev.source,
+            ...(ev.summary ? { summary: ev.summary } : {}),
+          });
+        } else if (ev.type === "context_usage") {
+          const percentage =
+            ev.windowTokens && ev.windowTokens > 0
+              ? Math.min(100, Math.max(0, Math.round((ev.usedTokens / ev.windowTokens) * 100)))
+              : undefined;
+          const usage: BotContextUsage = {
+            usedTokens: ev.usedTokens,
+            ...(ev.windowTokens ? { windowTokens: ev.windowTokens } : {}),
+            ...(percentage !== undefined ? { percentage } : {}),
+            updatedAt: this.nowFn().toISOString(),
+          };
+          slot.contextUsage = usage;
+          this.emitBotEvent(botId, { type: "context_usage", botId, usage });
+        } else if (ev.type === "delta" && ev.text) {
           turn.lastActivityAt = eventNow;
           turn.streamText += ev.text;
           appendTextBlock(turn.blocks, ev.text, eventNow);
@@ -4211,7 +4492,10 @@ export class BotRuntimeManager {
           );
         }
         if (res.sessionId) this.store.saveSessionId(bot.id, res.sessionId, primaryWorkingDir);
-        if (pendingMemoryFingerprint) {
+        if (pendingHandoffToConsume) {
+          this.handoffs.markConsumed(botId, pendingHandoffToConsume.id);
+        }
+        if (pendingMemoryFingerprint && !compactedDuringTurn) {
           slot.lastMemorySessionId =
             res.sessionId ??
             slot.adapter?.health().sessionId ??
@@ -5716,6 +6000,12 @@ export class BotRuntimeManager {
         ...(adapterHealth?.currentModelId ? { currentModelId: adapterHealth.currentModelId } : {}),
         ...(adapterHealth?.availableModels?.length ? { availableModels: adapterHealth.availableModels } : {}),
         ...(adapterHealth?.promptCapabilities ? { promptCapabilities: adapterHealth.promptCapabilities } : {}),
+        ...(slot?.contextUsage ?? adapterHealth?.contextUsage
+          ? { contextUsage: slot?.contextUsage ?? adapterHealth?.contextUsage }
+          : {}),
+        ...(adapterHealth?.supportsCompact !== undefined
+          ? { supportsCompact: adapterHealth.supportsCompact }
+          : {}),
         ...(lockedWriteDirs.length > 0 ? { lockedWriteDirs } : {}),
         unreadMailCount,
         ...(slot && slot.queuedMessages.length > 0 ? { queuedCount: slot.queuedMessages.length } : {}),

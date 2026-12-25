@@ -517,6 +517,8 @@ export interface BotRuntimeView {
     currentModelId?: string;
     availableModels?: BotModelOption[];
     promptCapabilities?: AcpPromptCapabilities;
+    contextUsage?: BotContextUsage;
+    supportsCompact?: boolean;
     lockedWriteDirs?: string[];
     unreadMailCount?: number;
     queuedCount?: number;
@@ -587,6 +589,39 @@ export interface AcpPromptCapabilities {
   embeddedContext?: boolean;
 }
 
+export interface BotContextUsage {
+  usedTokens: number;
+  windowTokens?: number;
+  percentage?: number;
+  updatedAt: string;
+}
+
+export type BotHandoffMode = "handoff" | "clean";
+
+export type BotHandoffGeneratorMode = "llm" | "deterministic_fallback" | "clean";
+
+export interface BotHandoffSummary {
+  id: string;
+  botId: string;
+  workspaceId: string;
+  mode: BotHandoffMode;
+  generatorMode: BotHandoffGeneratorMode;
+  summary: string;
+  note?: string;
+  focusedDirs: string[];
+  touchedFiles: string[];
+  openTaskIds: string[];
+  messageCountSummarized: number;
+  modelUsed?: string;
+  fallbackReason?: string;
+  createdAt: string;
+  consumedAt?: string;
+}
+
+export interface BotHandoffRecord extends BotHandoffSummary {
+  markdown: string;
+}
+
 export interface AdapterHealth {
   ok: boolean;
   status: "running" | "stopped" | "starting" | "error";
@@ -595,6 +630,8 @@ export interface AdapterHealth {
   currentModelId?: string;
   availableModels?: BotModelOption[];
   promptCapabilities?: AcpPromptCapabilities;
+  contextUsage?: BotContextUsage;
+  supportsCompact?: boolean;
 }
 
 export interface PromptInput {
@@ -619,6 +656,12 @@ export type NormalizedAgentEvent =
   | { type: "tool_start"; toolId: string; name: string }
   | { type: "tool_end"; toolId: string; ok: boolean; durationMs?: number }
   | { type: "approval_request"; requestId: string; toolName: string; summary: string }
+  | {
+      type: "context_compacted";
+      source: "claude_boundary" | "codex_compaction" | "acp_compact";
+      summary?: string;
+    }
+  | { type: "context_usage"; usedTokens: number; windowTokens?: number }
   | { type: "done"; finalText: string; sessionId?: string }
   | { type: "error"; code: string; message: string };
 
@@ -631,6 +674,11 @@ export interface BotAgentAdapter {
   interrupt(): Promise<void>;
   setModel?(modelId: string): Promise<void>;
   switchSession?(opts: { cwd: string; resumeSessionId?: string; model?: string }): Promise<{ sessionId?: string }>;
+  resetSession?: () => Promise<void>;
+  compactSession?: (
+    instructions?: string,
+    onEvent?: (ev: NormalizedAgentEvent) => void,
+  ) => Promise<{ ok: boolean; reply?: string; unsupportedReason?: string }>;
 }
 
 // ── Per-Bot Channel Credential & Pairing Records ────────────────────────────
@@ -885,7 +933,8 @@ export type BotWakeSource =
   | "timer"
   | "action-reply"
   | "announcement"
-  | "peer-bot";
+  | "peer-bot"
+  | "handoff";
 
 export interface BotMessageSourceMeta {
   fromBotId?: string;
@@ -895,6 +944,9 @@ export interface BotMessageSourceMeta {
   batchId?: string;
   timerTitle?: string;
   actionId?: string;
+  handoffId?: string;
+  handoffMode?: BotHandoffMode;
+  generatorMode?: BotHandoffGeneratorMode;
 }
 
 export interface BotMessageRecord {
@@ -993,6 +1045,8 @@ export type BotStreamEvent =
     }
   | { type: "mailbox_updated"; botId: string; unreadMailCount: number; seq?: number }
   | { type: "memory_updated"; botId: string; seq?: number }
+  | { type: "context_usage"; botId: string; usage: BotContextUsage | null; seq?: number }
+  | { type: "context_reset"; botId: string; message: BotMessageRecord; handoff?: BotHandoffSummary; seq?: number }
   | { type: "error"; botId: string; code: string; message: string; seq?: number }
   | { type: "pong" };
 

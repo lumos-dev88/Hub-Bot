@@ -4,6 +4,7 @@ import {
   apiAddBotProject,
   apiCancelQueuedMessage,
   apiClearQueuedMessages,
+  apiCompactBotContext,
   apiCreateBot,
   apiCreateWorkspace,
   apiDeleteBot,
@@ -11,6 +12,7 @@ import {
   apiDeleteWorkspace,
   apiFetchBotMessages,
   apiInterruptBot,
+  apiResetBotContext,
   apiResumeQueuedMessages,
   apiSendQueuedMessageNow,
   apiSetBotSelectedProjects,
@@ -24,6 +26,8 @@ import {
   fetchServerBots,
   type BotWsEvent,
   type BotWsHandle,
+  type CompactBotContextResponse,
+  type ResetBotContextResponse,
   type ServerBotChannel,
   type ServerBotMessage,
   type ServerBotView,
@@ -34,6 +38,7 @@ import {
   type BotChannelType,
   type BotConfig,
   type BotDraft,
+  type BotHandoffMode,
   type BotMessage,
   type BotMessageBlock,
   type BotMessageImage,
@@ -121,6 +126,14 @@ export interface BotsStore extends BotsDataSlice {
   clearQueuedMessages: (botId: string) => void;
   resumeQueuedMessages: (botId: string) => void;
   sendQueuedMessageNow: (botId: string, queueId: string) => void;
+  resetBotContext: (
+    botId: string,
+    input?: { mode?: BotHandoffMode; note?: string },
+  ) => Promise<ResetBotContextResponse>;
+  compactBotContext: (
+    botId: string,
+    input?: { instructions?: string },
+  ) => Promise<CompactBotContextResponse>;
   reset: () => void;
 }
 
@@ -326,6 +339,10 @@ export function deriveBotsFromViews(
     unreadMailCount: v.runtime.unreadMailCount ?? 0,
     queuedCount: v.runtime.queuedCount ?? 0,
     activeProjectId: v.activeProjectId,
+    ...(v.runtime.contextUsage ? { contextUsage: v.runtime.contextUsage } : {}),
+    ...(v.runtime.supportsCompact !== undefined
+      ? { supportsCompact: v.runtime.supportsCompact }
+      : {}),
     messages: messagesByBot[v.bot.id] ?? [],
   }));
 }
@@ -601,6 +618,45 @@ export function reduceBotWsEvent(
       serverViews: state.serverViews.map((v) =>
         v.bot.id === botId
           ? { ...v, runtime: { ...v.runtime, unreadMailCount: event.unreadMailCount } }
+          : v,
+      ),
+    };
+  }
+
+  if (event.type === "context_usage") {
+    return {
+      serverViews: state.serverViews.map((v) =>
+        v.bot.id === botId
+          ? {
+              ...v,
+              runtime: {
+                ...v.runtime,
+                contextUsage: event.usage ?? undefined,
+              },
+            }
+          : v,
+      ),
+    };
+  }
+
+  if (event.type === "context_reset") {
+    return {
+      messagesByBot: {
+        ...state.messagesByBot,
+        [botId]: upsertMessageInList(
+          state.messagesByBot[botId] ?? [],
+          mapServerMessage(event.message),
+        ),
+      },
+      serverViews: state.serverViews.map((v) =>
+        v.bot.id === botId
+          ? {
+              ...v,
+              runtime: {
+                ...v.runtime,
+                contextUsage: undefined,
+              },
+            }
           : v,
       ),
     };
@@ -1110,6 +1166,31 @@ export const useBotsStore = create<BotsStore>((set, get) => ({
         })),
       )
       .catch(() => {});
+  },
+
+  resetBotContext: async (botId, input) => {
+    const res = await apiResetBotContext(botId, input);
+    get().upsertServerView(res.bot);
+    if (res.message) {
+      set((state) => ({
+        messagesByBot: {
+          ...state.messagesByBot,
+          [botId]: upsertMessageInList(
+            state.messagesByBot[botId] ?? [],
+            mapServerMessage(res.message),
+          ),
+        },
+      }));
+    }
+    void get().refetchMessages(botId);
+    return res;
+  },
+
+  compactBotContext: async (botId, input) => {
+    const res = await apiCompactBotContext(botId, input);
+    get().upsertServerView(res.bot);
+    void get().refetchMessages(botId);
+    return res;
   },
 
   reset: () => {

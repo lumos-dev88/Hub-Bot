@@ -156,6 +156,10 @@ export class BotStore {
     return path.join(this.botDir(botId), "memory");
   }
 
+  handoffsDir(botId: string): string {
+    return path.join(this.botDir(botId), "handoffs");
+  }
+
   // ── Top-Level Isolated Workspaces (<HUB_DIR>/state/workspaces.json) ───────
 
   private workspacesFile(): string {
@@ -801,6 +805,33 @@ export class BotStore {
       },
       0o600,
     );
+  }
+
+  clearSessionId(botId: string): void {
+    try {
+      fs.rmSync(this.sessionFile(botId), { force: true });
+    } catch {
+      // ignore if missing
+    }
+    const projFile = this.projectsFile(botId);
+    if (fs.existsSync(projFile)) {
+      const rawProjects = readJsonSafe<{
+        activeProjectId?: string;
+        selectedProjectIds?: string[];
+        projects?: BotProjectRecord[];
+      } | null>(projFile, null);
+      if (rawProjects && Array.isArray(rawProjects.projects) && rawProjects.projects.some((p) => p.sessionId)) {
+        const cleaned = {
+          ...rawProjects,
+          projects: rawProjects.projects.map((p) => {
+            if (!p.sessionId) return p;
+            const { sessionId: _drop, ...rest } = p;
+            return rest;
+          }),
+        };
+        writeJsonAtomic(projFile, cleaned, 0o600);
+      }
+    }
   }
 
   // ── Unified Continuous Per-Bot Message Timeline ───────────────────────────

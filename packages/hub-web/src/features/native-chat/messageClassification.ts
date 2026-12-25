@@ -36,6 +36,7 @@ function inferWakeSourceFromMeta(meta?: string, hasCollab?: boolean): BotWakeSou
   if (normalized === "scout" || normalized.startsWith("scout:")) return "scout";
   if (normalized === "timer" || normalized.startsWith("timer:")) return "timer";
   if (normalized === "announcement" || normalized.startsWith("announcement:")) return "announcement";
+  if (normalized === "handoff" || normalized.startsWith("handoff:")) return "handoff";
   return undefined;
 }
 
@@ -93,8 +94,49 @@ function eventKindForWakeSource(source: BotWakeSource): BotMessageEventKind {
     case "scout":
     case "timer":
     case "announcement":
+    case "handoff":
       return "notice";
   }
+}
+
+export function stripMarkdownFrontmatter(markdown: string): string {
+  const trimmed = markdown.trimStart();
+  if (!trimmed.startsWith("---")) return markdown;
+  const match = /^---\r?\n[\s\S]*?\r?\n---\r?\n?/.exec(trimmed);
+  return match ? trimmed.slice(match[0].length).trimStart() : markdown;
+}
+
+/**
+ * Formats persisted normative handoff Markdown for clean human reading in the UI:
+ * strips YAML frontmatter and converts deterministic `<touched-files>` / `<open-team-tasks>`
+ * XML envelopes into proper Markdown headings & bullet lists (raw copy still uses original text).
+ */
+export function formatHandoffMarkdownForDisplay(markdown: string): string {
+  const body = stripMarkdownFrontmatter(markdown);
+  return body
+    .replace(
+      /<touched-files>\s*([\s\S]*?)\s*<\/touched-files>/g,
+      (_m, inner: string) => `\n\n### 涉及文件（宿主提取）\n\n${inner.trim()}\n`,
+    )
+    .replace(
+      /<open-team-tasks>\s*([\s\S]*?)\s*<\/open-team-tasks>/g,
+      (_m, inner: string) => `\n\n### 未完成团队任务（宿主提取）\n\n${inner.trim()}\n`,
+    )
+    .trim();
+}
+
+export function isHandoffMessage(message: BotMessage): boolean {
+  if (message.wakeSource === "handoff") return true;
+  const meta = (message.meta ?? "").trim().toLowerCase();
+  if (meta === "handoff" || meta === "handoff:clean" || meta.startsWith("handoff:")) {
+    return true;
+  }
+  return Boolean(message.sourceMeta?.handoffId || message.sourceMeta?.handoffMode);
+}
+
+export function isCleanHandoffMessage(message: BotMessage): boolean {
+  const meta = (message.meta ?? "").trim().toLowerCase();
+  return meta === "handoff:clean" || message.sourceMeta?.handoffMode === "clean";
 }
 
 function extractXmlAttr(text: string, attrName: string): string | undefined {
@@ -160,6 +202,8 @@ export function formatEventSourceLabel(
       return "定时唤醒";
     case "announcement":
       return "项目公告";
+    case "handoff":
+      return "会话交接";
     default:
       return eventKind === "relay" ? "协作转达" : eventKind === "notice" ? "系统通知" : "用户消息";
   }
@@ -167,9 +211,25 @@ export function formatEventSourceLabel(
 
 export function extractEventSummary(message: BotMessage, wakeSource?: BotWakeSource): string {
   const meta = message.sourceMeta;
+  if (meta?.summary?.trim()) return meta.summary.trim();
   if (meta?.subject?.trim()) return meta.subject.trim();
   if (meta?.timerTitle?.trim()) return meta.timerTitle.trim();
   if (message.collab?.goal?.trim()) return message.collab.goal.trim();
+
+  if (wakeSource === "handoff") {
+    if (isCleanHandoffMessage(message)) {
+      return "上下文已空白重置";
+    }
+    const body = stripMarkdownFrontmatter(message.text);
+    const lines = body.split(/\r?\n/);
+    for (const raw of lines) {
+      const line = raw.trim();
+      if (!line) continue;
+      if (line.startsWith(">") || line.startsWith("#")) continue;
+      return line.replace(/^[-*]\s+/, "").slice(0, 120);
+    }
+    return "规范交接文档已生成";
+  }
 
   if (wakeSource === "mailbox") {
     const xmlSummary = extractXmlAttr(message.text, "summary");
@@ -199,7 +259,11 @@ export function resolveMessageEvent(message: BotMessage): ResolvedMessageEvent {
 
   const eventKind: BotMessageEventKind =
     message.eventKind ??
-    (message.role === "user" && wakeSource ? eventKindForWakeSource(wakeSource) : "user");
+    (wakeSource === "handoff"
+      ? "notice"
+      : message.role === "user" && wakeSource
+        ? eventKindForWakeSource(wakeSource)
+        : "user");
 
   const threadTaskId =
     message.threadTaskId?.trim() ||

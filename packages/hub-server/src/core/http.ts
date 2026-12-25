@@ -33,6 +33,7 @@ export type ApiErrorCode =
   | "BLACKBOARD_ENTRY_NOT_FOUND"
   | "MEDIA_NOT_FOUND"
   | "MEMORY_NOT_FOUND"
+  | "HANDOFF_NOT_FOUND"
   | "TOKEN_NOT_FOUND"
   | "CHANNEL_NOT_SUPPORTED"
   | "ROUTE_NOT_FOUND"
@@ -102,6 +103,7 @@ export class AppError extends Error {
       | "BLACKBOARD_ENTRY_NOT_FOUND"
       | "MEDIA_NOT_FOUND"
       | "MEMORY_NOT_FOUND"
+      | "HANDOFF_NOT_FOUND"
       | "TOKEN_NOT_FOUND"
       | "ROUTE_NOT_FOUND",
     message: string,

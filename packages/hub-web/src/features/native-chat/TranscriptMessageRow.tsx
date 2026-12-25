@@ -7,8 +7,10 @@ import {
   Check,
   ChevronDown,
   ChevronRight,
+  ChevronUp,
   Clock,
   Copy,
+  FileText,
   Mail,
   Megaphone,
   Reply,
@@ -21,7 +23,12 @@ import type { BotMessage, BotMessageImage, BotWakeSource } from "../bots/catalog
 import { useBotsStore } from "../bots/useBotsStore";
 import { partitionBotMessage } from "./autoscroll";
 import { BotMediaImage } from "./BotMediaImage";
-import { resolveMessageEvent } from "./messageClassification";
+import {
+  formatHandoffMarkdownForDisplay,
+  isCleanHandoffMessage,
+  isHandoffMessage,
+  resolveMessageEvent,
+} from "./messageClassification";
 import { StreamingMarkdown } from "./StreamingMarkdown";
 import { LiveTurnWorkBar, SettledTurnWorkBar } from "./TurnWorkAccordion";
 
@@ -85,6 +92,8 @@ function renderWakeSourceIcon(wakeSource?: BotWakeSource, eventKind?: "relay" | 
       return <Clock className="size-3.5 shrink-0 text-[#B64400]" />;
     case "announcement":
       return <Megaphone className="size-3.5 shrink-0 text-[#6E6E73]" />;
+    case "handoff":
+      return <FileText className="size-3.5 shrink-0 text-[#0071E3]" />;
     default:
       return eventKind === "relay" ? (
         <Mail className="size-3.5 shrink-0 text-[#0071E3]" />
@@ -111,26 +120,9 @@ function ThreadContinuityWrapper({
   if (!inChain) return <>{children}</>;
 
   return (
-    <div
-      data-thread-chain-id={chainTaskId}
-      className="relative pl-4"
-    >
-      {/* Continuous 2px #E8E8ED vertical continuity rail */}
-      <span
-        aria-hidden="true"
-        className="pointer-events-none absolute left-[5px] w-[2px] bg-[#E8E8ED]"
-        style={{
-          top: chainConnectsPrev ? 0 : 14,
-          bottom: chainConnectsNext ? 0 : 18,
-        }}
-      />
-
+    <div data-thread-chain-id={chainTaskId}>
       {chainStart && (
         <div className="mb-1.5 flex items-center gap-2 text-[11px] text-[#86868B]">
-          <span
-            aria-hidden="true"
-            className="absolute left-[2px] top-[7px] size-2 rounded-full bg-[#D2D2D7] ring-2 ring-[#FFFFFF]"
-          />
           <span className="num rounded bg-[#F5F5F7] px-1.5 py-0.5 font-mono text-[10.5px] font-medium text-[#6E6E73]">
             {chainTaskId}
           </span>
@@ -182,14 +174,132 @@ export const TranscriptMessageRow = memo(function TranscriptMessageRow({
   }, [lightboxImage]);
 
   const timeLabel = useMemo(() => formatMessageTime(message), [message]);
+  const isHandoff = useMemo(() => isHandoffMessage(message), [message]);
   const resolvedEvent = useMemo(
-    () => (message.role === "user" ? resolveMessageEvent(message) : null),
-    [message],
+    () => (isHandoff || message.role === "user" ? resolveMessageEvent(message) : null),
+    [isHandoff, message],
   );
   const partitioned = useMemo(
-    () => (message.role === "bot" ? partitionBotMessage(message) : null),
-    [message],
+    () => (!isHandoff && message.role === "bot" ? partitionBotMessage(message) : null),
+    [isHandoff, message],
   );
+
+  // ── Session Handoff / Context Reset Centered Divider Card (`contract/session-handoff-v1`) ──
+  if (isHandoff) {
+    const isClean = isCleanHandoffMessage(message);
+    if (isClean) {
+      return (
+        <div
+          data-native-chat-role="handoff-clean"
+          data-wake-source="handoff"
+          data-message-id={message.id}
+          className="py-2 pb-5 tracking-normal"
+        >
+          <div className="flex items-center gap-3">
+            <span aria-hidden="true" className="h-px flex-1 bg-[#E8E8ED]" />
+            <span className="inline-flex items-center gap-1.5 text-[11.5px] text-[#86868B]">
+              <span>上下文已空白重置 · 长期记忆保持连贯</span>
+              {timeLabel && <span className="tabular-nums text-[#AEAEB2]">· {timeLabel}</span>}
+            </span>
+            <span aria-hidden="true" className="h-px flex-1 bg-[#E8E8ED]" />
+          </div>
+        </div>
+      );
+    }
+
+    const handoffSummary = resolvedEvent?.summary || "规范交接文档已生成";
+    const displayMarkdown = formatHandoffMarkdownForDisplay(message.text);
+    const generatorLabel =
+      message.sourceMeta?.generatorMode === "llm"
+        ? "模型生成"
+        : message.sourceMeta?.generatorMode === "deterministic_fallback"
+          ? "离线汇总"
+          : null;
+
+    return (
+      <div
+        data-native-chat-role="handoff"
+        data-wake-source="handoff"
+        data-message-id={message.id}
+        className="py-2 pb-5 tracking-normal"
+      >
+        <div className="flex items-center gap-3">
+          <span aria-hidden="true" className="h-px flex-1 bg-[#E8E8ED]" />
+          <button
+            type="button"
+            aria-expanded={expanded}
+            onClick={() => setExpanded((prev) => !prev)}
+            className="inline-flex max-w-[88%] items-center gap-1.5 rounded-full border border-[#E8E8ED] bg-[#FFFFFF] px-3 py-1.5 text-[12px] text-[#424245] shadow-[var(--sh-card)] transition-colors hover:bg-[#F5F5F7]"
+          >
+            <FileText className="size-3.5 shrink-0 text-[#0071E3]" />
+            <span className="shrink-0 font-medium text-[#1D1D1F]">会话已交接重置</span>
+            <span aria-hidden="true" className="shrink-0 text-[#D2D2D7]">
+              ·
+            </span>
+            <span className="min-w-0 truncate text-[#6E6E73]">{handoffSummary}</span>
+            <span aria-hidden="true" className="shrink-0 text-[#D2D2D7]">
+              ·
+            </span>
+            <span className="inline-flex shrink-0 items-center gap-0.5 font-medium text-[#0066CC]">
+              <span>{expanded ? "收起文档" : "查看交接文档"}</span>
+              {expanded ? (
+                <ChevronUp className="size-3.5" />
+              ) : (
+                <ChevronDown className="size-3.5" />
+              )}
+            </span>
+          </button>
+          <span aria-hidden="true" className="h-px flex-1 bg-[#E8E8ED]" />
+        </div>
+
+        {expanded && (
+          <div className="mt-2.5 rounded-[12px] border border-[#E8E8ED] bg-[#FFFFFF] p-4 shadow-[var(--sh-card)]">
+            <div className="mb-3 flex flex-wrap items-center justify-between gap-2 border-b border-[#E8E8ED] pb-2.5">
+              <div className="flex min-w-0 items-center gap-2">
+                <span className="text-[12.5px] font-semibold text-[#1D1D1F]">规范交接文档</span>
+                {generatorLabel && (
+                  <span className="rounded-full bg-[#F5F5F7] px-2 py-0.5 text-[10.5px] text-[#6E6E73]">
+                    {generatorLabel}
+                  </span>
+                )}
+                {timeLabel && (
+                  <span className="tabular-nums text-[11px] text-[#86868B]">{timeLabel}</span>
+                )}
+              </div>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => copyToClipboard(message.text)}
+                  className="inline-flex items-center gap-1 rounded-full bg-[#F5F5F7] px-2.5 py-1 text-[11px] font-medium text-[#424245] transition-colors hover:bg-[#E8E8ED] hover:text-[#1D1D1F]"
+                >
+                  {isCopied ? (
+                    <>
+                      <Check className="size-3 text-[#0071E3]" />
+                      <span>已复制</span>
+                    </>
+                  ) : (
+                    <>
+                      <Copy className="size-3" />
+                      <span>复制</span>
+                    </>
+                  )}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setExpanded(false)}
+                  className="inline-flex items-center gap-0.5 rounded-full px-2 py-1 text-[11px] text-[#6E6E73] transition-colors hover:bg-[#F5F5F7] hover:text-[#1D1D1F]"
+                >
+                  <span>收起</span>
+                  <ChevronUp className="size-3" />
+                </button>
+              </div>
+            </div>
+            <StreamingMarkdown content={displayMarkdown} streaming={false} />
+          </div>
+        )}
+      </div>
+    );
+  }
 
   // ── Non-human relay / notice compact hairline event strip ────────────────
   if (

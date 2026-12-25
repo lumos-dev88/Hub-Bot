@@ -11,6 +11,7 @@ import type {
   AdapterHealth,
   AdapterStartContext,
   BotAgentAdapter,
+  BotContextUsage,
   NormalizedAgentEvent,
   PromptInput,
   PromptResult,
@@ -34,6 +35,8 @@ interface CodexLineCallbacks {
   onThought?: (text: string) => void;
   onToolStart?: (toolId: string, name: string) => void;
   onToolEnd?: (toolId: string, ok: boolean) => void;
+  onContextCompacted?: (summary?: string) => void;
+  onContextUsage?: (usedTokens: number, windowTokens?: number) => void;
 }
 
 function resolveCodexToolName(item: CodexStreamItem): string {
@@ -54,6 +57,7 @@ export class CodexAdapter implements BotAgentAdapter {
   private ctx: AdapterStartContext | null = null;
   private status: AdapterHealth["status"] = "stopped";
   private sessionId: string | undefined;
+  private contextUsage: BotContextUsage | undefined;
   private lastError: string | undefined;
   private activeProc: Subprocess<"ignore", "pipe", "pipe"> | null = null;
   private readonly command: string;
@@ -69,8 +73,15 @@ export class CodexAdapter implements BotAgentAdapter {
       status: this.status,
       sessionId: this.sessionId,
       lastError: this.lastError,
+      supportsCompact: false,
       ...(this.ctx?.config.model?.trim() ? { currentModelId: this.ctx.config.model.trim() } : {}),
+      ...(this.contextUsage ? { contextUsage: { ...this.contextUsage } } : {}),
     };
+  }
+
+  async resetSession(): Promise<void> {
+    this.sessionId = undefined;
+    this.contextUsage = undefined;
   }
 
   async setModel(modelId: string): Promise<void> {
@@ -87,6 +98,7 @@ export class CodexAdapter implements BotAgentAdapter {
       }
     }
     this.sessionId = opts.resumeSessionId;
+    this.contextUsage = undefined;
     return { sessionId: this.sessionId };
   }
 
@@ -196,6 +208,20 @@ export class CodexAdapter implements BotAgentAdapter {
       onToolEnd: (toolId, ok) => {
         onEvent?.({ type: "tool_end", toolId, ok });
       },
+      onContextCompacted: (summary) => {
+        onEvent?.({
+          type: "context_compacted",
+          source: "codex_compaction",
+          ...(summary ? { summary } : {}),
+        });
+      },
+      onContextUsage: (usedTokens, windowTokens) => {
+        onEvent?.({
+          type: "context_usage",
+          usedTokens,
+          ...(windowTokens ? { windowTokens } : {}),
+        });
+      },
     };
 
     const stderrDone = new Response(proc.stderr)
@@ -255,6 +281,64 @@ export class CodexAdapter implements BotAgentAdapter {
       this.sessionId = obj.session_id;
     }
 
+    if (obj.type === "context_compacted") {
+      this.contextUsage = undefined;
+      cb.onContextCompacted?.(typeof obj.summary === "string" ? obj.summary : undefined);
+      return;
+    }
+
+    if (obj.type === "turn.completed" || obj.type === "token_count" || obj.type === "thread.token_usage") {
+      const tokenUsageObj = (obj.tokenUsage ?? obj.token_usage) as Record<string, unknown> | undefined;
+      const lastUsageObj = (tokenUsageObj?.last ?? tokenUsageObj?.last_token_usage) as
+        | Record<string, unknown>
+        | undefined;
+      const usageObj = (obj.usage ?? lastUsageObj ?? tokenUsageObj) as Record<string, unknown> | undefined;
+      if (usageObj && typeof usageObj === "object") {
+        const inputTok = Number(usageObj.input_tokens ?? usageObj.inputTokens ?? 0);
+        const cachedTok = Number(usageObj.cached_input_tokens ?? usageObj.cachedInputTokens ?? 0);
+        const totalTok = Number(usageObj.total_tokens ?? usageObj.totalTokens ?? 0);
+        const outTok = Number(usageObj.output_tokens ?? usageObj.outputTokens ?? 0);
+        const bestInput = Math.max(
+          Number.isFinite(inputTok) && inputTok > 0 ? inputTok : 0,
+          Number.isFinite(cachedTok) && cachedTok > 0 ? cachedTok : 0,
+        );
+        const usedTokens = Math.round(
+          lastUsageObj && Number.isFinite(totalTok) && totalTok > 0
+            ? totalTok
+            : bestInput > 0
+              ? bestInput
+              : Number.isFinite(totalTok) && totalTok > 0
+                ? totalTok
+                : Number.isFinite(outTok) && outTok > 0
+                  ? outTok
+                  : 0,
+        );
+        const rawWindow = Number(
+          usageObj.context_window ??
+            usageObj.model_context_window ??
+            usageObj.modelContextWindow ??
+            tokenUsageObj?.modelContextWindow ??
+            tokenUsageObj?.model_context_window ??
+            0,
+        );
+        const windowTokens = Number.isFinite(rawWindow) && rawWindow > 0 ? Math.round(rawWindow) : undefined;
+        if (usedTokens > 0) {
+          const percentage =
+            windowTokens && windowTokens > 0
+              ? Math.min(100, Math.max(0, Math.round((usedTokens / windowTokens) * 100)))
+              : undefined;
+          this.contextUsage = {
+            usedTokens,
+            ...(windowTokens ? { windowTokens } : {}),
+            ...(percentage !== undefined ? { percentage } : {}),
+            updatedAt: new Date().toISOString(),
+          };
+          cb.onContextUsage?.(usedTokens, windowTokens);
+        }
+      }
+      return;
+    }
+
     if (obj.type === "item.started") {
       const item = obj.item as CodexStreamItem | undefined;
       if (
@@ -266,7 +350,16 @@ export class CodexAdapter implements BotAgentAdapter {
       }
     } else if (obj.type === "item.completed") {
       const item = obj.item as CodexStreamItem | undefined;
-      if (item?.type === "reasoning") {
+      if (item?.type === "context_compaction") {
+        this.contextUsage = undefined;
+        cb.onContextCompacted?.(
+          typeof item.summary === "string"
+            ? item.summary
+            : typeof item.text === "string"
+              ? item.text
+              : undefined,
+        );
+      } else if (item?.type === "reasoning") {
         const thought = typeof item.text === "string" ? item.text : typeof item.summary === "string" ? item.summary : "";
         if (thought.trim()) cb.onThought?.(thought.trim());
       } else if (item?.type === "agent_message" && typeof item.text === "string" && item.text.trim()) {
@@ -297,6 +390,7 @@ export class CodexAdapter implements BotAgentAdapter {
   async stop(): Promise<void> {
     await this.interrupt();
     this.activeProc = null;
+    this.contextUsage = undefined;
     this.status = "stopped";
   }
 }
