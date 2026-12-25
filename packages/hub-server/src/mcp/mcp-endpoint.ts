@@ -3,11 +3,13 @@
  */
 
 import { HUB_VERSION } from "../core/env.js";
+import { createLogger } from "../core/logger.js";
 import { requestHubRestart, type HubRestartRequest, type HubRestartResponse } from "../bots/hub-restart.js";
 import { getBotManager, type BotRuntimeManager } from "../bots/manager.js";
 import { callToolForBot, listToolsForBot } from "./tool-groups.js";
 
 const MCP_PROTOCOL_VERSION = "2025-03-26";
+const mcpLogger = createLogger({ module: "mcp" });
 
 function jsonRpcOk(id: unknown, result: unknown): Response {
   return Response.json({ jsonrpc: "2.0", id, result });
@@ -88,6 +90,9 @@ export async function handleBotMcpRequest(
       const args = (msg.params?.arguments ?? {}) as Record<string, unknown>;
       const result = await callToolForBot(toolCtx, name, args);
       if (result !== null) {
+        if (result.isError && result.content[0]?.text?.includes("423 HUB_LOCKED")) {
+          mcpLogger.warn("Blocked MCP write tool while Hub is locked", { botId, tool: name });
+        }
         return jsonRpcOk(msg.id, result);
       }
       return jsonRpcErr(msg.id, -32601, `Unknown tool: ${name}`);

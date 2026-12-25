@@ -1,6 +1,12 @@
-import { beforeEach, describe, expect, test } from "bun:test";
-import type { ServerBotView } from "./api";
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import {
+  computeBackoffWithJitter,
+  emitAuthState,
+  resetAuthEventState,
+} from "@/lib/auth-api";
+import { connectBotWs, type ServerBotView } from "./api";
 import { buildOrgSidebarTree } from "./catalog";
+import { markLiveWrite } from "./threadLedger";
 import {
   deriveBotsFromViews,
   deriveChannelsByBot,
@@ -348,5 +354,248 @@ describe("useBotsStore", () => {
     expect(resolveSelectedBotId("bot-ops-1", [vOps, vHub], "ws-hub")).toBe("bot-hub-1");
     // Single-switch into an empty project returns null (never leaks a bot from another project!)
     expect(resolveSelectedBotId("bot-ops-1", [vOps, vHub], "ws-empty")).toBeNull();
+  });
+});
+
+class MockWebSocket {
+  static OPEN = 1;
+  static CLOSED = 3;
+  static instances: MockWebSocket[] = [];
+
+  readonly url: string;
+  readyState = 0;
+  onopen: (() => void) | null = null;
+  onmessage: ((ev: { data: string }) => void) | null = null;
+  onerror: (() => void) | null = null;
+  onclose: ((ev: { code: number }) => void) | null = null;
+  sent: string[] = [];
+  closeCalls = 0;
+
+  constructor(url: string) {
+    this.url = url;
+    MockWebSocket.instances.push(this);
+  }
+
+  open(): void {
+    this.readyState = MockWebSocket.OPEN;
+    this.onopen?.();
+  }
+
+  receive(payload: object): void {
+    this.onmessage?.({ data: JSON.stringify(payload) });
+  }
+
+  triggerClose(code = 1006): void {
+    this.readyState = MockWebSocket.CLOSED;
+    this.onclose?.({ code });
+  }
+
+  send(data: string): void {
+    this.sent.push(data);
+  }
+
+  close(code = 1000): void {
+    this.closeCalls += 1;
+    if (this.readyState !== MockWebSocket.CLOSED) {
+      this.readyState = MockWebSocket.CLOSED;
+      this.onclose?.({ code });
+    }
+  }
+}
+
+describe("HUB-15 — connectBotWs resilience, single-slot teardown, refetch reconciliation & 401 self-heal", () => {
+  const originalFetch = globalThis.fetch;
+  const originalWebSocket = globalThis.WebSocket;
+  const originalRaf = globalThis.requestAnimationFrame;
+  const originalCancelRaf = globalThis.cancelAnimationFrame;
+
+  beforeEach(() => {
+    MockWebSocket.instances = [];
+    resetAuthEventState();
+    useBotsStore.getState().reset();
+    (globalThis as unknown as { WebSocket: typeof WebSocket }).WebSocket =
+      MockWebSocket as unknown as typeof WebSocket;
+  });
+
+  afterEach(() => {
+    useBotsStore.getState().reset();
+    resetAuthEventState();
+    globalThis.fetch = originalFetch;
+    globalThis.WebSocket = originalWebSocket;
+    globalThis.requestAnimationFrame = originalRaf;
+    globalThis.cancelAnimationFrame = originalCancelRaf;
+  });
+
+  test("computeBackoffWithJitter applies ±25% jitter around exponential backoff", () => {
+    expect(computeBackoffWithJitter(1000, 15_000, 1, () => 0)).toBe(750);
+    expect(computeBackoffWithJitter(1000, 15_000, 1, () => 0.5)).toBe(1000);
+    expect(computeBackoffWithJitter(1000, 15_000, 1, () => 1)).toBe(1250);
+    expect(computeBackoffWithJitter(1000, 15_000, 3, () => 0)).toBe(3000);
+    expect(computeBackoffWithJitter(1000, 15_000, 10, () => 1)).toBe(18_750);
+  });
+
+  test("connectBotWs detects seq gaps, triggers onReconnect on 1008 slow_consumer recovery, and halts on terminal 4001/4401", async () => {
+    const seqGaps: Array<[number, number]> = [];
+    let reconnectCount = 0;
+    let authErrors = 0;
+    const states: string[] = [];
+
+    const handle = connectBotWs("bot-1", {
+      baseRetryMs: 15,
+      maxRetryMs: 30,
+      random: () => 0.5,
+      onEvent: () => {},
+      onConnectionChange: (s) => states.push(s),
+      onReconnect: () => {
+        reconnectCount += 1;
+      },
+      onSeqGap: (expected, received) => {
+        seqGaps.push([expected, received]);
+      },
+      onAuthError: () => {
+        authErrors += 1;
+      },
+    });
+
+    expect(MockWebSocket.instances).toHaveLength(1);
+    const ws1 = MockWebSocket.instances[0]!;
+    ws1.open();
+    // Initial connect must NOT fire onReconnect
+    expect(reconnectCount).toBe(0);
+
+    // Monotonic seq with pong ignored, then gap 2 -> 5
+    ws1.receive({ type: "delta", botId: "bot-1", text: "a", seq: 1 });
+    ws1.receive({ type: "pong" });
+    ws1.receive({ type: "delta", botId: "bot-1", text: "b", seq: 2 });
+    ws1.receive({ type: "delta", botId: "bot-1", text: "e", seq: 5 });
+    expect(seqGaps).toEqual([[3, 5]]);
+
+    // 1008 (slow_consumer) MUST reconnect, not halt!
+    ws1.triggerClose(1008);
+    await new Promise((r) => setTimeout(r, 40));
+    expect(MockWebSocket.instances).toHaveLength(2);
+    const ws2 = MockWebSocket.instances[1]!;
+    ws2.open();
+    expect(reconnectCount).toBe(1);
+
+    // Terminal 4401 stops reconnecting immediately and triggers onAuthError
+    ws2.triggerClose(4401);
+    await new Promise((r) => setTimeout(r, 50));
+    expect(MockWebSocket.instances).toHaveLength(2);
+    expect(authErrors).toBe(1);
+    expect(states.at(-1)).toBe("closed");
+
+    handle.close();
+  });
+
+  test("useBotsStore closes previous slot, flushes pending rAF delta on cleanup, reconciles out-of-order refetch, and self-heals WS after re-auth", async () => {
+    const rafQueue: Array<() => void> = [];
+    globalThis.requestAnimationFrame = ((cb: FrameRequestCallback) => {
+      rafQueue.push(() => cb(0));
+      return rafQueue.length;
+    }) as typeof requestAnimationFrame;
+    globalThis.cancelAnimationFrame = (() => {}) as typeof cancelAnimationFrame;
+
+    let fetchCount = 0;
+    let resolveSlowFetch: ((res: Response) => void) | null = null;
+    globalThis.fetch = (async () => {
+      fetchCount += 1;
+      if (fetchCount === 1) {
+        // Slow initial snapshot for bot-a
+        return await new Promise<Response>((resolve) => {
+          resolveSlowFetch = resolve;
+        });
+      }
+      return Response.json({
+        ok: true,
+        requestId: `req-${fetchCount}`,
+        data: {
+          messages: [
+            {
+              id: "m-server-1",
+              ts: "2026-12-25T20:00:00.000Z",
+              role: "user",
+              channel: "dashboard",
+              sender: "owner",
+              text: "历史消息",
+            },
+          ],
+        },
+      });
+    }) as typeof fetch;
+
+    const store = useBotsStore.getState();
+    store.setServerViews([makeServerView("bot-a"), makeServerView("bot-b")]);
+    store.selectBot("bot-a");
+
+    // 1. Connect bot-a (fetch #1 is in-flight slow)
+    const cleanupA = store.connectSelectedBot("bot-a");
+    expect(MockWebSocket.instances).toHaveLength(1);
+    const wsA = MockWebSocket.instances[0]!;
+    wsA.open();
+
+    // Live message arrives on WS while slow fetch #1 is still in-flight!
+    wsA.receive({
+      type: "turn_end",
+      botId: "bot-a",
+      seq: 1,
+      botMessage: {
+        id: "m-live-ws",
+        ts: "2026-12-25T20:00:05.000Z",
+        role: "bot",
+        channel: "dashboard",
+        sender: "bot-a",
+        text: "实时到达消息",
+      },
+    });
+    markLiveWrite("bot-a", "m-live-ws", Date.now() + 50);
+
+    // Slow fetch #1 resolves WITHOUT m-live-ws -> ThreadLedger must retain m-live-ws!
+    resolveSlowFetch!(
+      Response.json({
+        ok: true,
+        requestId: "req-slow-1",
+        data: {
+          messages: [
+            {
+              id: "m-server-old",
+              ts: "2026-12-25T19:59:00.000Z",
+              role: "user",
+              channel: "dashboard",
+              sender: "owner",
+              text: "较早历史",
+            },
+          ],
+        },
+      }),
+    );
+    await new Promise((r) => setTimeout(r, 10));
+    expect(useBotsStore.getState().messagesByBot["bot-a"]?.map((m) => m.id)).toEqual([
+      "m-server-old",
+      "m-live-ws",
+    ]);
+
+    // 2. Buffer a delta in rAF, then switch directly to bot-b WITHOUT manually calling cleanupA:
+    //    connectSelectedBot("bot-b") must auto-close bot-a AND flush the buffered delta first!
+    wsA.receive({ type: "delta", botId: "bot-a", text: "尾部缓冲字", seq: 2 });
+    const cleanupB = store.connectSelectedBot("bot-b");
+    expect(wsA.closeCalls).toBe(1);
+    expect(useBotsStore.getState().connectionStateByBot["bot-a"]).toBe("closed");
+    expect(useBotsStore.getState().streamStateByBot["bot-a"]?.text).toBe("尾部缓冲字");
+
+    // 3. On bot-b, simulate 4001 auth close -> connection becomes "closed", then re-auth heals automatically!
+    const wsB1 = MockWebSocket.instances[1]!;
+    wsB1.open();
+    wsB1.triggerClose(4001);
+    expect(useBotsStore.getState().connectionStateByBot["bot-b"]).toBe("closed");
+
+    const fetchBeforeHeal = fetchCount;
+    emitAuthState(false);
+    expect(MockWebSocket.instances).toHaveLength(3);
+    expect(fetchCount).toBeGreaterThan(fetchBeforeHeal);
+
+    cleanupA();
+    cleanupB();
+    expect(useBotsStore.getState().connectionStateByBot["bot-b"]).toBe("closed");
   });
 });

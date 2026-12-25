@@ -75,8 +75,14 @@ import {
 } from "./task-watchdog.js";
 import { TimerScheduler, type TimerSchedulerOptions } from "./timers.js";
 import { TodoStore } from "./todos.js";
+import {
+  DEFAULT_CRASH_RECOVERY_DELAY_MS,
+  TurnRecoveryStore,
+  type ConsumedCrashRecoveries,
+} from "./turn-recovery.js";
 import type {
   AcpHttpMcpServer,
+  AcpPromptCapabilities,
   ActionItemRecord,
   ActionItemReply,
   AgentFrameworkId,
@@ -105,6 +111,7 @@ import type {
   BotMessageRecord,
   BotMessageSourceMeta,
   BotMessageToolCall,
+  BotModelOption,
   BotQueuedMessageRecord,
   BotQueuePauseReason,
   BotRecord,
@@ -675,6 +682,16 @@ export interface SendChannelVoiceResult extends ChannelVoiceSendResult {
   channel: ExternalVoiceChannel;
 }
 
+interface ParkedAdapterMeta {
+  sessionId?: string;
+  currentModelId?: string;
+  availableModels?: BotModelOption[];
+  promptCapabilities?: AcpPromptCapabilities;
+  supportsCompact?: boolean;
+}
+
+const DEFAULT_IDLE_ADAPTER_PARK_MS = 15 * 60 * 1000;
+
 interface BotSlot {
   adapter: BotAgentAdapter | null;
   wechat: BotWechatRunner | null;
@@ -693,6 +710,10 @@ interface BotSlot {
   lastMemorySessionId?: string;
   lastMemoryFingerprint?: string;
   contextUsage?: BotContextUsage;
+  lastActivityAt?: number;
+  parkedAt?: number;
+  parkingInFlight?: boolean;
+  parkedMeta?: ParkedAdapterMeta;
 }
 
 function buildBotMcpServers(botId: string, hubDir: string): AcpHttpMcpServer[] {
@@ -747,12 +768,17 @@ export class BotRuntimeManager {
   readonly memory: BotMemoryStore;
   readonly handoffs: BotHandoffStore;
   readonly tts: TtsService;
+  readonly turnRecovery: TurnRecoveryStore;
   private readonly slots = new Map<string, BotSlot>();
   private readonly activeSleepBots = new Set<string>();
   private readonly eventListeners = new Map<string, Set<(ev: BotStreamEvent) => void>>();
   private readonly globalEventListeners = new Set<(ev: HubGlobalEvent) => void>();
   private readonly nowFn: () => Date;
   private readonly executedPostRestartJobs = new Set<string>();
+  private readonly postRestartHandledBots = new Set<string>();
+  private readonly idleAdapterParkMs: number;
+  private readonly crashRecoveryDelayMs: number;
+  private crashRecoveryTimer: ReturnType<typeof setTimeout> | null = null;
   private readonly activeDirLeases: ActiveDirectoryLease[] = [];
   private readonly dirLeaseWaiters: Array<() => void> = [];
   private readonly pendingMailboxWakes = new Set<string>();
@@ -794,6 +820,11 @@ export class BotRuntimeManager {
     ttsTranscoder?: ChannelVoiceTranscoder;
     maxAutoWakeHops?: number;
     maxStaffBots?: number;
+    idleAdapterParkMs?: number;
+    crashRecoveryDelayMs?: number;
+    crashRecoveryMaxAgeMs?: number;
+    crashRecoveryMaxAttempts?: number;
+    crashRecoveryWindowMs?: number;
     log?: (msg: string) => void;
     logError?: (msg: string) => void;
   }) {
@@ -806,6 +837,12 @@ export class BotRuntimeManager {
     this.isHubLockedFn = opts?.isHubLocked ?? isLocked;
     this.maxAutoWakeHops = Math.max(1, opts?.maxAutoWakeHops ?? DEFAULT_MAX_AUTO_WAKE_HOPS);
     this.maxStaffBots = Math.max(2, opts?.maxStaffBots ?? DEFAULT_MAX_STAFF_BOTS);
+    this.idleAdapterParkMs =
+      opts?.idleAdapterParkMs !== undefined ? opts.idleAdapterParkMs : DEFAULT_IDLE_ADAPTER_PARK_MS;
+    this.crashRecoveryDelayMs =
+      opts?.crashRecoveryDelayMs !== undefined
+        ? opts.crashRecoveryDelayMs
+        : DEFAULT_CRASH_RECOVERY_DELAY_MS;
     this.taskWatchdogConfig = resolveTaskWatchdogConfig(opts?.taskWatchdogOptions);
     this.streamCoalescer = new BotStreamCoalescer(
       (botId, ev) => this.emitBotEventRaw(botId, ev),
@@ -832,6 +869,13 @@ export class BotRuntimeManager {
       hubDir: this.store.hubDir,
       fetchImpl: opts?.ttsFetchImpl,
       transcoder: opts?.ttsTranscoder,
+    });
+    this.turnRecovery = new TurnRecoveryStore({
+      hubDir: this.store.hubDir,
+      maxAgeMs: opts?.crashRecoveryMaxAgeMs,
+      maxCrashRecoveries: opts?.crashRecoveryMaxAttempts,
+      crashLoopWindowMs: opts?.crashRecoveryWindowMs,
+      now: () => this.nowFn(),
     });
     this.announcements = new WorkspaceAnnouncementStore({
       hubDir: this.store.hubDir,
@@ -873,6 +917,9 @@ export class BotRuntimeManager {
       onTickMaintenance: () => {
         this.actions.resurfaceDueSnoozed();
         this.runTaskWatchdogSweep();
+        void this.sweepIdleAdapters().catch((err) => {
+          this.logErr(`空闲适配器休眠巡检异常: ${String(err)}`, { module: "bots" });
+        });
         void this.triggerQuietHoursMemorySleepSweep().catch((err) => {
           this.logErr(`夜间记忆睡眠整理巡检异常: ${String(err)}`, { module: "bot-memory-sleep" });
         });
@@ -1202,6 +1249,117 @@ export class BotRuntimeManager {
     void this.runPendingPostRestartHook().catch((err) => {
       this.logErr(`执行重启后自动续跑钩子失败: ${String(err)}`);
     });
+    this.scheduleCrashRecoveryCheck();
+  }
+
+  private scheduleCrashRecoveryCheck(): void {
+    if (this.shuttingDown || this.crashRecoveryDelayMs < 0) return;
+    if (!this.turnRecovery.hasPendingInflightTurns()) return;
+    if (this.crashRecoveryTimer) {
+      clearTimeout(this.crashRecoveryTimer);
+      this.crashRecoveryTimer = null;
+    }
+    this.crashRecoveryTimer = setTimeout(() => {
+      this.crashRecoveryTimer = null;
+      void this.runCrashRecoverySweep().catch((err) => {
+        this.logErr(`执行意外崩溃自动续跑巡检失败: ${String(err)}`, { module: "turn-recovery" });
+      });
+    }, this.crashRecoveryDelayMs);
+    this.crashRecoveryTimer.unref?.();
+  }
+
+  async runCrashRecoverySweep(): Promise<ConsumedCrashRecoveries & { dispatched: number }> {
+    if (this.shuttingDown || this.isHubLockedFn()) {
+      return { toRecover: [], skipped: [], dispatched: 0 };
+    }
+    const result = this.turnRecovery.consumeRecoverableTurns({
+      skipBotIds: this.postRestartHandledBots,
+      isBotEligible: (botId) => {
+        const bot = this.store.getBot(botId);
+        if (!bot || !bot.enabled) return false;
+        const slot = this.slots.get(botId);
+        return (slot?.activeTurns ?? 0) === 0 && !slot?.contextOpInFlight;
+      },
+    });
+
+    for (const skipped of result.skipped) {
+      if (skipped.reason === "crash_loop_breaker") {
+        this.logErr(
+          `Bot ${skipped.record.botId} 在熔断窗口内连续触发崩溃恢复上限，已启动熔断停止自动续跑`,
+          { module: "turn-recovery", botId: skipped.record.botId, turnId: skipped.record.turnId },
+        );
+        const bot = this.store.getBot(skipped.record.botId);
+        if (bot) {
+          const notice = this.store.appendMessage(bot.id, {
+            role: "bot",
+            channel: "recovery",
+            sender: bot.name,
+            text: "⚠ 检测到该 Bot 在短时间内连续异常中断并触发崩溃恢复熔断上限，已停止自动续跑，请人工检查后继续。",
+            eventKind: "notice",
+            meta: "crash-recovery-breaker",
+          });
+          this.emitBotEvent(bot.id, { type: "turn_end", botId: bot.id, botMessage: notice });
+        }
+      } else {
+        this.logInfo(`跳过残留回合自动续跑 (${skipped.reason})`, {
+          module: "turn-recovery",
+          botId: skipped.record.botId,
+          turnId: skipped.record.turnId,
+        });
+      }
+    }
+
+    let dispatched = 0;
+    for (const record of result.toRecover) {
+      const recoveryPrompt = [
+        `<system_crash_recovery previous_turn_id=${JSON.stringify(record.turnId)} channel=${JSON.stringify(record.channel)} started_at=${JSON.stringify(new Date(record.startedAt).toISOString())}>`,
+        `系统检测到你的上一轮任务在 Hub 进程异常退出时意外中断（未正常落盘结束）。`,
+        `原请求摘要：${record.promptPreview || "(无摘要)"}`,
+        ...(record.trackedTaskIds && record.trackedTaskIds.length > 0
+          ? [`关联任务单：${record.trackedTaskIds.join(", ")}`]
+          : []),
+        `请先核查当前工作区、任务单与共享黑板的实际磁盘状态，若该任务尚未完成则继续推进并闭环；若已无需继续则简短说明现状即可。`,
+        `</system_crash_recovery>`,
+      ].join("\n");
+
+      const displaySummary = record.promptPreview
+        ? `[系统崩溃自动续跑] 恢复上次意外中断的回合：${record.promptPreview.slice(0, 120)}`
+        : "[系统崩溃自动续跑] 恢复上次意外中断的回合";
+
+      dispatched++;
+      this.logInfo(`触发意外崩溃残留回合自动续跑`, {
+        module: "turn-recovery",
+        botId: record.botId,
+        previousTurnId: record.turnId,
+        channel: record.channel,
+      });
+
+      void this.dispatchPrompt(
+        record.botId,
+        recoveryPrompt,
+        "recovery",
+        "system:crash-recovery",
+        undefined,
+        undefined,
+        {
+          displayText: displaySummary,
+          statusLabel: "检测到上次意外中断，正在自动续跑…",
+          eventKind: "notice",
+          trackInflight: true,
+          ...(record.scopedDirs && record.scopedDirs.length > 0 ? { scopedDirsOverride: record.scopedDirs } : {}),
+          ...(record.trackedTaskIds && record.trackedTaskIds.length > 0
+            ? { trackedTaskIds: record.trackedTaskIds }
+            : {}),
+        },
+      ).catch((err) => {
+        this.logErr(`Bot ${record.botId} 崩溃自动续跑执行失败: ${String(err)}`, {
+          module: "turn-recovery",
+          botId: record.botId,
+        });
+      });
+    }
+
+    return { ...result, dispatched };
   }
 
   async runPendingPostRestartHook(opts?: {
@@ -1215,6 +1373,7 @@ export class BotRuntimeManager {
     const { hook, lastRestart } = consumed;
     if (this.executedPostRestartJobs.has(hook.jobId)) return false;
     this.executedPostRestartJobs.add(hook.jobId);
+    this.postRestartHandledBots.add(hook.botId);
 
     const bot = this.store.getBot(hook.botId);
     if (!bot || !bot.enabled) return false;
@@ -1295,6 +1454,8 @@ export class BotRuntimeManager {
 
     const slot = this.getOrCreateSlot(botId);
     slot.lastError = undefined;
+    slot.parkedAt = undefined;
+    slot.parkedMeta = undefined;
 
     if (!slot.adapter) {
       slot.adapter = this.createAdapter(bot);
@@ -1323,6 +1484,7 @@ export class BotRuntimeManager {
         });
         const sid = slot.adapter.health().sessionId;
         if (sid) this.store.saveSessionId(bot.id, sid, baseWorkingDir);
+        slot.lastActivityAt = this.nowFn().getTime();
         this.logInfo(`Bot Agent 已启动 (${bot.framework})`, {
           botId: bot.id,
           framework: bot.framework,
@@ -1370,6 +1532,7 @@ export class BotRuntimeManager {
     this.cancelPendingTaskRetriesForBot(botId);
     this.streamCoalescer.flushBot(botId);
     this.streamCoalescer.disposeBot(botId);
+    this.turnRecovery.clearInflightTurn(botId);
 
     const slot = this.slots.get(botId);
     if (slot) {
@@ -1378,6 +1541,9 @@ export class BotRuntimeManager {
       slot.steerPending = false;
       slot.drainingQueue = false;
       slot.contextOpInFlight = false;
+      slot.parkedAt = undefined;
+      slot.parkedMeta = undefined;
+      slot.parkingInFlight = false;
       slot.lastMemorySessionId = undefined;
       slot.lastMemoryFingerprint = undefined;
       slot.contextUsage = undefined;
@@ -1407,6 +1573,11 @@ export class BotRuntimeManager {
 
   async stopAll(): Promise<void> {
     this.shuttingDown = true;
+    if (this.crashRecoveryTimer) {
+      clearTimeout(this.crashRecoveryTimer);
+      this.crashRecoveryTimer = null;
+    }
+    this.turnRecovery.clearAllInflightTurns();
     for (const botId of [...this.mailboxWaiters.keys()]) {
       this.abortMailboxWaitersForBot(botId);
     }
@@ -1422,6 +1593,140 @@ export class BotRuntimeManager {
       await this.devtailorGateway.stop().catch(() => {});
       this.devtailorGateway = null;
     }
+  }
+
+  isBotAdapterParked(botId: string): boolean {
+    const slot = this.slots.get(botId);
+    return Boolean(slot?.parkedAt && !slot.adapter);
+  }
+
+  private isPersistentAcpBot(bot: BotRecord): boolean {
+    return bot.framework === "antigravity" || bot.framework === "custom";
+  }
+
+  /**
+   * Gracefully parks idle resident ACP/Antigravity adapter subprocesses that have been
+   * inactive for >= `idleAdapterParkMs`, freeing OS processes & RAM while keeping the
+   * Bot enabled and transparently unparking (with saved `sessionId`) on the next turn.
+   */
+  async sweepIdleAdapters(): Promise<number> {
+    if (this.shuttingDown || this.idleAdapterParkMs <= 0) return 0;
+    const nowMs = this.nowFn().getTime();
+    const candidates: string[] = [];
+
+    for (const [botId, slot] of this.slots.entries()) {
+      const bot = this.store.getBot(botId);
+      if (!bot || !bot.enabled || !this.isPersistentAcpBot(bot)) continue;
+      if (!slot.adapter || !slot.adapter.health().ok || slot.parkedAt || slot.parkingInFlight) continue;
+      if (
+        slot.activeTurns > 0 ||
+        slot.activeTurn !== null ||
+        slot.contextOpInFlight ||
+        slot.drainingQueue ||
+        slot.queuedMessages.length > 0
+      ) {
+        continue;
+      }
+      if (
+        this.pendingMailboxWakes.has(botId) ||
+        this.pendingAnnouncementWakes.has(botId) ||
+        (this.mailboxWaiters.get(botId)?.size ?? 0) > 0
+      ) {
+        continue;
+      }
+      if (slot.lastActivityAt === undefined) {
+        slot.lastActivityAt = nowMs;
+        continue;
+      }
+      if (nowMs - slot.lastActivityAt >= this.idleAdapterParkMs) {
+        candidates.push(botId);
+      }
+    }
+
+    let parkedCount = 0;
+    for (const botId of candidates) {
+      const slot = this.slots.get(botId);
+      if (!slot || slot.parkingInFlight) continue;
+      slot.parkingInFlight = true;
+
+      const parkTask = async (): Promise<boolean> => {
+        try {
+          if (this.shuttingDown) return false;
+          const bot = this.store.getBot(botId);
+          if (!bot || !bot.enabled || !this.isPersistentAcpBot(bot)) return false;
+          if (
+            !slot.adapter ||
+            !slot.adapter.health().ok ||
+            slot.parkedAt ||
+            slot.activeTurns > 0 ||
+            slot.activeTurn !== null ||
+            slot.contextOpInFlight ||
+            slot.drainingQueue ||
+            slot.queuedMessages.length > 0 ||
+            this.pendingMailboxWakes.has(botId) ||
+            this.pendingAnnouncementWakes.has(botId) ||
+            (this.mailboxWaiters.get(botId)?.size ?? 0) > 0
+          ) {
+            return false;
+          }
+
+          const checkNow = this.nowFn().getTime();
+          const lastAct = slot.lastActivityAt ?? checkNow;
+          if (checkNow - lastAct < this.idleAdapterParkMs) return false;
+
+          const health = slot.adapter.health();
+          if (health.sessionId) {
+            const saved = this.store.getSavedSession(botId);
+            const selectedDirs = this.store.getSelectedDirs(botId);
+            const baseCwd =
+              saved.baseCwd ||
+              selectedDirs[0] ||
+              bot.frameworkConfig.workingDir ||
+              this.store.getActiveProject(botId).workingDir ||
+              "";
+            this.store.saveSessionId(botId, health.sessionId, baseCwd);
+          }
+
+          slot.parkedMeta = {
+            ...(health.sessionId ? { sessionId: health.sessionId } : {}),
+            ...(health.currentModelId ? { currentModelId: health.currentModelId } : {}),
+            ...(health.availableModels?.length ? { availableModels: health.availableModels } : {}),
+            ...(health.promptCapabilities ? { promptCapabilities: health.promptCapabilities } : {}),
+            ...(health.supportsCompact !== undefined ? { supportsCompact: health.supportsCompact } : {}),
+          };
+          slot.parkedAt = checkNow;
+          slot.lastMemorySessionId = undefined;
+          slot.lastMemoryFingerprint = undefined;
+
+          const adapterToStop = slot.adapter;
+          slot.adapter = null;
+          await adapterToStop.stop().catch((err) => {
+            this.logErr(`休眠停止 Bot ${botId} 底层适配器异常: ${String(err)}`, { botId });
+          });
+
+          this.logInfo(`空闲 ACP 适配器已休眠释放子进程`, {
+            module: "bots",
+            botId,
+            idleMs: checkNow - lastAct,
+            ...(health.sessionId ? { sessionId: health.sessionId } : {}),
+          });
+          return true;
+        } finally {
+          slot.parkingInFlight = false;
+        }
+      };
+
+      const next = slot.queue.then(parkTask, parkTask);
+      slot.queue = next.then(
+        () => undefined,
+        () => undefined,
+      );
+      if (await next) {
+        parkedCount++;
+      }
+    }
+
+    return parkedCount;
   }
 
   markRestartRequested(botId: string): void {
@@ -2971,12 +3276,53 @@ export class BotRuntimeManager {
   }
 
   /**
+   * Returns true if `botId` has at least one unread non-passive mailbox message
+   * that is still within the anti-ping-pong hop budget (i.e. eligible to auto-wake).
+   */
+  private hasEligibleUnreadWakeupMail(botId: string): boolean {
+    if (!this.store.getBot(botId)) return false;
+    const unreadWakeups = this.store.listMailboxMessages(botId, {
+      status: "unread",
+      deliveryMode: "wakeup",
+      limit: 200,
+    });
+    if (unreadWakeups.length === 0) return false;
+    for (const msg of unreadWakeups) {
+      if ((msg.hopCount || 1) > this.maxAutoWakeHops) continue;
+      if (msg.taskId?.trim()) {
+        const task = this.store.getSwarmTask(msg.taskId.trim());
+        if (task && (task.wakeHopsUsed ?? 0) > this.maxAutoWakeHops * 2) continue;
+      }
+      return true;
+    }
+    return false;
+  }
+
+  /**
    * Periodic maintenance sweep (invoked by `timers.onTickMaintenance`) catching:
+   *   0. Stranded eligible unread wakeup mails left while a Bot was paused or Hub was locked
    *   1. Long-running stalled active turns (zero streaming/tool activity >= stallThresholdMs)
-   *   2. Orphaned idle tasks (e.g. left pending/in_progress after Hub restart or paused assignee)
+   *   2. Orphaned idle tasks (including hop-budget-blocked unread mails that can no longer auto-wake)
    */
   runTaskWatchdogSweep(): number {
     if (this.shuttingDown || this.isHubLockedFn()) return 0;
+
+    // 0. Compensate stranded eligible unread wakeup mails for enabled idle bots
+    for (const bot of this.store.listBots()) {
+      if (!bot.enabled) continue;
+      const slot = this.slots.get(bot.id);
+      if (slot && (slot.activeTurns > 0 || slot.contextOpInFlight || slot.drainingQueue)) continue;
+      if (this.pendingMailboxWakes.has(bot.id)) continue;
+      if ((this.mailboxWaiters.get(bot.id)?.size ?? 0) > 0) continue;
+      if (this.hasEligibleUnreadWakeupMail(bot.id)) {
+        this.logInfo("检测到 Bot 存在未超跳数预算的滞留未读唤醒邮件，已自动补偿触发唤醒", {
+          module: "watchdog",
+          botId: bot.id,
+        });
+        this.scheduleMailboxWakeup(bot.id);
+      }
+    }
+
     const nowMs = this.nowFn().getTime();
     const openTasks = this.store
       .listSwarmTasks()
@@ -3010,7 +3356,9 @@ export class BotRuntimeManager {
       // Case B: Assignee is idle (activeTurns === 0)
       if (slot && slot.activeTurns > 0) continue;
       if (this.pendingMailboxWakes.has(task.assigneeBotId)) continue;
-      if (this.store.countUnreadWakeupMailbox(task.assigneeBotId) > 0) continue;
+      // Only suppress escalation if an unread wakeup mail is still eligible to auto-wake;
+      // unread mails that exceeded hop budget will never auto-wake and must NOT mask stalled tasks.
+      if (this.hasEligibleUnreadWakeupMail(task.assigneeBotId)) continue;
       if (this.hasActiveChildTasks(task)) continue;
 
       const assignee = this.store.getBot(task.assigneeBotId);
@@ -3026,11 +3374,11 @@ export class BotRuntimeManager {
 
       const updatedMs = Date.parse(task.updatedAt);
       if (!Number.isNaN(updatedMs) && nowMs - updatedMs >= this.taskWatchdogConfig.orphanGraceMs) {
-        const alerted = this.escalateTaskInterruption(
-          task,
-          "orphaned_idle",
-          `任务已保持 ${task.status} 超过 ${Math.round((nowMs - updatedMs) / 60_000)} 分钟且执行人处于空闲（可能因 Hub 重启或会话中断遗留）`,
-        );
+        const hasHopBlockedUnread = this.store.countUnreadWakeupMailbox(task.assigneeBotId) > 0;
+        const detail = hasHopBlockedUnread
+          ? `任务已保持 ${task.status} 超过 ${Math.round((nowMs - updatedMs) / 60_000)} 分钟且执行人处于空闲（且存在因超出防乒乓跳数预算而暂停自动唤醒的未读邮件）`
+          : `任务已保持 ${task.status} 超过 ${Math.round((nowMs - updatedMs) / 60_000)} 分钟且执行人处于空闲（可能因 Hub 重启或会话中断遗留）`;
+        const alerted = this.escalateTaskInterruption(task, "orphaned_idle", detail);
         if (alerted) alertsEmitted++;
       }
     }
@@ -3710,6 +4058,9 @@ export class BotRuntimeManager {
 
         // Clear persisted session handle & reset active adapter session
         this.store.clearSessionId(botId);
+        if (slot.parkedMeta) {
+          slot.parkedMeta = { ...slot.parkedMeta, sessionId: undefined };
+        }
         if (slot.adapter?.resetSession) {
           try {
             await slot.adapter.resetSession();
@@ -3763,6 +4114,7 @@ export class BotRuntimeManager {
           bot: this.getBotView(botId)!,
         };
       } finally {
+        slot.lastActivityAt = this.nowFn().getTime();
         slot.contextOpInFlight = false;
         if (
           slot.activeTurns === 0 &&
@@ -3879,6 +4231,7 @@ export class BotRuntimeManager {
           bot: this.getBotView(botId)!,
         };
       } finally {
+        slot.lastActivityAt = this.nowFn().getTime();
         slot.contextOpInFlight = false;
         if (
           slot.activeTurns === 0 &&
@@ -4198,6 +4551,7 @@ export class BotRuntimeManager {
       collab?: BotCollabSummary;
       mailHopCount?: number;
       trackedTaskIds?: string[];
+      trackInflight?: boolean;
       onTurnSettled?: (summary: TurnSettlementSummary) => void;
     },
   ): Promise<PromptResult> {
@@ -4213,7 +4567,8 @@ export class BotRuntimeManager {
       channel === "timer" ||
       channel === "action-reply" ||
       channel === "scout" ||
-      channel === "announcement";
+      channel === "announcement" ||
+      channel === "recovery";
     const isExternalChannel = channel !== "dashboard" && !isPeerBotChannel;
     const channelEvent = isInternal ? "post_restart_hook" : "message";
     const hasImages = Boolean(options?.images && options.images.length > 0);
@@ -4377,10 +4732,33 @@ export class BotRuntimeManager {
           : await this.acquireDirectoryWriteLeases(botId, editableDirs, callChain);
 
         const turnStartedAt = this.nowFn().getTime();
+        slot.lastActivityAt = turnStartedAt;
         slot.drainingQueue = false;
         slot.activeTurns++;
         turnActivated = true;
         const turnId = `m-${Date.now().toString(36)}-${crypto.randomBytes(3).toString("hex")}`;
+        const shouldTrackInflight = !isInternal || Boolean(options?.trackInflight);
+        if (shouldTrackInflight) {
+          try {
+            this.turnRecovery.recordInflightTurn({
+              botId,
+              turnId,
+              channel,
+              sender,
+              promptPreview: options?.displayText !== undefined ? options.displayText : text,
+              ...(options?.trackedTaskIds?.length ? { trackedTaskIds: options.trackedTaskIds } : {}),
+              ...(editableDirs.length > 0 ? { scopedDirs: editableDirs } : {}),
+              startedAt: turnStartedAt,
+              ...(isInternal ? { internal: true } : {}),
+            });
+          } catch (recErr) {
+            this.logErr(`记录在途回合状态失败（已忽略不影响主回合）: ${String(recErr)}`, {
+              module: "turn-recovery",
+              botId,
+              turnId,
+            });
+          }
+        }
         const activeTurn: ActiveChannelTurn = {
           channel,
           botMessageId: turnId,
@@ -4488,16 +4866,19 @@ export class BotRuntimeManager {
             slot.contextUsage = usage;
             this.emitBotEvent(botId, { type: "context_usage", botId, usage });
           } else if (ev.type === "delta" && ev.text) {
+            slot.lastActivityAt = eventNow;
             activeTurn.lastActivityAt = eventNow;
             activeTurn.streamText += ev.text;
             appendTextBlock(activeTurn.blocks, ev.text, eventNow);
             this.emitBotEvent(botId, { type: "delta", botId, text: ev.text });
           } else if (ev.type === "reasoning_delta" && ev.text) {
+            slot.lastActivityAt = eventNow;
             activeTurn.lastActivityAt = eventNow;
             activeTurn.reasoningText += ev.text;
             appendReasoningBlock(activeTurn.blocks, ev.text, eventNow);
             this.emitBotEvent(botId, { type: "reasoning_delta", botId, text: ev.text });
           } else if (ev.type === "tool_start") {
+            slot.lastActivityAt = eventNow;
             activeTurn.lastActivityAt = eventNow;
             activeTurn.pendingTools.set(ev.toolId, {
               toolId: ev.toolId,
@@ -4511,6 +4892,7 @@ export class BotRuntimeManager {
             );
             this.emitBotEvent(botId, { type: "tool_start", botId, toolId: ev.toolId, name: ev.name });
           } else if (ev.type === "tool_end") {
+            slot.lastActivityAt = eventNow;
             activeTurn.lastActivityAt = eventNow;
             const pending = activeTurn.pendingTools.get(ev.toolId);
             activeTurn.pendingTools.delete(ev.toolId);
@@ -4574,12 +4956,15 @@ export class BotRuntimeManager {
         };
 
         try {
+          const wasParked = Boolean(slot.parkedAt);
           if (!slot.adapter) {
             slot.adapter = this.createAdapter(bot);
           }
           if (!slot.adapter) {
             throw new AppError(502, "ADAPTER_ERROR", `框架 ${bot.framework} 的运行时适配器尚未配置可执行命令`);
           }
+          slot.parkedAt = undefined;
+          slot.parkedMeta = undefined;
           const savedSession = this.store.getSavedSession(bot.id);
           const primaryWorkingDir =
             savedSession.baseCwd ||
@@ -4599,6 +4984,14 @@ export class BotRuntimeManager {
             });
             const sid = slot.adapter.health().sessionId;
             if (sid) this.store.saveSessionId(bot.id, sid, primaryWorkingDir);
+            slot.lastActivityAt = this.nowFn().getTime();
+            if (wasParked) {
+              this.logInfo(`Bot 结束空闲休眠，已无感唤醒恢复会话`, {
+                module: "bots",
+                botId: bot.id,
+                ...(sid ? { sessionId: sid } : {}),
+              });
+            }
           }
           if (activeTurn.stopping || activeTurn.interruptedByUser || this.shuttingDown) {
             throw new Error("对话轮次在启动阶段已被用户中断");
@@ -4861,6 +5254,14 @@ export class BotRuntimeManager {
         throw preOrTurnErr;
       } finally {
         slot.drainingQueue = false;
+        slot.lastActivityAt = this.nowFn().getTime();
+        if (turnActivated && turn) {
+          try {
+            this.turnRecovery.clearInflightTurn(botId, turn.botMessageId);
+          } catch {
+            // best-effort inflight cleanup
+          }
+        }
         try {
           currentReleaseLeases();
         } catch {
@@ -6195,14 +6596,17 @@ export class BotRuntimeManager {
   private buildView(bot: BotRecord): BotRuntimeView {
     const slot = this.slots.get(bot.id);
     const adapterHealth = slot?.adapter?.health();
+    const parkedMeta = slot?.parkedAt ? slot.parkedMeta : undefined;
 
     const runtimeStatus: BotRuntimeView["runtime"]["status"] = !bot.enabled
       ? "stopped"
       : adapterHealth
         ? adapterHealth.status
-        : slot?.lastError
-          ? "error"
-          : "stopped";
+        : slot?.parkedAt
+          ? "running"
+          : slot?.lastError
+            ? "error"
+            : "stopped";
 
     const channels: BotChannelSummary[] = [];
 
@@ -6262,22 +6666,30 @@ export class BotRuntimeManager {
     const selectedDirs = this.store.getSelectedDirs(bot.id);
     const lockedWriteDirs = this.getLockedWriteDirs(bot.id).map((l) => l.dir);
     const unreadMailCount = this.store.countUnreadMailbox(bot.id);
+    const effectiveCurrentModelId = adapterHealth?.currentModelId ?? parkedMeta?.currentModelId;
+    const effectiveAvailableModels = adapterHealth?.availableModels?.length
+      ? adapterHealth.availableModels
+      : parkedMeta?.availableModels;
+    const effectivePromptCapabilities = adapterHealth?.promptCapabilities ?? parkedMeta?.promptCapabilities;
+    const effectiveSupportsCompact =
+      adapterHealth?.supportsCompact !== undefined
+        ? adapterHealth.supportsCompact
+        : parkedMeta?.supportsCompact;
+
     return {
       bot,
       runtime: {
         status: runtimeStatus,
-        sessionId: adapterHealth?.sessionId ?? this.store.getSavedSessionId(bot.id),
+        sessionId: adapterHealth?.sessionId ?? parkedMeta?.sessionId ?? this.store.getSavedSessionId(bot.id),
         lastError: adapterHealth?.lastError ?? slot?.lastError,
         activeTurns: slot?.activeTurns ?? 0,
-        ...(adapterHealth?.currentModelId ? { currentModelId: adapterHealth.currentModelId } : {}),
-        ...(adapterHealth?.availableModels?.length ? { availableModels: adapterHealth.availableModels } : {}),
-        ...(adapterHealth?.promptCapabilities ? { promptCapabilities: adapterHealth.promptCapabilities } : {}),
+        ...(effectiveCurrentModelId ? { currentModelId: effectiveCurrentModelId } : {}),
+        ...(effectiveAvailableModels?.length ? { availableModels: effectiveAvailableModels } : {}),
+        ...(effectivePromptCapabilities ? { promptCapabilities: effectivePromptCapabilities } : {}),
         ...(slot?.contextUsage ?? adapterHealth?.contextUsage
           ? { contextUsage: slot?.contextUsage ?? adapterHealth?.contextUsage }
           : {}),
-        ...(adapterHealth?.supportsCompact !== undefined
-          ? { supportsCompact: adapterHealth.supportsCompact }
-          : {}),
+        ...(effectiveSupportsCompact !== undefined ? { supportsCompact: effectiveSupportsCompact } : {}),
         ...(lockedWriteDirs.length > 0 ? { lockedWriteDirs } : {}),
         unreadMailCount,
         ...(slot && slot.queuedMessages.length > 0 ? { queuedCount: slot.queuedMessages.length } : {}),

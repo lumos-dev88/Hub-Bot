@@ -3,6 +3,7 @@ import {
   HUB_AUTH_EVENT,
   HubApiClientError,
   authenticateDashboard,
+  emitAuthState,
   fetchHealth,
   logoutDashboard,
   setDashboardBearerToken,
@@ -312,7 +313,19 @@ describe("Unified HTTP ApiEnvelope client contract", () => {
         { required: true, message: "未授权访问，请提供有效的 API Token" },
       ]);
 
-      // Pre-stream 401 on SSE endpoint also unwraps ApiErrorEnvelope and emits HUB_AUTH_EVENT
+      // Consecutive 401s while already in auth-required state are deduplicated (no event storm)
+      let dedupErr: unknown;
+      try {
+        await apiStreamBotMessage("bot-1", "hi", () => {});
+      } catch (err) {
+        dedupErr = err;
+      }
+      expect(dedupErr).toBeInstanceOf(HubApiClientError);
+      expect((dedupErr as HubApiClientError).status).toBe(401);
+      expect(capture.events).toHaveLength(1);
+
+      // Once re-authenticated (required: false), a subsequent pre-stream 401 emits HUB_AUTH_EVENT again
+      emitAuthState(false);
       let streamErr: unknown;
       try {
         await apiStreamBotMessage("bot-1", "hi", () => {});
@@ -321,7 +334,11 @@ describe("Unified HTTP ApiEnvelope client contract", () => {
       }
       expect(streamErr).toBeInstanceOf(HubApiClientError);
       expect((streamErr as HubApiClientError).status).toBe(401);
-      expect(capture.events).toHaveLength(2);
+      expect(capture.events).toHaveLength(3);
+      expect(capture.events.at(-1)).toEqual({
+        required: true,
+        message: "未授权访问，请提供有效的 API Token",
+      });
     } finally {
       capture.dispose();
     }

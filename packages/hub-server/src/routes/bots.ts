@@ -27,7 +27,7 @@ import {
   requiredTrimmedString,
   z,
 } from "../core/schema.js";
-import { queryRecentLogs } from "../core/logger.js";
+import { createLogger, queryRecentLogs } from "../core/logger.js";
 import { parseLogLevelParam } from "./health.js";
 import {
   MAX_CHAT_IMAGE_BYTES,
@@ -1221,12 +1221,69 @@ export async function handleBotRoutes(
 
 // ── Per-Bot WebSocket Handlers (`/ws?bot=<botId>`) ──────────────────────────
 
-function sendWsJson(ws: ServerWebSocket<WsBotSocketData>, payload: unknown): void {
+export const MAX_BOT_WS_BUFFERED_BYTES = 2 * 1024 * 1024;
+
+const botsWsLogger = createLogger({ module: "bots" });
+const activeBotSockets = new Set<ServerWebSocket<WsBotSocketData>>();
+
+function detachBotWs(ws: ServerWebSocket<WsBotSocketData>): void {
+  activeBotSockets.delete(ws);
+  if (ws.data?.unsubscribeBot) {
+    try {
+      ws.data.unsubscribeBot();
+    } catch {
+      // ignore unsubscribe error
+    }
+    ws.data.unsubscribeBot = undefined;
+  }
+}
+
+export function safeSendBotWs(
+  ws: ServerWebSocket<WsBotSocketData>,
+  payload: unknown,
+  maxBufferedBytes: number = MAX_BOT_WS_BUFFERED_BYTES,
+): boolean {
+  const buffered = (ws as { getBufferedAmount?: () => number }).getBufferedAmount?.() ?? 0;
+  if (buffered > maxBufferedBytes) {
+    botsWsLogger.warn("Bot WebSocket 慢客户端触发背压断流，已踢出连接", {
+      botId: ws.data?.botId,
+      bufferedBytes: buffered,
+      limitBytes: maxBufferedBytes,
+    });
+    detachBotWs(ws);
+    try {
+      ws.close(1008, "slow_consumer");
+    } catch {
+      // socket already closed
+    }
+    return false;
+  }
+
   try {
     ws.send(JSON.stringify(payload));
+    return true;
   } catch {
-    // socket already closed
+    detachBotWs(ws);
+    return false;
   }
+}
+
+export function getActiveBotWebSocketCount(): number {
+  return activeBotSockets.size;
+}
+
+export function closeAllBotWebSockets(): number {
+  const snapshot = Array.from(activeBotSockets);
+  for (const ws of snapshot) {
+    detachBotWs(ws);
+    try {
+      ws.close(1001, "server_shutdown");
+    } catch {
+      // socket already closed
+    }
+  }
+  activeBotSockets.clear();
+  return snapshot.length;
 }
 
 export function handleBotWsOpen(
@@ -1238,8 +1295,9 @@ export function handleBotWsOpen(
     ws.close(1008, "missing botId");
     return;
   }
+  activeBotSockets.add(ws);
   const queueState = manager.getBotQueueState(botId);
-  sendWsJson(ws, {
+  const sent = safeSendBotWs(ws, {
     type: "connected",
     botId,
     activeTurn: manager.getActiveTurnSnapshot(botId),
@@ -1247,8 +1305,11 @@ export function handleBotWsOpen(
     queuePausedReason: queueState.pausedReason,
     seq: manager.getStreamSeq(botId),
   });
+  if (!sent) {
+    return;
+  }
   ws.data.unsubscribeBot = manager.subscribeEvents(botId, (ev) => {
-    sendWsJson(ws, ev);
+    safeSendBotWs(ws, ev);
   });
 }
 
@@ -1278,12 +1339,12 @@ export function handleBotWsMessage(
       queueId?: string;
     };
   } catch {
-    sendWsJson(ws, { type: "error", botId, code: "INVALID_JSON", message: "无法解析 WebSocket 消息" });
+    safeSendBotWs(ws, { type: "error", botId, code: "INVALID_JSON", message: "无法解析 WebSocket 消息" });
     return;
   }
 
   if (parsed.type === "ping") {
-    sendWsJson(ws, { type: "pong" });
+    safeSendBotWs(ws, { type: "pong" });
     return;
   }
   if (parsed.type === "interrupt") {
@@ -1302,7 +1363,7 @@ export function handleBotWsMessage(
     try {
       manager.resumeQueuedMessages(botId);
     } catch (err) {
-      sendWsJson(ws, {
+      safeSendBotWs(ws, {
         type: "error",
         botId,
         code: "BOT_ERROR",
@@ -1313,7 +1374,7 @@ export function handleBotWsMessage(
   }
   if (parsed.type === "queue_send_now" && parsed.queueId) {
     void manager.sendQueuedMessageNow(botId, parsed.queueId).catch((err) => {
-      sendWsJson(ws, {
+      safeSendBotWs(ws, {
         type: "error",
         botId,
         code: "BOT_ERROR",
@@ -1328,7 +1389,7 @@ export function handleBotWsMessage(
     if (parsed.images !== undefined && parsed.images !== null) {
       const check = OptionalImagesArraySchema.safeParse(parsed.images);
       if (!check.success) {
-        sendWsJson(ws, {
+        safeSendBotWs(ws, {
           type: "error",
           botId,
           code: "VALIDATION_ERROR",
@@ -1339,7 +1400,7 @@ export function handleBotWsMessage(
       imageRefs = check.data ?? [];
     }
     if (!text && imageRefs.length === 0) {
-      sendWsJson(ws, { type: "error", botId, code: "EMPTY_MESSAGE", message: "消息内容不能为空" });
+      safeSendBotWs(ws, { type: "error", botId, code: "EMPTY_MESSAGE", message: "消息内容不能为空" });
       return;
     }
     const mode = parsed.deliveryMode === "steer" ? "steer" : "queue";
@@ -1352,7 +1413,7 @@ export function handleBotWsMessage(
         manager.enqueueDashboardMessage(botId, text, mode, "dashboard-user", directPolicy);
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
-        sendWsJson(ws, { type: "error", botId, code: "BOT_ERROR", message: msg });
+        safeSendBotWs(ws, { type: "error", botId, code: "BOT_ERROR", message: msg });
       }
       return;
     }
@@ -1365,12 +1426,11 @@ export function handleBotWsMessage(
       .catch((err) => {
         const code = err instanceof AppError ? err.code : "BOT_ERROR";
         const msg = err instanceof Error ? err.message : String(err);
-        sendWsJson(ws, { type: "error", botId, code, message: msg });
+        safeSendBotWs(ws, { type: "error", botId, code, message: msg });
       });
   }
 }
 
 export function handleBotWsClose(ws: ServerWebSocket<WsBotSocketData>): void {
-  ws.data.unsubscribeBot?.();
-  ws.data.unsubscribeBot = undefined;
+  detachBotWs(ws);
 }

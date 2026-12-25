@@ -2,6 +2,8 @@ import { afterEach, describe, expect, test } from "bun:test";
 import {
   HUB_AUTH_EVENT,
   HubApiClientError,
+  emitAuthState,
+  resetAuthEventState,
   setDashboardBearerToken,
 } from "@/lib/auth-api";
 import {
@@ -247,6 +249,7 @@ function makeSseStreamResponse(chunks: string[], keepOpen = false): Response {
 afterEach(() => {
   globalThis.fetch = originalFetch;
   setDashboardBearerToken("");
+  resetAuthEventState();
   useDesktopStore.getState().reset();
 });
 
@@ -683,5 +686,143 @@ describe("Desktop control-plane REST API client", () => {
     expect(state.selectedTableId).toBe("roadmap");
     expect(state.selectedTableRows).toHaveLength(1);
     expect(workspaceUpdatedCalls).toBe(1);
+  });
+
+  test("5) HUB-15: self-heals SSE after 401 re-authentication and discards out-of-order slow slice refreshes", async () => {
+    let sseAttempts = 0;
+    let allowAuth = false;
+
+    mockFetch((url) => {
+      if (url.startsWith("/api/events")) {
+        sseAttempts += 1;
+        if (!allowAuth) {
+          return envelopeError(401, "UNAUTHORIZED", "登录已失效", "req_sse_401_heal");
+        }
+        return makeSseStreamResponse(
+          [`data: {"type":"connected","ts":"2026-12-25T20:10:00.000Z","workspaceId":"ws-hub"}\n\n`],
+          true,
+        );
+      }
+      if (!allowAuth) {
+        return envelopeError(401, "UNAUTHORIZED", "登录已失效", "req_rest_401");
+      }
+      if (url.startsWith("/api/actions")) {
+        return envelopeOk({
+          workspaceId: "ws-hub",
+          items: [sampleAction()],
+          total: 1,
+          counts: {
+            all: 1,
+            unread: 1,
+            decision: 0,
+            review: 1,
+            notice: 0,
+            archived: 0,
+            starred: 0,
+            snoozed: 0,
+          },
+        });
+      }
+      if (url.startsWith("/api/todos")) {
+        return envelopeOk({
+          view: "my-day",
+          date: "2026-12-25",
+          scope: "all",
+          workspaceId: "ws-hub",
+          open: [],
+          completed: [],
+          suggestions: [],
+          counts: { open: 0, completed: 0, suggestions: 0 },
+        });
+      }
+      if (url.startsWith("/api/timers")) return envelopeOk({ timers: [] });
+      if (url === "/api/workspaces/ws-hub/tables") return envelopeOk({ workspaceId: "ws-hub", tables: [] });
+      if (url.startsWith("/api/workspaces/ws-hub/announcements")) {
+        return envelopeOk({ workspaceId: "ws-hub", announcements: [] });
+      }
+      if (url === "/api/settings/quiet-hours") {
+        return envelopeOk({
+          quietHours: { enabled: false, startHour: 23, endHour: 8, timezoneOffsetMinutes: 480 },
+        });
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    });
+
+    const cleanup = useDesktopStore.getState().connectWorkspaceEvents("ws-hub", {
+      baseRetryMs: 20,
+      maxRetryMs: 40,
+    });
+    await new Promise((r) => setTimeout(r, 60));
+
+    // Halted cleanly on 401 without looping
+    expect(sseAttempts).toBe(1);
+    expect(useDesktopStore.getState().eventsConnectionState).toBe("closed");
+
+    // Re-authentication emits HUB_AUTH_EVENT { required: false } -> SSE automatically heals!
+    allowAuth = true;
+    emitAuthState(false);
+    await new Promise((r) => setTimeout(r, 60));
+
+    expect(sseAttempts).toBe(2);
+    expect(useDesktopStore.getState().eventsConnectionState).toBe("connected");
+    expect(useDesktopStore.getState().counts.unreadActionCount).toBe(1);
+    cleanup();
+
+    // Per-slice generation counter: slower first refreshActions must NOT clobber newer second refreshActions
+    let resolveSlowActions: ((res: Response) => void) | null = null;
+    let actionCalls = 0;
+    mockFetch((url) => {
+      if (url.startsWith("/api/actions")) {
+        actionCalls += 1;
+        if (actionCalls === 1) {
+          return new Promise<Response>((resolve) => {
+            resolveSlowActions = resolve;
+          });
+        }
+        return envelopeOk({
+          workspaceId: "ws-hub",
+          items: [sampleAction("act-new")],
+          total: 1,
+          counts: {
+            all: 1,
+            unread: 7,
+            decision: 0,
+            review: 1,
+            notice: 0,
+            archived: 0,
+            starred: 0,
+            snoozed: 0,
+          },
+        });
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    });
+
+    const slowReq = useDesktopStore.getState().refreshActions("ws-hub");
+    const fastReq = useDesktopStore.getState().refreshActions("ws-hub");
+    await fastReq;
+    expect(useDesktopStore.getState().counts.unreadActionCount).toBe(7);
+
+    // Now resolve the stale slow first request with unread=1 -> must be discarded!
+    resolveSlowActions!(
+      envelopeOk({
+        workspaceId: "ws-hub",
+        items: [sampleAction("act-stale")],
+        total: 1,
+        counts: {
+          all: 1,
+          unread: 1,
+          decision: 0,
+          review: 1,
+          notice: 0,
+          archived: 0,
+          starred: 0,
+          snoozed: 0,
+        },
+      }),
+    );
+    await slowReq;
+    expect(useDesktopStore.getState().counts.unreadActionCount).toBe(7);
+    expect(useDesktopStore.getState().actionsPreview.map((a) => a.id)).toEqual(["act-new"]);
   });
 });

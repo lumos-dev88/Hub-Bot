@@ -17,6 +17,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
+import { writeJsonAtomicSafe } from "../core/atomic-store.js";
 import { getHubDir, logError, resolveFfmpeg } from "../core/config.js";
 import { AppError } from "../core/http.js";
 import { createLogger, redactSensitiveText } from "../core/logger.js";
@@ -155,6 +156,7 @@ export const DEFAULT_TTS_CONFIG: Readonly<TtsConfig> = {
 export const TTS_MAX_TEXT_LENGTH = 6000;
 export const TTS_CHUNK_MAX_LENGTH = 200;
 const TTS_CONCURRENCY = 2;
+const DEFAULT_TTS_MAX_UPSTREAM_CONCURRENCY = 4;
 const TTS_IDLE_TIMEOUT_MS = 30_000;
 const TTS_MAX_AUDIO_BYTES = 25 * 1024 * 1024;
 const TTS_LRU_MAX_ENTRIES = 40;
@@ -799,10 +801,82 @@ interface CacheEntry {
   provider: TtsProviderType | "hook";
 }
 
+interface UpstreamSemaphoreWaiter {
+  resolve: () => void;
+  reject: (err: Error) => void;
+  cleanup?: () => void;
+}
+
+class TtsUpstreamSemaphore {
+  private readonly maxConcurrency: number;
+  private activeCount = 0;
+  private readonly waiters: UpstreamSemaphoreWaiter[] = [];
+
+  constructor(maxConcurrency: number) {
+    this.maxConcurrency = Math.max(1, Math.floor(maxConcurrency));
+  }
+
+  private async acquire(signal?: AbortSignal): Promise<void> {
+    if (signal?.aborted) {
+      throw new AppError(502, "TTS_UPSTREAM_ERROR", "语音合成请求已取消");
+    }
+    if (this.activeCount < this.maxConcurrency) {
+      this.activeCount += 1;
+      return;
+    }
+
+    return await new Promise<void>((resolve, reject) => {
+      const waiter: UpstreamSemaphoreWaiter = { resolve, reject };
+      const onAbort = () => {
+        const idx = this.waiters.indexOf(waiter);
+        if (idx !== -1) {
+          this.waiters.splice(idx, 1);
+          waiter.cleanup?.();
+          reject(new AppError(502, "TTS_UPSTREAM_ERROR", "语音合成请求已取消"));
+        }
+      };
+
+      if (signal) {
+        signal.addEventListener("abort", onAbort, { once: true });
+        waiter.cleanup = () => {
+          signal.removeEventListener("abort", onAbort);
+        };
+      }
+
+      this.waiters.push(waiter);
+    });
+  }
+
+  private release(): void {
+    const next = this.waiters.shift();
+    if (next) {
+      next.cleanup?.();
+      next.resolve();
+      return;
+    }
+    if (this.activeCount > 0) {
+      this.activeCount -= 1;
+    }
+  }
+
+  async run<T>(fn: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+    await this.acquire(signal);
+    try {
+      if (signal?.aborted) {
+        throw new AppError(502, "TTS_UPSTREAM_ERROR", "语音合成请求已取消");
+      }
+      return await fn();
+    } finally {
+      this.release();
+    }
+  }
+}
+
 export interface TtsServiceOptions {
   hubDir?: string;
   fetchImpl?: TtsFetchLike;
   transcoder?: ChannelVoiceTranscoder;
+  maxUpstreamConcurrency?: number;
 }
 
 export class TtsService {
@@ -810,6 +884,7 @@ export class TtsService {
   readonly configPath: string;
   readonly transcoder: ChannelVoiceTranscoder;
   private readonly fetchImpl: TtsFetchLike;
+  private readonly upstreamSemaphore: TtsUpstreamSemaphore;
   private readonly cache = new Map<string, CacheEntry>();
   private cacheTotalBytes = 0;
 
@@ -818,6 +893,12 @@ export class TtsService {
     this.configPath = path.join(this.hubDir, "tts-config.json");
     this.fetchImpl = opts?.fetchImpl ?? globalThis.fetch;
     this.transcoder = opts?.transcoder ?? defaultChannelVoiceTranscoder;
+    const rawMaxConcurrency = opts?.maxUpstreamConcurrency;
+    const maxUpstreamConcurrency =
+      typeof rawMaxConcurrency === "number" && Number.isFinite(rawMaxConcurrency)
+        ? Math.max(1, Math.floor(rawMaxConcurrency))
+        : DEFAULT_TTS_MAX_UPSTREAM_CONCURRENCY;
+    this.upstreamSemaphore = new TtsUpstreamSemaphore(maxUpstreamConcurrency);
   }
 
   /**
@@ -951,24 +1032,11 @@ export class TtsService {
           : current.requestTimeoutSeconds,
     };
 
-    fs.mkdirSync(this.hubDir, { recursive: true, mode: 0o700 });
-    try {
-      fs.chmodSync(this.hubDir, 0o700);
-    } catch {
-      // ignore unsupported chmod
-    }
-
-    const tmpPath = `${this.configPath}.tmp.${process.pid}.${Date.now()}.${crypto.randomBytes(4).toString("hex")}`;
-    fs.writeFileSync(tmpPath, `${JSON.stringify(nextConfig, null, 2)}\n`, {
-      encoding: "utf-8",
-      mode: 0o600,
+    writeJsonAtomicSafe(this.configPath, nextConfig, {
+      dirMode: 0o700,
+      fileMode: 0o600,
+      logger: ttsLogger,
     });
-    try {
-      fs.chmodSync(tmpPath, 0o600);
-    } catch {
-      // ignore unsupported chmod
-    }
-    fs.renameSync(tmpPath, this.configPath);
 
     this.clearCache();
     ttsLogger.info("TTS 配置已更新", {
@@ -1314,70 +1382,72 @@ export class TtsService {
       signal?: AbortSignal;
     },
   ): Promise<Buffer> {
-    const endpoint = resolveDashScopeTtsUrl(cfg.baseUrl);
-    const { signal, touch, cleanup } = this.createTimeoutSignal(
-      cfg.requestTimeoutSeconds,
-      req.signal,
-      { slidingIdleMs: TTS_IDLE_TIMEOUT_MS },
-    );
+    return await this.upstreamSemaphore.run(async () => {
+      const endpoint = resolveDashScopeTtsUrl(cfg.baseUrl);
+      const { signal, touch, cleanup } = this.createTimeoutSignal(
+        cfg.requestTimeoutSeconds,
+        req.signal,
+        { slidingIdleMs: TTS_IDLE_TIMEOUT_MS },
+      );
 
-    try {
-      const res = await this.fetchImpl(endpoint, {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${cfg.apiKey}`,
-          "Content-Type": "application/json",
-          "X-DashScope-SSE": "enable",
-        },
-        body: JSON.stringify({
-          model: cfg.model,
-          input: {
-            text: req.text,
-            voice: req.voice,
-            format: req.format,
-            sample_rate: cfg.sampleRate,
-            speech_rate: req.speechRate,
+      try {
+        const res = await this.fetchImpl(endpoint, {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${cfg.apiKey}`,
+            "Content-Type": "application/json",
+            "X-DashScope-SSE": "enable",
           },
-        }),
-        signal,
-      });
+          body: JSON.stringify({
+            model: cfg.model,
+            input: {
+              text: req.text,
+              voice: req.voice,
+              format: req.format,
+              sample_rate: cfg.sampleRate,
+              speech_rate: req.speechRate,
+            },
+          }),
+          signal,
+        });
 
-      touch();
+        touch();
 
-      if (!res.ok) {
-        const errText = redactSensitiveText(await res.text().catch(() => ""), 280);
+        if (!res.ok) {
+          const errText = redactSensitiveText(await res.text().catch(() => ""), 280);
+          throw new AppError(
+            502,
+            "TTS_UPSTREAM_ERROR",
+            `DashScope 语音合成失败 (HTTP ${res.status})${errText ? `: ${errText}` : ""}`,
+          );
+        }
+
+        const contentType = (res.headers.get("content-type") ?? "").toLowerCase();
+        if (contentType.startsWith("audio/") || contentType.includes("application/octet-stream")) {
+          const audio = await responseToBufferWithMediaLimit(res, "DashScope TTS 音频");
+          if (audio.length === 0) {
+            throw new AppError(502, "TTS_UPSTREAM_ERROR", "DashScope 返回空音频流");
+          }
+          return audio;
+        }
+
+        const rawBody = await this.readResponseTextWithActivity(res, touch);
+        if (contentType.includes("text/event-stream") || /^\s*(?:id:|event:|data:)/m.test(rawBody)) {
+          return await this.parseDashScopeSse(rawBody, cfg.requestTimeoutSeconds, req.signal);
+        }
+
+        return await this.parseDashScopeJson(rawBody, cfg.requestTimeoutSeconds, req.signal);
+      } catch (err) {
+        if (err instanceof AppError) throw err;
         throw new AppError(
           502,
           "TTS_UPSTREAM_ERROR",
-          `DashScope 语音合成失败 (HTTP ${res.status})${errText ? `: ${errText}` : ""}`,
+          `DashScope 语音合成上游异常: ${redactSensitiveText(String(err), 240)}`,
         );
+      } finally {
+        cleanup();
       }
-
-      const contentType = (res.headers.get("content-type") ?? "").toLowerCase();
-      if (contentType.startsWith("audio/") || contentType.includes("application/octet-stream")) {
-        const audio = await responseToBufferWithMediaLimit(res, "DashScope TTS 音频");
-        if (audio.length === 0) {
-          throw new AppError(502, "TTS_UPSTREAM_ERROR", "DashScope 返回空音频流");
-        }
-        return audio;
-      }
-
-      const rawBody = await this.readResponseTextWithActivity(res, touch);
-      if (contentType.includes("text/event-stream") || /^\s*(?:id:|event:|data:)/m.test(rawBody)) {
-        return await this.parseDashScopeSse(rawBody, cfg.requestTimeoutSeconds, req.signal);
-      }
-
-      return await this.parseDashScopeJson(rawBody, cfg.requestTimeoutSeconds, req.signal);
-    } catch (err) {
-      if (err instanceof AppError) throw err;
-      throw new AppError(
-        502,
-        "TTS_UPSTREAM_ERROR",
-        `DashScope 语音合成上游异常: ${redactSensitiveText(String(err), 240)}`,
-      );
-    } finally {
-      cleanup();
-    }
+    }, req.signal);
   }
 
   private async parseDashScopeSse(
@@ -1531,50 +1601,52 @@ export class TtsService {
       signal?: AbortSignal;
     },
   ): Promise<Buffer> {
-    const endpoint = resolveOpenAiTtsUrl(cfg.baseUrl);
-    const { signal, cleanup } = this.createTimeoutSignal(cfg.requestTimeoutSeconds, req.signal);
+    return await this.upstreamSemaphore.run(async () => {
+      const endpoint = resolveOpenAiTtsUrl(cfg.baseUrl);
+      const { signal, cleanup } = this.createTimeoutSignal(cfg.requestTimeoutSeconds, req.signal);
 
-    try {
-      const res = await this.fetchImpl(endpoint, {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${cfg.apiKey}`,
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({
-          model: cfg.model,
-          input: req.text,
-          voice: req.voice,
-          response_format: req.format,
-          speed: req.speechRate,
-        }),
-        signal,
-      });
+      try {
+        const res = await this.fetchImpl(endpoint, {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${cfg.apiKey}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            model: cfg.model,
+            input: req.text,
+            voice: req.voice,
+            response_format: req.format,
+            speed: req.speechRate,
+          }),
+          signal,
+        });
 
-      if (!res.ok) {
-        const errText = redactSensitiveText(await res.text().catch(() => ""), 280);
+        if (!res.ok) {
+          const errText = redactSensitiveText(await res.text().catch(() => ""), 280);
+          throw new AppError(
+            502,
+            "TTS_UPSTREAM_ERROR",
+            `OpenAI TTS 合成失败 (HTTP ${res.status})${errText ? `: ${errText}` : ""}`,
+          );
+        }
+
+        const audio = await responseToBufferWithMediaLimit(res, "OpenAI TTS 音频");
+        if (audio.length === 0) {
+          throw new AppError(502, "TTS_UPSTREAM_ERROR", "OpenAI TTS 返回空音频流");
+        }
+        return audio;
+      } catch (err) {
+        if (err instanceof AppError) throw err;
         throw new AppError(
           502,
           "TTS_UPSTREAM_ERROR",
-          `OpenAI TTS 合成失败 (HTTP ${res.status})${errText ? `: ${errText}` : ""}`,
+          `OpenAI TTS 上游异常: ${redactSensitiveText(String(err), 240)}`,
         );
+      } finally {
+        cleanup();
       }
-
-      const audio = await responseToBufferWithMediaLimit(res, "OpenAI TTS 音频");
-      if (audio.length === 0) {
-        throw new AppError(502, "TTS_UPSTREAM_ERROR", "OpenAI TTS 返回空音频流");
-      }
-      return audio;
-    } catch (err) {
-      if (err instanceof AppError) throw err;
-      throw new AppError(
-        502,
-        "TTS_UPSTREAM_ERROR",
-        `OpenAI TTS 上游异常: ${redactSensitiveText(String(err), 240)}`,
-      );
-    } finally {
-      cleanup();
-    }
+    }, req.signal);
   }
 
   private async synthesizeViaLegacyHook(hookPath: string, text: string): Promise<Buffer> {

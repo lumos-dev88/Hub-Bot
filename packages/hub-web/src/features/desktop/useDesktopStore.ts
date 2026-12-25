@@ -10,6 +10,7 @@
  */
 
 import { create } from "zustand";
+import { HUB_AUTH_EVENT, getAuthEventTarget } from "@/lib/auth-api";
 import {
   apiAddProjectTableRowComment,
   apiCreateProjectTableRow,
@@ -299,7 +300,52 @@ export function buildActionQueryParams(
   return params;
 }
 
-let activeEventsRef: { workspaceId: string; handle: GlobalEventsHandle } | null = null;
+interface ActiveEventsEntry {
+  workspaceId: string;
+  handle: GlobalEventsHandle;
+  cleanup: () => void;
+}
+
+let activeEventsRef: ActiveEventsEntry | null = null;
+
+interface DesktopSliceGenerations {
+  actions: number;
+  todos: number;
+  quadrant: number;
+  timers: number;
+  tables: number;
+  announcements: number;
+  quietHours: number;
+  selectTable: number;
+  actionDetail: number;
+  rowDetail: number;
+}
+
+const sliceGen: DesktopSliceGenerations = {
+  actions: 0,
+  todos: 0,
+  quadrant: 0,
+  timers: 0,
+  tables: 0,
+  announcements: 0,
+  quietHours: 0,
+  selectTable: 0,
+  actionDetail: 0,
+  rowDetail: 0,
+};
+
+function resetSliceGenerations(): void {
+  sliceGen.actions = 0;
+  sliceGen.todos = 0;
+  sliceGen.quadrant = 0;
+  sliceGen.timers = 0;
+  sliceGen.tables = 0;
+  sliceGen.announcements = 0;
+  sliceGen.quietHours = 0;
+  sliceGen.selectTable = 0;
+  sliceGen.actionDetail = 0;
+  sliceGen.rowDetail = 0;
+}
 
 export const useDesktopStore = create<DesktopStore>((set, get) => ({
   ...INITIAL_STATE,
@@ -307,6 +353,7 @@ export const useDesktopStore = create<DesktopStore>((set, get) => ({
   setActiveView: (view) => set({ activeView: view }),
 
   selectTable: async (workspaceId, tableId) => {
+    const gen = ++sliceGen.selectTable;
     set({
       selectedTableId: tableId,
       selectedRowId: null,
@@ -315,6 +362,7 @@ export const useDesktopStore = create<DesktopStore>((set, get) => ({
     });
     try {
       const res = await apiFetchProjectTableRows(workspaceId, tableId);
+      if (sliceGen.selectTable !== gen) return;
       if (get().activeWorkspaceId !== workspaceId && get().activeWorkspaceId !== null) return;
       set({
         loadingTables: false,
@@ -323,6 +371,7 @@ export const useDesktopStore = create<DesktopStore>((set, get) => ({
         selectedTableRows: res.rows,
       });
     } catch (err) {
+      if (sliceGen.selectTable !== gen) return;
       set({
         loadingTables: false,
         lastError: err instanceof Error ? err.message : String(err),
@@ -340,6 +389,7 @@ export const useDesktopStore = create<DesktopStore>((set, get) => ({
   setActionsSearchQuery: (query) => set({ actionsSearchQuery: query }),
 
   openActionDetail: async (workspaceId, actionId) => {
+    const gen = ++sliceGen.actionDetail;
     const cached = get().actionsPreview.find((item) => item.id === actionId) ?? null;
     set({
       activeView: "actions",
@@ -348,10 +398,11 @@ export const useDesktopStore = create<DesktopStore>((set, get) => ({
     });
     try {
       let item = await apiGetAction(actionId, workspaceId);
-      if (get().selectedActionId !== actionId) return item;
+      if (sliceGen.actionDetail !== gen || get().selectedActionId !== actionId) return item;
 
       if (item.status === "unread") {
         item = await apiUpdateAction(actionId, { status: "read" }, workspaceId);
+        if (sliceGen.actionDetail !== gen) return item;
         if (get().selectedActionId === actionId) {
           set({ selectedActionDetail: item });
         }
@@ -364,6 +415,7 @@ export const useDesktopStore = create<DesktopStore>((set, get) => ({
       }
       return item;
     } catch (err) {
+      if (sliceGen.actionDetail !== gen) return cached;
       set({ lastError: err instanceof Error ? err.message : String(err) });
       return cached;
     }
@@ -437,13 +489,16 @@ export const useDesktopStore = create<DesktopStore>((set, get) => ({
   },
 
   refreshQuadrant: async (workspaceId) => {
+    const gen = ++sliceGen.quadrant;
     set({ loadingTodos: true });
     try {
       const scope = get().todoScopeFilter;
       const quadrantView = await apiFetchTodosQuadrant({ scope, workspaceId });
+      if (sliceGen.quadrant !== gen) return;
       if (get().activeWorkspaceId && get().activeWorkspaceId !== workspaceId) return;
       set({ quadrantView, loadingTodos: false });
     } catch (err) {
+      if (sliceGen.quadrant !== gen) return;
       set({
         loadingTodos: false,
         lastError: err instanceof Error ? err.message : String(err),
@@ -503,6 +558,7 @@ export const useDesktopStore = create<DesktopStore>((set, get) => ({
   // ── Project Tables & Screen 05b Modal (Slice 3) ──────────────────────────
 
   openTableRowDetail: async (workspaceId, tableId, rowId) => {
+    const gen = ++sliceGen.rowDetail;
     const cachedRow = get().selectedTableRows.find((r) => r.id === rowId);
     const cachedSchema = get().selectedTableSchema;
     set({
@@ -523,7 +579,7 @@ export const useDesktopStore = create<DesktopStore>((set, get) => ({
     });
     try {
       const detail = await apiGetProjectTableRow(workspaceId, tableId, rowId);
-      if (get().selectedRowId !== rowId) return detail;
+      if (sliceGen.rowDetail !== gen || get().selectedRowId !== rowId) return detail;
       set({
         loadingRowDetail: false,
         selectedRowDetail: detail,
@@ -531,6 +587,7 @@ export const useDesktopStore = create<DesktopStore>((set, get) => ({
       });
       return detail;
     } catch (err) {
+      if (sliceGen.rowDetail !== gen) return get().selectedRowDetail;
       set({
         loadingRowDetail: false,
         lastError: err instanceof Error ? err.message : String(err),
@@ -624,11 +681,13 @@ export const useDesktopStore = create<DesktopStore>((set, get) => ({
   // ── Refresh & Global SSE ─────────────────────────────────────────────────
 
   refreshActions: async (workspaceId, opts) => {
+    const gen = ++sliceGen.actions;
     set({ loadingActions: true });
     try {
       const filter = opts?.filter ?? get().actionsFilter;
       const q = opts?.q ?? get().actionsSearchQuery;
       const res = await apiFetchActions(buildActionQueryParams(workspaceId, filter, q));
+      if (sliceGen.actions !== gen) return;
       if (get().activeWorkspaceId && get().activeWorkspaceId !== workspaceId) return;
 
       const selectedId = get().selectedActionId;
@@ -643,6 +702,7 @@ export const useDesktopStore = create<DesktopStore>((set, get) => ({
           } catch {
             // keep existing detail snapshot if transiently filtered out
           }
+          if (sliceGen.actions !== gen) return;
         }
       }
 
@@ -657,6 +717,7 @@ export const useDesktopStore = create<DesktopStore>((set, get) => ({
         },
       }));
     } catch (err) {
+      if (sliceGen.actions !== gen) return;
       set({
         loadingActions: false,
         lastError: err instanceof Error ? err.message : String(err),
@@ -665,10 +726,12 @@ export const useDesktopStore = create<DesktopStore>((set, get) => ({
   },
 
   refreshTodos: async (workspaceId) => {
+    const gen = ++sliceGen.todos;
     set({ loadingTodos: true });
     try {
       const scope = get().todoScopeFilter;
       const myDay = await apiFetchTodosMyDay({ scope, workspaceId });
+      if (sliceGen.todos !== gen) return;
       if (get().activeWorkspaceId && get().activeWorkspaceId !== workspaceId) return;
       set((state) => ({
         loadingTodos: false,
@@ -679,6 +742,7 @@ export const useDesktopStore = create<DesktopStore>((set, get) => ({
         },
       }));
     } catch (err) {
+      if (sliceGen.todos !== gen) return;
       set({
         loadingTodos: false,
         lastError: err instanceof Error ? err.message : String(err),
@@ -687,8 +751,10 @@ export const useDesktopStore = create<DesktopStore>((set, get) => ({
   },
 
   refreshTimers: async (workspaceId) => {
+    const gen = ++sliceGen.timers;
     try {
       const timers = await apiFetchTimers({ workspaceId, status: "scheduled" });
+      if (sliceGen.timers !== gen) return;
       if (get().activeWorkspaceId && get().activeWorkspaceId !== workspaceId) return;
       set((state) => ({
         timers,
@@ -698,14 +764,17 @@ export const useDesktopStore = create<DesktopStore>((set, get) => ({
         },
       }));
     } catch (err) {
+      if (sliceGen.timers !== gen) return;
       set({ lastError: err instanceof Error ? err.message : String(err) });
     }
   },
 
   refreshTables: async (workspaceId) => {
+    const gen = ++sliceGen.tables;
     set({ loadingTables: true });
     try {
       const { tables } = await apiFetchProjectTables(workspaceId);
+      if (sliceGen.tables !== gen) return;
       if (get().activeWorkspaceId && get().activeWorkspaceId !== workspaceId) return;
 
       const currentSelected = get().selectedTableId;
@@ -722,9 +791,11 @@ export const useDesktopStore = create<DesktopStore>((set, get) => ({
       if (targetTableId) {
         try {
           const rowsRes = await apiFetchProjectTableRows(workspaceId, targetTableId);
+          if (sliceGen.tables !== gen) return;
           selectedTableSchema = rowsRes.table;
           selectedTableRows = rowsRes.rows;
         } catch {
+          if (sliceGen.tables !== gen) return;
           selectedTableSchema =
             tables.find((t) => t.table.id === targetTableId)?.table ?? null;
         }
@@ -733,6 +804,7 @@ export const useDesktopStore = create<DesktopStore>((set, get) => ({
           if (selectedTableRows.some((r) => r.id === nextRowId)) {
             try {
               nextRowDetail = await apiGetProjectTableRow(workspaceId, targetTableId, nextRowId);
+              if (sliceGen.tables !== gen) return;
             } catch {
               const hit = selectedTableRows.find((r) => r.id === nextRowId);
               if (hit && selectedTableSchema && nextRowDetail) {
@@ -749,6 +821,7 @@ export const useDesktopStore = create<DesktopStore>((set, get) => ({
         nextRowDetail = null;
       }
 
+      if (sliceGen.tables !== gen) return;
       if (get().activeWorkspaceId && get().activeWorkspaceId !== workspaceId) return;
       set((state) => ({
         loadingTables: false,
@@ -764,6 +837,7 @@ export const useDesktopStore = create<DesktopStore>((set, get) => ({
         },
       }));
     } catch (err) {
+      if (sliceGen.tables !== gen) return;
       set({
         loadingTables: false,
         lastError: err instanceof Error ? err.message : String(err),
@@ -772,8 +846,10 @@ export const useDesktopStore = create<DesktopStore>((set, get) => ({
   },
 
   refreshAnnouncements: async (workspaceId) => {
+    const gen = ++sliceGen.announcements;
     try {
       const res = await apiFetchWorkspaceAnnouncements(workspaceId);
+      if (sliceGen.announcements !== gen) return;
       if (get().activeWorkspaceId && get().activeWorkspaceId !== workspaceId) return;
       set((state) => ({
         announcements: res.announcements,
@@ -783,13 +859,16 @@ export const useDesktopStore = create<DesktopStore>((set, get) => ({
         },
       }));
     } catch (err) {
+      if (sliceGen.announcements !== gen) return;
       set({ lastError: err instanceof Error ? err.message : String(err) });
     }
   },
 
   refreshQuietHours: async () => {
+    const gen = ++sliceGen.quietHours;
     try {
       const quietHours = await apiFetchQuietHours();
+      if (sliceGen.quietHours !== gen) return;
       set({ quietHours });
     } catch {
       // non-fatal optional preference fetch
@@ -861,40 +940,81 @@ export const useDesktopStore = create<DesktopStore>((set, get) => ({
   },
 
   connectWorkspaceEvents: (workspaceId, callbacks) => {
-    activeEventsRef?.handle.close();
-    activeEventsRef = null;
+    if (activeEventsRef) {
+      const prevCleanup = activeEventsRef.cleanup;
+      activeEventsRef = null;
+      prevCleanup();
+    }
 
     let disposed = false;
+    let currentHandle: GlobalEventsHandle | null = null;
     void get().refreshWorkspaceOverview(workspaceId);
 
-    const handle = connectGlobalEvents(workspaceId, {
-      baseRetryMs: callbacks?.baseRetryMs,
-      maxRetryMs: callbacks?.maxRetryMs,
-      onConnectionChange: (connState) => {
-        if (!disposed) {
-          set({ eventsConnectionState: connState });
-        }
-      },
-      onEvent: (event) => {
-        if (disposed) return;
-        get().handleGlobalEvent(workspaceId, event, callbacks);
-      },
-    });
+    const openEventsStream = () => {
+      if (disposed) return;
+      currentHandle?.close();
+      const handle = connectGlobalEvents(workspaceId, {
+        baseRetryMs: callbacks?.baseRetryMs,
+        maxRetryMs: callbacks?.maxRetryMs,
+        onConnectionChange: (connState) => {
+          if (!disposed) {
+            set({ eventsConnectionState: connState });
+          }
+        },
+        onEvent: (event) => {
+          if (disposed) return;
+          get().handleGlobalEvent(workspaceId, event, callbacks);
+        },
+      });
+      currentHandle = handle;
+      if (activeEventsRef?.cleanup === cleanup) {
+        activeEventsRef.handle = handle;
+      }
+    };
 
-    activeEventsRef = { workspaceId, handle };
+    // Self-heal SSE stream automatically after re-authentication following a 401 halt
+    const authTarget = getAuthEventTarget();
+    const onAuthState = (ev: Event) => {
+      if (disposed) return;
+      const detail = (ev as CustomEvent<{ required?: boolean }>).detail;
+      if (
+        detail?.required === false &&
+        get().activeWorkspaceId === workspaceId &&
+        get().eventsConnectionState === "closed"
+      ) {
+        openEventsStream();
+        void get().refreshWorkspaceOverview(workspaceId);
+      }
+    };
+    authTarget?.addEventListener(HUB_AUTH_EVENT, onAuthState);
 
-    return () => {
+    const cleanup = () => {
+      if (disposed) return;
       disposed = true;
-      handle.close();
-      if (activeEventsRef?.handle === handle) {
+      authTarget?.removeEventListener(HUB_AUTH_EVENT, onAuthState);
+      const handleToClose = currentHandle;
+      currentHandle = null;
+      handleToClose?.close();
+      set({ eventsConnectionState: "closed" });
+      if (activeEventsRef?.cleanup === cleanup) {
         activeEventsRef = null;
       }
     };
+
+    const placeholderHandle: GlobalEventsHandle = { close: () => {} };
+    activeEventsRef = { workspaceId, handle: placeholderHandle, cleanup };
+    openEventsStream();
+
+    return cleanup;
   },
 
   reset: () => {
-    activeEventsRef?.handle.close();
-    activeEventsRef = null;
+    if (activeEventsRef) {
+      const prevCleanup = activeEventsRef.cleanup;
+      activeEventsRef = null;
+      prevCleanup();
+    }
+    resetSliceGenerations();
     set({
       ...INITIAL_STATE,
       counts: { ...EMPTY_COUNTS },

@@ -13,6 +13,32 @@ import type { HubGlobalEvent } from "../bots/types.js";
 
 const eventsLogger = createLogger({ module: "events" });
 const DEFAULT_HEARTBEAT_INTERVAL_MS = 25_000;
+const DEFAULT_SSE_HIGH_WATER_MARK = 64;
+
+export interface EventRouteOptions {
+  highWaterMark?: number;
+  heartbeatMs?: number;
+  heartbeatIntervalMs?: number;
+}
+
+const activeEventStreams = new Set<() => void>();
+
+export function getActiveEventStreamCount(): number {
+  return activeEventStreams.size;
+}
+
+export function closeAllEventStreams(): number {
+  const snapshot = Array.from(activeEventStreams);
+  for (const cleanup of snapshot) {
+    try {
+      cleanup();
+    } catch {
+      // ignore cleanup error during shutdown
+    }
+  }
+  activeEventStreams.clear();
+  return snapshot.length;
+}
 
 export function matchesWorkspaceEventFilter(ev: HubGlobalEvent, filterWorkspaceId?: string): boolean {
   if (!filterWorkspaceId) return true;
@@ -28,7 +54,7 @@ export function handleEventRoutes(
   routePath: string,
   manager: BotRuntimeManager = getBotManager(),
   requestId: string = resolveRequestId(req),
-  opts?: { heartbeatIntervalMs?: number },
+  opts?: EventRouteOptions,
 ): Response | null {
   if (req.method !== "GET" || routePath !== "/events") {
     return null;
@@ -37,86 +63,106 @@ export function handleEventRoutes(
   try {
     const url = new URL(req.url);
     const filterWorkspaceId = url.searchParams.get("workspaceId")?.trim() || undefined;
-    const heartbeatMs = Math.max(50, opts?.heartbeatIntervalMs ?? DEFAULT_HEARTBEAT_INTERVAL_MS);
+    const heartbeatMs = Math.max(50, opts?.heartbeatMs ?? opts?.heartbeatIntervalMs ?? DEFAULT_HEARTBEAT_INTERVAL_MS);
+    const highWaterMark =
+      typeof opts?.highWaterMark === "number" && Number.isFinite(opts.highWaterMark) && opts.highWaterMark >= 0
+        ? opts.highWaterMark
+        : DEFAULT_SSE_HIGH_WATER_MARK;
     const encoder = new TextEncoder();
 
     let cleanupRef: (() => void) | null = null;
 
-    const stream = new ReadableStream<Uint8Array>({
-      start(controller) {
-        let closed = false;
-        let unsubscribe: (() => void) | null = null;
-        let heartbeat: ReturnType<typeof setInterval> | null = null;
+    const stream = new ReadableStream<Uint8Array>(
+      {
+        start(controller) {
+          let closed = false;
+          let unsubscribe: (() => void) | null = null;
+          let heartbeat: ReturnType<typeof setInterval> | null = null;
 
-        const safeEnqueue = (chunk: string): boolean => {
-          if (closed) return false;
-          try {
-            controller.enqueue(encoder.encode(chunk));
-            return true;
-          } catch {
+          const cleanup = () => {
+            if (closed) return;
+            closed = true;
+            activeEventStreams.delete(cleanup);
+            if (heartbeat) {
+              clearInterval(heartbeat);
+              heartbeat = null;
+            }
+            if (unsubscribe) {
+              unsubscribe();
+              unsubscribe = null;
+            }
+            req.signal.removeEventListener("abort", cleanup);
+            try {
+              controller.close();
+            } catch {
+              // already closed
+            }
+            eventsLogger.debug("SSE 全局事件流连接已关闭", {
+              requestId,
+              ...(filterWorkspaceId ? { workspaceId: filterWorkspaceId } : {}),
+            });
+          };
+
+          const safeEnqueue = (chunk: string): boolean => {
+            if (closed) return false;
+            if (controller.desiredSize !== null && controller.desiredSize <= 0) {
+              eventsLogger.warn("SSE 慢消费者触发背压断流，已主动关闭连接", {
+                requestId,
+                workspaceId: filterWorkspaceId ?? null,
+                desiredSize: controller.desiredSize,
+              });
+              cleanup();
+              return false;
+            }
+            try {
+              controller.enqueue(encoder.encode(chunk));
+              return true;
+            } catch {
+              cleanup();
+              return false;
+            }
+          };
+
+          cleanupRef = cleanup;
+
+          if (req.signal.aborted) {
             cleanup();
-            return false;
+            return;
           }
-        };
 
-        const cleanup = () => {
-          if (closed) return;
-          closed = true;
-          if (heartbeat) {
-            clearInterval(heartbeat);
-            heartbeat = null;
+          activeEventStreams.add(cleanup);
+          req.signal.addEventListener("abort", cleanup);
+
+          const connectedEvent: HubGlobalEvent = {
+            type: "connected",
+            ts: manager.now().toISOString(),
+            ...(filterWorkspaceId ? { workspaceId: filterWorkspaceId } : {}),
+          };
+          if (!safeEnqueue(`data: ${JSON.stringify(connectedEvent)}\n\n`)) {
+            return;
           }
-          if (unsubscribe) {
-            unsubscribe();
-            unsubscribe = null;
-          }
-          req.signal.removeEventListener("abort", cleanup);
-          try {
-            controller.close();
-          } catch {
-            // already closed
-          }
-          eventsLogger.debug("SSE 全局事件流连接已关闭", {
+
+          unsubscribe = manager.subscribeGlobalEvents((ev) => {
+            if (!matchesWorkspaceEventFilter(ev, filterWorkspaceId)) return;
+            safeEnqueue(`data: ${JSON.stringify(ev)}\n\n`);
+          });
+
+          heartbeat = setInterval(() => {
+            safeEnqueue(": ping\n\n");
+          }, heartbeatMs);
+          heartbeat.unref?.();
+
+          eventsLogger.info("SSE 全局事件流已建立", {
             requestId,
             ...(filterWorkspaceId ? { workspaceId: filterWorkspaceId } : {}),
           });
-        };
-
-        cleanupRef = cleanup;
-
-        if (req.signal.aborted) {
-          cleanup();
-          return;
-        }
-
-        req.signal.addEventListener("abort", cleanup);
-
-        const connectedEvent: HubGlobalEvent = {
-          type: "connected",
-          ts: manager.now().toISOString(),
-          ...(filterWorkspaceId ? { workspaceId: filterWorkspaceId } : {}),
-        };
-        safeEnqueue(`data: ${JSON.stringify(connectedEvent)}\n\n`);
-
-        unsubscribe = manager.subscribeGlobalEvents((ev) => {
-          if (!matchesWorkspaceEventFilter(ev, filterWorkspaceId)) return;
-          safeEnqueue(`data: ${JSON.stringify(ev)}\n\n`);
-        });
-
-        heartbeat = setInterval(() => {
-          safeEnqueue(": ping\n\n");
-        }, heartbeatMs);
-        heartbeat.unref?.();
-
-        eventsLogger.info("SSE 全局事件流已建立", {
-          requestId,
-          ...(filterWorkspaceId ? { workspaceId: filterWorkspaceId } : {}),
-        });
+        },
+        cancel() {
+          cleanupRef?.();
+        },
       },
-      cancel() {
-        cleanupRef?.();
-      },
-    });
+      new CountQueuingStrategy({ highWaterMark }),
+    );
 
     return new Response(stream, {
       status: 200,

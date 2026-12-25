@@ -6,9 +6,11 @@ import {
   HubApiClientError,
   apiUrl,
   authHeaders,
+  computeBackoffWithJitter,
   credentialsMode,
   emitAuthState,
   getDashboardBearerToken,
+  isAuthRequired,
   unwrapApiResponse,
 } from "@/lib/auth-api";
 import {
@@ -742,6 +744,12 @@ export type BotWsEvent =
 export interface BotWsHandlers {
   onEvent: (event: BotWsEvent) => void;
   onConnectionChange?: (state: "connecting" | "connected" | "reconnecting" | "closed") => void;
+  onReconnect?: () => void;
+  onSeqGap?: (expectedSeq: number, receivedSeq: number) => void;
+  onAuthError?: () => void;
+  baseRetryMs?: number;
+  maxRetryMs?: number;
+  random?: () => number;
 }
 
 export interface BotWsHandle {
@@ -851,11 +859,19 @@ export async function apiSendQueuedMessageNow(
   );
 }
 
+const TERMINAL_WS_CLOSE_CODES = new Set([4001, 4004, 4401, 4404]);
+const AUTH_WS_CLOSE_CODES = new Set([4001, 4401]);
+
 export function connectBotWs(botId: string, handlers: BotWsHandlers): BotWsHandle {
+  const baseRetryMs = Math.max(10, handlers.baseRetryMs ?? 1_000);
+  const maxRetryMs = Math.max(baseRetryMs, handlers.maxRetryMs ?? 15_000);
+  const random = handlers.random ?? Math.random;
+
   let socket: WebSocket | null = null;
   let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   let pingTimer: ReturnType<typeof setInterval> | null = null;
   let reconnectAttempt = 0;
+  let lastSeq: number | null = null;
   let disposed = false;
 
   const clearSocketTimers = () => {
@@ -871,36 +887,95 @@ export function connectBotWs(botId: string, handlers: BotWsHandlers): BotWsHandl
     return true;
   };
 
+  const stopAsTerminal = (isAuthFailure: boolean) => {
+    disposed = true;
+    clearSocketTimers();
+    if (isAuthFailure) {
+      emitAuthState(true, "会话已过期，请重新登录");
+      handlers.onAuthError?.();
+    }
+    handlers.onConnectionChange?.("closed");
+  };
+
   const open = () => {
-    if (disposed || typeof window === "undefined") return;
+    if (disposed || typeof WebSocket === "undefined") return;
+    if (isAuthRequired()) {
+      stopAsTerminal(true);
+      return;
+    }
+
     handlers.onConnectionChange?.(reconnectAttempt ? "reconnecting" : "connecting");
-    const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
-    const host = window.location.protocol === "file:" ? "localhost:9900" : window.location.host;
+    const isHttps = typeof window !== "undefined" && window.location.protocol === "https:";
+    const isFile = typeof window !== "undefined" && window.location.protocol === "file:";
+    const protocol = isHttps ? "wss:" : "ws:";
+    const host =
+      typeof window === "undefined" || isFile || !window.location.host
+        ? "localhost:9900"
+        : window.location.host;
     const params = new URLSearchParams({ bot: botId });
     const token = getDashboardBearerToken();
     if (token) params.set("token", token);
-    socket = new WebSocket(`${protocol}//${host}/ws?${params.toString()}`);
-    socket.onopen = () => {
+
+    const currentSocket = new WebSocket(`${protocol}//${host}/ws?${params.toString()}`);
+    socket = currentSocket;
+
+    currentSocket.onopen = () => {
+      if (disposed || socket !== currentSocket) return;
+      const wasReconnect = reconnectAttempt > 0;
       reconnectAttempt = 0;
+      lastSeq = null;
       handlers.onConnectionChange?.("connected");
+      if (wasReconnect) {
+        handlers.onReconnect?.();
+      }
       pingTimer = setInterval(() => transmit({ type: "ping" }), 25_000);
     };
-    socket.onmessage = (message) => {
+
+    currentSocket.onmessage = (message) => {
+      if (disposed || socket !== currentSocket) return;
       try {
-        handlers.onEvent(JSON.parse(String(message.data)) as BotWsEvent);
+        const parsed = JSON.parse(String(message.data)) as BotWsEvent;
+        if (parsed.type !== "pong" && typeof parsed.seq === "number" && Number.isFinite(parsed.seq)) {
+          if (lastSeq !== null && parsed.seq > lastSeq + 1) {
+            handlers.onSeqGap?.(lastSeq + 1, parsed.seq);
+          }
+          if (lastSeq === null || parsed.seq > lastSeq) {
+            lastSeq = parsed.seq;
+          }
+        }
+        handlers.onEvent(parsed);
       } catch {
         // ignore malformed frames
       }
     };
-    socket.onerror = () => socket?.close();
-    socket.onclose = () => {
+
+    currentSocket.onerror = () => {
+      if (socket === currentSocket) {
+        currentSocket.close();
+      }
+    };
+
+    currentSocket.onclose = (ev) => {
+      if (socket !== currentSocket) return;
       if (pingTimer) clearInterval(pingTimer);
       pingTimer = null;
       socket = null;
       if (disposed) return;
+
+      const closeCode = typeof ev?.code === "number" ? ev.code : 0;
+      if (TERMINAL_WS_CLOSE_CODES.has(closeCode)) {
+        stopAsTerminal(AUTH_WS_CLOSE_CODES.has(closeCode));
+        return;
+      }
+
+      if (isAuthRequired()) {
+        stopAsTerminal(true);
+        return;
+      }
+
       reconnectAttempt += 1;
       handlers.onConnectionChange?.("reconnecting");
-      const delay = Math.min(15_000, 1_000 * 2 ** (reconnectAttempt - 1));
+      const delay = computeBackoffWithJitter(baseRetryMs, maxRetryMs, reconnectAttempt, random);
       reconnectTimer = setTimeout(open, delay);
     };
   };
@@ -923,11 +998,13 @@ export function connectBotWs(botId: string, handlers: BotWsHandlers): BotWsHandl
     resumeQueue: () => transmit({ type: "queue_resume" }),
     sendQueueNow: (queueId) => transmit({ type: "queue_send_now", queueId }),
     close: () => {
+      if (disposed) return;
       disposed = true;
       clearSocketTimers();
       handlers.onConnectionChange?.("closed");
-      socket?.close();
+      const current = socket;
       socket = null;
+      current?.close();
     },
   };
 }

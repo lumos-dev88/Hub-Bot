@@ -1,4 +1,5 @@
 import { create } from "zustand";
+import { HUB_AUTH_EVENT, getAuthEventTarget } from "@/lib/auth-api";
 import {
   apiActivateBotProject,
   apiAddBotProject,
@@ -49,6 +50,12 @@ import {
   type WorkspaceRecord,
   type WorkspaceSummary,
 } from "./catalog";
+import {
+  clearAllLedgers,
+  clearBotLedger,
+  markLiveWrite,
+  reconcileMessagesSnapshot,
+} from "./threadLedger";
 
 export interface BotLiveToolItem {
   toolId: string;
@@ -392,6 +399,9 @@ export function reduceBotWsEvent(
   }
 
   if (event.type === "turn_start") {
+    if (event.userMessage?.id) {
+      markLiveWrite(botId, event.userMessage.id);
+    }
     const nextMessagesByBot = event.userMessage
       ? {
           ...state.messagesByBot,
@@ -581,6 +591,9 @@ export function reduceBotWsEvent(
   }
 
   if (event.type === "turn_end") {
+    if (event.botMessage?.id) {
+      markLiveWrite(botId, event.botMessage.id);
+    }
     return {
       messagesByBot: {
         ...state.messagesByBot,
@@ -640,6 +653,9 @@ export function reduceBotWsEvent(
   }
 
   if (event.type === "context_reset") {
+    if (event.message?.id) {
+      markLiveWrite(botId, event.message.id);
+    }
     return {
       messagesByBot: {
         ...state.messagesByBot,
@@ -667,8 +683,15 @@ export function reduceBotWsEvent(
 
 // ── Runtime Socket & SSE Abort Registry ─────────────────────────────────────
 
-let activeWsRef: { botId: string; handle: BotWsHandle } | null = null;
+interface ActiveBotWsEntry {
+  botId: string;
+  handle: BotWsHandle;
+  cleanup: () => void;
+}
+
+let activeWsRef: ActiveBotWsEntry | null = null;
 const streamAbortControllers: Record<string, AbortController> = {};
+const refetchGenerationByBot: Record<string, number> = {};
 
 const INITIAL_STATE: BotsDataSlice = {
   workspaces: [],
@@ -789,15 +812,30 @@ export const useBotsStore = create<BotsStore>((set, get) => ({
   },
 
   refetchMessages: async (botId, projectId) => {
+    const generation = (refetchGenerationByBot[botId] ?? 0) + 1;
+    refetchGenerationByBot[botId] = generation;
+    const requestedAt = Date.now();
+
     set((state) => ({
       loadingMessagesByBot: { ...state.loadingMessagesByBot, [botId]: true },
     }));
     try {
       const list = await apiFetchBotMessages(botId, 200, projectId);
+      if (refetchGenerationByBot[botId] !== generation) return;
+      const fetched = mapServerMessages(list);
       set((state) => ({
-        messagesByBot: { ...state.messagesByBot, [botId]: mapServerMessages(list) },
+        messagesByBot: {
+          ...state.messagesByBot,
+          [botId]: reconcileMessagesSnapshot(
+            botId,
+            state.messagesByBot[botId] ?? [],
+            fetched,
+            requestedAt,
+          ),
+        },
       }));
     } catch {
+      if (refetchGenerationByBot[botId] !== generation) return;
       set((state) => ({
         messagesByBot:
           botId in state.messagesByBot
@@ -805,14 +843,24 @@ export const useBotsStore = create<BotsStore>((set, get) => ({
             : { ...state.messagesByBot, [botId]: [] },
       }));
     } finally {
-      set((state) => ({
-        loadingMessagesByBot: { ...state.loadingMessagesByBot, [botId]: false },
-      }));
+      if (refetchGenerationByBot[botId] === generation) {
+        set((state) => ({
+          loadingMessagesByBot: { ...state.loadingMessagesByBot, [botId]: false },
+        }));
+      }
     }
   },
 
   connectSelectedBot: (botId) => {
+    // Force-close any previous active socket slot to prevent dual-stream & leaks
+    if (activeWsRef) {
+      const prevCleanup = activeWsRef.cleanup;
+      activeWsRef = null;
+      prevCleanup();
+    }
+
     let cancelled = false;
+    let currentHandle: BotWsHandle | null = null;
     void get().refetchMessages(botId);
 
     // Frame-level coalescing for high-frequency delta chunks (Orca 16ms rAF paint alignment)
@@ -851,44 +899,101 @@ export const useBotsStore = create<BotsStore>((set, get) => ({
       }
     };
 
-    const handle = connectBotWs(botId, {
-      onConnectionChange: (connState) => {
-        if (!cancelled) {
-          set((state) => ({
-            connectionStateByBot: { ...state.connectionStateByBot, [botId]: connState },
-          }));
-        }
-      },
-      onEvent: (event) => {
-        if (cancelled) return;
-        if (event.type === "delta" || event.type === "reasoning_delta") {
-          if (pendingKind && pendingKind !== event.type) {
-            flushPending();
+    const openBotSocket = () => {
+      if (cancelled) return;
+      currentHandle?.close();
+      const handle = connectBotWs(botId, {
+        onConnectionChange: (connState) => {
+          if (!cancelled) {
+            set((state) => ({
+              connectionStateByBot: { ...state.connectionStateByBot, [botId]: connState },
+            }));
           }
-          pendingKind = event.type;
-          pendingText += event.text;
-          scheduleFlush();
-          return;
-        }
-        flushPending();
-        get().applyWsEvent(botId, event);
-      },
-    });
+        },
+        onReconnect: () => {
+          if (!cancelled) {
+            void get().refetchMessages(botId);
+          }
+        },
+        onSeqGap: () => {
+          if (!cancelled) {
+            void get().refetchMessages(botId);
+          }
+        },
+        onAuthError: () => {
+          if (!cancelled) {
+            set((state) => ({
+              connectionStateByBot: { ...state.connectionStateByBot, [botId]: "closed" },
+            }));
+          }
+        },
+        onEvent: (event) => {
+          if (cancelled) return;
+          if (event.type === "delta" || event.type === "reasoning_delta") {
+            if (pendingKind && pendingKind !== event.type) {
+              flushPending();
+            }
+            pendingKind = event.type;
+            pendingText += event.text;
+            scheduleFlush();
+            return;
+          }
+          flushPending();
+          get().applyWsEvent(botId, event);
+        },
+      });
+      currentHandle = handle;
+      if (activeWsRef?.cleanup === cleanup) {
+        activeWsRef.handle = handle;
+      }
+    };
 
-    activeWsRef = { botId, handle };
-    return () => {
+    const authTarget = getAuthEventTarget();
+    const onAuthState = (ev: Event) => {
+      if (cancelled) return;
+      const detail = (ev as CustomEvent<{ required?: boolean }>).detail;
+      if (detail?.required === false && get().connectionStateByBot[botId] === "closed") {
+        openBotSocket();
+        void get().refetchMessages(botId);
+      }
+    };
+    authTarget?.addEventListener(HUB_AUTH_EVENT, onAuthState);
+
+    const cleanup = () => {
+      if (cancelled) return;
+      // Flush buffered deltas before flipping cancelled so no streamed chunk is silently lost
+      flushPending();
       cancelled = true;
+      authTarget?.removeEventListener(HUB_AUTH_EVENT, onAuthState);
       if (rafId !== null && typeof cancelAnimationFrame === "function") {
         cancelAnimationFrame(rafId);
       }
       rafId = null;
       pendingKind = null;
       pendingText = "";
-      handle.close();
-      if (activeWsRef?.handle === handle) {
+      const handleToClose = currentHandle;
+      currentHandle = null;
+      handleToClose?.close();
+      set((state) => ({
+        connectionStateByBot: { ...state.connectionStateByBot, [botId]: "closed" },
+      }));
+      if (activeWsRef?.cleanup === cleanup) {
         activeWsRef = null;
       }
     };
+
+    const placeholderHandle: BotWsHandle = {
+      send: () => false,
+      interrupt: () => false,
+      cancelQueue: () => false,
+      clearQueue: () => false,
+      resumeQueue: () => false,
+      sendQueueNow: () => false,
+      close: () => {},
+    };
+    activeWsRef = { botId, handle: placeholderHandle, cleanup };
+    openBotSocket();
+    return cleanup;
   },
 
   saveBot: async (draft, editingBotId) => {
@@ -914,6 +1019,7 @@ export const useBotsStore = create<BotsStore>((set, get) => ({
 
   deleteBot: async (botId) => {
     await apiDeleteBot(botId);
+    clearBotLedger(botId);
     await get().refreshBots();
   },
 
@@ -973,13 +1079,15 @@ export const useBotsStore = create<BotsStore>((set, get) => ({
     }
 
     const now = new Date().toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" });
+    const optimisticId = `u-${Date.now()}`;
+    markLiveWrite(botId, optimisticId);
     set((state) => ({
       messagesByBot: {
         ...state.messagesByBot,
         [botId]: [
           ...(state.messagesByBot[botId] ?? []),
           {
-            id: `u-${Date.now()}`,
+            id: optimisticId,
             role: "user",
             text,
             ...(attachedImages ? { images: attachedImages } : {}),
@@ -1172,6 +1280,7 @@ export const useBotsStore = create<BotsStore>((set, get) => ({
     const res = await apiResetBotContext(botId, input);
     get().upsertServerView(res.bot);
     if (res.message) {
+      markLiveWrite(botId, res.message.id);
       set((state) => ({
         messagesByBot: {
           ...state.messagesByBot,
@@ -1194,12 +1303,19 @@ export const useBotsStore = create<BotsStore>((set, get) => ({
   },
 
   reset: () => {
-    activeWsRef?.handle.close();
-    activeWsRef = null;
+    if (activeWsRef) {
+      const cleanup = activeWsRef.cleanup;
+      activeWsRef = null;
+      cleanup();
+    }
     for (const key of Object.keys(streamAbortControllers)) {
       streamAbortControllers[key]?.abort();
       delete streamAbortControllers[key];
     }
+    for (const key of Object.keys(refetchGenerationByBot)) {
+      delete refetchGenerationByBot[key];
+    }
+    clearAllLedgers();
     set({ ...INITIAL_STATE });
   },
 }));

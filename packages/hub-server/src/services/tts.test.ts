@@ -840,3 +840,129 @@ describe("Three-channel sendVoice (WeChat / DingTalk / Feishu) & MCP send_channe
     expect(res.audio.equals(Buffer.concat([id3Chunk1, Buffer.from("FRAME_B")]))).toBe(true);
   });
 });
+
+describe("TtsService — global upstream concurrency semaphore, queue abort & atomic saveConfig cleanup", () => {
+  it("caps concurrent upstream requests across 8 parallel synthesize calls to maxUpstreamConcurrency=2", async () => {
+    const hubDir = makeTempDir("hub-tts-semaphore-");
+    let inFlight = 0;
+    let peakConcurrency = 0;
+    let totalCalls = 0;
+
+    const mockFetch = async (_input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+      totalCalls += 1;
+      inFlight += 1;
+      if (inFlight > peakConcurrency) {
+        peakConcurrency = inFlight;
+      }
+      const body = JSON.parse(String(init?.body ?? "{}")) as { input?: { text?: string } };
+      const txt = body.input?.text ?? "";
+      try {
+        await new Promise((resolve) => setTimeout(resolve, 25));
+        return buildDashScopeSseResponse([Buffer.from(`AUDIO:${txt}`)]);
+      } finally {
+        inFlight -= 1;
+      }
+    };
+
+    const service = new TtsService({
+      hubDir,
+      fetchImpl: mockFetch,
+      maxUpstreamConcurrency: 2,
+    });
+    service.saveConfig({ enabled: true, apiKey: MOCK_API_KEY });
+
+    const requests = Array.from({ length: 8 }, (_, idx) =>
+      service.synthesize({ text: `并发测试文本编号${idx}`, skipCache: true }),
+    );
+    const results = await Promise.all(requests);
+
+    expect(totalCalls).toBe(8);
+    expect(peakConcurrency).toBeLessThanOrEqual(2);
+    expect(peakConcurrency).toBe(2);
+    expect(inFlight).toBe(0);
+    for (let idx = 0; idx < results.length; idx += 1) {
+      expect(results[idx]!.audio.toString("utf-8")).toBe(`AUDIO:并发测试文本编号${idx}`);
+    }
+  });
+
+  it("immediately cancels a queued request on AbortSignal without leaking slots or blocking other waiters", async () => {
+    const hubDir = makeTempDir("hub-tts-abort-queue-");
+    let releaseFirst!: () => void;
+    const firstEntered = new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    });
+    let unblockFirst!: () => void;
+    const firstGate = new Promise<void>((resolve) => {
+      unblockFirst = resolve;
+    });
+    const fetchedTexts: string[] = [];
+
+    const mockFetch = async (_input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+      const body = JSON.parse(String(init?.body ?? "{}")) as { input?: { text?: string } };
+      const txt = body.input?.text ?? "";
+      fetchedTexts.push(txt);
+      if (txt === "第一条请求") {
+        releaseFirst();
+        await firstGate;
+      }
+      return buildDashScopeSseResponse([Buffer.from(`OK:${txt}`)]);
+    };
+
+    const service = new TtsService({
+      hubDir,
+      fetchImpl: mockFetch,
+      maxUpstreamConcurrency: 1,
+    });
+    service.saveConfig({ enabled: true, apiKey: MOCK_API_KEY });
+
+    // 1. Occupy the single upstream slot
+    const p1 = service.synthesize({ text: "第一条请求", skipCache: true });
+    await firstEntered;
+
+    // 2. Queue second (abortable) and third (normal) requests
+    const abortCtrl = new AbortController();
+    const p2 = service.synthesize({
+      text: "第二条被取消请求",
+      skipCache: true,
+      signal: abortCtrl.signal,
+    });
+    const p3 = service.synthesize({ text: "第三条正常请求", skipCache: true });
+
+    // Abort p2 while p1 is still holding the slot — p2 must reject immediately before p1 finishes
+    abortCtrl.abort(new Error("user cancelled"));
+    await expect(p2).rejects.toMatchObject({
+      status: 502,
+      code: "TTS_UPSTREAM_ERROR",
+    });
+
+    // Release p1 -> p1 and p3 must both succeed, and p2 must never have hit upstream fetch
+    unblockFirst();
+    const [r1, r3] = await Promise.all([p1, p3]);
+    expect(r1.audio.toString("utf-8")).toBe("OK:第一条请求");
+    expect(r3.audio.toString("utf-8")).toBe("OK:第三条正常请求");
+    expect(fetchedTexts).toEqual(["第一条请求", "第三条正常请求"]);
+
+    // Verify slot was cleanly released and subsequent request works
+    const r4 = await service.synthesize({ text: "第四条验证槽位", skipCache: true });
+    expect(r4.audio.toString("utf-8")).toBe("OK:第四条验证槽位");
+  });
+
+  it("cleans up all .tmp.* files when saveConfig fails to rename over a directory (EISDIR)", () => {
+    const hubDir = makeTempDir("hub-tts-save-fail-");
+    const service = new TtsService({ hubDir });
+
+    // Pre-create tts-config.json as a directory to trigger renameSync failure (EISDIR)
+    fs.mkdirSync(service.configPath, { recursive: true });
+
+    expect(() =>
+      service.saveConfig({
+        enabled: true,
+        apiKey: MOCK_API_KEY,
+      }),
+    ).toThrow();
+
+    const entries = fs.readdirSync(hubDir);
+    const tmpFiles = entries.filter((name) => name.includes(".tmp.") || name.endsWith(".tmp"));
+    expect(tmpFiles).toEqual([]);
+  });
+});

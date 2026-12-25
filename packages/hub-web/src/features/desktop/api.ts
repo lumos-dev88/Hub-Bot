@@ -10,6 +10,7 @@ import {
   HubApiClientError,
   apiUrl,
   authHeaders,
+  computeBackoffWithJitter,
   credentialsMode,
   unwrapApiResponse,
 } from "@/lib/auth-api";
@@ -628,6 +629,7 @@ export interface ConnectGlobalEventsOptions {
   onError?: (error: unknown) => void;
   baseRetryMs?: number;
   maxRetryMs?: number;
+  random?: () => number;
 }
 
 // ── Query Helper ────────────────────────────────────────────────────────────
@@ -1153,6 +1155,7 @@ export function connectGlobalEvents(
 ): GlobalEventsHandle {
   const baseRetryMs = Math.max(20, options.baseRetryMs ?? 1_000);
   const maxRetryMs = Math.max(baseRetryMs, options.maxRetryMs ?? 15_000);
+  const random = options.random ?? Math.random;
 
   let closed = false;
   let attempt = 0;
@@ -1163,7 +1166,7 @@ export function connectGlobalEvents(
     if (closed) return;
     attempt += 1;
     options.onConnectionChange?.("reconnecting");
-    const delay = Math.min(maxRetryMs, baseRetryMs * Math.pow(2, attempt - 1));
+    const delay = computeBackoffWithJitter(baseRetryMs, maxRetryMs, attempt, random);
     retryTimer = setTimeout(() => {
       retryTimer = null;
       void openStream();

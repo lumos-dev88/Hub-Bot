@@ -91,6 +91,17 @@ export class BrowserActionRouter {
       };
     }
 
+    if (this.pending.has(requestId)) {
+      return {
+        requestId,
+        ok: false,
+        error: {
+          code: 'DUPLICATE_REQUEST_ID',
+          message: `重复的浏览器动作 requestId: ${requestId}`,
+        },
+      };
+    }
+
     const event: BrowserActionEvent = {
       type: 'browser_action',
       requestId,
@@ -99,21 +110,28 @@ export class BrowserActionRouter {
     };
 
     return new Promise(resolve => {
-      const timer = setTimeout(() => {
-        this.pending.delete(requestId);
-        resolve({
-          requestId,
-          ok: false,
-          error: { code: 'ACTION_TIMEOUT', message: `Browser action timed out: ${action}` },
-        });
-      }, this.timeoutFor(action, params));
+      const pendingEntry: PendingAction = {
+        resolve,
+        timer: setTimeout(() => {
+          if (this.pending.get(requestId) === pendingEntry) {
+            this.pending.delete(requestId);
+          }
+          resolve({
+            requestId,
+            ok: false,
+            error: { code: 'ACTION_TIMEOUT', message: `Browser action timed out: ${action}` },
+          });
+        }, this.timeoutFor(action, params)),
+      };
 
-      this.pending.set(requestId, { resolve, timer });
+      this.pending.set(requestId, pendingEntry);
 
       const sent = this.sendToClient(clientId, event);
       if (!sent) {
-        clearTimeout(timer);
-        this.pending.delete(requestId);
+        clearTimeout(pendingEntry.timer);
+        if (this.pending.get(requestId) === pendingEntry) {
+          this.pending.delete(requestId);
+        }
         resolve({
           requestId,
           ok: false,

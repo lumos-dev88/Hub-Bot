@@ -68,6 +68,7 @@ export interface DashboardLogoutData {
 }
 
 let dashboardBearerToken = "";
+let authRequiredState = false;
 
 export function apiUrl(path: string): string {
   const normalized = path.startsWith("/") ? path : `/${path}`;
@@ -79,10 +80,37 @@ export function apiUrl(path: string): string {
 
 export function setDashboardBearerToken(token: string): void {
   dashboardBearerToken = token.trim();
+  authRequiredState = false;
 }
 
 export function getDashboardBearerToken(): string {
   return dashboardBearerToken;
+}
+
+export function isAuthRequired(): boolean {
+  return authRequiredState;
+}
+
+export function resetAuthEventState(): void {
+  authRequiredState = false;
+}
+
+/**
+ * Exponential backoff with ±25% uniform jitter (`[0.75x, 1.25x]`) to prevent
+ * synchronized reconnect storms across clients/streams.
+ */
+export function computeBackoffWithJitter(
+  baseMs: number,
+  maxMs: number,
+  attempt: number,
+  random: () => number = Math.random,
+): number {
+  const safeBase = Math.max(1, baseMs);
+  const safeMax = Math.max(safeBase, maxMs);
+  const expDelay = Math.min(safeMax, safeBase * Math.pow(2, Math.max(0, attempt - 1)));
+  const r = Math.min(1, Math.max(0, random()));
+  const jitterFactor = 0.75 + r * 0.5;
+  return Math.max(1, Math.round(expDelay * jitterFactor));
 }
 
 export function authHeaders(headers: Record<string, string> = {}): Record<string, string> {
@@ -97,7 +125,7 @@ export function credentialsMode(): RequestCredentials {
   return "same-origin";
 }
 
-function getAuthEventTarget(): EventTarget | undefined {
+export function getAuthEventTarget(): EventTarget | undefined {
   if (typeof window !== "undefined" && typeof window.dispatchEvent === "function") {
     return window;
   }
@@ -108,6 +136,13 @@ function getAuthEventTarget(): EventTarget | undefined {
 }
 
 export function emitAuthState(required: boolean, message?: string): void {
+  if (required) {
+    // Deduplicate consecutive 401 storms while already awaiting re-authentication
+    if (authRequiredState) return;
+    authRequiredState = true;
+  } else {
+    authRequiredState = false;
+  }
   const target = getAuthEventTarget();
   if (!target) return;
   target.dispatchEvent(

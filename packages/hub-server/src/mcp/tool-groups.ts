@@ -1280,8 +1280,11 @@ const DEVTAILOR_GROUP: BotToolGroup = {
       return null;
     }
     const lockedCheck = ctx.isHubLocked ?? isLocked;
-    if (lockedCheck()) {
-      return { isError: true, content: [{ type: "text", text: "Hub 已锁定，浏览器工具不可用" }] };
+    if (lockedCheck() && !READ_ONLY_MCP_TOOLS.has(name)) {
+      return {
+        isError: true,
+        content: [{ type: "text", text: MCP_LOCKED_ERROR_TEXT }],
+      };
     }
     try {
       return (await browserTools.call(name, args)) as BotMcpToolCallResult;
@@ -2247,6 +2250,47 @@ const HUB_MEMORY_GROUP: BotToolGroup = {
   },
 };
 
+/**
+ * Explicit read-only MCP tool allowlist that stays available while Hub is locked.
+ * Any tool outside this set (except conditional read-only `check_mailbox({ markAsRead: false })`
+ * and safe resource cleanup `scout_release`) is uniformly blocked with `[423 HUB_LOCKED]`
+ * at the `callToolForBot` entrypoint.
+ */
+export const READ_ONLY_MCP_TOOLS: ReadonlySet<string> = new Set([
+  "get_chat_history",
+  "get_org_chart",
+  "list_team_tasks",
+  "blackboard_read",
+  "list_action_items",
+  "list_todos",
+  "list_reminders",
+  "list_tables",
+  "query_rows",
+  "get_row",
+  "scout_status",
+  "scout_result",
+  "memory_search",
+  "wait_mailbox",
+  "list_devices",
+  "get_page_snapshot",
+  "find_elements",
+  "get_console_logs",
+  "get_console_message",
+  "get_element_targets",
+  "take_visible_screenshot",
+]);
+
+const MCP_LOCKED_ERROR_TEXT =
+  "操作失败: [423 HUB_LOCKED] Hub 已锁定（当前处于紧急锁定状态，禁止执行写入或外发操作）";
+
+function isMcpToolAllowedWhileLocked(name: string, args: Record<string, unknown>): boolean {
+  if (READ_ONLY_MCP_TOOLS.has(name)) return true;
+  if (name === "check_mailbox") return args.markAsRead === false;
+  // Safe resource cleanup: releasing scout leases or cancelling active batches never writes or triggers outbound work.
+  if (name === "scout_release") return true;
+  return false;
+}
+
 export const BOT_TOOL_GROUPS: readonly BotToolGroup[] = [
   HUB_CORE_GROUP,
   HUB_COLLAB_GROUP,
@@ -2293,7 +2337,22 @@ export async function callToolForBot(
   name: string,
   args: Record<string, unknown>,
 ): Promise<BotMcpToolCallResult | null> {
-  for (const group of resolveActiveToolGroups(ctx)) {
+  const activeGroups = resolveActiveToolGroups(ctx);
+  const isKnownActiveTool = activeGroups.some((group) =>
+    group.listTools(ctx).some((tool) => tool.name === name),
+  );
+
+  if (isKnownActiveTool) {
+    const lockedCheck = ctx.isHubLocked ?? isLocked;
+    if (lockedCheck() && !isMcpToolAllowedWhileLocked(name, args)) {
+      return {
+        isError: true,
+        content: [{ type: "text", text: MCP_LOCKED_ERROR_TEXT }],
+      };
+    }
+  }
+
+  for (const group of activeGroups) {
     const result = await group.callTool(ctx, name, args);
     if (result !== null) return result;
   }

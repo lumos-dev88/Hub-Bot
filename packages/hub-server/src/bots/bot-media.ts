@@ -19,6 +19,199 @@ const mediaLogger = createLogger({ module: "bot-media" });
 export const MAX_CHAT_IMAGE_BYTES = 8 * 1024 * 1024;
 export const MAX_IMAGES_PER_MESSAGE = 4;
 
+export const DEFAULT_BOT_MEDIA_MAX_AGE_MS = 30 * 24 * 3600 * 1000;
+export const DEFAULT_BOT_MEDIA_MAX_TOTAL_BYTES = 256 * 1024 * 1024;
+export const DEFAULT_BOT_MEDIA_ORPHAN_TMP_MAX_AGE_MS = 60 * 60 * 1000;
+
+const MEDIA_GC_THROTTLE_WINDOW_MS = 10 * 60 * 1000;
+const MEDIA_GC_THROTTLE_SAVE_COUNT = 10;
+const MEDIA_GC_THROTTLE_MAX_DIRS = 256;
+
+interface MediaGcThrottleState {
+  lastPruneAt: number;
+  savesSincePrune: number;
+}
+
+const mediaGcThrottleMap = new Map<string, MediaGcThrottleState>();
+
+export interface PruneBotMediaDirOptions {
+  maxAgeMs?: number;
+  maxTotalBytes?: number;
+  orphanTmpMaxAgeMs?: number;
+  nowMs?: number;
+}
+
+export interface PruneBotMediaDirResult {
+  removedFiles: number;
+  removedTmpFiles: number;
+  freedBytes: number;
+}
+
+function isOrphanTempFileName(fileName: string): boolean {
+  return fileName.includes(".tmp.") || fileName.endsWith(".tmp");
+}
+
+function maybeScheduleBotMediaPrune(mediaDir: string): void {
+  const key = path.resolve(mediaDir);
+  const now = Date.now();
+  const existing = mediaGcThrottleMap.get(key);
+  if (existing) {
+    mediaGcThrottleMap.delete(key);
+    existing.savesSincePrune += 1;
+    const shouldPrune =
+      now - existing.lastPruneAt >= MEDIA_GC_THROTTLE_WINDOW_MS ||
+      existing.savesSincePrune >= MEDIA_GC_THROTTLE_SAVE_COUNT;
+    if (shouldPrune) {
+      existing.lastPruneAt = now;
+      existing.savesSincePrune = 0;
+      mediaGcThrottleMap.set(key, existing);
+      void pruneBotMediaDir(mediaDir).catch(() => {});
+    } else {
+      mediaGcThrottleMap.set(key, existing);
+    }
+    return;
+  }
+
+  while (mediaGcThrottleMap.size >= MEDIA_GC_THROTTLE_MAX_DIRS) {
+    const oldestKey = mediaGcThrottleMap.keys().next().value;
+    if (oldestKey === undefined) break;
+    mediaGcThrottleMap.delete(oldestKey);
+  }
+  mediaGcThrottleMap.set(key, { lastPruneAt: now, savesSincePrune: 0 });
+  void pruneBotMediaDir(mediaDir).catch(() => {});
+}
+
+/**
+ * Garbage-collect expired media files, oversize media backlog, and orphaned `.tmp` files
+ * inside `mediaDir`. Pure read-only when `mediaDir` does not exist; never deletes symlinks,
+ * subdirectories, or unrelated regular files.
+ */
+export async function pruneBotMediaDir(
+  mediaDir: string,
+  opts?: PruneBotMediaDirOptions,
+): Promise<PruneBotMediaDirResult> {
+  const maxAgeMs =
+    typeof opts?.maxAgeMs === "number" && Number.isFinite(opts.maxAgeMs)
+      ? Math.max(0, opts.maxAgeMs)
+      : DEFAULT_BOT_MEDIA_MAX_AGE_MS;
+  const maxTotalBytes =
+    typeof opts?.maxTotalBytes === "number" && Number.isFinite(opts.maxTotalBytes)
+      ? Math.max(0, opts.maxTotalBytes)
+      : DEFAULT_BOT_MEDIA_MAX_TOTAL_BYTES;
+  const orphanTmpMaxAgeMs =
+    typeof opts?.orphanTmpMaxAgeMs === "number" && Number.isFinite(opts.orphanTmpMaxAgeMs)
+      ? Math.max(0, opts.orphanTmpMaxAgeMs)
+      : DEFAULT_BOT_MEDIA_ORPHAN_TMP_MAX_AGE_MS;
+  const nowMs =
+    typeof opts?.nowMs === "number" && Number.isFinite(opts.nowMs) ? opts.nowMs : Date.now();
+
+  let entries: string[];
+  try {
+    entries = await fs.promises.readdir(mediaDir);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === "ENOENT" || code === "ENOTDIR") {
+      return { removedFiles: 0, removedTmpFiles: 0, freedBytes: 0 };
+    }
+    throw err;
+  }
+
+  let removedFiles = 0;
+  let removedTmpFiles = 0;
+  let freedBytes = 0;
+  let totalMediaBytes = 0;
+
+  const remainingMedia: Array<{ name: string; fullPath: string; mtimeMs: number; size: number }> = [];
+
+  for (const name of entries) {
+    const fullPath = path.join(mediaDir, name);
+    let stat: fs.Stats;
+    try {
+      stat = await fs.promises.lstat(fullPath);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code === "ENOENT") continue;
+      mediaLogger.warn("媒体 GC 读取文件元信息失败，已跳过", { fullPath, err });
+      continue;
+    }
+
+    // Never touch symlinks, directories, or special files
+    if (stat.isSymbolicLink() || stat.isDirectory() || !stat.isFile()) {
+      continue;
+    }
+
+    const ageMs = nowMs - stat.mtimeMs;
+
+    if (isOrphanTempFileName(name)) {
+      if (ageMs > orphanTmpMaxAgeMs) {
+        try {
+          await fs.promises.unlink(fullPath);
+          removedTmpFiles += 1;
+          freedBytes += stat.size;
+        } catch (err) {
+          const code = (err as NodeJS.ErrnoException)?.code;
+          if (code !== "ENOENT") {
+            mediaLogger.warn("媒体 GC 清理孤儿临时文件失败", { fullPath, err });
+          }
+        }
+      }
+      continue;
+    }
+
+    if (!isValidBotMediaFileName(name)) {
+      continue;
+    }
+
+    if (ageMs > maxAgeMs) {
+      try {
+        await fs.promises.unlink(fullPath);
+        removedFiles += 1;
+        freedBytes += stat.size;
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException)?.code;
+        if (code !== "ENOENT") {
+          mediaLogger.warn("媒体 GC 清理超期媒体文件失败", { fullPath, err });
+        }
+      }
+      continue;
+    }
+
+    totalMediaBytes += stat.size;
+    remainingMedia.push({ name, fullPath, mtimeMs: stat.mtimeMs, size: stat.size });
+  }
+
+  if (totalMediaBytes > maxTotalBytes) {
+    remainingMedia.sort((a, b) => a.mtimeMs - b.mtimeMs || a.name.localeCompare(b.name));
+    for (const item of remainingMedia) {
+      if (totalMediaBytes <= maxTotalBytes) break;
+      try {
+        await fs.promises.unlink(item.fullPath);
+        removedFiles += 1;
+        freedBytes += item.size;
+        totalMediaBytes -= item.size;
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException)?.code;
+        if (code === "ENOENT") {
+          totalMediaBytes -= item.size;
+        } else {
+          mediaLogger.warn("媒体 GC 裁剪超额媒体文件失败", { fullPath: item.fullPath, err });
+        }
+      }
+    }
+  }
+
+  if (removedFiles > 0 || removedTmpFiles > 0) {
+    mediaLogger.info("已清理 Bot 媒体目录过期或超限文件", {
+      mediaDir,
+      removedFiles,
+      removedTmpFiles,
+      freedBytes,
+    });
+  }
+
+  return { removedFiles, removedTmpFiles, freedBytes };
+}
+
 export const SUPPORTED_IMAGE_MIME_TYPES: readonly SupportedImageMimeType[] = [
   "image/png",
   "image/jpeg",
@@ -267,6 +460,8 @@ export async function saveBotUploadedImage(
     mimeType,
     sizeBytes: record.sizeBytes,
   });
+
+  maybeScheduleBotMediaPrune(mediaDir);
 
   return record;
 }

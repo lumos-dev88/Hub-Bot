@@ -5,7 +5,12 @@ import path from "node:path";
 import { handleBotMcpRequest } from "./mcp-endpoint.js";
 import { BotRuntimeManager, type BrowserToolsProvider } from "../bots/manager.js";
 import { BotStore } from "../bots/store.js";
-import { callToolForBot, listToolsForBot, summarizeBotToolGroups } from "./tool-groups.js";
+import {
+  READ_ONLY_MCP_TOOLS,
+  callToolForBot,
+  listToolsForBot,
+  summarizeBotToolGroups,
+} from "./tool-groups.js";
 import { extractInboundContent } from "../channels/wechat/runner.js";
 
 const tempDirs: string[] = [];
@@ -618,5 +623,121 @@ describe("Bot MCP tool groups (auto-mounted by channel binding)", () => {
     expect(leaderSummary.find((g) => g.id === "hub-tables")).toMatchObject({ enabled: true, toolCount: 6 });
 
     await manager.stopAll();
+  });
+
+  it("enforces unified 423 HUB_LOCKED in callToolForBot for write tools & mutating check_mailbox, while allowing READ_ONLY_MCP_TOOLS and check_mailbox(markAsRead=false)", async () => {
+    const dir = makeTempDir("hub-mcp-unified-lock-");
+    const store = new BotStore(dir);
+    let locked = false;
+    const browserCalls: Array<{ name: string; args: Record<string, unknown> }> = [];
+    const manager = new BotRuntimeManager({
+      store,
+      isHubLocked: () => locked,
+      log: () => {},
+      logError: () => {},
+    });
+    manager.setDevTailorBrowserTools(createStubBrowserTools(browserCalls));
+
+    try {
+      const sender = store.createBot({ name: "发件Bot", framework: "antigravity", tier: "leader" });
+      const worker = store.createBot({ name: "收件Bot", framework: "antigravity", tier: "worker" });
+
+      // Bind DevTailor so both read-only and write browser tools are mounted
+      const pair = store.generateDevTailorPairCode(worker.id, 34781, "127.0.0.1");
+      expect(store.exchangeDevTailorPairCode(pair.connectCode, "Chrome")).not.toBeNull();
+
+      // Seed an unread mailbox message, blackboard entry, and memory fact before locking
+      store.appendMailboxMessage({
+        fromBotId: sender.id,
+        fromBotName: sender.name,
+        fromTier: sender.tier,
+        toBotId: worker.id,
+        toBotName: worker.name,
+        kind: "notice",
+        subject: "锁定前未读信件",
+        body: "测试只读查看不应改写未读状态",
+      });
+      store.upsertBlackboardEntry({
+        workspaceId: worker.workspaceId,
+        key: "doc/lock-test",
+        content: "hello-blackboard",
+        authorBotId: sender.id,
+        authorBotName: sender.name,
+      });
+      manager.rememberBotMemoryFact(worker.id, { text: "喜欢用简洁中文回复", actor: "bot" });
+      expect(store.countUnreadMailbox(worker.id)).toBe(1);
+
+      // Engage global lock
+      locked = true;
+      const lockedCtx = {
+        botId: worker.id,
+        manager,
+        restartHandler: () => ({ accepted: false, message: "noop" }),
+        isHubLocked: () => locked,
+      };
+
+      // 1. check_mailbox with default markAsRead (true) and explicit markAsRead: true MUST be blocked with [423 HUB_LOCKED] without mutating unread state
+      const defaultCheck = await callToolForBot(lockedCtx, "check_mailbox", {});
+      expect(defaultCheck?.isError).toBe(true);
+      expect(defaultCheck?.content[0]?.text).toContain("423 HUB_LOCKED");
+      expect(store.countUnreadMailbox(worker.id)).toBe(1);
+
+      const explicitTrueCheck = await callToolForBot(lockedCtx, "check_mailbox", { markAsRead: true });
+      expect(explicitTrueCheck?.isError).toBe(true);
+      expect(explicitTrueCheck?.content[0]?.text).toContain("423 HUB_LOCKED");
+      expect(store.countUnreadMailbox(worker.id)).toBe(1);
+
+      // 2. check_mailbox({ markAsRead: false }) MUST pass as pure read-only and preserve unread count
+      const peekCheck = await callToolForBot(lockedCtx, "check_mailbox", { markAsRead: false });
+      expect(peekCheck?.isError).toBeUndefined();
+      expect(peekCheck?.content[0]?.text).toContain("锁定前未读信件");
+      expect(store.countUnreadMailbox(worker.id)).toBe(1);
+
+      // 3. Explicit READ_ONLY_MCP_TOOLS MUST pass while locked
+      expect(READ_ONLY_MCP_TOOLS.has("get_org_chart")).toBe(true);
+      expect(READ_ONLY_MCP_TOOLS.has("list_todos")).toBe(true);
+      expect(READ_ONLY_MCP_TOOLS.has("blackboard_read")).toBe(true);
+      expect(READ_ONLY_MCP_TOOLS.has("memory_search")).toBe(true);
+      expect(READ_ONLY_MCP_TOOLS.has("get_page_snapshot")).toBe(true);
+      expect(READ_ONLY_MCP_TOOLS.has("blackboard_write")).toBe(false);
+      expect(READ_ONLY_MCP_TOOLS.has("check_mailbox")).toBe(false);
+
+      const orgRes = await callToolForBot(lockedCtx, "get_org_chart", {});
+      expect(orgRes?.isError).toBeUndefined();
+
+      const todosRes = await callToolForBot(lockedCtx, "list_todos", {});
+      expect(todosRes?.isError).toBeUndefined();
+
+      const bbReadRes = await callToolForBot(lockedCtx, "blackboard_read", { key: "doc/lock-test" });
+      expect(bbReadRes?.isError).toBeUndefined();
+      expect(bbReadRes?.content[0]?.text).toContain("hello-blackboard");
+
+      const memSearchRes = await callToolForBot(lockedCtx, "memory_search", { query: "中文" });
+      expect(memSearchRes?.isError).toBeUndefined();
+      expect(memSearchRes?.content[0]?.text).toContain("简洁中文回复");
+
+      const snapshotRes = await callToolForBot(lockedCtx, "get_page_snapshot", {});
+      expect(snapshotRes?.isError).toBeUndefined();
+      expect(browserCalls).toHaveLength(1);
+
+      // 4. Mutating tools MUST be uniformly blocked at callToolForBot entrypoint with [423 HUB_LOCKED]
+      for (const [toolName, toolArgs] of [
+        ["blackboard_write", { key: "doc/blocked", content: "nope" }],
+        ["create_todo", { title: "锁定时不应创建" }],
+        ["memory_remember", { text: "锁定时不应写入记忆" }],
+        ["click_page", { selector: "#submit" }],
+      ] as const) {
+        const res = await callToolForBot(lockedCtx, toolName, toolArgs);
+        expect(res?.isError).toBe(true);
+        expect(res?.content[0]?.text).toContain("423 HUB_LOCKED");
+      }
+      expect(browserCalls).toHaveLength(1);
+
+      // 5. Unknown tools MUST still return null while locked so MCP endpoint emits -32601
+      const unknownRes = await callToolForBot(lockedCtx, "nonexistent_tool", {});
+      expect(unknownRes).toBeNull();
+    } finally {
+      await manager.stopAll();
+    }
   });
 });

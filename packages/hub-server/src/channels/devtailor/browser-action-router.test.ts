@@ -204,4 +204,95 @@ describe('BrowserActionRouter', () => {
     assert.equal(result.ok, false);
     assert.equal(result.error?.code, 'ACTION_TIMEOUT');
   });
+
+  // 9) Duplicate in-flight requestId → DUPLICATE_REQUEST_ID without clobbering original entry
+  it('run() returns DUPLICATE_REQUEST_ID for in-flight duplicate requestId and preserves original pending request', async () => {
+    const sentEvents: BrowserActionEvent[] = [];
+    const router = makeRouter({
+      sendToClient: (_cid, event) => {
+        sentEvents.push(event);
+        return true;
+      },
+      timeoutMs: 15000,
+    });
+    router.activate('client-1');
+
+    const p1 = router.run('get_page_snapshot', {}, 'req-dup-1');
+    const dupResult = await router.run('reload_page', {}, 'req-dup-1');
+
+    assert.equal(dupResult.ok, false);
+    assert.equal(dupResult.requestId, 'req-dup-1');
+    assert.equal(dupResult.error?.code, 'DUPLICATE_REQUEST_ID');
+    assert.equal(sentEvents.length, 1, 'duplicate requestId must not dispatch a second event');
+
+    // Original in-flight request must still resolve normally when its response arrives
+    const delivered = router.receiveResult({
+      requestId: 'req-dup-1',
+      ok: true,
+      result: { preserved: true },
+    });
+    assert.equal(delivered, true);
+
+    const r1 = await p1;
+    assert.equal(r1.ok, true);
+    assert.deepEqual(r1.result, { preserved: true });
+  });
+
+  // 10) Stale timeout callback must not delete a newer pending entry with the same requestId
+  it('stale timeout callback does not delete a newer pending entry sharing the same requestId', async () => {
+    const capturedCallbacks: Array<() => void> = [];
+    const origSetTimeout = globalThis.setTimeout;
+    const origClearTimeout = globalThis.clearTimeout;
+
+    (globalThis as unknown as { setTimeout: typeof setTimeout }).setTimeout = ((
+      fn: (...args: unknown[]) => void,
+    ) => {
+      capturedCallbacks.push(() => fn());
+      return capturedCallbacks.length as unknown as ReturnType<typeof setTimeout>;
+    }) as typeof setTimeout;
+    (globalThis as unknown as { clearTimeout: typeof clearTimeout }).clearTimeout = (() => {}) as typeof clearTimeout;
+
+    try {
+      const router = makeRouter({
+        sendToClient: () => true,
+        timeoutMs: 1000,
+      });
+      router.activate('client-1');
+
+      // 1. Start and finish first request with requestId "req-reused"
+      const p1 = router.run('get_page_snapshot', {}, 'req-reused');
+      assert.equal(capturedCallbacks.length, 1);
+      const staleTimeoutCb = capturedCallbacks[0]!;
+
+      assert.equal(
+        router.receiveResult({ requestId: 'req-reused', ok: true, result: { round: 1 } }),
+        true,
+      );
+      const r1 = await p1;
+      assert.equal(r1.ok, true);
+      assert.deepEqual(r1.result, { round: 1 });
+
+      // 2. Start a second request reusing the same requestId
+      const p2 = router.run('get_page_snapshot', {}, 'req-reused');
+      assert.equal(capturedCallbacks.length, 2);
+
+      // 3. Simulate stale timer callback from request #1 firing late
+      staleTimeoutCb();
+
+      // 4. Request #2 must still be registered and resolve normally
+      const delivered2 = router.receiveResult({
+        requestId: 'req-reused',
+        ok: true,
+        result: { round: 2 },
+      });
+      assert.equal(delivered2, true);
+
+      const r2 = await p2;
+      assert.equal(r2.ok, true);
+      assert.deepEqual(r2.result, { round: 2 });
+    } finally {
+      globalThis.setTimeout = origSetTimeout;
+      globalThis.clearTimeout = origClearTimeout;
+    }
+  });
 });

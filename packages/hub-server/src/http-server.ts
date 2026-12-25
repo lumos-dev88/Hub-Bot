@@ -6,6 +6,13 @@ import type { Server } from "bun";
 import type { HubServerConfig, WsBotSocketData } from "./bots/types.js";
 import { isLocked, readAuthToken, setLocked, setUnlocked } from "./core/config.js";
 import { apiError, apiErrorFromUnknown, apiOk, resolveRequestId } from "./core/http.js";
+import {
+  HttpIdempotencyCache,
+  IDEMPOTENCY_KEY_HEADER,
+  IDEMPOTENT_REPLAY_HEADER,
+  buildIdempotencyCacheKey,
+  validateIdempotencyKey,
+} from "./core/idempotency.js";
 import { createLogger } from "./core/logger.js";
 import { handleHealth, handleLogs, handleStatus } from "./routes/health.js";
 import { handleBotRoutes, handleBotWsClose, handleBotWsMessage, handleBotWsOpen } from "./routes/bots.js";
@@ -29,6 +36,32 @@ import {
 
 const httpLogger = createLogger({ module: "http" });
 
+const WRITE_HTTP_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
+const NON_IDEMPOTENT_METHODS = new Set(["GET", "HEAD", "OPTIONS"]);
+
+function isLockBypassPath(routePath: string): boolean {
+  return (
+    routePath === "/unlock" ||
+    routePath === "/lock" ||
+    routePath === "/dashboard-auth" ||
+    routePath === "/dashboard-logout" ||
+    routePath.startsWith("/mcp/bots/")
+  );
+}
+
+function isIdempotencyBypassPath(routePath: string): boolean {
+  return (
+    routePath === "/mcp" ||
+    routePath.startsWith("/mcp/") ||
+    routePath === "/ws" ||
+    routePath === "/events" ||
+    routePath === "/lock" ||
+    routePath === "/unlock" ||
+    routePath === "/dashboard-auth" ||
+    routePath === "/dashboard-logout"
+  );
+}
+
 function normalizeApiPath(pathname: string): string {
   if (pathname === "/api" || pathname === "/api/") return "/";
   if (pathname.startsWith("/api/")) return pathname.slice(4);
@@ -39,6 +72,8 @@ export function startHttpServer(
   config: HubServerConfig,
   manager: BotRuntimeManager = getBotManager(),
 ): Server<WsBotSocketData> {
+  const idempotencyCache = new HttpIdempotencyCache();
+
   const server = Bun.serve<WsBotSocketData>({
     port: config.port,
     hostname: config.host,
@@ -76,6 +111,7 @@ export function startHttpServer(
             path: url.pathname,
             status: res.status,
             durationMs,
+            ...(res.headers.get(IDEMPOTENT_REPLAY_HEADER) === "true" ? { idempotentReplay: true } : {}),
           };
           if (res.status >= 500) {
             httpLogger.error(`${req.method} ${url.pathname}`, meta);
@@ -140,7 +176,7 @@ export function startHttpServer(
         if (isDashboardAuthReq) return finish(await handleDashboardAuth(req, apiToken, requestId));
         if (isDashboardLogoutReq) return finish(handleDashboardLogout(requestId));
 
-        // Global Emergency Lock Switch
+        // Global Emergency Lock Switch (must stay reachable while locked)
         if (req.method === "POST" && routePath === "/lock") {
           if (!isLocked()) setLocked("api");
           return finish(apiOk(requestId, { locked: true }));
@@ -150,36 +186,72 @@ export function startHttpServer(
           return finish(apiOk(requestId, { locked: false }));
         }
 
-        // Multi-Bot Streamable HTTP MCP Endpoint & CRUD Routes
+        // Gateway-level 423 HUB_LOCKED write guard (after auth, before business routing)
+        const upperMethod = req.method.toUpperCase();
+        if (WRITE_HTTP_METHODS.has(upperMethod) && !isLockBypassPath(routePath) && manager.isHubLocked()) {
+          return finish(
+            apiError(
+              requestId,
+              423,
+              "HUB_LOCKED",
+              "Hub 当前处于紧急锁定状态，已暂停所有写入操作",
+            ),
+          );
+        }
+
+        // Multi-Bot Streamable HTTP MCP Endpoint (fine-grained read/write lock inside tool-groups)
         const botMcpRes = await handleBotMcpRequest(req, routePath, manager);
         if (botMcpRes) return finish(botMcpRes);
 
-        const tableRes = await handleProjectTableRoutes(req, routePath, manager, requestId);
-        if (tableRes) return finish(tableRes);
+        const dispatchBusinessRoutes = async (): Promise<Response | null> => {
+          const tableRes = await handleProjectTableRoutes(req, routePath, manager, requestId);
+          if (tableRes) return tableRes;
 
-        const wsRes = await handleWorkspaceRoutes(req, routePath, manager, requestId);
-        if (wsRes) return finish(wsRes);
+          const wsRes = await handleWorkspaceRoutes(req, routePath, manager, requestId);
+          if (wsRes) return wsRes;
 
-        const timerRes = await handleTimerRoutes(req, routePath, manager, requestId);
-        if (timerRes) return finish(timerRes);
+          const timerRes = await handleTimerRoutes(req, routePath, manager, requestId);
+          if (timerRes) return timerRes;
 
-        const actionRes = await handleActionRoutes(req, routePath, manager, requestId);
-        if (actionRes) return finish(actionRes);
+          const actionRes = await handleActionRoutes(req, routePath, manager, requestId);
+          if (actionRes) return actionRes;
 
-        const todoRes = await handleTodoRoutes(req, routePath, manager, requestId);
-        if (todoRes) return finish(todoRes);
+          const todoRes = await handleTodoRoutes(req, routePath, manager, requestId);
+          if (todoRes) return todoRes;
 
-        const settingsRes = await handleSettingsRoutes(req, routePath, manager, requestId);
-        if (settingsRes) return finish(settingsRes);
+          const settingsRes = await handleSettingsRoutes(req, routePath, manager, requestId);
+          if (settingsRes) return settingsRes;
 
-        const ttsRes = await handleTtsRoutes(req, routePath, manager, requestId);
-        if (ttsRes) return finish(ttsRes);
+          const ttsRes = await handleTtsRoutes(req, routePath, manager, requestId);
+          if (ttsRes) return ttsRes;
 
-        const eventsRes = handleEventRoutes(req, routePath, manager, requestId);
-        if (eventsRes) return finish(eventsRes);
+          const eventsRes = handleEventRoutes(req, routePath, manager, requestId);
+          if (eventsRes) return eventsRes;
 
-        const botRes = await handleBotRoutes(req, routePath, manager, requestId);
-        if (botRes) return finish(botRes);
+          const botRes = await handleBotRoutes(req, routePath, manager, requestId);
+          if (botRes) return botRes;
+
+          return null;
+        };
+
+        const idempotencyKey =
+          !NON_IDEMPOTENT_METHODS.has(upperMethod) && !isIdempotencyBypassPath(routePath)
+            ? validateIdempotencyKey(req.headers.get(IDEMPOTENCY_KEY_HEADER))
+            : null;
+
+        if (idempotencyKey) {
+          const cacheKey = buildIdempotencyCacheKey(upperMethod, routePath, idempotencyKey);
+          const response = await idempotencyCache.execute(cacheKey, async () => {
+            const matched = await dispatchBusinessRoutes();
+            return (
+              matched ?? apiError(requestId, 404, "ROUTE_NOT_FOUND", `未找到接口: ${req.method} ${url.pathname}`)
+            );
+          });
+          return finish(response);
+        }
+
+        const matchedRes = await dispatchBusinessRoutes();
+        if (matchedRes) return finish(matchedRes);
 
         // Dashboard static assets / SPA fallback (never swallow /api/* or /mcp/* routes)
         if (req.method === "GET" && !url.pathname.startsWith("/api/") && !url.pathname.startsWith("/mcp/")) {
