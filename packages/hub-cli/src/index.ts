@@ -10,6 +10,7 @@
  *   hub-bot todos [filters]          查看本地轻清单（支持 my-day / quadrant / all 视图）
  *   hub-bot reminders [filters]      查看持久化定时提醒与定时唤醒任务列表
  *   hub-bot quiet-hours [options]    查看或更新夜间免打扰（Quiet Hours）配置
+ *   hub-bot scout [--probe] [--json] 查看内置并发代码快筛引擎（hub-scout）网关、槽位与租约状态
  *   hub-bot logs [filters]           查询结构化日志（优先在线 GET /api/logs，离线回退本地 hub.log）
  *   hub-bot lock                     紧急锁定 Hub（拦截出站与外部转发）
  *   hub-bot unlock                   解除 Hub 锁定
@@ -39,6 +40,7 @@ import {
   formatActionsReport,
   formatQuietHoursReport,
   formatRemindersReport,
+  formatScoutReport,
   formatTodosReport,
   isValidActionCategory,
   isValidActionStatus,
@@ -49,6 +51,7 @@ import {
   parseHourFlag,
   queryHubActions,
   queryHubReminders,
+  queryHubScout,
   queryHubTodos,
   queryOrUpdateQuietHours,
   type CliActionCategory,
@@ -67,6 +70,7 @@ export type CliCommandName =
   | "todos"
   | "reminders"
   | "quiet-hours"
+  | "scout"
   | "logs"
   | "lock"
   | "unlock"
@@ -96,6 +100,7 @@ export interface ParsedCliArgs {
   end?: string;
   enable: boolean;
   disable: boolean;
+  probe: boolean;
   dryRun: boolean;
   overwrite: boolean;
   noService: boolean;
@@ -112,6 +117,7 @@ const VALID_COMMANDS = new Set<string>([
   "todos",
   "reminders",
   "quiet-hours",
+  "scout",
   "logs",
   "lock",
   "unlock",
@@ -128,6 +134,7 @@ export function parseCliArgs(argv: string[]): ParsedCliArgs {
     command: "help",
     enable: false,
     disable: false,
+    probe: false,
     dryRun: false,
     overwrite: false,
     noService: false,
@@ -168,6 +175,10 @@ export function parseCliArgs(argv: string[]): ParsedCliArgs {
     }
     if (arg === "--disable") {
       result.disable = true;
+      continue;
+    }
+    if (arg === "--probe") {
+      result.probe = true;
       continue;
     }
     if (arg === "--workspace" && argv[i + 1] && !argv[i + 1].startsWith("-")) {
@@ -332,6 +343,7 @@ export function renderHelpText(): string {
   todos [options]        查看本地轻清单（--view my-day|quadrant|all / --scope / --workspace）
   reminders [options]    查看定时提醒与定时唤醒任务（--workspace / --scope personal|workspace / --status）
   quiet-hours [options]  查看或设置夜间免打扰（--enable | --disable / --start 0..23 / --end 0..23）
+  scout [--probe]        查看并发代码快筛引擎（hub-scout）网关、槽位、热租约与批次状态
   logs [options]         查询结构化日志（优先在线请求 /api/logs，离线自动回退本地 hub.log）
   lock                   紧急锁定 Hub（拦截出站发送与外部消息路由）
   unlock                 解除 Hub 锁定状态
@@ -351,7 +363,7 @@ export function renderHelpText(): string {
 全局参数:
   --dir <path>           显式指定数据目录（默认读取 HUB_BOT_DIR -> ~/.hub-bot，兼容 ~/.forge-hub）
   --url <url>            显式指定 Hub 地址（默认读取 HUB_BOT_URL -> http://127.0.0.1:9900）
-  --json                 以 JSON / JSON Lines 格式输出（适用于 status / doctor / bots / actions / todos / reminders / quiet-hours / logs / migrate）
+  --json                 以 JSON / JSON Lines 格式输出（适用于 status / doctor / bots / actions / todos / reminders / quiet-hours / scout / logs / migrate）
   -v, --version          打印版本号
   -h, --help             显示帮助信息
 `;
@@ -598,6 +610,22 @@ export async function runCli(argv: string[], deps: CliRuntimeDeps = {}): Promise
           ? JSON.stringify({ quietHours: res.quietHours, updated: res.updated }, null, 2)
           : formatQuietHoursReport(res.quietHours, res.updated),
       );
+      return 0;
+    }
+
+    case "scout": {
+      const res = await queryHubScout({
+        probe: parsed.probe,
+        dirOverride: parsed.dir,
+        urlOverride: parsed.url,
+        env,
+        fetchImpl: deps.fetchImpl,
+      });
+      if (!res.ok) {
+        errOut(`❌ 查询并发代码快筛状态失败: ${res.error}`);
+        return 1;
+      }
+      out(parsed.json ? JSON.stringify(res.data, null, 2) : formatScoutReport(res.data));
       return 0;
     }
 

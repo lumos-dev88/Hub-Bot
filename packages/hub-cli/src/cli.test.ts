@@ -1361,4 +1361,131 @@ describe("workspace CLI subcommands (actions / todos / reminders / quiet-hours) 
     expect(legacyFormatted).not.toContain("undefined");
     expect(legacyFormatted).not.toContain("NaN");
   });
+
+  test("hub-bot scout [--probe] [--json] parses flags, unwraps ApiEnvelope, and displays redacted providers/gates/leases", async () => {
+    expect(parseCliArgs(["scout", "--probe", "--json"])).toMatchObject({
+      command: "scout",
+      probe: true,
+      json: true,
+      unknownFlags: [],
+    });
+
+    const fakeHubDir = path.join(sandboxRoot, "hub-scout-cli");
+    fs.mkdirSync(fakeHubDir, { recursive: true, mode: 0o700 });
+    fs.writeFileSync(path.join(fakeHubDir, "api-token"), "scout-cli-tok", { mode: 0o600 });
+
+    const seenUrls: string[] = [];
+    const mockFetch: FetchLike = async (input, init) => {
+      const url = String(input);
+      seenUrls.push(url);
+      const headers = (init?.headers ?? {}) as Record<string, string>;
+      expect(headers.Authorization).toBe("Bearer scout-cli-tok");
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          data: {
+            scout: {
+              enabled: true,
+              defaultProvider: "home",
+              maxConcurrency: 8,
+              maxSessions: 4,
+              idleTtlSeconds: 180,
+              defaultWaitMs: 15000,
+              maxBatchTasks: 8,
+              allowRemoteWorkspaceIds: [],
+              providers: [],
+            },
+            status: {
+              enabled: true,
+              configured: true,
+              defaultProvider: "home",
+              providers: [
+                {
+                  name: "home",
+                  baseUrl: "http://127.0.0.1:8080/v1",
+                  defaultModel: "deepseek-flash",
+                  models: [{ id: "deepseek-flash" }],
+                  maxConcurrency: 4,
+                  localOnly: true,
+                  apiKeyConfigured: true,
+                  apiKeyPreview: "sk-h***",
+                  ...(url.includes("probe=true") ? { probe: { ok: true, latencyMs: 18, modelIds: ["deepseek-flash"] } } : {}),
+                },
+              ],
+              gates: {
+                global: { max: 8, running: 1, queued: 0, free: 7 },
+                providers: { home: { max: 4, running: 1, queued: 0, free: 3 } },
+              },
+              leases: [
+                {
+                  leaseId: "sl-1",
+                  laneId: "lane-1",
+                  ownerBotId: "bot-1",
+                  workspaceId: "ws-default",
+                  provider: "home",
+                  model: "deepseek-flash",
+                  state: "held_idle",
+                  lastPrompt: 1200,
+                  maxTokens: 400000,
+                  contextStatus: "ok",
+                  taskCount: 2,
+                },
+              ],
+              batches: [
+                {
+                  batchId: "sb-1",
+                  ownerBotId: "bot-1",
+                  workspaceId: "ws-default",
+                  status: "completed",
+                  done: 2,
+                  total: 2,
+                  detached: true,
+                },
+              ],
+            },
+          },
+          requestId: "req_scout_cli",
+        }),
+        { status: 200 },
+      );
+    };
+
+    const outLines: string[] = [];
+    const errLines: string[] = [];
+    const deps = {
+      env: { HUB_BOT_DIR: fakeHubDir, HUB_BOT_URL: "http://127.0.0.1:9900" },
+      fetchImpl: mockFetch,
+      stdout: (m: string) => outLines.push(m),
+      stderr: (m: string) => errLines.push(m),
+    };
+
+    expect(await runCli(["scout", "--probe"], deps)).toBe(0);
+    expect(seenUrls[0]).toBe("http://127.0.0.1:9900/api/settings/scout?probe=true");
+    expect(outLines.at(-1)).toContain("hub-scout");
+    expect(outLines.at(-1)).toContain("已启用");
+    expect(outLines.at(-1)).toContain("本地/局域网");
+    expect(outLines.at(-1)).toContain("sk-h***");
+    expect(outLines.at(-1)).toContain("探活:✓ 18ms");
+    expect(outLines.at(-1)).toContain("sl-1 [lane-1]");
+    expect(outLines.at(-1)).toContain("sb-1 (completed)");
+
+    expect(await runCli(["scout", "--json"], deps)).toBe(0);
+    expect(JSON.parse(outLines.at(-1)!).status.configured).toBe(true);
+
+    // API error surfaces standard [error.code] message (requestId=...)
+    const errCode = await runCli(["scout"], {
+      ...deps,
+      fetchImpl: async () =>
+        new Response(
+          JSON.stringify({
+            ok: false,
+            error: { code: "UNAUTHORIZED", message: "未授权访问快筛状态" },
+            requestId: "req_scout_401",
+          }),
+          { status: 401 },
+        ),
+    });
+    expect(errCode).toBe(1);
+    expect(errLines.at(-1)).toContain("[UNAUTHORIZED] 未授权访问快筛状态 (requestId=req_scout_401)");
+  });
 });

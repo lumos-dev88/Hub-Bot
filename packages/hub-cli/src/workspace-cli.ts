@@ -9,6 +9,7 @@
  *   - `todos`       -> GET /api/todos
  *   - `reminders`   -> GET /api/timers
  *   - `quiet-hours` -> GET / PUT /api/settings/quiet-hours
+ *   - `scout`       -> GET /api/settings/scout
  */
 
 import { fetchWithTimeout, parseApiEnvelope, type FetchLike } from "./doctor.js";
@@ -147,6 +148,84 @@ export interface CliQuietHoursConfig {
   startHour: number;
   endHour: number;
   timezoneOffsetMinutes: number;
+}
+
+export interface CliScoutGateStats {
+  max: number;
+  running: number;
+  queued: number;
+  free: number;
+}
+
+export interface CliScoutProviderProbe {
+  ok: boolean;
+  status?: number;
+  latencyMs: number;
+  modelIds?: string[];
+  error?: string;
+}
+
+export interface CliScoutProviderSummary {
+  name: string;
+  baseUrl: string;
+  defaultModel: string;
+  models: Array<{ id: string; description?: string }>;
+  maxConcurrency?: number;
+  localOnly: boolean;
+  promptCache?: string;
+  apiKeyConfigured: boolean;
+  apiKeyPreview?: string;
+  probe?: CliScoutProviderProbe;
+}
+
+export interface CliScoutLeaseSummary {
+  leaseId: string;
+  laneId: string;
+  ownerBotId: string;
+  workspaceId: string;
+  provider: string;
+  model: string;
+  state: "busy" | "held_idle";
+  lastPrompt: number;
+  maxTokens: number;
+  contextStatus: "ok" | "warn" | "over";
+  taskCount: number;
+}
+
+export interface CliScoutBatchSummary {
+  batchId: string;
+  ownerBotId: string;
+  workspaceId: string;
+  status: "running" | "completed" | "cancelled";
+  done: number;
+  total: number;
+  detached: boolean;
+}
+
+export interface CliScoutStatusResponseData {
+  scout: {
+    enabled: boolean;
+    defaultProvider?: string;
+    maxConcurrency: number;
+    maxSessions: number;
+    idleTtlSeconds: number;
+    defaultWaitMs: number;
+    maxBatchTasks: number;
+    allowRemoteWorkspaceIds: string[];
+    providers: CliScoutProviderSummary[];
+  };
+  status: {
+    enabled: boolean;
+    configured: boolean;
+    defaultProvider?: string;
+    providers: CliScoutProviderSummary[];
+    gates: {
+      global: CliScoutGateStats;
+      providers: Record<string, CliScoutGateStats>;
+    };
+    leases: CliScoutLeaseSummary[];
+    batches: CliScoutBatchSummary[];
+  };
 }
 
 export interface CliApiConnectionOptions {
@@ -534,5 +613,80 @@ export function formatQuietHoursReport(config: CliQuietHoursConfig, updated = fa
     `免打扰时段: ${pad2(config.startHour)}:00 ~ ${pad2(config.endHour)}:00${overnightTag}`,
     `时区偏移:  ${formatTimezoneOffset(config.timezoneOffsetMinutes)} (${config.timezoneOffsetMinutes}m)`,
   ];
+  return lines.join("\n");
+}
+
+// ── 5. hub-bot scout ────────────────────────────────────────────────────────
+
+export async function queryHubScout(
+  opts: CliApiConnectionOptions & { probe?: boolean } = {},
+): Promise<CliApiCallResult<CliScoutStatusResponseData>> {
+  const qs = opts.probe ? "?probe=true" : "";
+  return await callHubApi<CliScoutStatusResponseData>(`/api/settings/scout${qs}`, opts);
+}
+
+export function formatScoutReport(data: CliScoutStatusResponseData): string {
+  const { scout, status } = data;
+  const lines: string[] = [];
+  const stateBadge = status.configured
+    ? "● 已启用"
+    : scout.enabled
+      ? "○ 已开启但未配置 Provider"
+      : "○ 未启用";
+  lines.push(`🔎 并发代码快筛引擎 (hub-scout) — ${stateBadge}`);
+  lines.push("────────────────────────────────────────────────────────");
+  lines.push(
+    `默认网关:  ${scout.defaultProvider || "(未设置)"} · 全局并发上限:${scout.maxConcurrency} · 热会话上限:${scout.maxSessions} · 默认快等:${scout.defaultWaitMs}ms`,
+  );
+  const g = status.gates.global;
+  lines.push(`全局槽位:  running=${g.running} / free=${g.free} / queued=${g.queued} (max=${g.max})`);
+  if (scout.allowRemoteWorkspaceIds.length > 0) {
+    lines.push(`公网白名单: ${scout.allowRemoteWorkspaceIds.join(", ")}`);
+  }
+
+  lines.push("");
+  lines.push(`Providers (${status.providers.length}):`);
+  if (status.providers.length === 0) {
+    lines.push("  (暂无已配置 Provider，可通过 PUT /api/settings/scout 配置)");
+  } else {
+    for (const p of status.providers) {
+      const localBadge = p.localOnly ? "本地/局域网" : "公网远程";
+      const keyBadge = p.apiKeyConfigured ? `密钥:${p.apiKeyPreview || "已配置"}` : "无密钥";
+      const gate = status.gates.providers[p.name];
+      const gateTip = gate ? ` · 槽位:${gate.running}/${gate.max}(排队${gate.queued})` : "";
+      const probeTip = p.probe
+        ? p.probe.ok
+          ? ` · 探活:✓ ${p.probe.latencyMs}ms`
+          : ` · 探活:✗ ${p.probe.error || "失败"}`
+        : "";
+      lines.push(`  • ${p.name} [${localBadge}] (${p.baseUrl}) — 默认模型:${p.defaultModel}`);
+      lines.push(`    ${keyBadge} · 模型数:${p.models.length}${gateTip}${probeTip}`);
+    }
+  }
+
+  lines.push("");
+  lines.push(`活跃热会话租约 (${status.leases.length}):`);
+  if (status.leases.length === 0) {
+    lines.push("  (暂无热会话租约)");
+  } else {
+    for (const l of status.leases) {
+      lines.push(
+        `  • ${l.leaseId} [${l.laneId}] (${l.state}) — ${l.provider}/${l.model} · Bot:${l.ownerBotId} · 上下文:${l.lastPrompt}/${l.maxTokens} (${l.contextStatus}) · 任务:${l.taskCount}`,
+      );
+    }
+  }
+
+  lines.push("");
+  lines.push(`最近快筛批次 (${status.batches.length}):`);
+  if (status.batches.length === 0) {
+    lines.push("  (暂无批次记录)");
+  } else {
+    for (const b of status.batches.slice(0, 10)) {
+      lines.push(
+        `  • ${b.batchId} (${b.status}) — 进度:${b.done}/${b.total} · Bot:${b.ownerBotId} · 项目:${b.workspaceId}${b.detached ? " · 后台" : ""}`,
+      );
+    }
+  }
+
   return lines.join("\n");
 }

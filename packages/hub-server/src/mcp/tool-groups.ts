@@ -9,6 +9,7 @@
  *   - `hub-schedule` (always mounted): `schedule_reminder`, `list_reminders`, `cancel_reminder`
  *   - `hub-inbox` (always mounted): `push_action_item`, `list_action_items`
  *   - `hub-todos` (always mounted): `create_todo`, `list_todos`, `update_todo`
+ *   - `hub-scout` (conditionally mounted when `scout.isConfigured()`): `scout_run`, `scout_status`, `scout_release`, `scout_result`
  *   - `devtailor` (mounted when Bot has >= 1 paired DevTailor device): all 19 browser tools
  *   - `wechat` (mounted when Bot has a bound WeChat account): `wechat_send_file`, `wechat_send_voice`
  *   - `dingtalk` (mounted when Bot has bound DingTalk credentials): `dingtalk_send_file`
@@ -72,6 +73,7 @@ export type BotToolGroupId =
   | "hub-schedule"
   | "hub-inbox"
   | "hub-todos"
+  | "hub-scout"
   | BotChannelType;
 
 export interface BotToolGroup {
@@ -79,6 +81,7 @@ export interface BotToolGroup {
   label: string;
   alwaysEnabled?: boolean;
   channelType?: BotChannelType;
+  isEnabled?: (ctx: BotToolContext) => boolean;
   listTools: (ctx: BotToolContext) => BotMcpToolDefinition[];
   callTool: (
     ctx: BotToolContext,
@@ -392,6 +395,63 @@ const UPDATE_TODO_ZOD = defineZodMcpTool({
   }),
 });
 
+const SCOUT_TASK_ITEM_SCHEMA = z.object({
+  task: requiredTrimmedString("task").describe("具体只读代码快筛指令"),
+  dir: z.string().optional().describe("可选：限定该分片的子目录路径"),
+  label: z.string().optional().describe("可选：分片可读标签"),
+  provider: z.string().optional().describe("可选：指定 Provider 名称"),
+  model: z.string().optional().describe("可选：指定模型 ID"),
+  leaseId: z.string().optional().describe("可选：续用既有热会话租约 ID"),
+  keepAlive: z.boolean().optional().describe("可选：完成后保留热会话租约以复用 KV-Cache（默认 false，一次性任务不占热槽）"),
+});
+
+const SCOUT_RUN_ZOD = defineZodMcpTool({
+  name: "scout_run",
+  description:
+    "调用 Hub-Bot 内置并发只读代码快筛引擎执行单路（task）或多路并行扇出（tasks[]）代码定位。支持 waitMs 混合快等（默认 15000ms，传 0 立刻转后台并在整批完成时通过 <scout_results> 自动唤醒）。",
+  schema: z.object({
+    task: z.string().optional().describe("单路快筛任务说明（与 tasks 二选一）"),
+    tasks: z.array(SCOUT_TASK_ITEM_SCHEMA).optional().describe("多路并行快筛分片列表（与 task 二选一）"),
+    dir: z.string().optional().describe("可选：默认子目录路径（必须在当前 Bot 允许工作目录内）"),
+    provider: z.string().optional().describe("可选：默认 Provider 名称"),
+    model: z.string().optional().describe("可选：默认模型 ID"),
+    leaseId: z.string().optional().describe("可选：单路任务续用的热会话租约 ID"),
+    keepAlive: z.boolean().optional().describe("可选：是否保留热会话租约（默认 false）"),
+    waitMs: z
+      .number()
+      .finite()
+      .min(0, "waitMs 不能小于 0")
+      .max(120_000, "waitMs 最大 120000")
+      .optional()
+      .describe("可选：同步快等毫秒数；传 0 立即返回 batchId 转后台"),
+  }),
+});
+
+const SCOUT_STATUS_ZOD = defineZodMcpTool({
+  name: "scout_status",
+  description: "查看当前快筛引擎配置（已脱敏）、Provider 状态、双层信号量槽位、当前 Bot 热会话租约与批次进度。",
+  schema: z.object({
+    probe: z.boolean().optional().describe("可选：是否主动 GET /models 探活各 Provider（默认 false）"),
+  }),
+});
+
+const SCOUT_RELEASE_ZOD = defineZodMcpTool({
+  name: "scout_release",
+  description: "主动释放指定热会话租约（leaseId）或取消运行中的快筛批次（batchId），至少填写其一。",
+  schema: z.object({
+    leaseId: z.string().optional().describe("可选：待释放的热会话租约 ID"),
+    batchId: z.string().optional().describe("可选：待取消的快筛批次 ID"),
+  }),
+});
+
+const SCOUT_RESULT_ZOD = defineZodMcpTool({
+  name: "scout_result",
+  description: "按 batchId 兜底拉取已完成或进行中的快筛批次结果快照。",
+  schema: z.object({
+    batchId: requiredTrimmedString("batchId").describe("快筛批次 ID（如 sb-xxx）"),
+  }),
+});
+
 // Export generated tool definitions for external consumers / tests
 export const SEND_CHANNEL_REPLY_TOOL: BotMcpToolDefinition = SEND_CHANNEL_REPLY_ZOD.definition;
 export const GET_CHAT_HISTORY_TOOL: BotMcpToolDefinition = GET_CHAT_HISTORY_ZOD.definition;
@@ -417,6 +477,10 @@ export const LIST_ACTION_ITEMS_TOOL: BotMcpToolDefinition = LIST_ACTION_ITEMS_ZO
 export const CREATE_TODO_TOOL: BotMcpToolDefinition = CREATE_TODO_ZOD.definition;
 export const LIST_TODOS_TOOL: BotMcpToolDefinition = LIST_TODOS_ZOD.definition;
 export const UPDATE_TODO_TOOL: BotMcpToolDefinition = UPDATE_TODO_ZOD.definition;
+export const SCOUT_RUN_TOOL: BotMcpToolDefinition = SCOUT_RUN_ZOD.definition;
+export const SCOUT_STATUS_TOOL: BotMcpToolDefinition = SCOUT_STATUS_ZOD.definition;
+export const SCOUT_RELEASE_TOOL: BotMcpToolDefinition = SCOUT_RELEASE_ZOD.definition;
+export const SCOUT_RESULT_TOOL: BotMcpToolDefinition = SCOUT_RESULT_ZOD.definition;
 
 function cleanDirList(dirs?: string[]): string[] | undefined {
   if (!dirs) return undefined;
@@ -1327,6 +1391,113 @@ const HUB_TODOS_GROUP: BotToolGroup = {
   },
 };
 
+const HUB_SCOUT_GROUP: BotToolGroup = {
+  id: "hub-scout",
+  label: "内置并发只读代码快筛引擎",
+  isEnabled: (ctx) => ctx.manager.scout.isConfigured(),
+  listTools: (ctx) =>
+    ctx.manager.scout.isConfigured()
+      ? [SCOUT_RUN_TOOL, SCOUT_STATUS_TOOL, SCOUT_RELEASE_TOOL, SCOUT_RESULT_TOOL]
+      : [],
+  async callTool(ctx, name, args) {
+    if (
+      name !== "scout_run" &&
+      name !== "scout_status" &&
+      name !== "scout_release" &&
+      name !== "scout_result"
+    ) {
+      return null;
+    }
+
+    const lockedCheck = ctx.isHubLocked ?? isLocked;
+    const self = ctx.manager.store.getBot(ctx.botId);
+    const workspaceId = self?.workspaceId ?? ctx.manager.store.defaultWorkspaceId();
+
+    const formatToolErr = (prefix: string, err: unknown): BotMcpToolCallResult => {
+      if (err instanceof AppError) {
+        return {
+          isError: true,
+          content: [{ type: "text", text: `${prefix}: [${err.status} ${err.code}] ${err.message}` }],
+        };
+      }
+      return {
+        isError: true,
+        content: [{ type: "text", text: `${prefix}: ${err instanceof Error ? err.message : String(err)}` }],
+      };
+    };
+
+    if (name === "scout_run") {
+      if (lockedCheck()) {
+        return {
+          isError: true,
+          content: [{ type: "text", text: "发起并发快筛失败: [423 HUB_LOCKED] Hub 已锁定，禁止发起并发快筛任务" }],
+        };
+      }
+      const parsed = SCOUT_RUN_ZOD.parseArgs(args);
+      if (!parsed.ok) return parsed.error;
+      try {
+        const allowedRoots = ctx.manager.resolveBotAllowedScoutRoots(ctx.botId);
+        const originChannel = ctx.manager.getActiveTurnChannel(ctx.botId);
+        const snapshot = await ctx.manager.scout.runScout({
+          callerBotId: ctx.botId,
+          workspaceId,
+          allowedRoots,
+          originChannel,
+          ...parsed.data,
+        });
+        return { content: [{ type: "text", text: JSON.stringify(snapshot, null, 2) }] };
+      } catch (err) {
+        return formatToolErr("并发代码快筛失败", err);
+      }
+    }
+
+    if (name === "scout_status") {
+      const parsed = SCOUT_STATUS_ZOD.parseArgs(args);
+      if (!parsed.ok) return parsed.error;
+      try {
+        const status = await ctx.manager.scout.getStatus({
+          callerBotId: ctx.botId,
+          workspaceId,
+          probe: parsed.data.probe === true,
+        });
+        return { content: [{ type: "text", text: JSON.stringify(status, null, 2) }] };
+      } catch (err) {
+        return formatToolErr("获取快筛状态失败", err);
+      }
+    }
+
+    if (name === "scout_release") {
+      const parsed = SCOUT_RELEASE_ZOD.parseArgs(args);
+      if (!parsed.ok) return parsed.error;
+      try {
+        const res = ctx.manager.scout.release({
+          callerBotId: ctx.botId,
+          workspaceId,
+          leaseId: parsed.data.leaseId,
+          batchId: parsed.data.batchId,
+        });
+        return { content: [{ type: "text", text: JSON.stringify(res, null, 2) }] };
+      } catch (err) {
+        return formatToolErr("释放快筛资源失败", err);
+      }
+    }
+
+    // scout_result
+    const parsed = SCOUT_RESULT_ZOD.parseArgs(args);
+    if (!parsed.ok) return parsed.error;
+    try {
+      const batch = ctx.manager.scout.getBatchResult({
+        callerBotId: ctx.botId,
+        workspaceId,
+        batchId: parsed.data.batchId,
+      });
+      return { content: [{ type: "text", text: JSON.stringify(batch, null, 2) }] };
+    } catch (err) {
+      return formatToolErr("拉取快筛批次结果失败", err);
+    }
+  },
+};
+
 export const BOT_TOOL_GROUPS: readonly BotToolGroup[] = [
   HUB_CORE_GROUP,
   HUB_COLLAB_GROUP,
@@ -1334,6 +1505,7 @@ export const BOT_TOOL_GROUPS: readonly BotToolGroup[] = [
   HUB_SCHEDULE_GROUP,
   HUB_INBOX_GROUP,
   HUB_TODOS_GROUP,
+  HUB_SCOUT_GROUP,
   DEVTAILOR_GROUP,
   WECHAT_GROUP,
   DINGTALK_GROUP,
@@ -1342,6 +1514,7 @@ export const BOT_TOOL_GROUPS: readonly BotToolGroup[] = [
 
 export function isToolGroupEnabledForBot(ctx: BotToolContext, group: BotToolGroup): boolean {
   if (group.alwaysEnabled) return true;
+  if (group.isEnabled) return group.isEnabled(ctx);
   if (!group.channelType) return false;
   return isChannelBoundForBot(ctx.manager, ctx.botId, group.channelType);
 }

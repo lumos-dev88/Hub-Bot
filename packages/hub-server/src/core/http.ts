@@ -23,6 +23,10 @@ export type ApiErrorCode =
   | "TIMER_NOT_FOUND"
   | "ACTION_NOT_FOUND"
   | "TODO_NOT_FOUND"
+  | "SCOUT_NOT_CONFIGURED"
+  | "SCOUT_LEASE_NOT_FOUND"
+  | "LEASE_EVICTED"
+  | "SCOUT_BATCH_NOT_FOUND"
   | "BLACKBOARD_ENTRY_NOT_FOUND"
   | "TOKEN_NOT_FOUND"
   | "CHANNEL_NOT_SUPPORTED"
@@ -85,6 +89,8 @@ export class AppError extends Error {
       | "TIMER_NOT_FOUND"
       | "ACTION_NOT_FOUND"
       | "TODO_NOT_FOUND"
+      | "SCOUT_LEASE_NOT_FOUND"
+      | "SCOUT_BATCH_NOT_FOUND"
       | "BLACKBOARD_ENTRY_NOT_FOUND"
       | "TOKEN_NOT_FOUND"
       | "ROUTE_NOT_FOUND",
@@ -93,7 +99,7 @@ export class AppError extends Error {
     return new AppError(404, code, message);
   }
 
-  static conflict(code: "CONFLICT" | "BOT_PAUSED", message: string): AppError {
+  static conflict(code: "CONFLICT" | "BOT_PAUSED" | "LEASE_EVICTED", message: string): AppError {
     return new AppError(409, code, message);
   }
 

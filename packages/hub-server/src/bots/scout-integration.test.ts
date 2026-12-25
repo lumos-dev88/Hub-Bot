@@ -1,0 +1,498 @@
+import { afterEach, describe, expect, it } from "bun:test";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { BotRuntimeManager } from "./manager.js";
+import { BotStore } from "./store.js";
+import type { PromptInput } from "./types.js";
+import type { ScoutBatchSnapshot } from "./scout-pool.js";
+import type { ScoutFetchLike } from "./scout-runner.js";
+import { handleSettingsRoutes } from "../routes/settings.js";
+import { handleBotMcpRequest } from "../mcp/mcp-endpoint.js";
+import { callToolForBot, summarizeBotToolGroups } from "../mcp/tool-groups.js";
+
+const tempDirs: string[] = [];
+
+function makeTempDir(prefix: string): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop()!;
+    try {
+      fs.rmSync(dir, { recursive: true, force: true });
+    } catch {
+      // ignore
+    }
+  }
+});
+
+async function mcpPost(manager: BotRuntimeManager, botId: string, body: Record<string, unknown>) {
+  const res = await handleBotMcpRequest(
+    new Request(`http://127.0.0.1/mcp/bots/${botId}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    }),
+    `/mcp/bots/${botId}`,
+    manager,
+  );
+  return (await res!.json()) as Record<string, unknown>;
+}
+
+describe("hub-scout end-to-end integration — conditional MCP, REST settings, async scout wakeup, ephemeral vs warm leases & lifecycle cleanup", () => {
+  it("conditionally mounts hub-scout MCP tools only after configuration via PUT /api/settings/scout, redacts apiKey, and hot-reloads gate limits", async () => {
+    const hubDir = makeTempDir("hub-scout-int-cfg-");
+    const repoDir = makeTempDir("hub-scout-int-repo-");
+    fs.writeFileSync(path.join(repoDir, "index.ts"), "export const answer = 42;\n");
+
+    const store = new BotStore(hubDir);
+    const ws = store.resolveWorkspaceOrThrow();
+
+    const mockFetch: ScoutFetchLike = async (url) => {
+      if (String(url).endsWith("/models")) {
+        return Response.json({ data: [{ id: "deepseek-flash" }] });
+      }
+      return Response.json({
+        choices: [
+          {
+            message: {
+              role: "assistant",
+              content: null,
+              tool_calls: [
+                {
+                  id: "fin-1",
+                  type: "function",
+                  function: {
+                    name: "finish",
+                    arguments: JSON.stringify({ summary: "找到 answer=42 位于 index.ts:L1" }),
+                  },
+                },
+              ],
+            },
+          },
+        ],
+        usage: { prompt_tokens: 120, completion_tokens: 20, cached_tokens: 40 },
+      });
+    };
+
+    const manager = new BotRuntimeManager({
+      store,
+      isHubLocked: () => false,
+      scoutFetchImpl: mockFetch,
+      scoutCoalesceMs: 25,
+      scoutDisableRg: true,
+      log: () => {},
+      logError: () => {},
+    });
+
+    try {
+      const bot = store.createBot({
+        workspaceId: ws.id,
+        name: "架构师",
+        tier: "leader",
+        framework: "custom",
+        frameworkConfig: { workingDir: repoDir },
+      });
+
+      // 1. Before configuration: hub-scout MUST NOT appear in tools/list (zero context pollution)
+      const listBefore = (await mcpPost(manager, bot.id, {
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/list",
+      })) as { result: { tools: Array<{ name: string }> } };
+      expect(listBefore.result.tools.some((t) => t.name === "scout_run")).toBe(false);
+
+      const summaryBefore = summarizeBotToolGroups({
+        botId: bot.id,
+        manager,
+        restartHandler: () => ({ accepted: false, message: "noop" }),
+      });
+      expect(summaryBefore.find((g) => g.id === "hub-scout")).toMatchObject({ enabled: false, toolCount: 0 });
+
+      // 2. Configure & enable via PUT /api/settings/scout -> redacts apiKey & hot-reloads gate capacity
+      const putRes = await handleSettingsRoutes(
+        new Request("http://127.0.0.1/api/settings/scout", {
+          method: "PUT",
+          headers: { "Content-Type": "application/json", "X-Request-Id": "req_scout_put" },
+          body: JSON.stringify({
+            enabled: true,
+            defaultProvider: "home",
+            maxConcurrency: 4,
+            maxSessions: 2,
+            providers: [
+              {
+                name: "home",
+                baseUrl: "http://127.0.0.1:8080/v1",
+                apiKey: "sk-super-secret-scout-12345",
+                defaultModel: "deepseek-flash",
+                models: [{ id: "deepseek-flash" }],
+                maxConcurrency: 2,
+                localOnly: true,
+              },
+            ],
+          }),
+        }),
+        "/settings/scout",
+        manager,
+        "req_scout_put",
+      );
+      expect(putRes!.status).toBe(200);
+      expect(putRes!.headers.get("X-Request-Id")).toBe("req_scout_put");
+      const putText = await putRes!.text();
+      expect(putText).not.toContain("sk-super-secret-scout-12345");
+      const putJson = JSON.parse(putText) as {
+        ok: true;
+        data: { scout: { providers: Array<{ apiKeyConfigured: boolean; apiKeyPreview?: string }> }; status: { gates: { global: { max: number } } } };
+      };
+      expect(putJson.data.scout.providers[0]).toMatchObject({ apiKeyConfigured: true, apiKeyPreview: "sk-s***" });
+      expect(putJson.data.status.gates.global.max).toBe(4);
+
+      // 3. GET /api/settings/scout?probe=true probes models and stays redacted
+      const getRes = await handleSettingsRoutes(
+        new Request("http://127.0.0.1/api/settings/scout?probe=true", { method: "GET" }),
+        "/settings/scout",
+        manager,
+        "req_scout_get",
+      );
+      expect(getRes!.status).toBe(200);
+      const getText = await getRes!.text();
+      expect(getText).not.toContain("sk-super-secret-scout-12345");
+      const getJson = JSON.parse(getText) as {
+        data: { status: { providers: Array<{ probe?: { ok: boolean; modelIds?: string[] } }> } };
+      };
+      expect(getJson.data.status.providers[0]!.probe?.ok).toBe(true);
+      expect(getJson.data.status.providers[0]!.probe?.modelIds).toEqual(["deepseek-flash"]);
+
+      // 4. After configuration: hub-scout dynamically mounts all 4 tools!
+      const listAfter = (await mcpPost(manager, bot.id, {
+        jsonrpc: "2.0",
+        id: 2,
+        method: "tools/list",
+      })) as { result: { tools: Array<{ name: string }> } };
+      const toolNames = listAfter.result.tools.map((t) => t.name);
+      expect(toolNames).toContain("scout_run");
+      expect(toolNames).toContain("scout_status");
+      expect(toolNames).toContain("scout_release");
+      expect(toolNames).toContain("scout_result");
+
+      // 5. Synchronous fast-return scout_run completes within waitMs
+      const ctx = {
+        botId: bot.id,
+        manager,
+        restartHandler: () => ({ accepted: false, message: "noop" }),
+        isHubLocked: () => false,
+      };
+      const fastRes = await callToolForBot(ctx, "scout_run", {
+        task: "查找 answer 常量",
+        waitMs: 5000,
+      });
+      expect(fastRes?.isError).toBeUndefined();
+      const fastSnap = JSON.parse(fastRes!.content[0]!.text!) as ScoutBatchSnapshot;
+      expect(fastSnap.status).toBe("completed");
+      expect(fastSnap.detached).toBe(false);
+      expect(fastSnap.items[0]!.summary).toContain("index.ts:L1");
+      // One-shot task used ephemeral lane and did NOT occupy ScoutLeasePool
+      expect(fastSnap.items[0]!.laneId).toMatch(/^ephemeral-/);
+      expect(fastSnap.items[0]!.leaseId).toBeUndefined();
+      expect(manager.scout.leases.listLeases()).toHaveLength(0);
+    } finally {
+      await manager.stopAll();
+    }
+  });
+
+  it("handles waitMs=0 detached batch -> single <scout_results> wakeup on 'scout' channel (zero mailbox pollution) + L1 proactive WeChat push", async () => {
+    const hubDir = makeTempDir("hub-scout-int-async-");
+    const repoDir = makeTempDir("hub-scout-int-async-repo-");
+    fs.writeFileSync(path.join(repoDir, "a.ts"), "export const a = 1;\n");
+
+    const store = new BotStore(hubDir);
+    const ws = store.resolveWorkspaceOrThrow();
+    const receivedPrompts: Array<{ botId: string; input: PromptInput }> = [];
+    const wechatSent: Array<{ to: string; text: string }> = [];
+
+    let releaseUpstream!: () => void;
+    const upstreamGate = new Promise<void>((resolve) => {
+      releaseUpstream = resolve;
+    });
+
+    const mockFetch: ScoutFetchLike = async (_url, init) => {
+      await upstreamGate;
+      const body = JSON.parse(String(init?.body)) as { messages: Array<{ content: string }> };
+      const userPrompt = body.messages[body.messages.length - 1]?.content ?? "";
+      return Response.json({
+        choices: [
+          {
+            message: {
+              role: "assistant",
+              content: `快筛完成: ${userPrompt}`,
+            },
+          },
+        ],
+        usage: { prompt_tokens: 80, completion_tokens: 15 },
+      });
+    };
+
+    const manager: BotRuntimeManager = new BotRuntimeManager({
+      store,
+      isHubLocked: () => false,
+      scoutFetchImpl: mockFetch,
+      scoutCoalesceMs: 30,
+      scoutDisableRg: true,
+      sendWechatText: async (_base, _tok, to, text) => {
+        wechatSent.push({ to, text });
+      },
+      createAdapter: (bot) => ({
+        framework: "custom",
+        start: async () => {},
+        stop: async () => {},
+        interrupt: async () => {},
+        health: () => ({ ok: true, status: "running", sessionId: `sid-${bot.id}` }),
+        sendPrompt: async (input) => {
+          receivedPrompts.push({ botId: bot.id, input });
+          // L1 leader replies proactively to WeChat during "scout" callback turn
+          if (input.channel === "scout") {
+            const outcome = await manager.deliverToolReply(bot.id, "快筛已全部完成，结论已汇总");
+            expect(outcome.delivered).toBe(true);
+          }
+          return { finalText: "summarized", sessionId: `sid-${bot.id}` };
+        },
+      }),
+      log: () => {},
+      logError: () => {},
+    });
+
+    try {
+      const leader = store.createBot({
+        workspaceId: ws.id,
+        name: "总控Leader",
+        tier: "leader",
+        framework: "custom",
+        frameworkConfig: { workingDir: repoDir },
+      });
+      store.saveWechatAccount(leader.id, {
+        token: "wx-tok-scout",
+        baseUrl: "https://ilink.test",
+        accountId: "acc-scout",
+        userId: "boss-scout-wx",
+        savedAt: new Date().toISOString(),
+      });
+
+      manager.scout.saveConfig({
+        enabled: true,
+        defaultProvider: "home",
+        providers: [
+          {
+            name: "home",
+            baseUrl: "http://127.0.0.1:8080/v1",
+            defaultModel: "m1",
+            models: [{ id: "m1" }],
+            localOnly: true,
+          },
+        ],
+      });
+
+      const ctx = {
+        botId: leader.id,
+        manager,
+        restartHandler: () => ({ accepted: false, message: "noop" }),
+        isHubLocked: () => false,
+      };
+
+      const trickyLabel = `模块 "A" <check>`;
+      const asyncRes = await callToolForBot(ctx, "scout_run", {
+        waitMs: 0,
+        tasks: [
+          { task: "分析模块 A", label: trickyLabel },
+          { task: "分析模块 B", label: "模块 B" },
+        ],
+      });
+      expect(asyncRes?.isError).toBeUndefined();
+      const asyncSnap = JSON.parse(asyncRes!.content[0]!.text!) as ScoutBatchSnapshot;
+      expect(asyncSnap.status).toBe("running");
+      expect(asyncSnap.detached).toBe(true);
+      expect(asyncSnap.total).toBe(2);
+
+      // Release mock upstream and wait for coalesced callback wakeup
+      releaseUpstream();
+      await new Promise((r) => setTimeout(r, 90));
+      await manager.waitForIdleMailboxWakes();
+
+      // Woke leader ONCE on dedicated "scout" channel with JSON-escaped XML attributes
+      expect(receivedPrompts).toHaveLength(1);
+      expect(receivedPrompts[0]!.botId).toBe(leader.id);
+      expect(receivedPrompts[0]!.input.channel).toBe("scout");
+      expect(receivedPrompts[0]!.input.text).toContain("<scout_results ");
+      expect(receivedPrompts[0]!.input.text).toContain(`label=${JSON.stringify(trickyLabel)}`);
+      expect(receivedPrompts[0]!.input.text).toContain("快筛完成: 分析模块 A");
+      expect(receivedPrompts[0]!.input.text).toContain("快筛完成: 分析模块 B");
+
+      // ZERO mailbox pollution!
+      expect(store.countUnreadMailbox(leader.id)).toBe(0);
+      expect(store.listMailboxMessages(leader.id)).toHaveLength(0);
+
+      // L1 proactive WeChat push succeeded in "scout" callback turn!
+      expect(wechatSent).toEqual([{ to: "boss-scout-wx", text: "快筛已全部完成，结论已汇总" }]);
+
+      // scout_result retrieves the completed batch snapshot
+      const fetchedRes = await callToolForBot(ctx, "scout_result", { batchId: asyncSnap.batchId });
+      expect(fetchedRes?.isError).toBeUndefined();
+      const fetchedBatch = JSON.parse(fetchedRes!.content[0]!.text!) as ScoutBatchSnapshot;
+      expect(fetchedBatch.status).toBe("completed");
+      expect(fetchedBatch.done).toBe(2);
+    } finally {
+      await manager.stopAll();
+    }
+  });
+
+  it("preserves warm keepAlive leases across one-shot runs, supports renewal/release, cleans up on stopBot/deleteWorkspace, and enforces isLocked on scout_run", async () => {
+    const hubDir = makeTempDir("hub-scout-int-lease-");
+    const repoDir = makeTempDir("hub-scout-int-lease-repo-");
+    fs.writeFileSync(path.join(repoDir, "app.ts"), "export const v = 1;\n");
+
+    const store = new BotStore(hubDir);
+    const wsA = store.resolveWorkspaceOrThrow();
+    const wsB = store.createWorkspace({ name: "临时项目 B", rootDir: repoDir });
+    let locked = false;
+
+    const mockFetch: ScoutFetchLike = async () =>
+      Response.json({
+        choices: [{ message: { role: "assistant", content: "ok" } }],
+        usage: { prompt_tokens: 50, completion_tokens: 10 },
+      });
+
+    const manager = new BotRuntimeManager({
+      store,
+      isHubLocked: () => locked,
+      scoutFetchImpl: mockFetch,
+      scoutCoalesceMs: 20,
+      scoutDisableRg: true,
+      log: () => {},
+      logError: () => {},
+    });
+
+    try {
+      manager.scout.saveConfig({
+        enabled: true,
+        defaultProvider: "home",
+        maxSessions: 1, // Strict 1-slot warm lease pool!
+        providers: [
+          {
+            name: "home",
+            baseUrl: "http://127.0.0.1:8080/v1",
+            defaultModel: "m1",
+            models: [{ id: "m1" }],
+            localOnly: true,
+          },
+        ],
+      });
+
+      const botA = store.createBot({
+        workspaceId: wsA.id,
+        name: "BotA",
+        tier: "worker",
+        framework: "custom",
+        frameworkConfig: { workingDir: repoDir },
+      });
+      const botB = store.createBot({
+        workspaceId: wsB.id,
+        name: "BotB",
+        tier: "worker",
+        framework: "custom",
+        frameworkConfig: { workingDir: repoDir },
+      });
+
+      const ctxA = {
+        botId: botA.id,
+        manager,
+        restartHandler: () => ({ accepted: false, message: "noop" }),
+        isHubLocked: () => locked,
+      };
+      const ctxB = {
+        botId: botB.id,
+        manager,
+        restartHandler: () => ({ accepted: false, message: "noop" }),
+        isHubLocked: () => locked,
+      };
+
+      // 1. botA creates a warm lease (fills the 1/1 maxSessions pool)
+      const warmRes = await callToolForBot(ctxA, "scout_run", {
+        task: "首轮预热",
+        keepAlive: true,
+        waitMs: 3000,
+      });
+      expect(warmRes?.isError).toBeUndefined();
+      const warmSnap = JSON.parse(warmRes!.content[0]!.text!) as ScoutBatchSnapshot;
+      const leaseIdA = warmSnap.items[0]!.leaseId!;
+      expect(leaseIdA).toMatch(/^sl-/);
+      expect(warmSnap.items[0]!.laneId).toBe("lane-1");
+
+      // 2. botB runs a ONE-SHOT task (keepAlive omitted) -> uses ephemeral lane and MUST NOT evict botA's warm lease!
+      const oneShotRes = await callToolForBot(ctxB, "scout_run", {
+        task: "一次性快筛",
+        waitMs: 3000,
+      });
+      expect(oneShotRes?.isError).toBeUndefined();
+      const oneShotSnap = JSON.parse(oneShotRes!.content[0]!.text!) as ScoutBatchSnapshot;
+      expect(oneShotSnap.items[0]!.laneId).toMatch(/^ephemeral-/);
+
+      // botA's warm lease is still intact and can be renewed on the same lane-1!
+      const renewRes = await callToolForBot(ctxA, "scout_run", {
+        task: "续轮提问",
+        leaseId: leaseIdA,
+        waitMs: 3000,
+      });
+      expect(renewRes?.isError).toBeUndefined();
+      const renewSnap = JSON.parse(renewRes!.content[0]!.text!) as ScoutBatchSnapshot;
+      expect(renewSnap.items[0]!.laneId).toBe("lane-1");
+      expect(manager.scout.leases.listLeases({ ownerBotId: botA.id })[0]!.taskCount).toBe(2);
+
+      // 3. When Hub is locked: scout_run is blocked with 423 HUB_LOCKED, while scout_status & scout_release still work!
+      locked = true;
+      const lockedRun = await callToolForBot(ctxA, "scout_run", { task: "锁定期间禁止" });
+      expect(lockedRun?.isError).toBe(true);
+      expect(lockedRun?.content[0]?.text).toContain("423 HUB_LOCKED");
+
+      const statusWhileLocked = await callToolForBot(ctxA, "scout_status", {});
+      expect(statusWhileLocked?.isError).toBeUndefined();
+
+      const releaseWhileLocked = await callToolForBot(ctxA, "scout_release", { leaseId: leaseIdA });
+      expect(releaseWhileLocked?.isError).toBeUndefined();
+      expect(manager.scout.leases.listLeases()).toHaveLength(0);
+
+      // 4. stopBot releases bot's leases, and deleteWorkspace releases workspace's leases
+      locked = false;
+      const bWarm = await callToolForBot(ctxB, "scout_run", {
+        task: "项目B热会话",
+        keepAlive: true,
+        waitMs: 3000,
+      });
+      expect(bWarm?.isError).toBeUndefined();
+      expect(manager.scout.leases.listLeases({ ownerBotId: botB.id })).toHaveLength(1);
+
+      await manager.stopBot(botB.id, false);
+      expect(manager.scout.leases.listLeases({ ownerBotId: botB.id })).toHaveLength(0);
+
+      // Re-create warm lease on wsB, delete botB from store, then deleteWorkspace(wsB.id) -> cleans up wsB leases
+      const bWarm2 = await manager.scout.runScout({
+        callerBotId: botB.id,
+        workspaceId: wsB.id,
+        allowedRoots: [repoDir],
+        task: "项目B再次预热",
+        keepAlive: true,
+        waitMs: 3000,
+      });
+      expect(bWarm2.status).toBe("completed");
+      expect(manager.scout.leases.listLeases({ workspaceId: wsB.id })).toHaveLength(1);
+
+      store.deleteBot(botB.id);
+      expect(manager.deleteWorkspace(wsB.id)).toBe(true);
+      expect(manager.scout.leases.listLeases({ workspaceId: wsB.id })).toHaveLength(0);
+    } finally {
+      await manager.stopAll();
+    }
+  });
+});

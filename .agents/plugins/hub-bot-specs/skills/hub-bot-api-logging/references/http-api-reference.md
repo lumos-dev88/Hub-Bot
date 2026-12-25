@@ -45,6 +45,10 @@ export interface ApiErrorEnvelope {
 | `TIMER_NOT_FOUND` | `404` | 指定定时提醒/唤醒任务 `timerId` 不存在 |
 | `ACTION_NOT_FOUND` | `404` | 指定 L0 待我处理事项 `actionId` 不存在 |
 | `TODO_NOT_FOUND` | `404` | 指定本地轻清单待办 `todoId` 不存在 |
+| `SCOUT_NOT_CONFIGURED` | `400` | 尚未配置并启用并发代码快筛引擎（`hub-scout`） |
+| `SCOUT_LEASE_NOT_FOUND` | `404` | 指定快筛热会话租约 `leaseId` 不存在 |
+| `LEASE_EVICTED` | `409` | 指定快筛热会话租约已被回收（`lru`/`ttl`/`released`/`over_budget`/`bot_stopped`/`workspace_deleted`），需省略 `leaseId` 新开槽位 |
+| `SCOUT_BATCH_NOT_FOUND` | `404` | 指定快筛批次 `batchId` 不存在 |
 | `BLACKBOARD_ENTRY_NOT_FOUND` | `404` | 指定共享黑板 `key` 不存在 |
 | `TOKEN_NOT_FOUND` | `404` | 待吊销的 DevTailor 设备 `tokenId` 不存在 |
 | `ROUTE_NOT_FOUND` | `404` | 请求的 HTTP 方法或 API 路径未注册 |
@@ -73,6 +77,8 @@ export interface ApiErrorEnvelope {
 | `DELETE /api/workspaces/:workspaceId` | 必需 | 无（非空或最后一个项目返回 `409 CONFLICT`；成功后级联清理该项目 `actions.json`、`todos/ws-<id>.json` 与 `scope=workspace` 定时任务，严禁触碰 `personal` 数据） | `200` → `{ deleted: true, workspaceId }` |
 | `GET /api/settings/quiet-hours` | 必需 | 无 | `200` → `{ quietHours: { enabled, startHour, endHour, timezoneOffsetMinutes } }` |
 | `PUT /api/settings/quiet-hours` | 必需 | `{ enabled: boolean, startHour: 0..23, endHour: 0..23, timezoneOffsetMinutes?: -720..840 }` | `200` → `{ quietHours: QuietHoursConfig }` |
+| `GET /api/settings/scout` | 必需 | Query: `?probe=true`（可选主动探活各 Provider `/models`） | `200` → `{ scout: RedactedScoutConfig, status: ScoutStatusView }`（严禁返回明文 `apiKey`） |
+| `PUT /api/settings/scout` | 必需 | `Partial<ScoutConfig>`（省略或传 `"***"` 保留旧 `apiKey`，保存后热更新信号量与租约池上限） | `200` → `{ scout: RedactedScoutConfig, status: ScoutStatusView }` |
 
 ### 3.2 `BotRuntimeView` 脱敏视图结构
 

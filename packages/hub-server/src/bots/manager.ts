@@ -7,6 +7,7 @@
  */
 
 import crypto from "node:crypto";
+import fs from "node:fs";
 import path from "node:path";
 import { isLocked, readAuthToken } from "../core/config.js";
 import { resolveHubPort } from "../core/env.js";
@@ -31,6 +32,9 @@ import { consumePendingPostRestartHook } from "./hub-restart.js";
 import { ActionQueueStore, type ActionReplyWakeResult } from "./action-queue.js";
 import { BotStore, type ActivePairCode } from "./store.js";
 import { QuietHoursStore } from "./quiet-hours.js";
+import { ScoutService } from "./scout.js";
+import type { ScoutBatchSnapshot } from "./scout-pool.js";
+import type { ScoutFetchLike } from "./scout-runner.js";
 import { TimerScheduler, type TimerSchedulerOptions } from "./timers.js";
 import { TodoStore } from "./todos.js";
 import type {
@@ -270,6 +274,7 @@ export class BotRuntimeManager {
   readonly store: BotStore;
   readonly wechatQr: WechatQrManager;
   readonly quietHours: QuietHoursStore;
+  readonly scout: ScoutService;
   readonly timers: TimerScheduler;
   readonly actions: ActionQueueStore;
   readonly todos: TodoStore;
@@ -304,6 +309,9 @@ export class BotRuntimeManager {
     sendWechatText?: typeof sendText;
     isHubLocked?: () => boolean;
     timerOptions?: Partial<Pick<TimerSchedulerOptions, "tickIntervalMs" | "expiryWindowMs" | "now">>;
+    scoutFetchImpl?: ScoutFetchLike;
+    scoutCoalesceMs?: number;
+    scoutDisableRg?: boolean;
     maxAutoWakeHops?: number;
     maxStaffBots?: number;
     log?: (msg: string) => void;
@@ -323,6 +331,16 @@ export class BotRuntimeManager {
     this.customLogError = opts?.logError;
     this.nowFn = opts?.timerOptions?.now ?? (() => new Date());
     this.quietHours = new QuietHoursStore(this.store.hubDir);
+    this.scout = new ScoutService({
+      hubDir: this.store.hubDir,
+      isLocked: () => this.isHubLockedFn(),
+      fetchImpl: opts?.scoutFetchImpl,
+      coalesceWindowMs: opts?.scoutCoalesceMs,
+      disableRg: opts?.scoutDisableRg,
+      onBatchesReady: (botId, batches) => {
+        this.scheduleScoutWakeup(botId, batches);
+      },
+    });
     this.timers = new TimerScheduler({
       hubDir: this.store.hubDir,
       ...(opts?.timerOptions ?? {}),
@@ -795,6 +813,8 @@ export class BotRuntimeManager {
       this.store.updateBot(botId, { enabled: false });
     }
 
+    this.scout.onBotStopped(botId);
+
     const slot = this.slots.get(botId);
     if (slot) {
       slot.wechat?.stop();
@@ -824,6 +844,7 @@ export class BotRuntimeManager {
   async stopAll(): Promise<void> {
     this.shuttingDown = true;
     this.timers.stop();
+    this.scout.stop();
     const ids = [...this.slots.keys()];
     await Promise.all(ids.map((id) => this.stopBot(id, false)));
     this.slots.clear();
@@ -904,6 +925,7 @@ export class BotRuntimeManager {
     this.actions.purgeWorkspace(workspaceId);
     this.todos.purgeWorkspace(workspaceId);
     this.timers.purgeWorkspace(workspaceId);
+    this.scout.onWorkspaceDeleted(workspaceId);
     this.emitGlobalEvent({
       type: "workspace_updated",
       ts: this.nowFn().toISOString(),
@@ -1857,7 +1879,11 @@ export class BotRuntimeManager {
     const isInternal = Boolean(options?.internal);
     const statusLabel = options?.statusLabel;
     const isPeerBotChannel =
-      channel === "peer-bot" || channel === "mailbox" || channel === "timer" || channel === "action-reply";
+      channel === "peer-bot" ||
+      channel === "mailbox" ||
+      channel === "timer" ||
+      channel === "action-reply" ||
+      channel === "scout";
     const isExternalChannel = channel !== "dashboard" && !isPeerBotChannel;
     const channelEvent = isInternal ? "post_restart_hook" : "message";
     const channelBody = isExternalChannel
@@ -2136,6 +2162,8 @@ export class BotRuntimeManager {
   async deliverToolReply(botId: string, text: string): Promise<{ delivered: boolean; note: string }> {
     const bot = this.store.getBot(botId);
     if (!bot) throw AppError.notFound("BOT_NOT_FOUND", `Bot 不存在: ${botId}`);
+    this.scout.onBotStopped(botId);
+
     const slot = this.slots.get(botId);
     const turn = slot?.activeTurn;
 
@@ -2186,7 +2214,10 @@ export class BotRuntimeManager {
 
     if (turn) {
       if (
-        (turn.channel === "mailbox" || turn.channel === "timer" || turn.channel === "action-reply") &&
+        (turn.channel === "mailbox" ||
+          turn.channel === "timer" ||
+          turn.channel === "action-reply" ||
+          turn.channel === "scout") &&
         bot.tier === "leader" &&
         !this.isHubLockedFn() &&
         this.getWechatNotifyTarget(botId)
@@ -2225,6 +2256,8 @@ export class BotRuntimeManager {
     filePath: string,
     to?: string,
   ): Promise<void> {
+    this.scout.onBotStopped(botId);
+
     const slot = this.slots.get(botId);
     const runner = channel === "wechat" ? slot?.wechat : channel === "dingtalk" ? slot?.dingtalk : slot?.feishu;
     if (!runner || !runner.sendFile) {
@@ -2317,6 +2350,126 @@ export class BotRuntimeManager {
       });
       throw err;
     }
+  }
+
+  resolveBotAllowedScoutRoots(botId: string): string[] {
+    const bot = this.store.getBot(botId);
+    if (!bot) {
+      throw AppError.notFound("BOT_NOT_FOUND", `Bot 不存在: ${botId}`);
+    }
+
+    const candidates: string[] = [];
+    const selectedDirs = this.store.getSelectedDirs(botId);
+    if (selectedDirs.length > 0) {
+      candidates.push(...selectedDirs);
+    } else {
+      const projects = this.store.getProjectsState(botId).projects;
+      for (const p of projects) {
+        if (p.workingDir?.trim()) candidates.push(p.workingDir.trim());
+      }
+      if (bot.frameworkConfig.workingDir?.trim()) {
+        candidates.push(bot.frameworkConfig.workingDir.trim());
+      }
+      const ws = this.store.getWorkspace(bot.workspaceId);
+      if (ws?.rootDir?.trim()) {
+        candidates.push(ws.rootDir.trim());
+      }
+    }
+
+    const realHubDir = (() => {
+      try {
+        return fs.realpathSync(path.resolve(this.store.hubDir));
+      } catch {
+        return path.resolve(this.store.hubDir);
+      }
+    })();
+
+    const out: string[] = [];
+    const seen = new Set<string>();
+    for (const raw of candidates) {
+      const resolved = resolveWorkingDir(raw);
+      if (!resolved) continue;
+      let realPath: string;
+      try {
+        realPath = fs.realpathSync(resolved);
+      } catch {
+        realPath = path.resolve(resolved);
+      }
+      // Never include <HUB_DIR> itself or paths inside <HUB_DIR>
+      if (realPath === realHubDir || realPath.startsWith(`${realHubDir}${path.sep}`)) {
+        continue;
+      }
+      if (seen.has(realPath)) continue;
+      seen.add(realPath);
+      out.push(realPath);
+    }
+    return out;
+  }
+
+  private scheduleScoutWakeup(botId: string, batches: ScoutBatchSnapshot[]): void {
+    if (this.shuttingDown || this.isHubLockedFn() || batches.length === 0) return;
+    const bot = this.store.getBot(botId);
+    if (!bot || !bot.enabled) return;
+
+    const batchBlocks = batches
+      .map((b) => {
+        const bAttrs = [
+          `batch_id=${JSON.stringify(b.batchId)}`,
+          `status=${JSON.stringify(b.status)}`,
+          `done=${JSON.stringify(String(b.done))}`,
+          `total=${JSON.stringify(String(b.total))}`,
+          ...(b.originChannel ? [`origin_channel=${JSON.stringify(b.originChannel)}`] : []),
+        ].join(" ");
+        const itemBlocks = b.items
+          .map((item) => {
+            const iAttrs = [
+              `index=${JSON.stringify(String(item.index))}`,
+              `status=${JSON.stringify(item.status)}`,
+              ...(item.label ? [`label=${JSON.stringify(item.label)}`] : []),
+              ...(item.leaseId ? [`lease_id=${JSON.stringify(item.leaseId)}`] : []),
+              ...(item.laneId ? [`lane_id=${JSON.stringify(item.laneId)}`] : []),
+              ...(item.provider ? [`provider=${JSON.stringify(item.provider)}`] : []),
+              ...(item.model ? [`model=${JSON.stringify(item.model)}`] : []),
+            ].join(" ");
+            const body = item.status === "ok" ? (item.summary ?? "(无摘要)") : (item.error ?? "(执行失败)");
+            return `  <scout_item ${iAttrs}>\n${body}\n  </scout_item>`;
+          })
+          .join("\n");
+        return `<scout_batch ${bAttrs}>\n${itemBlocks}\n</scout_batch>`;
+      })
+      .join("\n\n");
+
+    const wakePrompt = [
+      `<scout_results bot=${JSON.stringify(bot.name)} count=${JSON.stringify(String(batches.length))}>`,
+      batchBlocks,
+      `</scout_results>`,
+    ].join("\n");
+
+    const totalItems = batches.reduce((acc, b) => acc + b.total, 0);
+    const task = (async () => {
+      try {
+        await Promise.resolve();
+        const slot = this.getOrCreateSlot(botId);
+        await slot.queue.catch(() => {});
+        if (this.shuttingDown || this.isHubLockedFn()) return;
+        const latestBot = this.store.getBot(botId);
+        if (!latestBot || !latestBot.enabled) return;
+        await this.dispatchPrompt(botId, wakePrompt, "scout", "hub-scout", undefined, undefined, {
+          displayText: `[并发代码快筛回传 · ${batches.length} 批 / ${totalItems} 项]`,
+          statusLabel: `并发快筛已完成（${totalItems} 项），正在汇总结果…`,
+        });
+      } catch (err) {
+        this.logErr(`快筛批次异步回调唤醒 Bot ${botId} 失败: ${String(err)}`, {
+          module: "scout",
+          botId,
+        });
+      }
+    })();
+
+    this.mailboxWakePromises.add(task);
+    void task.finally(() => {
+      this.mailboxWakePromises.delete(task);
+    });
   }
 
   private scheduleActionReplyWake(item: ActionItemRecord, reply: ActionItemReply): ActionReplyWakeResult {
@@ -2413,6 +2566,8 @@ export class BotRuntimeManager {
   }
 
   async interruptBot(botId: string): Promise<boolean> {
+    this.scout.onBotStopped(botId);
+
     const slot = this.slots.get(botId);
     if (!slot?.adapter) return false;
     await slot.adapter.interrupt();
@@ -2499,6 +2654,8 @@ export class BotRuntimeManager {
 
   async unbindChannel(botId: string, type: BotChannelType): Promise<BotRuntimeView> {
     if (!this.store.getBot(botId)) throw AppError.notFound("BOT_NOT_FOUND", `Bot 不存在: ${botId}`);
+    this.scout.onBotStopped(botId);
+
     const slot = this.slots.get(botId);
     if (type === "wechat" && slot?.wechat) {
       slot.wechat.stop();
