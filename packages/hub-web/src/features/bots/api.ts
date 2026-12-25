@@ -30,6 +30,7 @@ import type {
   BotRoleTier,
   BotTurnMeta,
   BotWakeSource,
+  DirectChatPolicy,
   MailboxMessageKind,
   SwarmTaskRecord,
   SwarmTaskStatus,
@@ -572,12 +573,16 @@ export async function apiStreamBotMessage(
   text: string,
   onEvent: (ev: BotStreamEvent) => void,
   signal?: AbortSignal,
+  directPolicy?: DirectChatPolicy,
 ): Promise<void> {
   const res = await fetch(apiUrl(`/bots/${encodeURIComponent(botId)}/chat/stream`), {
     method: "POST",
     credentials: credentialsMode(),
     headers: authHeaders({ "Content-Type": "application/json" }),
-    body: JSON.stringify({ text }),
+    body: JSON.stringify({
+      text,
+      ...(directPolicy ? { directPolicy } : {}),
+    }),
     signal,
   });
 
@@ -705,13 +710,72 @@ export interface BotWsHandlers {
 }
 
 export interface BotWsHandle {
-  send: (text: string, deliveryMode?: "queue" | "steer") => boolean;
+  send: (
+    text: string,
+    deliveryMode?: "queue" | "steer",
+    directPolicy?: DirectChatPolicy,
+  ) => boolean;
   interrupt: () => boolean;
   cancelQueue: (queueId: string) => boolean;
   clearQueue: () => boolean;
   resumeQueue: () => boolean;
   sendQueueNow: (queueId: string) => boolean;
   close: () => void;
+}
+
+export async function enqueueBotMessage(
+  botId: string,
+  text: string,
+  deliveryMode?: "queue" | "steer",
+  directPolicy?: DirectChatPolicy,
+): Promise<BotQueueStateResponse> {
+  return await botFetch<BotQueueStateResponse>(
+    `/bots/${encodeURIComponent(botId)}/queue`,
+    {
+      method: "POST",
+      body: JSON.stringify({
+        text,
+        ...(deliveryMode ? { deliveryMode } : {}),
+        ...(directPolicy ? { directPolicy } : {}),
+      }),
+    },
+  );
+}
+
+export interface BotEscalationPayload {
+  messageId?: string;
+  subject?: string;
+  summary?: string;
+  deliveryMode?: "wakeup" | "passive";
+}
+
+export interface BotEscalationChainItem {
+  botId: string;
+  name: string;
+  tier: BotRoleTier;
+}
+
+export interface BotEscalationResponse {
+  mail: BotMailboxMessage;
+  delivered: boolean;
+  waking: boolean;
+  superiorBotId: string;
+  superiorBotName: string;
+  superiorTier: BotRoleTier;
+  chain: BotEscalationChainItem[];
+}
+
+export async function escalateBotMessage(
+  botId: string,
+  payload: BotEscalationPayload,
+): Promise<BotEscalationResponse> {
+  return await botFetch<BotEscalationResponse>(
+    `/bots/${encodeURIComponent(botId)}/escalate`,
+    {
+      method: "POST",
+      body: JSON.stringify(payload),
+    },
+  );
 }
 
 export async function apiCancelQueuedMessage(
@@ -804,8 +868,13 @@ export function connectBotWs(botId: string, handlers: BotWsHandlers): BotWsHandl
 
   open();
   return {
-    send: (text, deliveryMode) =>
-      transmit({ type: "send", text, ...(deliveryMode ? { deliveryMode } : {}) }),
+    send: (text, deliveryMode, directPolicy) =>
+      transmit({
+        type: "send",
+        text,
+        ...(deliveryMode ? { deliveryMode } : {}),
+        ...(directPolicy ? { directPolicy } : {}),
+      }),
     interrupt: () => transmit({ type: "interrupt" }),
     cancelQueue: (queueId) => transmit({ type: "queue_cancel", queueId }),
     clearQueue: () => transmit({ type: "queue_clear" }),

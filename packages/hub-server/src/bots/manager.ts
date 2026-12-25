@@ -85,6 +85,9 @@ import type {
   BotTurnMeta,
   BotTurnVerdict,
   BotWakeSource,
+  DirectChatPolicy,
+  EscalationChainNode,
+  EscalationTargetView,
   HubGlobalEvent,
   LinkedTasksRollup,
   MailboxDeliveryMode,
@@ -147,6 +150,23 @@ export interface SendMailboxResult {
   message: BotMailboxMessage;
   autoWakeScheduled: boolean;
   wakeSkippedReason?: string;
+}
+
+export interface EscalateToSuperiorInput {
+  messageId?: string;
+  subject?: string;
+  summary?: string;
+  deliveryMode?: MailboxDeliveryMode;
+}
+
+export interface EscalateToSuperiorResult {
+  mail: BotMailboxMessage;
+  delivered: boolean;
+  waking: boolean;
+  superiorBotId: string;
+  superiorBotName: string;
+  superiorTier: BotRoleTier;
+  chain: EscalationChainNode[];
 }
 
 export interface RecruitAgentInput {
@@ -413,6 +433,63 @@ interface ActiveMailboxWaiter {
   resolve: (result: { timedOut: boolean; interrupted?: boolean; messages: BotMailboxMessage[] }) => void;
   timer: ReturnType<typeof setTimeout>;
   keepaliveTimer: ReturnType<typeof setInterval>;
+}
+
+const FILE_WRITE_TOOL_NAMES = new Set([
+  "edit_file",
+  "write_file",
+  "write_to_file",
+  "replace_file_content",
+  "multi_replace_file_content",
+  "apply_patch",
+  "str_replace",
+  "edit",
+  "write",
+  "notebookedit",
+  "create_file",
+  "delete_file",
+  "rename_file",
+  "patch_file",
+]);
+
+export function isFileWriteToolName(rawName: string): boolean {
+  const trimmed = (rawName ?? "").trim();
+  if (!trimmed) return false;
+  const afterSlashOrColon = trimmed.split(/[:/]/).pop() ?? trimmed;
+  const base = afterSlashOrColon.includes("__")
+    ? (afterSlashOrColon.split("__").pop() ?? afterSlashOrColon)
+    : afterSlashOrColon;
+  return FILE_WRITE_TOOL_NAMES.has(base.toLowerCase());
+}
+
+export function buildDirectChatOrgPolicyBlock(params: {
+  bot: BotRecord;
+  target: EscalationTargetView;
+  policy: DirectChatPolicy;
+}): string {
+  const { bot, target, policy } = params;
+  const chainText = target.chain.map((n) => `${n.name}(${n.tier})`).join(" -> ");
+  const attrs = [
+    `bot=${JSON.stringify(bot.name)}`,
+    `tier=${JSON.stringify(bot.tier)}`,
+    `superior=${JSON.stringify(target.superiorBotName)}`,
+    `superior_id=${JSON.stringify(target.superiorBotId)}`,
+    `superior_tier=${JSON.stringify(target.superiorTier)}`,
+    `policy=${JSON.stringify(policy)}`,
+    `chain=${JSON.stringify(chainText)}`,
+  ].join(" ");
+
+  const policyRule =
+    policy === "direct_execute"
+      ? `【特批直做 · direct_execute】本轮已获老板特批授权直接执行修改与验证；完成后务必调用 send_message(to=${JSON.stringify(target.superiorBotName)}, kind="report", deliveryMode="passive") 向直属上级静默同步变更文件与结论，确保项目信息不失联。`
+      : `【默认先报后做 · report_first】只读调研、查代码、出方案可直接回复老板；若涉及方案拍板、修改代码、立项或跨模块同步，默认不要直接改文件，请先调用 send_message(to=${JSON.stringify(target.superiorBotName)}, kind="proposal", deliveryMode="wakeup") 上报上级统筹后再回复老板。仅当老板本轮明确要求直接修改时可执行修改，并务必补发 send_message(to=${JSON.stringify(target.superiorBotName)}, kind="report", deliveryMode="passive") 静默报备。`;
+
+  return [
+    `<team_context ${attrs}>`,
+    `你的汇报链：${bot.name}(${bot.tier}) -> ${chainText}`,
+    policyRule,
+    `</team_context>`,
+  ].join("\n");
 }
 
 function buildPassiveMailboxUpdatesBlock(messages: BotMailboxMessage[]): string {
@@ -3056,6 +3133,147 @@ export class BotRuntimeManager {
     };
   }
 
+  // ── Cross-Tier Direct Chat Escalation & Sync Protocol (HUB-9) ─────────────
+
+  resolveEscalationTarget(botId: string): EscalationTargetView | null {
+    const bot = this.store.getBot(botId);
+    if (!bot || bot.tier === "leader") return null;
+
+    const wsBots = this.store.listBots(bot.workspaceId);
+    const byId = new Map(wsBots.map((b) => [b.id, b]));
+
+    let superior: BotRecord | null = null;
+    if (bot.reportsTo?.trim()) {
+      const direct = byId.get(bot.reportsTo.trim());
+      if (direct && direct.enabled && direct.id !== bot.id) {
+        superior = direct;
+      }
+    }
+    if (!superior) {
+      superior = wsBots.find((b) => b.tier === "leader" && b.enabled && b.id !== bot.id) ?? null;
+    }
+    if (!superior) return null;
+
+    const chain: EscalationChainNode[] = [];
+    const visited = new Set<string>([bot.id]);
+    let cur: BotRecord | undefined = superior;
+    while (cur && !visited.has(cur.id)) {
+      visited.add(cur.id);
+      chain.push({ botId: cur.id, name: cur.name, tier: cur.tier });
+      if (!cur.reportsTo?.trim()) break;
+      const next = byId.get(cur.reportsTo.trim());
+      if (!next || !next.enabled) break;
+      cur = next;
+    }
+
+    return {
+      superiorBotId: superior.id,
+      superiorBotName: superior.name,
+      superiorTier: superior.tier,
+      chain,
+    };
+  }
+
+  buildOrgMcpInstructions(botId: string): string | undefined {
+    const target = this.resolveEscalationTarget(botId);
+    if (!target) return undefined;
+    const bot = this.store.getBot(botId);
+    if (!bot) return undefined;
+    const chainText = target.chain.map((n) => `${n.name}(${n.tier})`).join(" -> ");
+    return (
+      `【组织协作与上报契约】你是 ${bot.name}（tier=${bot.tier}${bot.roleTitle ? ` · ${bot.roleTitle}` : ""}），直属上级：${target.superiorBotName}（${target.superiorTier}，汇报链：${chainText}）。` +
+      `在人类直聊场景中：只读调研与方案讨论可直接回复；涉及改代码、拍板立项或跨模块同步时，默认先调用 send_message(to=${JSON.stringify(target.superiorBotName)}, kind="proposal", deliveryMode="wakeup") 上报上级统筹；特批直做完成修改后，务必补发 send_message(to=${JSON.stringify(target.superiorBotName)}, kind="report", deliveryMode="passive") 静默同步变更。`
+    );
+  }
+
+  escalateToSuperior(botId: string, input: EscalateToSuperiorInput): EscalateToSuperiorResult {
+    if (this.isHubLockedFn()) {
+      throw AppError.locked("Hub 当前处于紧急锁定状态，禁止向上级转报提案");
+    }
+    const bot = this.store.getBot(botId);
+    if (!bot) {
+      throw AppError.notFound("BOT_NOT_FOUND", `Bot 不存在: ${botId}`);
+    }
+    const target = this.resolveEscalationTarget(botId);
+    if (!target) {
+      throw AppError.badRequest(
+        "当前 Bot 无可转报的活跃上级（L1 领导人或项目内无已启用的上级）",
+        "VALIDATION_ERROR",
+        { field: "botId" },
+      );
+    }
+
+    const messageId = input.messageId?.trim() || "";
+    const summary = input.summary?.trim() || "";
+    if (!messageId && !summary) {
+      throw AppError.badRequest("messageId 与 summary 至少填写一个", "VALIDATION_ERROR", {
+        field: "summary",
+      });
+    }
+    if (summary.length > 4000) {
+      throw AppError.badRequest("summary 长度不能超过 4000 字符", "VALIDATION_ERROR", {
+        field: "summary",
+      });
+    }
+    if (input.subject !== undefined && input.subject.trim().length > 120) {
+      throw AppError.badRequest("subject 长度不能超过 120 字符", "VALIDATION_ERROR", {
+        field: "subject",
+      });
+    }
+
+    let referencedText = "";
+    if (messageId) {
+      const recent = this.store.listMessages(botId, 200);
+      const hit = recent.find((m) => m.id === messageId);
+      if (!hit) {
+        throw AppError.badRequest(`未在最近 200 条记录中找到指定 messageId: ${messageId}`, "VALIDATION_ERROR", {
+          field: "messageId",
+        });
+      }
+      referencedText = (hit.text ?? "").trim();
+    }
+
+    const firstLineSource = summary || referencedText || "直聊方案转报";
+    const derivedSubject =
+      input.subject?.trim() ||
+      `[直聊转报 · ${bot.name}] ${firstLineSource.split("\n")[0]!.replace(/\s+/g, " ").trim()}`.slice(0, 120);
+
+    const bodyParts = [
+      `来源 Bot: ${bot.name}（${bot.id} · tier=${bot.tier}${bot.roleTitle ? ` · ${bot.roleTitle}` : ""}）`,
+      ...(summary ? [`补充说明:\n${summary}`] : []),
+      ...(referencedText ? [`引用直聊内容（messageId=${messageId}）:\n${referencedText}`] : []),
+    ];
+    const body = bodyParts.join("\n\n").slice(0, 4000);
+
+    const deliveryMode: MailboxDeliveryMode = input.deliveryMode ?? "wakeup";
+    const mailRes = this.sendMailboxMessage({
+      fromBotId: bot.id,
+      to: target.superiorBotId,
+      kind: "proposal",
+      deliveryMode,
+      subject: derivedSubject,
+      body,
+      guidedDirs: this.store.getSelectedDirs(bot.id),
+    });
+
+    this.logInfo("已执行直聊确定性转报上级", {
+      botId: bot.id,
+      superiorBotId: target.superiorBotId,
+      deliveryMode,
+      waking: mailRes.autoWakeScheduled,
+    });
+
+    return {
+      mail: mailRes.message,
+      delivered: true,
+      waking: mailRes.autoWakeScheduled,
+      superiorBotId: target.superiorBotId,
+      superiorBotName: target.superiorBotName,
+      superiorTier: target.superiorTier,
+      chain: target.chain,
+    };
+  }
+
   // ── Per-Bot Follow-up Message Queue (Orca-style queue & steer) ────────────
 
   getBotQueueState(botId: string): {
@@ -3085,6 +3303,7 @@ export class BotRuntimeManager {
     text: string,
     deliveryMode: "queue" | "steer" = "queue",
     sender = "dashboard-user",
+    directPolicy?: DirectChatPolicy,
   ): { queued: boolean; item?: BotQueuedMessageRecord } {
     const bot = this.store.getBot(botId);
     if (!bot) throw AppError.notFound("BOT_NOT_FOUND", `Bot 不存在: ${botId}`);
@@ -3096,7 +3315,15 @@ export class BotRuntimeManager {
     const isBusy = slot.activeTurns > 0 || slot.drainingQueue;
 
     if (!isBusy && slot.queuedMessages.length === 0 && !slot.queuePausedReason) {
-      void this.dispatchPrompt(botId, trimmed, "dashboard", sender).catch(() => {});
+      void this.dispatchPrompt(
+        botId,
+        trimmed,
+        "dashboard",
+        sender,
+        undefined,
+        undefined,
+        directPolicy ? { directPolicy } : undefined,
+      ).catch(() => {});
       return { queued: false };
     }
 
@@ -3106,6 +3333,7 @@ export class BotRuntimeManager {
       channel: "dashboard",
       sender,
       deliveryMode,
+      ...(directPolicy ? { directPolicy } : {}),
       queuedAt: this.nowFn().toISOString(),
     };
 
@@ -3227,7 +3455,15 @@ export class BotRuntimeManager {
         slot.drainingQueue = false;
         return;
       }
-      void this.dispatchPrompt(botId, next.text, next.channel, next.sender)
+      void this.dispatchPrompt(
+        botId,
+        next.text,
+        next.channel,
+        next.sender,
+        undefined,
+        undefined,
+        next.directPolicy ? { directPolicy: next.directPolicy } : undefined,
+      )
         .catch(() => {})
         .finally(() => {
           slot.drainingQueue = false;
@@ -3259,6 +3495,7 @@ export class BotRuntimeManager {
       context?: BotMessageContext;
       scopedDirsOverride?: string[];
       readOnlyScope?: boolean;
+      directPolicy?: DirectChatPolicy;
       callChain?: string[];
       collab?: BotCollabSummary;
       mailHopCount?: number;
@@ -3310,6 +3547,23 @@ export class BotRuntimeManager {
           ? this.scout.buildPromptHint(bot.workspaceId)
           : undefined;
       const scopeBlock = buildWorkspaceScopeBlock(editableDirs, readOnlyScope, scoutHint);
+
+      const isHumanDirectChat = !isInternal && !isPeerBotChannel;
+      const escalationTarget = isHumanDirectChat ? this.resolveEscalationTarget(botId) : null;
+      const effectiveDirectPolicy: DirectChatPolicy = options?.directPolicy ?? "report_first";
+      const directChatOrgBlock = escalationTarget
+        ? buildDirectChatOrgPolicyBlock({
+            bot: this.store.getBot(botId) ?? bot,
+            target: escalationTarget,
+            policy: effectiveDirectPolicy,
+          })
+        : "";
+      const adapterReadOnlyScope =
+        readOnlyScope ||
+        (isHumanDirectChat &&
+          escalationTarget !== null &&
+          effectiveDirectPolicy === "report_first" &&
+          bot.framework === "codex");
 
       let onboardingBlock = "";
       let announcementsBlock = "";
@@ -3370,7 +3624,14 @@ export class BotRuntimeManager {
         }
       }
 
-      const promptText = [scopeBlock, onboardingBlock, announcementsBlock, passiveMailboxBlock, channelBody]
+      const promptText = [
+        scopeBlock,
+        directChatOrgBlock,
+        onboardingBlock,
+        announcementsBlock,
+        passiveMailboxBlock,
+        channelBody,
+      ]
         .filter(Boolean)
         .join("\n\n");
       const callChain = options?.callChain ?? [botId];
@@ -3588,8 +3849,8 @@ export class BotRuntimeManager {
             channel,
             sender,
             primaryWorkingDir,
-            editableDirs: readOnlyScope ? [] : editableDirs,
-            readOnlyScope,
+            editableDirs: adapterReadOnlyScope ? [] : editableDirs,
+            readOnlyScope: adapterReadOnlyScope,
           },
           handleEvent,
         );
@@ -3662,6 +3923,50 @@ export class BotRuntimeManager {
         }
         slot.lastError = upstreamErrorCheck.isError ? upstreamErrorCheck.summary : undefined;
         this.emitBotEvent(botId, { type: "turn_end", botId, botMessage });
+
+        // HUB-9 Post-turn silent sync fallback: if a non-leader executed file-write tools during
+        // a human direct chat without notifying their superior, automatically send a passive report.
+        if (
+          turnVerdict === "completed" &&
+          isHumanDirectChat &&
+          escalationTarget !== null &&
+          !this.isHubLockedFn() &&
+          !this.shuttingDown &&
+          !turn.sentMailRecipients.has(escalationTarget.superiorBotId)
+        ) {
+          const writeTools = turn.tools.filter((t) => t.status === "done" && isFileWriteToolName(t.name));
+          if (writeTools.length > 0) {
+            try {
+              const toolNames = [...new Set(writeTools.map((t) => t.name))].join(", ");
+              const syncBody = [
+                `来源 Bot: ${bot.name}（tier=${bot.tier}）在人类直聊回合中执行了文件写操作且未主动向你同步，系统已自动补发静默报备：`,
+                `写工具调用（${writeTools.length} 次）: ${toolNames}`,
+                `直聊请求摘要: ${text.replace(/\s+/g, " ").trim().slice(0, 300)}`,
+                `回复结论摘要: ${finalText.replace(/\s+/g, " ").trim().slice(0, 600)}`,
+              ].join("\n");
+              this.sendMailboxMessage({
+                fromBotId: bot.id,
+                to: escalationTarget.superiorBotId,
+                kind: "report",
+                deliveryMode: "passive",
+                subject: `[直聊变更同步] ${bot.name} 修改了工作区文件`,
+                body: syncBody,
+                guidedDirs: editableDirs,
+              });
+              this.logInfo("直聊写文件未主动同步上级，已自动补发 passive 变更报备", {
+                botId: bot.id,
+                superiorBotId: escalationTarget.superiorBotId,
+                writeToolCount: writeTools.length,
+              });
+            } catch (syncErr) {
+              this.logErr(`直聊写文件自动同步报备失败（已隔离不影响主回合）: ${String(syncErr)}`, {
+                botId: bot.id,
+                superiorBotId: escalationTarget.superiorBotId,
+              });
+            }
+          }
+        }
+
         options?.onTurnSettled?.({
           outcome: "ok",
           finalText,

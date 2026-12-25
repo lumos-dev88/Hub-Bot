@@ -63,7 +63,9 @@ export async function handleBotMcpRequest(
     case "initialize": {
       const bot = manager.store.getBot(botId);
       const workspaceId = bot?.workspaceId ?? manager.store.defaultWorkspaceId();
-      const instructions = manager.scout.buildMcpInstructions(workspaceId);
+      const orgInstructions = manager.buildOrgMcpInstructions(botId);
+      const scoutInstructions = manager.scout.buildMcpInstructions(workspaceId);
+      const instructions = [orgInstructions, scoutInstructions].filter(Boolean).join("\n\n") || undefined;
       return jsonRpcOk(msg.id, {
         protocolVersion: MCP_PROTOCOL_VERSION,
         capabilities: { tools: {} },

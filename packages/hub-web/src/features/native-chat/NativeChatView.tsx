@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { ArrowDown } from "lucide-react";
 import { Skeleton } from "@/components/ui/skeleton";
-import type { BotConfig, BotMessage, BotProject } from "../bots/catalog";
+import type { BotConfig, BotMessage, BotProject, DirectChatPolicy } from "../bots/catalog";
 import { EMPTY_QUEUE, useBotsStore } from "../bots/useBotsStore";
 import { isNearBottom } from "./autoscroll";
 import { computeThreadContinuity, resolveMessageEvent } from "./messageClassification";
@@ -27,6 +27,7 @@ export interface NativeChatViewProps {
   botId: string;
   botName: string;
   botRoleSubtitle?: string;
+  superiorName?: string;
   modelLabel?: string;
   messages: BotMessage[];
   projects?: BotProject[];
@@ -34,7 +35,12 @@ export interface NativeChatViewProps {
   teammates?: BotConfig[];
   isLoading?: boolean;
   isDisabled?: boolean;
-  onSend: (text: string, deliveryMode?: "queue" | "steer") => void;
+  onSend: (
+    text: string,
+    deliveryMode?: "queue" | "steer",
+    directPolicy?: DirectChatPolicy,
+  ) => void;
+  onEscalate?: (messageId: string) => Promise<void>;
   onInterrupt: () => void;
   onToggleProject?: (projectId: string) => void;
   onClearProjects?: () => void;
@@ -52,6 +58,7 @@ export function NativeChatView({
   botId,
   botName,
   botRoleSubtitle,
+  superiorName,
   modelLabel,
   messages,
   projects = [],
@@ -60,6 +67,7 @@ export function NativeChatView({
   isLoading = false,
   isDisabled = false,
   onSend,
+  onEscalate,
   onInterrupt,
   onToggleProject,
   onClearProjects,
@@ -68,6 +76,7 @@ export function NativeChatView({
   const scrollContainerRef = useRef<HTMLDivElement>(null);
   const autoFollowRef = useRef(true);
   const [showJumpToLatest, setShowJumpToLatest] = useState(false);
+  const [escalatedKeys, setEscalatedKeys] = useState<ReadonlySet<string>>(() => new Set());
 
   // Narrow subscriptions: only boolean/count flags at viewport level; full text stays inside LiveTurnRow
   const isStreaming = useBotsStore((s) => Boolean(s.streamStateByBot[botId]?.isStreaming));
@@ -159,13 +168,28 @@ export function NativeChatView({
   );
 
   const handleSendWithScroll = useCallback(
-    (text: string, deliveryMode?: "queue" | "steer") => {
+    (text: string, deliveryMode?: "queue" | "steer", directPolicy?: DirectChatPolicy) => {
       autoFollowRef.current = true;
       setShowJumpToLatest(false);
-      onSend(text, deliveryMode);
+      onSend(text, deliveryMode, directPolicy);
       requestAnimationFrame(() => scrollToBottom("smooth"));
     },
     [onSend, scrollToBottom],
+  );
+
+  const handleEscalateTracked = useCallback(
+    async (messageId: string) => {
+      if (!onEscalate) return;
+      await onEscalate(messageId);
+      const key = `${botId}:${messageId}`;
+      setEscalatedKeys((prev) => {
+        if (prev.has(key)) return prev;
+        const next = new Set(prev);
+        next.add(key);
+        return next;
+      });
+    },
+    [botId, onEscalate],
   );
 
   const lastMessageId = useMemo(() => messages.at(-1)?.id ?? null, [messages]);
@@ -257,6 +281,9 @@ export function NativeChatView({
                         message={message}
                         canRetry={message.role === "bot" && message.id === lastMessageId && !isStreaming}
                         onRetry={handleRetry}
+                        superiorName={superiorName}
+                        isEscalated={escalatedKeys.has(`${botId}:${message.id}`)}
+                        onEscalate={onEscalate ? handleEscalateTracked : undefined}
                         chainTaskId={continuity?.threadTaskId}
                         chainStart={continuity?.isChainStart}
                         chainConnectsPrev={continuity?.connectsPrev}
@@ -303,7 +330,9 @@ export function NativeChatView({
             onSendNow={(queueId) => sendQueuedMessageNow(botId, queueId)}
           />
           <NativeComposer
+            botId={botId}
             botName={botName}
+            superiorName={superiorName}
             modelLabel={modelLabel}
             isDisabled={isDisabled}
             isStreaming={isStreaming}

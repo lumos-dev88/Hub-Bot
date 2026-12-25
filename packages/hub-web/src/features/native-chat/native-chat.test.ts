@@ -1,6 +1,14 @@
-import { describe, expect, it } from "bun:test";
-import type { ServerBotMessage } from "../bots/api";
-import type { BotMessage } from "../bots/catalog";
+import { afterEach, describe, expect, it } from "bun:test";
+import {
+  enqueueBotMessage,
+  escalateBotMessage,
+  type ServerBotMessage,
+} from "../bots/api";
+import {
+  resolveEscalationSuperior,
+  type BotConfig,
+  type BotMessage,
+} from "../bots/catalog";
 import { EMPTY_STREAM, mapServerMessage } from "../bots/useBotsStore";
 import {
   deriveActiveTurnLine,
@@ -382,5 +390,208 @@ describe("HUB-8 P2 — message source classification, legacy fallback, continuit
     expect(resolved.sourceLabel).toBe("队友来信 · 项目架构师");
     expect(resolved.threadTaskId).toBe("task-my2mkn2e-b87779");
     expect(resolved.summary).toBe("[Phase 5] 项目内置 AI 可定义多维表格引擎");
+  });
+});
+
+function makeBot(overrides: Partial<BotConfig> & { id: string }): BotConfig {
+  return {
+    workspaceId: "ws-hub",
+    name: `Bot ${overrides.id}`,
+    description: "",
+    tier: "worker",
+    framework: "antigravity",
+    frameworkConfig: {},
+    channels: [],
+    status: "running",
+    enabled: true,
+    avatarSeed: 1,
+    avatarShape: "orbit",
+    createdAt: "2026-12-25T00:00:00.000Z",
+    updatedAt: "2026-12-25T00:00:00.000Z",
+    messages: [],
+    ...overrides,
+  };
+}
+
+describe("HUB-9 — resolveEscalationSuperior & queue/escalate API contracts", () => {
+  const originalFetch = globalThis.fetch;
+
+  afterEach(() => {
+    globalThis.fetch = originalFetch;
+  });
+
+  it("resolves escalation superior strictly within same workspace with leader fallback", () => {
+    const leaderA = makeBot({ id: "l1-a", name: "架构师A", tier: "leader", workspaceId: "ws-a" });
+    const leadA = makeBot({
+      id: "l2-a",
+      name: "前端主管A",
+      tier: "lead",
+      workspaceId: "ws-a",
+      reportsTo: "l1-a",
+    });
+    const pausedLeadA = makeBot({
+      id: "l2-paused",
+      name: "暂停主管",
+      tier: "lead",
+      workspaceId: "ws-a",
+      enabled: false,
+      status: "paused",
+    });
+    const workerReportsToLead = makeBot({
+      id: "w-1",
+      name: "前端员工",
+      tier: "worker",
+      workspaceId: "ws-a",
+      reportsTo: "l2-a",
+    });
+    const workerReportsToPaused = makeBot({
+      id: "w-2",
+      name: "后端员工",
+      tier: "worker",
+      workspaceId: "ws-a",
+      reportsTo: "l2-paused",
+    });
+    const workerCrossWsRef = makeBot({
+      id: "w-3",
+      name: "跨项目引用员工",
+      tier: "worker",
+      workspaceId: "ws-b",
+      reportsTo: "l2-a", // points to ws-a — must NOT leak across workspaces!
+    });
+    const workerAlone = makeBot({
+      id: "w-alone",
+      name: "孤立员工",
+      tier: "worker",
+      workspaceId: "ws-c",
+    });
+    const selfRefWorker = makeBot({
+      id: "w-self",
+      name: "自引用",
+      tier: "worker",
+      workspaceId: "ws-c",
+      reportsTo: "w-self",
+    });
+
+    const pool = [
+      leaderA,
+      leadA,
+      pausedLeadA,
+      workerReportsToLead,
+      workerReportsToPaused,
+      workerCrossWsRef,
+      workerAlone,
+      selfRefWorker,
+    ];
+
+    // 1) L1 leader always returns null
+    expect(resolveEscalationSuperior(leaderA, pool)).toBeNull();
+    // 2) Same-workspace enabled reportsTo takes priority over leader
+    expect(resolveEscalationSuperior(workerReportsToLead, pool)?.id).toBe("l2-a");
+    // 3) Lead reporting to L1 resolves to L1
+    expect(resolveEscalationSuperior(leadA, pool)?.id).toBe("l1-a");
+    // 4) Disabled reportsTo falls back to same-workspace enabled leader
+    expect(resolveEscalationSuperior(workerReportsToPaused, pool)?.id).toBe("l1-a");
+    // 5) Cross-workspace isolation: ws-b has no leader and cannot resolve ws-a's l2-a
+    expect(resolveEscalationSuperior(workerCrossWsRef, pool)).toBeNull();
+    // 6) No enabled superior or self-reference returns null
+    expect(resolveEscalationSuperior(workerAlone, pool)).toBeNull();
+    expect(resolveEscalationSuperior(selfRefWorker, pool)).toBeNull();
+  });
+
+  it("passes directPolicy in enqueueBotMessage and unwraps escalateBotMessage ApiEnvelope", async () => {
+    const requests: Array<{ url: string; method?: string; body?: unknown }> = [];
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url =
+        typeof input === "string"
+          ? input
+          : input instanceof URL
+            ? input.toString()
+            : input.url;
+      const body = typeof init?.body === "string" ? JSON.parse(init.body) : undefined;
+      requests.push({ url, method: init?.method, body });
+
+      if (url === "/api/bots/bot-fe/queue") {
+        return Response.json({
+          ok: true,
+          requestId: "req-q-1",
+          data: {
+            items: [
+              {
+                id: "q-1",
+                text: "特批直接修",
+                channel: "dashboard",
+                sender: "owner",
+                deliveryMode: "steer",
+                directPolicy: "direct_execute",
+                queuedAt: "2026-12-25T14:35:00.000Z",
+              },
+            ],
+            pausedReason: null,
+          },
+        });
+      }
+
+      if (url === "/api/bots/bot-fe/escalate") {
+        return Response.json(
+          {
+            ok: true,
+            requestId: "req-esc-1",
+            data: {
+              mail: {
+                id: "mail-1",
+                ts: "2026-12-25T14:36:00.000Z",
+                fromBotId: "bot-fe",
+                fromBotName: "hub前端",
+                fromTier: "worker",
+                toBotId: "bot-l1",
+                toBotName: "项目架构师",
+                kind: "proposal",
+                subject: "前端方案转报",
+                body: "已整理完方案",
+                hopCount: 1,
+                status: "unread",
+              },
+              delivered: true,
+              waking: true,
+              superiorBotId: "bot-l1",
+              superiorBotName: "项目架构师",
+              superiorTier: "leader",
+              chain: [{ botId: "bot-l1", name: "项目架构师", tier: "leader" }],
+            },
+          },
+          { status: 201 },
+        );
+      }
+
+      throw new Error(`Unexpected URL: ${url}`);
+    }) as typeof fetch;
+
+    const queueRes = await enqueueBotMessage("bot-fe", "特批直接修", "steer", "direct_execute");
+    expect(queueRes.items[0]?.directPolicy).toBe("direct_execute");
+    expect(requests[0]).toEqual({
+      url: "/api/bots/bot-fe/queue",
+      method: "POST",
+      body: {
+        text: "特批直接修",
+        deliveryMode: "steer",
+        directPolicy: "direct_execute",
+      },
+    });
+
+    const escRes = await escalateBotMessage("bot-fe", {
+      messageId: "msg-42",
+      deliveryMode: "wakeup",
+    });
+    expect(escRes.delivered).toBe(true);
+    expect(escRes.waking).toBe(true);
+    expect(escRes.superiorBotName).toBe("项目架构师");
+    expect(requests[1]).toEqual({
+      url: "/api/bots/bot-fe/escalate",
+      method: "POST",
+      body: {
+        messageId: "msg-42",
+        deliveryMode: "wakeup",
+      },
+    });
   });
 });

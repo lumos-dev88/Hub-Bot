@@ -18,6 +18,7 @@ import {
   AgentFrameworkSchema,
   BotFrameworkConfigSchema,
   BotRoleTierSchema,
+  DirectChatPolicySchema,
   MailboxMessageKindSchema,
   RecruitTierSchema,
   SwarmTaskStatusSchema,
@@ -32,6 +33,7 @@ import { getBotManager, type BotRuntimeManager } from "../bots/manager.js";
 import type {
   BotChannelType,
   BotDraftInput,
+  DirectChatPolicy,
   SwarmTaskStatus,
   WsBotSocketData,
 } from "../bots/types.js";
@@ -201,6 +203,7 @@ const CollaborateBodySchema = z.object({
 
 const ChatTextBodySchema = z.object({
   text: requiredTrimmedString("消息内容"),
+  directPolicy: nullishToUndefined(DirectChatPolicySchema),
 });
 
 const EnqueueMessageBodySchema = z.object({
@@ -210,7 +213,36 @@ const EnqueueMessageBodySchema = z.object({
       error: "不支持的投递模式（仅支持 queue 或 steer）",
     }),
   ),
+  directPolicy: nullishToUndefined(DirectChatPolicySchema),
 });
+
+const EscalateBodySchema = z
+  .object({
+    messageId: optString("messageId"),
+    subject: nullishToUndefined(
+      z
+        .string({ error: "字段 subject 必须是字符串" })
+        .trim()
+        .min(1, "subject 不能为空")
+        .max(120, "subject 长度不能超过 120 字符"),
+    ),
+    summary: nullishToUndefined(
+      z
+        .string({ error: "字段 summary 必须是字符串" })
+        .trim()
+        .min(1, "summary 不能为空")
+        .max(4000, "summary 长度不能超过 4000 字符"),
+    ),
+    deliveryMode: nullishToUndefined(
+      z.enum(["wakeup", "passive"] as const, {
+        error: "deliveryMode 仅支持 wakeup 或 passive",
+      }),
+    ),
+  })
+  .refine((data) => Boolean(data.messageId?.trim() || data.summary?.trim()), {
+    message: "messageId 与 summary 至少填写一个",
+    path: ["summary"],
+  });
 
 const BindDingTalkBodySchema = z.object({
   clientId: requiredTrimmedString("钉钉 Client ID"),
@@ -606,6 +638,18 @@ export async function handleBotRoutes(
       return apiOk(requestId, { interrupted });
     }
 
+    // POST /bots/:botId/escalate (deterministic escalation to superior)
+    if (req.method === "POST" && segments.length === 3 && segments[2] === "escalate") {
+      const body = await parseBodyWithSchema(req, EscalateBodySchema);
+      const result = manager.escalateToSuperior(botId, {
+        messageId: body.messageId,
+        subject: body.subject,
+        summary: body.summary,
+        deliveryMode: body.deliveryMode,
+      });
+      return apiOk(requestId, result, { status: 201 });
+    }
+
     // Per-Bot Follow-up Message Queue routes: /bots/:botId/queue...
     if (segments[2] === "queue") {
       if (!manager.getBotView(botId)) {
@@ -621,6 +665,7 @@ export async function handleBotRoutes(
           body.text,
           body.deliveryMode ?? "queue",
           "dashboard-user",
+          body.directPolicy,
         );
         return apiOk(requestId, { ...result, ...manager.getBotQueueState(botId) }, { status: 201 });
       }
@@ -640,7 +685,7 @@ export async function handleBotRoutes(
 
     // POST /bots/:botId/chat/stream (SSE streaming for Web console)
     if (req.method === "POST" && segments.length === 4 && segments[2] === "chat" && segments[3] === "stream") {
-      const { text } = await parseBodyWithSchema(req, ChatTextBodySchema);
+      const { text, directPolicy } = await parseBodyWithSchema(req, ChatTextBodySchema);
       if (!manager.getBotView(botId)) {
         throw AppError.notFound("BOT_NOT_FOUND", `Bot 不存在: ${botId}`);
       }
@@ -669,9 +714,17 @@ export async function handleBotRoutes(
 
           send({ type: "start", botId, requestId });
           void manager
-            .dispatchPrompt(botId, text, "dashboard", "dashboard-user", (ev) => {
-              send(ev as unknown as Record<string, unknown>);
-            })
+            .dispatchPrompt(
+              botId,
+              text,
+              "dashboard",
+              "dashboard-user",
+              (ev) => {
+                send(ev as unknown as Record<string, unknown>);
+              },
+              undefined,
+              directPolicy ? { directPolicy } : undefined,
+            )
             .then(() => {
               close();
             })
@@ -695,10 +748,18 @@ export async function handleBotRoutes(
 
     // POST /bots/:botId/test-message
     if (req.method === "POST" && segments.length === 3 && segments[2] === "test-message") {
-      const { text } = await parseBodyWithSchema(req, ChatTextBodySchema);
+      const { text, directPolicy } = await parseBodyWithSchema(req, ChatTextBodySchema);
       let res;
       try {
-        res = await manager.dispatchPrompt(botId, text, "dashboard", "dashboard-user");
+        res = await manager.dispatchPrompt(
+          botId,
+          text,
+          "dashboard",
+          "dashboard-user",
+          undefined,
+          undefined,
+          directPolicy ? { directPolicy } : undefined,
+        );
       } catch (err) {
         if (err instanceof AppError) throw err;
         throw new AppError(502, "ADAPTER_ERROR", err instanceof Error ? err.message : String(err));
@@ -840,6 +901,7 @@ export function handleBotWsMessage(
     type?: string;
     text?: string;
     deliveryMode?: "queue" | "steer";
+    directPolicy?: DirectChatPolicy;
     queueId?: string;
   };
   try {
@@ -848,6 +910,7 @@ export function handleBotWsMessage(
       type?: string;
       text?: string;
       deliveryMode?: "queue" | "steer";
+      directPolicy?: DirectChatPolicy;
       queueId?: string;
     };
   } catch {
@@ -902,8 +965,12 @@ export function handleBotWsMessage(
       return;
     }
     const mode = parsed.deliveryMode === "steer" ? "steer" : "queue";
+    const directPolicy: DirectChatPolicy | undefined =
+      parsed.directPolicy === "direct_execute" || parsed.directPolicy === "report_first"
+        ? parsed.directPolicy
+        : undefined;
     try {
-      manager.enqueueDashboardMessage(botId, text, mode, "dashboard-user");
+      manager.enqueueDashboardMessage(botId, text, mode, "dashboard-user", directPolicy);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       sendWsJson(ws, { type: "error", botId, code: "BOT_ERROR", message: msg });

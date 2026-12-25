@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { Check, FolderGit2, Layers, PanelRight, Plus } from "lucide-react";
 import { Avatar } from "@/icons";
 import { ActionsView } from "@/features/desktop/ActionsView";
@@ -8,7 +8,7 @@ import { useDesktopStore } from "@/features/desktop/useDesktopStore";
 import { BotContextDrawer } from "@/features/native-chat/BotContextDrawer";
 import { HubStatusBar } from "@/features/native-chat/HubStatusBar";
 import { NativeChatView } from "@/features/native-chat/NativeChatView";
-import { apiUpdateBot } from "./api";
+import { apiUpdateBot, escalateBotMessage } from "./api";
 import { BlackboardModal } from "./BlackboardModal";
 import {
   BotContextMenu,
@@ -19,9 +19,11 @@ import { BotSidebar } from "./BotSidebar";
 import {
   DEFAULT_WORKSPACE_ID,
   formatModelLabel,
+  resolveEscalationSuperior,
   type BotChannelType,
   type BotConfig,
   type BotRoleTier,
+  type DirectChatPolicy,
   type WorkspaceDraft,
   type WorkspaceRecord,
 } from "./catalog";
@@ -182,6 +184,31 @@ export function BotsWorkbench({
     );
     return model;
   }, [bot]);
+
+  const escalationSuperior = useMemo(
+    () => (bot ? resolveEscalationSuperior(bot, allBots) : null),
+    [bot, allBots],
+  );
+  const activeBotId = bot?.id ?? null;
+
+  const handleSendToBot = useCallback(
+    (text: string, mode?: "queue" | "steer", directPolicy?: DirectChatPolicy) => {
+      if (!activeBotId) return;
+      sendMessage(activeBotId, text, mode, directPolicy);
+    },
+    [activeBotId, sendMessage],
+  );
+
+  const handleEscalateMessage = useCallback(
+    async (messageId: string) => {
+      if (!activeBotId) return;
+      await escalateBotMessage(activeBotId, {
+        messageId,
+        deliveryMode: "wakeup",
+      });
+    },
+    [activeBotId],
+  );
 
   async function handleMoveTierOrManager(
     targetBot: BotConfig,
@@ -415,6 +442,7 @@ export function BotsWorkbench({
                   botId={bot.id}
                   botName={bot.name}
                   botRoleSubtitle={botSubtitle}
+                  superiorName={escalationSuperior?.name}
                   modelLabel={activeBotModelLabel}
                   messages={bot.messages}
                   projects={projects}
@@ -422,7 +450,8 @@ export function BotsWorkbench({
                   teammates={bots.filter((item) => item.id !== bot.id)}
                   isLoading={!(bot.id in messagesByBot) || Boolean(loadingMessagesByBot[bot.id])}
                   isDisabled={bot.status !== "running"}
-                  onSend={(text, mode) => sendMessage(bot.id, text, mode)}
+                  onSend={handleSendToBot}
+                  onEscalate={escalationSuperior ? handleEscalateMessage : undefined}
                   onInterrupt={() => interruptBot(bot.id)}
                   onToggleProject={(projectId) => void toggleProjectSelection(bot.id, projectId)}
                   onClearProjects={() => void setSelectedProjects(bot.id, [])}

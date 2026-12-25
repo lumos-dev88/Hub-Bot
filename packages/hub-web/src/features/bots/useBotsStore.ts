@@ -38,6 +38,7 @@ import {
   type BotMessageBlock,
   type BotQueuedMessage,
   type BotQueuePauseReason,
+  type DirectChatPolicy,
   type WorkspaceDraft,
   type WorkspaceRecord,
   type WorkspaceSummary,
@@ -107,7 +108,12 @@ export interface BotsStore extends BotsDataSlice {
   switchProject: (botId: string, projectId: string) => Promise<void>;
   setSelectedProjects: (botId: string, selectedProjectIds: string[]) => Promise<void>;
   toggleProjectSelection: (botId: string, projectId: string) => Promise<void>;
-  sendMessage: (botId: string, text: string, deliveryMode?: "queue" | "steer") => void;
+  sendMessage: (
+    botId: string,
+    text: string,
+    deliveryMode?: "queue" | "steer",
+    directPolicy?: DirectChatPolicy,
+  ) => void;
   interruptBot: (botId: string) => void;
   cancelQueuedMessage: (botId: string, queueId: string) => void;
   clearQueuedMessages: (botId: string) => void;
@@ -898,8 +904,11 @@ export const useBotsStore = create<BotsStore>((set, get) => ({
     get().upsertServerView(updated);
   },
 
-  sendMessage: (botId, text, deliveryMode) => {
-    if (activeWsRef?.botId === botId && activeWsRef.handle.send(text, deliveryMode)) {
+  sendMessage: (botId, text, deliveryMode, directPolicy) => {
+    if (
+      activeWsRef?.botId === botId &&
+      activeWsRef.handle.send(text, deliveryMode, directPolicy)
+    ) {
       return;
     }
 
@@ -1004,6 +1013,7 @@ export const useBotsStore = create<BotsStore>((set, get) => ({
         }
       },
       controller.signal,
+      directPolicy,
     )
       .catch(() => {
         // Server persists final/partial reply; refetch right below

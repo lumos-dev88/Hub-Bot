@@ -283,6 +283,7 @@ function BlackboardModalBody({
                     >
                       <option value="assign">assign · 任务委派</option>
                       <option value="ask">ask · 请求协助</option>
+                      <option value="proposal">proposal · 方案提案</option>
                       <option value="report">report · 完工汇报</option>
                       <option value="notice">notice · 通知备忘</option>
                     </select>

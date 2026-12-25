@@ -4,7 +4,9 @@ export type BotChannelType = "wechat" | "dingtalk" | "feishu" | "devtailor";
 
 export type BotRoleTier = "leader" | "lead" | "worker";
 
-export type MailboxMessageKind = "assign" | "report" | "ask" | "notice";
+export type MailboxMessageKind = "assign" | "report" | "ask" | "notice" | "proposal";
+
+export type DirectChatPolicy = "report_first" | "direct_execute";
 
 export type SwarmTaskStatus = "pending" | "in_progress" | "review" | "completed" | "blocked";
 
@@ -288,6 +290,7 @@ export interface BotQueuedMessage {
   channel: string;
   sender: string;
   deliveryMode: "queue" | "steer";
+  directPolicy?: DirectChatPolicy;
   queuedAt: string;
 }
 
@@ -520,4 +523,37 @@ export function buildOrgSidebarTree(bots: BotConfig[]): OrgSidebarTree {
     departments,
     unassignedWorkers,
   };
+}
+
+/**
+ * Resolves the immediate enabled escalation superior for a non-leader Bot within
+ * the same isolated workspace (strictly mirrors backend `resolveEscalationTarget`):
+ *   1. L1 `leader` bots return `null` (top of org hierarchy).
+ *   2. Prefer `bot.reportsTo` in the same `workspaceId` if enabled and not self.
+ *   3. Fallback to the first enabled `leader` in the same `workspaceId` (not self).
+ *   4. Otherwise `null`.
+ */
+export function resolveEscalationSuperior(
+  bot: BotConfig,
+  allBots: BotConfig[],
+): BotConfig | null {
+  if (!bot || bot.tier === "leader") return null;
+  const targetWorkspaceId = bot.workspaceId || DEFAULT_WORKSPACE_ID;
+  const isEnabled = (candidate: BotConfig) =>
+    candidate.enabled !== false && candidate.status !== "paused";
+
+  const sameWorkspaceEnabled = allBots.filter(
+    (candidate) =>
+      candidate.id !== bot.id &&
+      (candidate.workspaceId || DEFAULT_WORKSPACE_ID) === targetWorkspaceId &&
+      isEnabled(candidate),
+  );
+
+  if (bot.reportsTo) {
+    const directManager = sameWorkspaceEnabled.find((candidate) => candidate.id === bot.reportsTo);
+    if (directManager) return directManager;
+  }
+
+  const workspaceLeader = sameWorkspaceEnabled.find((candidate) => candidate.tier === "leader");
+  return workspaceLeader ?? null;
 }

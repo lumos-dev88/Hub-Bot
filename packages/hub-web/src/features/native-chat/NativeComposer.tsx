@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import {
   ArrowUp,
+  ArrowUpRight,
   FolderGit2,
   Plus,
   Slash,
@@ -9,7 +10,7 @@ import {
   X,
   Zap,
 } from "lucide-react";
-import type { BotConfig, BotProject } from "../bots/catalog";
+import type { BotConfig, BotProject, DirectChatPolicy } from "../bots/catalog";
 
 interface SlashCommandOption {
   cmd: string;
@@ -25,7 +26,9 @@ const SLASH_COMMANDS: SlashCommandOption[] = [
 ];
 
 export interface NativeComposerProps {
+  botId?: string;
   botName: string;
+  superiorName?: string;
   modelLabel?: string;
   isDisabled?: boolean;
   isStreaming: boolean;
@@ -33,7 +36,11 @@ export interface NativeComposerProps {
   projects: BotProject[];
   selectedProjectIds: string[];
   teammates?: BotConfig[];
-  onSend: (text: string, deliveryMode?: "queue" | "steer") => void;
+  onSend: (
+    text: string,
+    deliveryMode?: "queue" | "steer",
+    directPolicy?: DirectChatPolicy,
+  ) => void;
   onInterrupt: () => void;
   onToggleProject?: (projectId: string) => void;
   onClearProjects?: () => void;
@@ -67,7 +74,9 @@ function detectAutocomplete(value: string, cursor: number): AutocompleteState | 
  *   - Smart Send / Queue / Steer (`⌘↵`) / Stop controls
  */
 export function NativeComposer({
+  botId,
   botName,
+  superiorName,
   modelLabel,
   isDisabled = false,
   isStreaming,
@@ -84,7 +93,15 @@ export function NativeComposer({
   const [draft, setDraft] = useState("");
   const [cursorPos, setCursorPos] = useState(0);
   const [menuIdx, setMenuIdx] = useState(0);
+  const policyScopeKey = `${botId ?? botName}::${superiorName ?? ""}`;
+  const [policyState, setPolicyState] = useState<{
+    scopeKey: string;
+    policy: DirectChatPolicy;
+  }>({ scopeKey: policyScopeKey, policy: "report_first" });
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+
+  const directPolicy: DirectChatPolicy =
+    policyState.scopeKey === policyScopeKey ? policyState.policy : "report_first";
 
   const selectedSet = useMemo(() => new Set(selectedProjectIds), [selectedProjectIds]);
   const hasDraft = draft.trim().length > 0;
@@ -166,10 +183,13 @@ export function NativeComposer({
   function submit(mode?: "queue" | "steer") {
     const trimmed = draft.trim();
     if (!trimmed || isDisabled) return;
-    onSend(trimmed, mode);
+    onSend(trimmed, mode, superiorName ? directPolicy : undefined);
     setDraft("");
     setCursorPos(0);
     setMenuIdx(0);
+    if (directPolicy !== "report_first") {
+      setPolicyState({ scopeKey: policyScopeKey, policy: "report_first" });
+    }
   }
 
   function handleKeyDown(e: KeyboardEvent<HTMLTextAreaElement>) {
@@ -320,8 +340,45 @@ export function NativeComposer({
             )}
           </div>
 
-          {/* Right: model pill + Send / Queue / Steer / Stop */}
+          {/* Right: direct-chat policy pill (non-L1 only) + model pill + Send / Queue / Steer / Stop */}
           <div className="flex shrink-0 items-center gap-1.5">
+            {superiorName && (
+              <button
+                type="button"
+                disabled={isDisabled}
+                aria-pressed={directPolicy === "direct_execute"}
+                title={
+                  directPolicy === "direct_execute"
+                    ? `本轮「特批直做」：授权直接修改并验证，完成后自动静默报备「${superiorName}」（发送一次后自动回弹默认）`
+                    : `当前默认「报上级 · ${superiorName}」：拍板或涉及改代码时先上报「${superiorName}」统筹；点击切为本轮「特批直做」`
+                }
+                onClick={() =>
+                  setPolicyState({
+                    scopeKey: policyScopeKey,
+                    policy:
+                      directPolicy === "report_first" ? "direct_execute" : "report_first",
+                  })
+                }
+                className={`inline-flex h-6 items-center gap-1 rounded-full px-2.5 text-[11px] font-medium transition-colors disabled:opacity-50 ${
+                  directPolicy === "direct_execute"
+                    ? "bg-[#FFF4E5] text-[#B64400] hover:bg-[#FFEAD0]"
+                    : "bg-white text-[#424245] shadow-[var(--sh-card)] hover:text-[#1D1D1F]"
+                }`}
+              >
+                {directPolicy === "direct_execute" ? (
+                  <>
+                    <Zap className="size-3 shrink-0" />
+                    <span>特批直做</span>
+                  </>
+                ) : (
+                  <>
+                    <ArrowUpRight className="size-3 shrink-0 text-[#6E6E73]" />
+                    <span className="max-w-[130px] truncate">报上级 · {superiorName}</span>
+                  </>
+                )}
+              </button>
+            )}
+
             {modelLabel && (
               <span className="hidden max-w-[150px] truncate rounded-full px-2 py-0.5 text-[11px] text-[#86868B] sm:inline">
                 {modelLabel}

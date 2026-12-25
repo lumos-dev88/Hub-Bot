@@ -45,9 +45,24 @@ export interface WorkspaceSummary {
  */
 export type BotRoleTier = "leader" | "lead" | "worker";
 
-export type MailboxMessageKind = "assign" | "report" | "ask" | "notice";
+export type MailboxMessageKind = "assign" | "report" | "ask" | "notice" | "proposal";
 
 export type MailboxDeliveryMode = "wakeup" | "passive";
+
+export type DirectChatPolicy = "report_first" | "direct_execute";
+
+export interface EscalationChainNode {
+  botId: string;
+  name: string;
+  tier: BotRoleTier;
+}
+
+export interface EscalationTargetView {
+  superiorBotId: string;
+  superiorBotName: string;
+  superiorTier: BotRoleTier;
+  chain: EscalationChainNode[];
+}
 
 export interface BotMailboxMessage {
   id: string;
@@ -681,6 +696,7 @@ export interface BotQueuedMessageRecord {
   channel: string;
   sender: string;
   deliveryMode: "queue" | "steer";
+  directPolicy?: DirectChatPolicy;
   queuedAt: string;
 }
 

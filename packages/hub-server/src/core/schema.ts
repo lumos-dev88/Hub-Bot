@@ -16,6 +16,7 @@ import type {
   BotChannelType,
   BotFrameworkConfig,
   BotRoleTier,
+  DirectChatPolicy,
   MailboxMessageKind,
   SwarmTaskStatus,
   TimerKind,
@@ -52,8 +53,13 @@ export const BotChannelTypeSchema = z.enum(
 );
 
 export const MailboxMessageKindSchema = z.enum(
-  ["assign", "report", "ask", "notice"] as const satisfies readonly MailboxMessageKind[],
+  ["assign", "report", "ask", "notice", "proposal"] as const satisfies readonly MailboxMessageKind[],
   { error: "非法的邮件类型" },
+);
+
+export const DirectChatPolicySchema = z.enum(
+  ["report_first", "direct_execute"] as const satisfies readonly DirectChatPolicy[],
+  { error: "非法的直聊同步策略（仅支持 report_first 或 direct_execute）" },
 );
 
 export const SwarmTaskStatusSchema = z.enum(
