@@ -78,20 +78,20 @@ export function BotConfigPanel({
       <div className="mx-auto max-w-4xl space-y-4">
         <Card>
           <CardHeader className="flex flex-row items-center gap-3 p-4">
-            <div className="grid size-11 shrink-0 place-items-center rounded-xl bg-indigo-500/10 font-mono text-xs font-bold text-indigo-300">
+            <div className="grid size-11 shrink-0 place-items-center rounded-xl bg-[#EEF5FE] font-mono text-xs font-bold text-[#0066CC]">
               {fw.badge}
             </div>
             <div className="min-w-0 flex-1">
               <div className="text-base font-semibold">{bot.name}</div>
-              <div className="mt-0.5 text-xs text-[var(--text-3)]">{bot.description}</div>
+              <div className="mt-0.5 text-xs text-[#6E6E73]">{bot.description}</div>
             </div>
             <Badge
               className={
                 bot.status === "running"
-                  ? "border-emerald-500/20 text-emerald-300"
+                  ? "border-transparent bg-[#F5F5F7] text-[#1D1D1F]"
                   : bot.status === "error"
-                    ? "border-red-500/30 bg-red-500/10 text-red-300"
-                    : ""
+                    ? "border-transparent bg-[#FFF0F1] text-[#D70015]"
+                    : "border-transparent bg-[#F5F5F7] text-[#6E6E73]"
               }
             >
               {bot.status === "running" ? "运行中" : bot.status === "error" ? "启动异常" : "已暂停"}
@@ -126,7 +126,7 @@ export function BotConfigPanel({
             {summarizeFrameworkConfig(bot).map((line) => (
               <div
                 key={line}
-                className="rounded-lg border border-white/[.05] bg-black/15 p-3 text-xs text-[var(--text-2)]"
+                className="rounded-lg bg-[#F5F5F7] p-3 text-xs text-[#424245]"
               >
                 {line}
               </div>
@@ -192,35 +192,35 @@ export function BotConfigPanel({
                         void handleToggle(project.id);
                       }
                     }}
-                    className={`flex cursor-pointer items-center gap-3 rounded-lg border p-3 transition-colors ${
+                    className={`flex cursor-pointer items-center gap-3 rounded-lg p-3 transition-colors ${
                       isSelected
-                        ? "border-sky-500/35 bg-sky-500/[.07]"
-                        : "border-white/[.055] bg-white/[.018] hover:bg-white/[.035]"
+                        ? "bg-[#EEF5FE] ring-1 ring-[#0071E3]/30"
+                        : "bg-[#F5F5F7] hover:bg-[#EBEBF0]"
                     }`}
                   >
                     <div
                       className={`grid size-5 shrink-0 place-items-center rounded border ${
                         isSelected
-                          ? "border-sky-400 bg-sky-500 text-white"
-                          : "border-white/20 bg-transparent"
+                          ? "border-[#0071E3] bg-[#0071E3] text-white"
+                          : "border-[#D2D2D7] bg-white"
                       }`}
                     >
                       {isSelected && <Check className="size-3.5" />}
                     </div>
-                    <div className="grid size-9 shrink-0 place-items-center rounded-lg bg-white/[.05] text-[var(--text-2)]">
-                      <FolderGit2 className={`size-4 ${isSelected ? "text-sky-400" : ""}`} />
+                    <div className="grid size-9 shrink-0 place-items-center rounded-lg bg-white text-[#6E6E73]">
+                      <FolderGit2 className={`size-4 ${isSelected ? "text-[#0071E3]" : ""}`} />
                     </div>
                     <div className="min-w-0 flex-1">
                       <div className="flex items-center gap-2">
-                        <span className="truncate text-xs font-semibold text-[var(--text-0)]">
+                        <span className="truncate text-xs font-semibold text-[#1D1D1F]">
                           {project.name}
                         </span>
                         {isSelected ? (
-                          <span className="rounded bg-sky-500/15 px-1.5 py-0.5 text-[10px] font-medium text-sky-300">
+                          <span className="rounded bg-white px-1.5 py-0.5 text-[10px] font-medium text-[#0066CC]">
                             已聚焦
                           </span>
                         ) : (
-                          <span className="rounded bg-white/[.06] px-1.5 py-0.5 text-[10px] text-[var(--text-4)]">
+                          <span className="rounded bg-[#E8E8ED] px-1.5 py-0.5 text-[10px] text-[#6E6E73]">
                             未勾选
                           </span>
                         )}
@@ -269,40 +269,34 @@ export function BotConfigPanel({
               return (
                 <div
                   key={type}
-                  className="flex items-center gap-3 rounded-lg border border-white/[.055] bg-white/[.018] p-3"
+                  className="flex items-center gap-3 rounded-lg bg-[#F5F5F7] p-3"
                 >
-                  <div className="grid size-9 shrink-0 place-items-center rounded-lg bg-white/[.05] text-[var(--text-2)]">
+                  <div className="grid size-9 shrink-0 place-items-center rounded-lg bg-white text-[#424245]">
                     <Icon size={17} />
                   </div>
                   <div className="min-w-0 flex-1">
                     <div className="flex items-center gap-1.5">
-                      <span className="text-xs font-semibold">{catalog.name}</span>
+                      <span className="text-xs font-semibold text-[#1D1D1F]">{catalog.name}</span>
                       {allowlistCount > 0 && (
-                        <span className="rounded bg-indigo-500/15 px-1.5 py-0.5 font-mono text-[10px] text-indigo-300">
+                        <span className="rounded bg-[#EEF5FE] px-1.5 py-0.5 font-mono text-[10px] text-[#0066CC]">
                           白名单 {allowlistCount}
                         </span>
                       )}
                     </div>
                     <div
                       className={`truncate text-[10px] ${
-                        server?.status === "error" ? "text-red-400" : "text-[var(--text-4)]"
+                        server?.status === "error" ? "text-[#D70015]" : "text-[#6E6E73]"
                       }`}
                       title={server?.lastError || server?.summary || catalog.description}
                     >
                       {server?.lastError || server?.summary || (configured ? "已绑定" : catalog.description)}
                     </div>
                   </div>
-                  <span
-                    className={`size-1.5 shrink-0 rounded-full ${
-                      server?.status === "error"
-                        ? "bg-red-400"
-                        : connected
-                          ? "bg-emerald-400"
-                          : configured
-                            ? "bg-amber-400"
-                            : "bg-[var(--text-4)]"
-                    }`}
-                  />
+                  {server?.status === "error" ? (
+                    <span className="size-2 shrink-0 rounded-full bg-[#D70015]" title="连接异常" />
+                  ) : configured && !connected ? (
+                    <span className="size-2 shrink-0 rounded-full bg-[#B64400]" title="未连接" />
+                  ) : null}
                   {configured ? (
                     <div className="flex shrink-0 items-center gap-1">
                       <Button variant="outline" size="sm" onClick={() => onBind(type)}>

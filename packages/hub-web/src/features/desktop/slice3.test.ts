@@ -1,0 +1,403 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import type {
+  ProjectTableColumn,
+  ProjectTableRowDetailResult,
+  ProjectTableRowView,
+  ProjectTableSchema,
+  ProjectTableSummary,
+} from "./api";
+import {
+  filterTableRows,
+  findPrimaryChipColumn,
+  findStatusIdBySemantic,
+  groupTableRows,
+  normalizeCellInput,
+  parseUrlOrRef,
+  sortTableRows,
+} from "./table-helpers";
+import { useDesktopStore } from "./useDesktopStore";
+
+const originalFetch = globalThis.fetch;
+
+function envelopeOk<T>(data: T, status = 200, requestId = "req_slice3_ok"): Response {
+  return Response.json(
+    { ok: true, data, requestId },
+    { status, headers: { "X-Request-Id": requestId } },
+  );
+}
+
+function mockFetch(
+  handler: (url: string, init?: RequestInit) => Response | Promise<Response>,
+): void {
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url =
+      typeof input === "string"
+        ? input
+        : input instanceof URL
+          ? input.toString()
+          : input.url;
+    return await handler(url, init);
+  }) as typeof fetch;
+}
+
+function makeSchema(): ProjectTableSchema {
+  return {
+    id: "roadmap",
+    workspaceId: "ws-hub",
+    name: "需求研发表",
+    codePrefix: "HUB",
+    nextSeq: 13,
+    schemaVersion: 3,
+    statusOptions: [
+      { id: "review", label: "待我验收", semantic: "review", tone: "orange" },
+      { id: "active", label: "进行中", semantic: "active", tone: "blue" },
+      { id: "todo", label: "已排期", semantic: "todo", tone: "neutral" },
+      { id: "done", label: "已完成", semantic: "done", tone: "neutral" },
+    ],
+    columns: [
+      {
+        key: "milestone",
+        label: "里程碑",
+        type: "single_select",
+        options: [
+          { id: "m2", label: "M2 桌面能力", tone: "blue" },
+          { id: "m1", label: "M1 底座", tone: "neutral" },
+        ],
+      },
+      {
+        key: "modules",
+        label: "模块",
+        type: "multi_select",
+        options: [
+          { id: "web", label: "web" },
+          { id: "server", label: "server" },
+          { id: "cli", label: "cli" },
+        ],
+      },
+      { key: "points", label: "工时", type: "number" },
+      { key: "targetDate", label: "目标日", type: "date" },
+      { key: "contractRef", label: "契约", type: "url_or_ref" },
+      { key: "note", label: "备注", type: "text" },
+    ],
+    defaultGroupBy: "milestone",
+    createdByBotId: "bot-l1",
+    createdByName: "项目架构师",
+    createdAt: "2026-12-25T07:00:00.000Z",
+    updatedAt: "2026-12-25T08:00:00.000Z",
+  };
+}
+
+function makeRow(overrides: Partial<ProjectTableRowView> = {}): ProjectTableRowView {
+  return {
+    id: "row-12",
+    tableId: "roadmap",
+    workspaceId: "ws-hub",
+    code: "HUB-12",
+    title: "项目全局公告邮箱与首轮入职",
+    description: "验收要点：支持置顶与 TTL",
+    statusId: "review",
+    statusSemantic: "review",
+    statusLabel: "待我验收",
+    cells: {
+      milestone: "m2",
+      modules: ["server", "web"],
+      points: 5,
+      targetDate: "2026-12-28",
+      contractRef: "blackboard:contract/ann-v1",
+      note: "已联调",
+    },
+    ownerBotId: "bot-l1",
+    ownerName: "项目架构师",
+    blackboardRefs: ["contract/ann-v1"],
+    comments: [],
+    linkedTasksSummary: {
+      total: 2,
+      pending: 0,
+      inProgress: 0,
+      review: 0,
+      completed: 2,
+      blocked: 0,
+    },
+    createdAt: "2026-12-25T07:00:00.000Z",
+    updatedAt: "2026-12-25T08:30:00.000Z",
+    ...overrides,
+  };
+}
+
+afterEach(() => {
+  globalThis.fetch = originalFetch;
+  useDesktopStore.getState().reset();
+});
+
+describe("Phase 6 Slice 3 (HUB-7) — AI Multi-Dimensional Tables & Row Detail Modal", () => {
+  test("1) table-helpers: filters, sorts, groups, normalizes all 6 column types, and parses url_or_ref", () => {
+    const schema = makeSchema();
+    const r12 = makeRow({ id: "row-12", code: "HUB-12", statusId: "review", statusSemantic: "review", statusLabel: "待我验收", cells: { milestone: "m2", points: 8, modules: ["web"] } });
+    const r2 = makeRow({ id: "row-2", code: "HUB-2", title: "多维表格视图", statusId: "active", statusSemantic: "active", statusLabel: "进行中", cells: { milestone: "m2", points: 3, modules: ["web", "server"] } });
+    const r9 = makeRow({ id: "row-9", code: "HUB-9", title: "底座快筛", statusId: "done", statusSemantic: "done", statusLabel: "已完成", cells: { milestone: "m1", points: 2, modules: ["server"] } });
+
+    expect(findPrimaryChipColumn(schema)?.key).toBe("milestone");
+    expect(findStatusIdBySemantic(schema, "done")).toBe("done");
+    expect(findStatusIdBySemantic(schema, "active")).toBe("active");
+
+    // Search + status + chip filtering
+    expect(filterTableRows([r12, r2, r9], schema, { q: "多维" }).map((r) => r.code)).toEqual(["HUB-2"]);
+    expect(filterTableRows([r12, r2, r9], schema, { statusFilter: "done" }).map((r) => r.code)).toEqual(["HUB-9"]);
+    expect(
+      filterTableRows([r12, r2, r9], schema, { chipFilter: { key: "milestone", value: "m2" } }).map(
+        (r) => r.code,
+      ),
+    ).toEqual(["HUB-12", "HUB-2"]);
+
+    // Natural numeric code sorting (HUB-2 < HUB-9 < HUB-12) & custom numeric sorting
+    expect(
+      sortTableRows([r12, r2, r9], schema, { key: "code", dir: "asc" }).map((r) => r.code),
+    ).toEqual(["HUB-2", "HUB-9", "HUB-12"]);
+    expect(
+      sortTableRows([r12, r2, r9], schema, { key: "points", dir: "desc" }).map((r) => r.code),
+    ).toEqual(["HUB-12", "HUB-2", "HUB-9"]);
+
+    // Grouping by default column (milestone) computes doneCount & isAllDone
+    const grouped = groupTableRows([r12, r2, r9], schema, "default");
+    expect(grouped.map((g) => g.key)).toEqual(["m2", "m1"]);
+    expect(grouped[0]?.total).toBe(2);
+    expect(grouped[0]?.doneCount).toBe(0);
+    expect(grouped[0]?.isAllDone).toBe(false);
+    expect(grouped[1]?.doneCount).toBe(1);
+    expect(grouped[1]?.isAllDone).toBe(true);
+
+    // Grouping by status & none
+    expect(groupTableRows([r12, r2, r9], schema, "status").map((g) => g.key)).toEqual([
+      "review",
+      "active",
+      "done",
+    ]);
+    expect(groupTableRows([r12, r2, r9], schema, "none")).toHaveLength(1);
+
+    // All 6 column types normalize cleanly including null clear
+    const byKey = new Map<string, ProjectTableColumn>(schema.columns.map((c) => [c.key, c]));
+    expect(normalizeCellInput(byKey.get("milestone")!, "m2")).toBe("m2");
+    expect(normalizeCellInput(byKey.get("milestone")!, "")).toBeNull();
+    expect(normalizeCellInput(byKey.get("modules")!, "web, server, web")).toEqual(["web", "server"]);
+    expect(normalizeCellInput(byKey.get("modules")!, [])).toBeNull();
+    expect(normalizeCellInput(byKey.get("points")!, "42")).toBe(42);
+    expect(normalizeCellInput(byKey.get("points")!, "not-a-number")).toBeNull();
+    expect(normalizeCellInput(byKey.get("targetDate")!, "2026-12-30")).toBe("2026-12-30");
+    expect(normalizeCellInput(byKey.get("contractRef")!, "blackboard:contract/ann-v1")).toBe(
+      "blackboard:contract/ann-v1",
+    );
+    expect(normalizeCellInput(byKey.get("note")!, "  hello  ")).toBe("hello");
+
+    // url_or_ref parsing
+    expect(parseUrlOrRef("blackboard:contract/ann-v1")).toEqual({
+      kind: "blackboard",
+      key: "contract/ann-v1",
+      label: "contract/ann-v1",
+    });
+    expect(parseUrlOrRef("contract/desktop-ui-v1")).toEqual({
+      kind: "blackboard",
+      key: "contract/desktop-ui-v1",
+      label: "contract/desktop-ui-v1",
+    });
+    expect(parseUrlOrRef("https://example.com/spec/1")?.kind).toBe("external");
+    expect(parseUrlOrRef("javascript:alert(1)")?.kind).toBe("text");
+  });
+
+  test("2) Store row CRUD, 6-column inline PATCH, batch operations, accept/reject review & SSE live detail sync", async () => {
+    let schema = makeSchema();
+    let rows: ProjectTableRowView[] = [
+      makeRow({ id: "row-12", code: "HUB-12", statusId: "review", statusSemantic: "review", statusLabel: "待我验收" }),
+      makeRow({ id: "row-11", code: "HUB-11", title: "多维表格主视图", statusId: "active", statusSemantic: "active", statusLabel: "进行中" }),
+    ];
+    let linkedTasks = [
+      {
+        id: "task-1",
+        title: "实现后端表接口",
+        status: "completed" as const,
+        assigneeBotId: "bot-be",
+        assigneeBotName: "hub后端",
+        updatedAt: "2026-12-25T08:00:00.000Z",
+      },
+    ];
+
+    const summary = (): ProjectTableSummary => {
+      const statusCounts = { todo: 0, active: 0, review: 0, done: 0 };
+      for (const r of rows) statusCounts[r.statusSemantic] += 1;
+      return { table: schema, rowCount: rows.length, statusCounts };
+    };
+
+    const patchPayloads: Array<{ rowId: string; body: Record<string, unknown> }> = [];
+
+    mockFetch((url, init) => {
+      const method = init?.method ?? "GET";
+      const body =
+        typeof init?.body === "string"
+          ? (JSON.parse(init.body) as Record<string, unknown>)
+          : undefined;
+
+      if (url === "/api/workspaces/ws-hub/tables" && method === "GET") {
+        return envelopeOk({ workspaceId: "ws-hub", tables: [summary()] });
+      }
+      if (url === "/api/workspaces/ws-hub/tables/roadmap" && method === "PUT") {
+        schema = {
+          ...schema,
+          name: String(body?.name ?? schema.name),
+          schemaVersion: schema.schemaVersion + 1,
+          columns: (body?.columns as ProjectTableColumn[]) ?? schema.columns,
+        };
+        return envelopeOk({ table: schema });
+      }
+      if (url === "/api/workspaces/ws-hub/tables/roadmap/rows" && method === "GET") {
+        return envelopeOk({ workspaceId: "ws-hub", table: schema, rows });
+      }
+      if (url === "/api/workspaces/ws-hub/tables/roadmap/rows" && method === "POST") {
+        const created = makeRow({
+          id: "row-13",
+          code: "HUB-13",
+          title: String(body?.title ?? ""),
+          statusId: String(body?.statusId ?? "todo"),
+          statusSemantic: "todo",
+          statusLabel: "已排期",
+          cells: (body?.cells as Record<string, string>) ?? {},
+        });
+        rows = [created, ...rows];
+        return envelopeOk({ table: schema, row: created, created: true }, 201);
+      }
+      const rowMatch = /^\/api\/workspaces\/ws-hub\/tables\/roadmap\/rows\/([^/]+)$/.exec(url);
+      if (rowMatch) {
+        const rowId = decodeURIComponent(rowMatch[1]!);
+        if (method === "GET") {
+          const hit = rows.find((r) => r.id === rowId)!;
+          const detail: ProjectTableRowDetailResult = {
+            workspaceId: "ws-hub",
+            table: schema,
+            row: hit,
+            linkedTasks,
+          };
+          return envelopeOk(detail);
+        }
+        if (method === "PATCH") {
+          patchPayloads.push({ rowId, body: body ?? {} });
+          rows = rows.map((r) => {
+            if (r.id !== rowId) return r;
+            const nextStatusId = (body?.statusId as string | undefined) ?? r.statusId;
+            const statusOpt = schema.statusOptions.find((o) => o.id === nextStatusId);
+            const nextCells = { ...r.cells };
+            if (body?.cells && typeof body.cells === "object") {
+              for (const [k, v] of Object.entries(body.cells as Record<string, unknown>)) {
+                if (v === null) delete nextCells[k];
+                else nextCells[k] = v as ProjectTableRowView["cells"][string];
+              }
+            }
+            return {
+              ...r,
+              ...(body?.title ? { title: String(body.title) } : {}),
+              ...(body?.description !== undefined
+                ? { description: (body.description as string | null) ?? undefined }
+                : {}),
+              statusId: nextStatusId,
+              statusSemantic: statusOpt?.semantic ?? r.statusSemantic,
+              statusLabel: statusOpt?.label ?? r.statusLabel,
+              cells: nextCells,
+            };
+          });
+          const updated = rows.find((r) => r.id === rowId)!;
+          return envelopeOk({ table: schema, row: updated, created: false });
+        }
+        if (method === "DELETE") {
+          rows = rows.filter((r) => r.id !== rowId);
+          return envelopeOk({ deleted: true, workspaceId: "ws-hub", tableId: "roadmap", rowId });
+        }
+      }
+      const commentMatch = /^\/api\/workspaces\/ws-hub\/tables\/roadmap\/rows\/([^/]+)\/comments$/.exec(url);
+      if (commentMatch && method === "POST") {
+        const rowId = decodeURIComponent(commentMatch[1]!);
+        const comment = {
+          id: `c-${Date.now()}`,
+          authorBotId: "human",
+          authorName: "Human",
+          text: String(body?.text ?? ""),
+          createdAt: "2026-12-25T08:40:00.000Z",
+        };
+        rows = rows.map((r) => (r.id === rowId ? { ...r, comments: [...r.comments, comment] } : r));
+        const updated = rows.find((r) => r.id === rowId)!;
+        return envelopeOk({ table: schema, row: updated, comment }, 201);
+      }
+
+      throw new Error(`Unexpected request: ${method} ${url}`);
+    });
+
+    const store = useDesktopStore.getState();
+    await store.refreshTables("ws-hub");
+    expect(useDesktopStore.getState().selectedTableRows).toHaveLength(2);
+    expect(useDesktopStore.getState().counts.activeTableRowCount).toBe(2);
+
+    // Create row
+    const created = await store.createTableRow("ws-hub", "roadmap", {
+      title: "补充 E2E 校验",
+      cells: { milestone: "m2" },
+    });
+    expect(created.row.code).toBe("HUB-13");
+    expect(useDesktopStore.getState().selectedTableRows).toHaveLength(3);
+
+    // Open Screen 05b row detail (fetches linkedTasks)
+    const detail = await store.openTableRowDetail("ws-hub", "roadmap", "row-12");
+    expect(detail?.linkedTasks).toHaveLength(1);
+    expect(detail?.linkedTasks[0]?.assigneeBotName).toBe("hub后端");
+
+    // Inline 6-column PATCH & clear cell to null
+    await store.patchTableRow("ws-hub", "roadmap", "row-12", {
+      cells: { points: 8, note: null, modules: ["web", "cli"] },
+    });
+    expect(useDesktopStore.getState().selectedRowDetail?.row.cells.points).toBe(8);
+    expect(useDesktopStore.getState().selectedRowDetail?.row.cells.note).toBeUndefined();
+    expect(useDesktopStore.getState().selectedRowDetail?.row.cells.modules).toEqual(["web", "cli"]);
+
+    // Reject review -> active + comment
+    await store.patchTableRow("ws-hub", "roadmap", "row-12", { statusId: "active" });
+    await store.addTableRowComment("ws-hub", "roadmap", "row-12", "【退回修改】请补充边界用例");
+    expect(useDesktopStore.getState().selectedRowDetail?.row.statusSemantic).toBe("active");
+    expect(useDesktopStore.getState().selectedRowDetail?.row.comments).toHaveLength(1);
+
+    // SSE `table_updated` automatically refreshes open Screen 05b detail & linkedTasks
+    linkedTasks = [
+      ...linkedTasks,
+      {
+        id: "task-2",
+        title: "补齐边界单测",
+        status: "in_progress",
+        assigneeBotId: "bot-fe",
+        assigneeBotName: "hub前端",
+        updatedAt: "2026-12-25T08:45:00.000Z",
+      },
+    ];
+    store.handleGlobalEvent("ws-hub", {
+      type: "table_updated",
+      ts: "2026-12-25T08:45:01.000Z",
+      workspaceId: "ws-hub",
+      tableId: "roadmap",
+      rowId: "row-12",
+      reason: "row_updated",
+    });
+    await new Promise((r) => setTimeout(r, 30));
+    expect(useDesktopStore.getState().selectedRowDetail?.linkedTasks).toHaveLength(2);
+
+    // Accept review -> done drops activeTableRowCount
+    await store.patchTableRow("ws-hub", "roadmap", "row-12", { statusId: "done" });
+    expect(useDesktopStore.getState().selectedRowDetail?.row.statusSemantic).toBe("done");
+    expect(useDesktopStore.getState().counts.activeTableRowCount).toBe(2); // row-11 + row-13 still active
+
+    // Save Schema increments schemaVersion
+    const savedSchema = await store.saveTableSchema("ws-hub", "roadmap", {
+      name: "需求研发表 v2",
+      columns: schema.columns,
+    });
+    expect(savedSchema.schemaVersion).toBe(4);
+
+    // Delete open row clears modal state cleanly
+    await store.deleteTableRow("ws-hub", "roadmap", "row-12");
+    expect(useDesktopStore.getState().selectedRowId).toBeNull();
+    expect(useDesktopStore.getState().selectedRowDetail).toBeNull();
+    expect(patchPayloads.length).toBeGreaterThanOrEqual(3);
+  });
+});

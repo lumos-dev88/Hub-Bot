@@ -1,0 +1,898 @@
+/**
+ * Hub-Bot Web — Desktop Control-Plane Zustand Store
+ *
+ * Manages:
+ *   - Active right-pane L0 view (`chat` | `actions` | `my-day` | `tables`)
+ *   - Workspace-scoped L0 sidebar badge counts (unread actions, open todos, active table rows)
+ *   - Slice 2 interactive state: Actions filter/search/detail, My Day / Auto-Quadrant, Timers, Quiet Hours
+ *   - Slice 3 interactive state: AI Multi-Dimensional Tables, row CRUD, row detail modal, comments & schema updates
+ *   - Global real-time SSE (`GET /api/events?workspaceId=<id>`) with automatic refresh & cleanup
+ */
+
+import { create } from "zustand";
+import {
+  apiAddProjectTableRowComment,
+  apiCreateProjectTableRow,
+  apiCreateTimer,
+  apiCreateTodo,
+  apiDeleteAction,
+  apiDeleteProjectTable,
+  apiDeleteProjectTableRow,
+  apiDeleteTodo,
+  apiFetchActions,
+  apiFetchProjectTableRows,
+  apiFetchProjectTables,
+  apiFetchQuietHours,
+  apiFetchTimers,
+  apiFetchTodosMyDay,
+  apiFetchTodosQuadrant,
+  apiFetchWorkspaceAnnouncements,
+  apiGetAction,
+  apiGetProjectTableRow,
+  apiPatchProjectTableRow,
+  apiPutProjectTable,
+  apiReplyAction,
+  apiUpdateAction,
+  apiUpdateQuietHours,
+  apiUpdateTimer,
+  apiUpdateTodo,
+  connectGlobalEvents,
+  type ActionItemRecord,
+  type ActionQueueCounts,
+  type CommentProjectTableRowResult,
+  type CreateProjectTableRowInput,
+  type CreateTimerInput,
+  type CreateTodoInput,
+  type DefineProjectTableInput,
+  type GlobalEventsConnectionState,
+  type GlobalEventsHandle,
+  type HubGlobalEvent,
+  type ListActionsParams,
+  type MyDayTodosView,
+  type PatchProjectTableRowInput,
+  type ProjectTableRowDetailResult,
+  type ProjectTableRowView,
+  type ProjectTableSchema,
+  type ProjectTableSummary,
+  type QuadrantTodosView,
+  type QuietHoursConfig,
+  type ReplyActionInput,
+  type ReplyActionResult,
+  type ScheduledTimerRecord,
+  type TodoScope,
+  type UpdateActionPatch,
+  type UpdateQuietHoursInput,
+  type UpdateTodoInput,
+  type UpsertProjectTableRowResult,
+  type WorkspaceAnnouncementRecord,
+} from "./api";
+
+export type DesktopView = "chat" | "actions" | "my-day" | "tables";
+
+export type ActionFilterTab =
+  | "all"
+  | "decision"
+  | "review"
+  | "notice"
+  | "starred"
+  | "snoozed"
+  | "archived";
+
+export type MyDaySubView = "today" | "quadrant";
+export type TodoScopeFilter = TodoScope | "all";
+
+export interface DesktopSidebarCounts {
+  unreadActionCount: number;
+  openTodoCount: number;
+  activeTableRowCount: number;
+  scheduledTimerCount: number;
+  announcementCount: number;
+}
+
+export interface DesktopDataSlice {
+  activeView: DesktopView;
+  activeWorkspaceId: string | null;
+  eventsConnectionState: GlobalEventsConnectionState;
+  loadingOverview: boolean;
+  loadingActions: boolean;
+  loadingTodos: boolean;
+  loadingTables: boolean;
+  loadingRowDetail: boolean;
+  lastError: string | null;
+
+  counts: DesktopSidebarCounts;
+
+  // Screen 02 / 02b — Actions
+  actionsFilter: ActionFilterTab;
+  actionsSearchQuery: string;
+  actionCounts: ActionQueueCounts | null;
+  actionsPreview: ActionItemRecord[];
+  selectedActionId: string | null;
+  selectedActionDetail: ActionItemRecord | null;
+
+  // Screen 03 / 04 — My Day, Auto-Quadrant, Timers & Quiet Hours
+  myDaySubView: MyDaySubView;
+  todoScopeFilter: TodoScopeFilter;
+  myDayView: MyDayTodosView | null;
+  quadrantView: QuadrantTodosView | null;
+  timers: ScheduledTimerRecord[];
+  quietHours: QuietHoursConfig | null;
+
+  // Screen 05c / 05b — Project Tables & Row Detail Modal
+  tables: ProjectTableSummary[];
+  selectedTableId: string | null;
+  selectedTableSchema: ProjectTableSchema | null;
+  selectedTableRows: ProjectTableRowView[];
+  selectedRowId: string | null;
+  selectedRowDetail: ProjectTableRowDetailResult | null;
+  announcements: WorkspaceAnnouncementRecord[];
+}
+
+export interface ConnectWorkspaceEventsCallbacks {
+  onWorkspaceUpdated?: () => void;
+  baseRetryMs?: number;
+  maxRetryMs?: number;
+}
+
+export interface DesktopStore extends DesktopDataSlice {
+  setActiveView: (view: DesktopView) => void;
+  selectTable: (workspaceId: string, tableId: string) => Promise<void>;
+
+  // Actions (Screen 02 / 02b)
+  setActionsFilter: (workspaceId: string, filter: ActionFilterTab) => Promise<void>;
+  setActionsSearchQuery: (query: string) => void;
+  openActionDetail: (workspaceId: string, actionId: string) => Promise<ActionItemRecord | null>;
+  closeActionDetail: () => void;
+  updateActionItem: (
+    workspaceId: string,
+    actionId: string,
+    patch: UpdateActionPatch,
+  ) => Promise<ActionItemRecord>;
+  replyToActionItem: (
+    workspaceId: string,
+    actionId: string,
+    input: ReplyActionInput,
+  ) => Promise<ReplyActionResult>;
+  deleteActionItem: (workspaceId: string, actionId: string) => Promise<void>;
+
+  // My Day / Auto-Quadrant / Timers / Quiet Hours (Screen 03 / 04)
+  setMyDaySubView: (workspaceId: string, subView: MyDaySubView) => Promise<void>;
+  setTodoScopeFilter: (workspaceId: string, scope: TodoScopeFilter) => Promise<void>;
+  refreshQuadrant: (workspaceId: string) => Promise<void>;
+  createTodoItem: (workspaceId: string, input: CreateTodoInput) => Promise<void>;
+  updateTodoItem: (workspaceId: string, todoId: string, patch: UpdateTodoInput) => Promise<void>;
+  deleteTodoItem: (workspaceId: string, todoId: string) => Promise<void>;
+  createTimerItem: (workspaceId: string, input: CreateTimerInput) => Promise<void>;
+  cancelTimerItem: (workspaceId: string, timerId: string) => Promise<void>;
+  saveQuietHours: (input: UpdateQuietHoursInput) => Promise<QuietHoursConfig>;
+
+  // Project Tables & Screen 05b Row Detail Modal (Slice 3)
+  openTableRowDetail: (
+    workspaceId: string,
+    tableId: string,
+    rowId: string,
+  ) => Promise<ProjectTableRowDetailResult | null>;
+  closeTableRowDetail: () => void;
+  createTableRow: (
+    workspaceId: string,
+    tableId: string,
+    input: CreateProjectTableRowInput,
+  ) => Promise<UpsertProjectTableRowResult>;
+  patchTableRow: (
+    workspaceId: string,
+    tableId: string,
+    rowId: string,
+    patch: PatchProjectTableRowInput,
+  ) => Promise<UpsertProjectTableRowResult>;
+  deleteTableRow: (workspaceId: string, tableId: string, rowId: string) => Promise<void>;
+  addTableRowComment: (
+    workspaceId: string,
+    tableId: string,
+    rowId: string,
+    text: string,
+  ) => Promise<CommentProjectTableRowResult>;
+  saveTableSchema: (
+    workspaceId: string,
+    tableId: string,
+    input: DefineProjectTableInput,
+  ) => Promise<ProjectTableSchema>;
+  deleteTable: (workspaceId: string, tableId: string) => Promise<void>;
+
+  // Overview & SSE
+  refreshWorkspaceOverview: (workspaceId: string) => Promise<void>;
+  refreshActions: (workspaceId: string, opts?: { q?: string; filter?: ActionFilterTab }) => Promise<void>;
+  refreshTodos: (workspaceId: string) => Promise<void>;
+  refreshTimers: (workspaceId: string) => Promise<void>;
+  refreshTables: (workspaceId: string) => Promise<void>;
+  refreshAnnouncements: (workspaceId: string) => Promise<void>;
+  refreshQuietHours: () => Promise<void>;
+  handleGlobalEvent: (
+    workspaceId: string,
+    event: HubGlobalEvent,
+    callbacks?: ConnectWorkspaceEventsCallbacks,
+  ) => void;
+  connectWorkspaceEvents: (
+    workspaceId: string,
+    callbacks?: ConnectWorkspaceEventsCallbacks,
+  ) => () => void;
+  reset: () => void;
+}
+
+const EMPTY_COUNTS: DesktopSidebarCounts = {
+  unreadActionCount: 0,
+  openTodoCount: 0,
+  activeTableRowCount: 0,
+  scheduledTimerCount: 0,
+  announcementCount: 0,
+};
+
+const INITIAL_STATE: DesktopDataSlice = {
+  activeView: "chat",
+  activeWorkspaceId: null,
+  eventsConnectionState: "idle",
+  loadingOverview: false,
+  loadingActions: false,
+  loadingTodos: false,
+  loadingTables: false,
+  loadingRowDetail: false,
+  lastError: null,
+  counts: { ...EMPTY_COUNTS },
+  actionsFilter: "all",
+  actionsSearchQuery: "",
+  actionCounts: null,
+  actionsPreview: [],
+  selectedActionId: null,
+  selectedActionDetail: null,
+  myDaySubView: "today",
+  todoScopeFilter: "all",
+  myDayView: null,
+  quadrantView: null,
+  timers: [],
+  quietHours: null,
+  tables: [],
+  selectedTableId: null,
+  selectedTableSchema: null,
+  selectedTableRows: [],
+  selectedRowId: null,
+  selectedRowDetail: null,
+  announcements: [],
+};
+
+export function computeActiveTableRowCount(tables: ProjectTableSummary[]): number {
+  return tables.reduce(
+    (sum, item) =>
+      sum +
+      (item.statusCounts.todo ?? 0) +
+      (item.statusCounts.active ?? 0) +
+      (item.statusCounts.review ?? 0),
+    0,
+  );
+}
+
+export function buildActionQueryParams(
+  workspaceId: string,
+  filter: ActionFilterTab,
+  q: string,
+): ListActionsParams {
+  const params: ListActionsParams = { workspaceId, limit: 50 };
+  const trimmedQ = q.trim();
+  if (trimmedQ) params.q = trimmedQ;
+
+  switch (filter) {
+    case "decision":
+    case "review":
+    case "notice":
+      params.category = filter;
+      break;
+    case "starred":
+      params.starred = true;
+      break;
+    case "snoozed":
+      params.status = "snoozed";
+      break;
+    case "archived":
+      params.status = "archived";
+      break;
+    default:
+      break;
+  }
+  return params;
+}
+
+let activeEventsRef: { workspaceId: string; handle: GlobalEventsHandle } | null = null;
+
+export const useDesktopStore = create<DesktopStore>((set, get) => ({
+  ...INITIAL_STATE,
+
+  setActiveView: (view) => set({ activeView: view }),
+
+  selectTable: async (workspaceId, tableId) => {
+    set({
+      selectedTableId: tableId,
+      selectedRowId: null,
+      selectedRowDetail: null,
+      loadingTables: true,
+    });
+    try {
+      const res = await apiFetchProjectTableRows(workspaceId, tableId);
+      if (get().activeWorkspaceId !== workspaceId && get().activeWorkspaceId !== null) return;
+      set({
+        loadingTables: false,
+        selectedTableId: res.table.id,
+        selectedTableSchema: res.table,
+        selectedTableRows: res.rows,
+      });
+    } catch (err) {
+      set({
+        loadingTables: false,
+        lastError: err instanceof Error ? err.message : String(err),
+      });
+    }
+  },
+
+  // ── Actions (Screen 02 / 02b) ────────────────────────────────────────────
+
+  setActionsFilter: async (workspaceId, filter) => {
+    set({ actionsFilter: filter, selectedActionId: null, selectedActionDetail: null });
+    await get().refreshActions(workspaceId, { filter });
+  },
+
+  setActionsSearchQuery: (query) => set({ actionsSearchQuery: query }),
+
+  openActionDetail: async (workspaceId, actionId) => {
+    const cached = get().actionsPreview.find((item) => item.id === actionId) ?? null;
+    set({
+      activeView: "actions",
+      selectedActionId: actionId,
+      ...(cached ? { selectedActionDetail: cached } : {}),
+    });
+    try {
+      let item = await apiGetAction(actionId, workspaceId);
+      if (get().selectedActionId !== actionId) return item;
+
+      if (item.status === "unread") {
+        item = await apiUpdateAction(actionId, { status: "read" }, workspaceId);
+        if (get().selectedActionId === actionId) {
+          set({ selectedActionDetail: item });
+        }
+        await get().refreshActions(workspaceId);
+        if (get().quadrantView) {
+          void get().refreshQuadrant(workspaceId);
+        }
+      } else {
+        set({ selectedActionDetail: item });
+      }
+      return item;
+    } catch (err) {
+      set({ lastError: err instanceof Error ? err.message : String(err) });
+      return cached;
+    }
+  },
+
+  closeActionDetail: () => set({ selectedActionId: null, selectedActionDetail: null }),
+
+  updateActionItem: async (workspaceId, actionId, patch) => {
+    const updated = await apiUpdateAction(actionId, patch, workspaceId);
+    set((state) => ({
+      actionsPreview: state.actionsPreview.map((item) => (item.id === actionId ? updated : item)),
+      selectedActionDetail:
+        state.selectedActionId === actionId ? updated : state.selectedActionDetail,
+    }));
+    await get().refreshActions(workspaceId);
+    if (get().quadrantView) {
+      void get().refreshQuadrant(workspaceId);
+    }
+    return updated;
+  },
+
+  replyToActionItem: async (workspaceId, actionId, input) => {
+    const result = await apiReplyAction(actionId, input, workspaceId);
+    set((state) => ({
+      actionsPreview: state.actionsPreview.map((item) =>
+        item.id === actionId ? result.item : item,
+      ),
+      selectedActionDetail:
+        state.selectedActionId === actionId ? result.item : state.selectedActionDetail,
+    }));
+    await get().refreshActions(workspaceId);
+    if (get().quadrantView) {
+      void get().refreshQuadrant(workspaceId);
+    }
+    return result;
+  },
+
+  deleteActionItem: async (workspaceId, actionId) => {
+    await apiDeleteAction(actionId, workspaceId);
+    set((state) => ({
+      actionsPreview: state.actionsPreview.filter((item) => item.id !== actionId),
+      selectedActionId: state.selectedActionId === actionId ? null : state.selectedActionId,
+      selectedActionDetail:
+        state.selectedActionId === actionId ? null : state.selectedActionDetail,
+    }));
+    await get().refreshActions(workspaceId);
+    if (get().quadrantView) {
+      void get().refreshQuadrant(workspaceId);
+    }
+  },
+
+  // ── My Day / Auto-Quadrant / Timers / Quiet Hours (Screen 03 / 04) ───────
+
+  setMyDaySubView: async (workspaceId, subView) => {
+    set({ myDaySubView: subView });
+    if (subView === "quadrant") {
+      await get().refreshQuadrant(workspaceId);
+    } else {
+      await get().refreshTodos(workspaceId);
+    }
+  },
+
+  setTodoScopeFilter: async (workspaceId, scope) => {
+    set({ todoScopeFilter: scope });
+    await Promise.all([
+      get().refreshTodos(workspaceId),
+      get().myDaySubView === "quadrant" || get().quadrantView
+        ? get().refreshQuadrant(workspaceId)
+        : Promise.resolve(),
+    ]);
+  },
+
+  refreshQuadrant: async (workspaceId) => {
+    set({ loadingTodos: true });
+    try {
+      const scope = get().todoScopeFilter;
+      const quadrantView = await apiFetchTodosQuadrant({ scope, workspaceId });
+      if (get().activeWorkspaceId && get().activeWorkspaceId !== workspaceId) return;
+      set({ quadrantView, loadingTodos: false });
+    } catch (err) {
+      set({
+        loadingTodos: false,
+        lastError: err instanceof Error ? err.message : String(err),
+      });
+    }
+  },
+
+  createTodoItem: async (workspaceId, input) => {
+    await apiCreateTodo(input);
+    await Promise.all([
+      get().refreshTodos(workspaceId),
+      get().myDaySubView === "quadrant" || get().quadrantView
+        ? get().refreshQuadrant(workspaceId)
+        : Promise.resolve(),
+      input.createTimer || input.remindAt ? get().refreshTimers(workspaceId) : Promise.resolve(),
+    ]);
+  },
+
+  updateTodoItem: async (workspaceId, todoId, patch) => {
+    await apiUpdateTodo(todoId, patch);
+    await Promise.all([
+      get().refreshTodos(workspaceId),
+      get().myDaySubView === "quadrant" || get().quadrantView
+        ? get().refreshQuadrant(workspaceId)
+        : Promise.resolve(),
+      patch.remindAt !== undefined ? get().refreshTimers(workspaceId) : Promise.resolve(),
+    ]);
+  },
+
+  deleteTodoItem: async (workspaceId, todoId) => {
+    await apiDeleteTodo(todoId);
+    await Promise.all([
+      get().refreshTodos(workspaceId),
+      get().myDaySubView === "quadrant" || get().quadrantView
+        ? get().refreshQuadrant(workspaceId)
+        : Promise.resolve(),
+      get().refreshTimers(workspaceId),
+    ]);
+  },
+
+  createTimerItem: async (workspaceId, input) => {
+    await apiCreateTimer(input);
+    await get().refreshTimers(workspaceId);
+  },
+
+  cancelTimerItem: async (workspaceId, timerId) => {
+    await apiUpdateTimer(timerId, { status: "cancelled" });
+    await get().refreshTimers(workspaceId);
+  },
+
+  saveQuietHours: async (input) => {
+    const saved = await apiUpdateQuietHours(input);
+    set({ quietHours: saved });
+    return saved;
+  },
+
+  // ── Project Tables & Screen 05b Modal (Slice 3) ──────────────────────────
+
+  openTableRowDetail: async (workspaceId, tableId, rowId) => {
+    const cachedRow = get().selectedTableRows.find((r) => r.id === rowId);
+    const cachedSchema = get().selectedTableSchema;
+    set({
+      selectedRowId: rowId,
+      loadingRowDetail: true,
+      ...(cachedRow && cachedSchema
+        ? {
+            selectedRowDetail: {
+              workspaceId,
+              table: cachedSchema,
+              row: cachedRow,
+              linkedTasks: get().selectedRowDetail?.row.id === rowId
+                ? (get().selectedRowDetail?.linkedTasks ?? [])
+                : [],
+            },
+          }
+        : {}),
+    });
+    try {
+      const detail = await apiGetProjectTableRow(workspaceId, tableId, rowId);
+      if (get().selectedRowId !== rowId) return detail;
+      set({
+        loadingRowDetail: false,
+        selectedRowDetail: detail,
+        selectedTableSchema: detail.table,
+      });
+      return detail;
+    } catch (err) {
+      set({
+        loadingRowDetail: false,
+        lastError: err instanceof Error ? err.message : String(err),
+      });
+      return get().selectedRowDetail;
+    }
+  },
+
+  closeTableRowDetail: () =>
+    set({ selectedRowId: null, selectedRowDetail: null, loadingRowDetail: false }),
+
+  createTableRow: async (workspaceId, tableId, input) => {
+    const res = await apiCreateProjectTableRow(workspaceId, tableId, input);
+    set((state) => ({
+      selectedTableSchema:
+        state.selectedTableId === tableId ? res.table : state.selectedTableSchema,
+      selectedTableRows:
+        state.selectedTableId === tableId
+          ? [res.row, ...state.selectedTableRows.filter((r) => r.id !== res.row.id)]
+          : state.selectedTableRows,
+    }));
+    await get().refreshTables(workspaceId);
+    return res;
+  },
+
+  patchTableRow: async (workspaceId, tableId, rowId, patch) => {
+    const res = await apiPatchProjectTableRow(workspaceId, tableId, rowId, patch);
+    set((state) => ({
+      selectedTableSchema:
+        state.selectedTableId === tableId ? res.table : state.selectedTableSchema,
+      selectedTableRows: state.selectedTableRows.map((r) => (r.id === rowId ? res.row : r)),
+      selectedRowDetail:
+        state.selectedRowDetail && state.selectedRowDetail.row.id === rowId
+          ? { ...state.selectedRowDetail, table: res.table, row: res.row }
+          : state.selectedRowDetail,
+    }));
+    await get().refreshTables(workspaceId);
+    return res;
+  },
+
+  deleteTableRow: async (workspaceId, tableId, rowId) => {
+    await apiDeleteProjectTableRow(workspaceId, tableId, rowId);
+    set((state) => ({
+      selectedTableRows: state.selectedTableRows.filter((r) => r.id !== rowId),
+      selectedRowId: state.selectedRowId === rowId ? null : state.selectedRowId,
+      selectedRowDetail:
+        state.selectedRowDetail?.row.id === rowId ? null : state.selectedRowDetail,
+    }));
+    await get().refreshTables(workspaceId);
+  },
+
+  addTableRowComment: async (workspaceId, tableId, rowId, text) => {
+    const res = await apiAddProjectTableRowComment(workspaceId, tableId, rowId, text);
+    set((state) => ({
+      selectedTableRows: state.selectedTableRows.map((r) => (r.id === rowId ? res.row : r)),
+      selectedRowDetail:
+        state.selectedRowDetail && state.selectedRowDetail.row.id === rowId
+          ? { ...state.selectedRowDetail, table: res.table, row: res.row }
+          : state.selectedRowDetail,
+    }));
+    await get().refreshTables(workspaceId);
+    return res;
+  },
+
+  saveTableSchema: async (workspaceId, tableId, input) => {
+    const schema = await apiPutProjectTable(workspaceId, tableId, input);
+    set({ selectedTableId: schema.id, selectedTableSchema: schema });
+    await get().refreshTables(workspaceId);
+    return schema;
+  },
+
+  deleteTable: async (workspaceId, tableId) => {
+    await apiDeleteProjectTable(workspaceId, tableId);
+    set((state) => ({
+      selectedTableId: state.selectedTableId === tableId ? null : state.selectedTableId,
+      selectedTableSchema:
+        state.selectedTableId === tableId ? null : state.selectedTableSchema,
+      selectedTableRows: state.selectedTableId === tableId ? [] : state.selectedTableRows,
+      selectedRowId: state.selectedTableId === tableId ? null : state.selectedRowId,
+      selectedRowDetail:
+        state.selectedTableId === tableId ? null : state.selectedRowDetail,
+    }));
+    await get().refreshTables(workspaceId);
+  },
+
+  // ── Refresh & Global SSE ─────────────────────────────────────────────────
+
+  refreshActions: async (workspaceId, opts) => {
+    set({ loadingActions: true });
+    try {
+      const filter = opts?.filter ?? get().actionsFilter;
+      const q = opts?.q ?? get().actionsSearchQuery;
+      const res = await apiFetchActions(buildActionQueryParams(workspaceId, filter, q));
+      if (get().activeWorkspaceId && get().activeWorkspaceId !== workspaceId) return;
+
+      const selectedId = get().selectedActionId;
+      let nextSelectedDetail = get().selectedActionDetail;
+      if (selectedId) {
+        const hitInList = res.items.find((item) => item.id === selectedId);
+        if (hitInList) {
+          nextSelectedDetail = hitInList;
+        } else {
+          try {
+            nextSelectedDetail = await apiGetAction(selectedId, workspaceId);
+          } catch {
+            // keep existing detail snapshot if transiently filtered out
+          }
+        }
+      }
+
+      set((state) => ({
+        loadingActions: false,
+        actionCounts: res.counts,
+        actionsPreview: res.items,
+        selectedActionDetail: nextSelectedDetail,
+        counts: {
+          ...state.counts,
+          unreadActionCount: res.counts.unread,
+        },
+      }));
+    } catch (err) {
+      set({
+        loadingActions: false,
+        lastError: err instanceof Error ? err.message : String(err),
+      });
+    }
+  },
+
+  refreshTodos: async (workspaceId) => {
+    set({ loadingTodos: true });
+    try {
+      const scope = get().todoScopeFilter;
+      const myDay = await apiFetchTodosMyDay({ scope, workspaceId });
+      if (get().activeWorkspaceId && get().activeWorkspaceId !== workspaceId) return;
+      set((state) => ({
+        loadingTodos: false,
+        myDayView: myDay,
+        counts: {
+          ...state.counts,
+          openTodoCount: scope === "all" ? myDay.counts.open : state.counts.openTodoCount,
+        },
+      }));
+    } catch (err) {
+      set({
+        loadingTodos: false,
+        lastError: err instanceof Error ? err.message : String(err),
+      });
+    }
+  },
+
+  refreshTimers: async (workspaceId) => {
+    try {
+      const timers = await apiFetchTimers({ workspaceId, status: "scheduled" });
+      if (get().activeWorkspaceId && get().activeWorkspaceId !== workspaceId) return;
+      set((state) => ({
+        timers,
+        counts: {
+          ...state.counts,
+          scheduledTimerCount: timers.length,
+        },
+      }));
+    } catch (err) {
+      set({ lastError: err instanceof Error ? err.message : String(err) });
+    }
+  },
+
+  refreshTables: async (workspaceId) => {
+    set({ loadingTables: true });
+    try {
+      const { tables } = await apiFetchProjectTables(workspaceId);
+      if (get().activeWorkspaceId && get().activeWorkspaceId !== workspaceId) return;
+
+      const currentSelected = get().selectedTableId;
+      const targetTableId =
+        currentSelected && tables.some((t) => t.table.id === currentSelected)
+          ? currentSelected
+          : tables[0]?.table.id ?? null;
+
+      let selectedTableSchema: ProjectTableSchema | null = null;
+      let selectedTableRows: ProjectTableRowView[] = [];
+      let nextRowDetail = get().selectedRowDetail;
+      let nextRowId = get().selectedRowId;
+
+      if (targetTableId) {
+        try {
+          const rowsRes = await apiFetchProjectTableRows(workspaceId, targetTableId);
+          selectedTableSchema = rowsRes.table;
+          selectedTableRows = rowsRes.rows;
+        } catch {
+          selectedTableSchema =
+            tables.find((t) => t.table.id === targetTableId)?.table ?? null;
+        }
+
+        if (nextRowId) {
+          if (selectedTableRows.some((r) => r.id === nextRowId)) {
+            try {
+              nextRowDetail = await apiGetProjectTableRow(workspaceId, targetTableId, nextRowId);
+            } catch {
+              const hit = selectedTableRows.find((r) => r.id === nextRowId);
+              if (hit && selectedTableSchema && nextRowDetail) {
+                nextRowDetail = { ...nextRowDetail, table: selectedTableSchema, row: hit };
+              }
+            }
+          } else {
+            nextRowId = null;
+            nextRowDetail = null;
+          }
+        }
+      } else {
+        nextRowId = null;
+        nextRowDetail = null;
+      }
+
+      if (get().activeWorkspaceId && get().activeWorkspaceId !== workspaceId) return;
+      set((state) => ({
+        loadingTables: false,
+        tables,
+        selectedTableId: targetTableId,
+        selectedTableSchema,
+        selectedTableRows,
+        selectedRowId: nextRowId,
+        selectedRowDetail: nextRowDetail,
+        counts: {
+          ...state.counts,
+          activeTableRowCount: computeActiveTableRowCount(tables),
+        },
+      }));
+    } catch (err) {
+      set({
+        loadingTables: false,
+        lastError: err instanceof Error ? err.message : String(err),
+      });
+    }
+  },
+
+  refreshAnnouncements: async (workspaceId) => {
+    try {
+      const res = await apiFetchWorkspaceAnnouncements(workspaceId);
+      if (get().activeWorkspaceId && get().activeWorkspaceId !== workspaceId) return;
+      set((state) => ({
+        announcements: res.announcements,
+        counts: {
+          ...state.counts,
+          announcementCount: res.announcements.length,
+        },
+      }));
+    } catch (err) {
+      set({ lastError: err instanceof Error ? err.message : String(err) });
+    }
+  },
+
+  refreshQuietHours: async () => {
+    try {
+      const quietHours = await apiFetchQuietHours();
+      set({ quietHours });
+    } catch {
+      // non-fatal optional preference fetch
+    }
+  },
+
+  refreshWorkspaceOverview: async (workspaceId) => {
+    const isWorkspaceSwitch = get().activeWorkspaceId !== workspaceId;
+    set({
+      activeWorkspaceId: workspaceId,
+      loadingOverview: true,
+      lastError: null,
+      ...(isWorkspaceSwitch
+        ? {
+            selectedActionId: null,
+            selectedActionDetail: null,
+            quadrantView: null,
+            selectedTableId: null,
+            selectedTableSchema: null,
+            selectedTableRows: [],
+            selectedRowId: null,
+            selectedRowDetail: null,
+          }
+        : {}),
+    });
+
+    await Promise.all([
+      get().refreshActions(workspaceId),
+      get().refreshTodos(workspaceId),
+      get().myDaySubView === "quadrant" ? get().refreshQuadrant(workspaceId) : Promise.resolve(),
+      get().refreshTimers(workspaceId),
+      get().refreshTables(workspaceId),
+      get().refreshAnnouncements(workspaceId),
+      get().refreshQuietHours(),
+    ]);
+
+    if (get().activeWorkspaceId === workspaceId) {
+      set({ loadingOverview: false });
+    }
+  },
+
+  handleGlobalEvent: (workspaceId, event, callbacks) => {
+    if (event.type === "action_updated") {
+      void get().refreshActions(workspaceId);
+      if (get().quadrantView || get().activeView === "my-day") {
+        void get().refreshQuadrant(workspaceId);
+      }
+      return;
+    }
+    if (event.type === "todo_updated") {
+      void get().refreshTodos(workspaceId);
+      if (get().quadrantView || get().activeView === "my-day") {
+        void get().refreshQuadrant(workspaceId);
+      }
+      return;
+    }
+    if (event.type === "timer_updated") {
+      void get().refreshTimers(workspaceId);
+      return;
+    }
+    if (event.type === "table_updated") {
+      void get().refreshTables(workspaceId);
+      return;
+    }
+    if (event.type === "workspace_updated") {
+      void get().refreshAnnouncements(workspaceId);
+      callbacks?.onWorkspaceUpdated?.();
+    }
+  },
+
+  connectWorkspaceEvents: (workspaceId, callbacks) => {
+    activeEventsRef?.handle.close();
+    activeEventsRef = null;
+
+    let disposed = false;
+    void get().refreshWorkspaceOverview(workspaceId);
+
+    const handle = connectGlobalEvents(workspaceId, {
+      baseRetryMs: callbacks?.baseRetryMs,
+      maxRetryMs: callbacks?.maxRetryMs,
+      onConnectionChange: (connState) => {
+        if (!disposed) {
+          set({ eventsConnectionState: connState });
+        }
+      },
+      onEvent: (event) => {
+        if (disposed) return;
+        get().handleGlobalEvent(workspaceId, event, callbacks);
+      },
+    });
+
+    activeEventsRef = { workspaceId, handle };
+
+    return () => {
+      disposed = true;
+      handle.close();
+      if (activeEventsRef?.handle === handle) {
+        activeEventsRef = null;
+      }
+    };
+  },
+
+  reset: () => {
+    activeEventsRef?.handle.close();
+    activeEventsRef = null;
+    set({
+      ...INITIAL_STATE,
+      counts: { ...EMPTY_COUNTS },
+    });
+  },
+}));

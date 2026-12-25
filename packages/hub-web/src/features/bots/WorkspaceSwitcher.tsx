@@ -1,10 +1,8 @@
 import { useEffect, useRef, useState } from "react";
 import {
   Check,
-  ChevronDown,
+  ChevronsUpDown,
   FolderGit2,
-  Layers,
-  Mail,
   Pencil,
   Plus,
   Trash2,
@@ -24,6 +22,12 @@ interface WorkspaceSwitcherProps {
   onDeleteWorkspace: (workspace: WorkspaceRecord) => void;
 }
 
+function monogramOf(name: string): string {
+  const clean = name.trim();
+  if (!clean) return "H";
+  return clean.slice(0, 1).toUpperCase();
+}
+
 export function WorkspaceSwitcher({
   workspaces,
   selectedWorkspaceId,
@@ -38,9 +42,9 @@ export function WorkspaceSwitcher({
   const activeSummary =
     workspaces.find((w) => w.workspace.id === selectedWorkspaceId) ?? workspaces[0];
   const activeName = activeSummary?.workspace.name ?? "默认项目";
-  const otherUnreadMails = workspaces
+  const otherAttentionCount = workspaces
     .filter((w) => w.workspace.id !== (activeSummary?.workspace.id ?? selectedWorkspaceId))
-    .reduce((sum, w) => sum + (w.unreadMailCount ?? 0), 0);
+    .reduce((sum, w) => sum + (w.unreadActionCount ?? w.unreadMailCount ?? 0), 0);
 
   useEffect(() => {
     if (!open) return;
@@ -61,65 +65,38 @@ export function WorkspaceSwitcher({
   }, [open]);
 
   return (
-    <div ref={containerRef} className="relative px-3 pt-3 pb-1">
-      <button
-        type="button"
-        aria-label="切换当前隔离项目"
-        aria-expanded={open}
-        onClick={() => setOpen((prev) => !prev)}
-        className="flex h-9 w-full items-center justify-between gap-2 rounded-xl border border-white/[.08] bg-white/[.05] px-3 text-left transition-colors hover:bg-white/[.09]"
-      >
-        <div className="flex min-w-0 items-center gap-2">
-          <span className="grid size-5 shrink-0 place-items-center rounded-md bg-sky-500/15 text-sky-300">
-            <Layers className="size-3.5" />
-          </span>
-          <span className="truncate text-[13px] font-semibold text-[var(--text-0)]">
-            {activeName}
-          </span>
-          {activeSummary && (
-            <span className="shrink-0 font-mono text-[10px] text-[var(--text-4)]">
-              {activeSummary.botCount}
-            </span>
-          )}
-        </div>
-
-        <div className="flex shrink-0 items-center gap-1.5">
-          {otherUnreadMails > 0 && (
-            <span
-              title={`其他后台项目有 ${otherUnreadMails} 封未读协同邮件`}
-              className="inline-flex items-center gap-0.5 rounded-full bg-sky-500/20 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-sky-300"
-            >
-              <Mail className="size-2.5" />
-              {otherUnreadMails}
-            </span>
-          )}
-          <ChevronDown
-            className={`size-3.5 text-[var(--text-3)] transition-transform ${
-              open ? "rotate-180" : ""
-            }`}
-          />
-        </div>
-      </button>
-
+    <div ref={containerRef} className="relative pt-3">
+      {/* Upward-opening single-project switcher popover */}
       {open && (
         <div
           role="menu"
           aria-label="项目单切列表"
-          className="absolute left-3 right-3 top-[48px] z-40 rounded-2xl border border-white/[.10] bg-[#16171f]/95 p-1.5 shadow-2xl backdrop-blur-xl"
+          className="absolute bottom-[calc(100%-4px)] left-0 right-0 z-40 rounded-[18px] border border-[#E8E8ED] bg-white/95 p-1.5 shadow-[var(--sh-popover)] backdrop-blur-xl"
         >
-          <div className="px-2.5 py-1 font-mono text-[10px] font-semibold tracking-wider text-[var(--text-4)]">
-            顶层项目单切 · 上下文完全隔离
+          <div className="px-2.5 py-1.5 text-[11px] font-medium text-[#86868B]">
+            单切项目 · 上下文完全隔离
           </div>
 
           <div className="max-h-64 space-y-0.5 overflow-y-auto py-0.5">
             {workspaces.map((item) => {
               const isSelected = item.workspace.id === activeSummary?.workspace.id;
               const canDelete = workspaces.length > 1 && item.botCount === 0;
+              const statParts: string[] = [`${item.botCount} 成员`];
+              if ((item.unreadActionCount ?? 0) > 0) {
+                statParts.push(`${item.unreadActionCount} 待处理`);
+              }
+              if ((item.openTodoCount ?? 0) > 0) {
+                statParts.push(`${item.openTodoCount} 待办`);
+              }
+              if ((item.scheduledTimerCount ?? 0) > 0) {
+                statParts.push(`${item.scheduledTimerCount} 定时`);
+              }
+
               return (
                 <div
                   key={item.workspace.id}
                   className={`group flex items-center gap-1 rounded-xl px-2 py-1.5 transition-colors ${
-                    isSelected ? "bg-white/[.09]" : "hover:bg-white/[.05]"
+                    isSelected ? "bg-[#F5F5F7]" : "hover:bg-[#F5F5F7]/70"
                   }`}
                 >
                   <button
@@ -133,22 +110,20 @@ export function WorkspaceSwitcher({
                   >
                     <div className="min-w-0">
                       <div className="flex items-center gap-1.5">
-                        <span className="truncate text-xs font-medium text-[var(--text-0)]">
+                        <span className="truncate text-[13px] font-medium text-[#1D1D1F]">
                           {item.workspace.name}
                         </span>
-                        {item.unreadMailCount > 0 && (
-                          <span className="inline-flex shrink-0 items-center gap-0.5 rounded-full bg-sky-500/20 px-1.5 py-0.5 font-mono text-[9px] font-semibold text-sky-300">
-                            <Mail className="size-2.5" />
-                            {item.unreadMailCount}
+                        {(item.unreadActionCount ?? 0) > 0 && (
+                          <span className="num shrink-0 rounded-full bg-[#EEF5FE] px-1.5 py-0.5 text-[10px] font-semibold text-[#0071E3]">
+                            {item.unreadActionCount}
                           </span>
                         )}
                       </div>
-                      <div className="truncate font-mono text-[10px] text-[var(--text-4)]">
-                        {item.botCount} 个 Agent
-                        {item.workspace.rootDir ? ` · ${item.workspace.rootDir}` : ""}
+                      <div className="num truncate text-[11px] text-[#86868B]">
+                        {statParts.join(" · ")}
                       </div>
                     </div>
-                    {isSelected && <Check className="size-3.5 shrink-0 text-sky-400" />}
+                    {isSelected && <Check className="size-3.5 shrink-0 text-[#0071E3]" />}
                   </button>
 
                   <button
@@ -160,7 +135,7 @@ export function WorkspaceSwitcher({
                       setOpen(false);
                       onOpenEditWorkspace(item.workspace);
                     }}
-                    className="shrink-0 rounded-lg p-1 text-[var(--text-3)] opacity-0 transition-opacity hover:bg-white/[.09] hover:text-[var(--text-0)] focus:opacity-100 group-hover:opacity-100"
+                    className="shrink-0 rounded-lg p-1 text-[#86868B] opacity-0 transition-opacity hover:bg-white hover:text-[#1D1D1F] focus:opacity-100 group-hover:opacity-100"
                   >
                     <Pencil className="size-3" />
                   </button>
@@ -175,7 +150,7 @@ export function WorkspaceSwitcher({
                         setOpen(false);
                         onDeleteWorkspace(item.workspace);
                       }}
-                      className="shrink-0 rounded-lg p-1 text-red-400/80 opacity-0 transition-opacity hover:bg-red-500/15 hover:text-red-300 focus:opacity-100 group-hover:opacity-100"
+                      className="shrink-0 rounded-lg p-1 text-[#D70015]/80 opacity-0 transition-opacity hover:bg-[#FFF0F1] hover:text-[#D70015] focus:opacity-100 group-hover:opacity-100"
                     >
                       <Trash2 className="size-3" />
                     </button>
@@ -185,7 +160,7 @@ export function WorkspaceSwitcher({
             })}
           </div>
 
-          <div className="mt-1 border-t border-white/[.07] pt-1">
+          <div className="mt-1 border-t border-[#E8E8ED] pt-1">
             <button
               type="button"
               role="menuitem"
@@ -193,7 +168,7 @@ export function WorkspaceSwitcher({
                 setOpen(false);
                 onOpenCreateWorkspace();
               }}
-              className="flex w-full items-center gap-2 rounded-xl px-2.5 py-2 text-left text-xs font-medium text-sky-300 transition-colors hover:bg-white/[.06]"
+              className="flex w-full items-center gap-2 rounded-xl px-2.5 py-2 text-left text-xs font-medium text-[#0066CC] transition-colors hover:bg-[#F5F5F7]"
             >
               <Plus className="size-3.5" />
               <span>新建隔离项目</span>
@@ -201,6 +176,41 @@ export function WorkspaceSwitcher({
           </div>
         </div>
       )}
+
+      {/* Fixed Bottom-Left 48px Single-Project Switcher Card */}
+      <button
+        type="button"
+        aria-label="切换当前隔离项目"
+        aria-expanded={open}
+        onClick={() => setOpen((prev) => !prev)}
+        className="flex h-12 w-full items-center justify-between gap-2.5 rounded-[14px] bg-white px-3 text-left shadow-[var(--sh-card)] transition-shadow hover:shadow-[var(--sh-card-h)]"
+      >
+        <div className="flex min-w-0 items-center gap-2.5">
+          <span className="grid size-7 shrink-0 place-items-center rounded-[8px] bg-[#1D1D1F] text-xs font-semibold text-white">
+            {monogramOf(activeName)}
+          </span>
+          <div className="min-w-0">
+            <div className="truncate text-[13px] font-semibold leading-tight text-[#1D1D1F]">
+              {activeName}
+            </div>
+            <div className="mt-0.5 truncate text-[11px] leading-tight text-[#86868B]">
+              单项目上下文隔离
+            </div>
+          </div>
+        </div>
+
+        <div className="flex shrink-0 items-center gap-1.5">
+          {otherAttentionCount > 0 && (
+            <span
+              title={`其他项目有 ${otherAttentionCount} 项待处理`}
+              className="num inline-flex items-center rounded-full bg-[#EEF5FE] px-1.5 py-0.5 text-[10px] font-semibold text-[#0071E3]"
+            >
+              {otherAttentionCount}
+            </span>
+          )}
+          <ChevronsUpDown className="size-3.5 text-[#86868B]" />
+        </div>
+      </button>
     </div>
   );
 }
@@ -242,7 +252,7 @@ function WorkspaceModalBody({
     e.preventDefault();
     const trimmedName = name.trim();
     if (!trimmedName) {
-      setError("请输入项目名称（例如 ops-server 或 hub-bot）");
+      setError("请输入项目名称（例如 hub-bot 或 my-service）");
       return;
     }
     setBusy(true);
@@ -269,50 +279,49 @@ function WorkspaceModalBody({
       role="dialog"
       aria-modal="true"
       aria-label={initialWorkspace ? "编辑隔离项目" : "新建隔离项目"}
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-sm"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/25 p-4 backdrop-blur-sm"
       onMouseDown={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
     >
       <form
         onSubmit={(e) => void handleSubmit(e)}
-        className="w-full max-w-[440px] rounded-[22px] border border-white/[.10] bg-[#14151c] p-6 shadow-2xl"
+        className="w-full max-w-[440px] rounded-[22px] bg-white p-6 text-[#1D1D1F] shadow-[var(--sh-modal)]"
       >
         <div className="flex items-start justify-between gap-3">
           <div>
-            <h2 className="text-base font-semibold text-[var(--text-0)]">
+            <h2 className="text-base font-semibold text-[#1D1D1F]">
               {initialWorkspace ? "编辑隔离项目" : "新建隔离项目"}
             </h2>
-            <p className="mt-1 text-xs text-[var(--text-3)]">
-              每个项目拥有独立的三层团队、会话记忆、信箱与任务看板，跨项目零上下文污染。
+            <p className="mt-1 text-xs leading-relaxed text-[#6E6E73]">
+              每个项目拥有独立的三层团队、会话记忆、信箱与规划表，跨项目零上下文污染。
             </p>
           </div>
-          {/* Pure linear close button without background circle (suzhe-ui rule) */}
           <button
             type="button"
             aria-label="关闭项目弹窗"
             onClick={onClose}
-            className="p-1 text-[var(--text-3)] transition-colors hover:text-[var(--text-0)]"
+            className="p-1 text-[#86868B] transition-colors hover:text-[#1D1D1F]"
           >
             <X className="size-4" />
           </button>
         </div>
 
-        <div className="mt-4 space-y-3.5">
+        <div className="mt-5 space-y-3.5">
           <div>
-            <label className="mb-1.5 block text-xs font-medium text-[var(--text-2)]">
+            <label className="mb-1.5 block text-xs font-medium text-[#424245]">
               项目名称
             </label>
             <Input
               autoFocus
               value={name}
               onChange={(e) => setName(e.target.value)}
-              placeholder="例如：ops-server、hub-bot"
+              placeholder="例如：hub-bot、mobile-app"
             />
           </div>
 
           <div>
-            <label className="mb-1.5 block text-xs font-medium text-[var(--text-2)]">
+            <label className="mb-1.5 block text-xs font-medium text-[#424245]">
               默认工作根目录（可选，新建 Agent 时自动带入）
             </label>
             <div className="flex items-center gap-2">
@@ -336,7 +345,7 @@ function WorkspaceModalBody({
           </div>
 
           <div>
-            <label className="mb-1.5 block text-xs font-medium text-[var(--text-2)]">
+            <label className="mb-1.5 block text-xs font-medium text-[#424245]">
               项目备注（可选）
             </label>
             <Input
@@ -346,7 +355,7 @@ function WorkspaceModalBody({
             />
           </div>
 
-          {error && <div className="text-xs text-red-400">{error}</div>}
+          {error && <div className="text-xs text-[#D70015]">{error}</div>}
         </div>
 
         <div className="mt-6 flex items-center justify-end gap-2">
@@ -357,7 +366,7 @@ function WorkspaceModalBody({
             type="submit"
             size="sm"
             disabled={busy}
-            className="rounded-full bg-[#0071e3] px-4 text-white hover:bg-[#0077ed]"
+            className="rounded-full bg-[#0071E3] px-4 text-white hover:bg-[#0077ED]"
           >
             {busy ? "保存中…" : initialWorkspace ? "保存修改" : "创建并切换至此项目"}
           </Button>

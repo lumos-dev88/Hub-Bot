@@ -121,11 +121,11 @@ function BotContextMenuBody({
       role="menu"
       aria-label={`${bot.name} 操作菜单`}
       style={{ left: pos.left, top: pos.top }}
-      className="fixed z-50 w-[248px] select-none rounded-2xl border border-white/[.10] bg-[#16161d]/95 p-1.5 text-[13px] text-[var(--text-0)] shadow-[0_18px_48px_rgba(0,0,0,0.58)] backdrop-blur-xl"
+      className="fixed z-50 w-[248px] select-none rounded-[18px] border border-[#E8E8ED] bg-white/95 p-1.5 text-[13px] text-[#1D1D1F] shadow-[var(--sh-popover)] backdrop-blur-xl"
     >
-      <div className="border-b border-white/[.06] px-2.5 py-1.5">
-        <div className="truncate text-xs font-semibold text-[var(--text-0)]">{bot.name}</div>
-        <div className="truncate font-mono text-[10px] text-[var(--text-3)]">
+      <div className="border-b border-[#E8E8ED] px-2.5 py-1.5">
+        <div className="truncate text-xs font-semibold text-[#1D1D1F]">{bot.name}</div>
+        <div className="truncate font-mono text-[10px] text-[#6E6E73]">
           {bot.tier === "leader" ? "L1 领导人" : bot.tier === "lead" ? "L2 负责人" : "L3 专职员工"} · 专属设置
         </div>
       </div>
@@ -138,9 +138,9 @@ function BotContextMenuBody({
             onClose();
             onRenameOrIdentity(bot);
           }}
-          className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left transition-colors hover:bg-white/[.07]"
+          className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left transition-colors hover:bg-[#F5F5F7]"
         >
-          <Pencil className="size-3.5 text-[var(--text-2)]" />
+          <Pencil className="size-3.5 text-[#6E6E73]" />
           <span>重命名与设置描述</span>
         </button>
 
@@ -151,9 +151,9 @@ function BotContextMenuBody({
             onClose();
             onEditFramework(bot);
           }}
-          className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left transition-colors hover:bg-white/[.07]"
+          className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left transition-colors hover:bg-[#F5F5F7]"
         >
-          <SlidersHorizontal className="size-3.5 text-[var(--text-2)]" />
+          <SlidersHorizontal className="size-3.5 text-[#6E6E73]" />
           <span>模型与 Agent 框架</span>
         </button>
 
@@ -161,21 +161,21 @@ function BotContextMenuBody({
           type="button"
           role="menuitem"
           onClick={() => setSubPanel((p) => (p === "channels" ? "none" : "channels"))}
-          className="flex w-full items-center justify-between rounded-xl px-2.5 py-2 text-left transition-colors hover:bg-white/[.07]"
+          className="flex w-full items-center justify-between rounded-xl px-2.5 py-2 text-left transition-colors hover:bg-[#F5F5F7]"
         >
           <span className="flex items-center gap-2.5">
-            <Link2 className="size-3.5 text-sky-400" />
+            <Link2 className="size-3.5 text-[#0071E3]" />
             <span>绑定专属渠道</span>
           </span>
           <ChevronRight
-            className={`size-3.5 text-[var(--text-3)] transition-transform ${
+            className={`size-3.5 text-[#86868B] transition-transform ${
               subPanel === "channels" ? "rotate-90" : ""
             }`}
           />
         </button>
 
         {subPanel === "channels" && (
-          <div className="mx-1 my-1 space-y-0.5 rounded-xl border border-white/[.06] bg-black/30 p-1">
+          <div className="mx-1 my-1 space-y-0.5 rounded-xl bg-[#F5F5F7] p-1">
             {BOT_CHANNEL_TYPES.map((type) => {
               const meta = getChannelMeta(type);
               const srv = channels.find((c) => c.type === type);
@@ -190,7 +190,7 @@ function BotContextMenuBody({
                     onClose();
                     onOpenChannelBind(bot, type);
                   }}
-                  className="flex w-full items-center justify-between rounded-lg px-2 py-1.5 text-xs transition-colors hover:bg-white/[.07]"
+                  className="flex w-full items-center justify-between rounded-lg px-2 py-1.5 text-xs transition-colors hover:bg-white"
                 >
                   <span className="flex items-center gap-2">
                     <Icon size={13} />
@@ -198,7 +198,7 @@ function BotContextMenuBody({
                   </span>
                   <span
                     className={`font-mono text-[10px] ${
-                      configured ? "text-emerald-300" : "text-[var(--text-4)]"
+                      configured ? "text-[#1D7D38]" : "text-[#86868B]"
                     }`}
                   >
                     {configured ? "已绑 · 管理" : "去绑定"}
@@ -213,7 +213,7 @@ function BotContextMenuBody({
                 onClose();
                 onOpenFullDetails(bot);
               }}
-              className="mt-0.5 w-full rounded-lg px-2 py-1 text-left text-[11px] text-sky-300 transition-colors hover:bg-white/[.06]"
+              className="mt-0.5 w-full rounded-lg px-2 py-1 text-left text-[11px] text-[#0066CC] transition-colors hover:bg-white"
             >
               查看完整渠道与目录详情 ›
             </button>
@@ -224,22 +224,22 @@ function BotContextMenuBody({
           type="button"
           role="menuitem"
           onClick={() => setSubPanel((p) => (p === "dept" ? "none" : "dept"))}
-          className="flex w-full items-center justify-between rounded-xl px-2.5 py-2 text-left transition-colors hover:bg-white/[.07]"
+          className="flex w-full items-center justify-between rounded-xl px-2.5 py-2 text-left transition-colors hover:bg-[#F5F5F7]"
         >
           <span className="flex items-center gap-2.5">
-            <FolderInput className="size-3.5 text-[var(--text-2)]" />
+            <FolderInput className="size-3.5 text-[#6E6E73]" />
             <span>移至部门 / 汇报上级</span>
           </span>
           <ChevronRight
-            className={`size-3.5 text-[var(--text-3)] transition-transform ${
+            className={`size-3.5 text-[#86868B] transition-transform ${
               subPanel === "dept" ? "rotate-90" : ""
             }`}
           />
         </button>
 
         {subPanel === "dept" && (
-          <div className="mx-1 my-1 space-y-1 rounded-xl border border-white/[.06] bg-black/30 p-1.5">
-            <div className="px-1.5 font-mono text-[10px] text-[var(--text-4)]">切换岗位层级</div>
+          <div className="mx-1 my-1 space-y-1 rounded-xl bg-[#F5F5F7] p-1.5">
+            <div className="px-1.5 font-mono text-[10px] text-[#86868B]">切换岗位层级</div>
             {BOT_ROLE_TIERS.map((t) => {
               const active = bot.tier === t.id;
               return (
@@ -254,16 +254,16 @@ function BotContextMenuBody({
                     });
                     onClose();
                   }}
-                  className="flex w-full items-center justify-between rounded-lg px-2 py-1 text-xs transition-colors hover:bg-white/[.07]"
+                  className="flex w-full items-center justify-between rounded-lg px-2 py-1 text-xs transition-colors hover:bg-white"
                 >
                   <span>{t.label}</span>
-                  {active && <Check className="size-3.5 text-sky-400" />}
+                  {active && <Check className="size-3.5 text-[#0071E3]" />}
                 </button>
               );
             })}
             {bot.tier !== "leader" && managerCandidates.length > 0 && (
               <>
-                <div className="mt-1 border-t border-white/[.06] px-1.5 pt-1 font-mono text-[10px] text-[var(--text-4)]">
+                <div className="mt-1 border-t border-[#E8E8ED] px-1.5 pt-1 font-mono text-[10px] text-[#86868B]">
                   汇报给直属上级
                 </div>
                 {managerCandidates.map((mgr) => {
@@ -280,10 +280,10 @@ function BotContextMenuBody({
                         });
                         onClose();
                       }}
-                      className="flex w-full items-center justify-between rounded-lg px-2 py-1 text-xs transition-colors hover:bg-white/[.07]"
+                      className="flex w-full items-center justify-between rounded-lg px-2 py-1 text-xs transition-colors hover:bg-white"
                     >
                       <span className="truncate">{mgr.name}</span>
-                      {isCurrent && <Check className="size-3.5 text-sky-400" />}
+                      {isCurrent && <Check className="size-3.5 text-[#0071E3]" />}
                     </button>
                   );
                 })}
@@ -298,22 +298,22 @@ function BotContextMenuBody({
               type="button"
               role="menuitem"
               onClick={() => setSubPanel((p) => (p === "workspace" ? "none" : "workspace"))}
-              className="flex w-full items-center justify-between rounded-xl px-2.5 py-2 text-left transition-colors hover:bg-white/[.07]"
+              className="flex w-full items-center justify-between rounded-xl px-2.5 py-2 text-left transition-colors hover:bg-[#F5F5F7]"
             >
               <span className="flex items-center gap-2.5">
-                <Layers className="size-3.5 text-[var(--text-2)]" />
+                <Layers className="size-3.5 text-[#6E6E73]" />
                 <span>迁移至其他项目</span>
               </span>
               <ChevronRight
-                className={`size-3.5 text-[var(--text-3)] transition-transform ${
+                className={`size-3.5 text-[#86868B] transition-transform ${
                   subPanel === "workspace" ? "rotate-90" : ""
                 }`}
               />
             </button>
 
             {subPanel === "workspace" && (
-              <div className="mx-1 my-1 space-y-1 rounded-xl border border-white/[.06] bg-black/30 p-1.5">
-                <div className="px-1.5 font-mono text-[10px] text-[var(--text-4)]">
+              <div className="mx-1 my-1 space-y-1 rounded-xl bg-[#F5F5F7] p-1.5">
+                <div className="px-1.5 font-mono text-[10px] text-[#86868B]">
                   选择目标隔离项目
                 </div>
                 {workspaces.map((ws) => {
@@ -329,10 +329,10 @@ function BotContextMenuBody({
                         }
                         onClose();
                       }}
-                      className="flex w-full items-center justify-between rounded-lg px-2 py-1 text-xs transition-colors hover:bg-white/[.07]"
+                      className="flex w-full items-center justify-between rounded-lg px-2 py-1 text-xs transition-colors hover:bg-white"
                     >
                       <span className="truncate">{ws.workspace.name}</span>
-                      {isCurrent && <Check className="size-3.5 text-sky-400" />}
+                      {isCurrent && <Check className="size-3.5 text-[#0071E3]" />}
                     </button>
                   );
                 })}
@@ -348,16 +348,16 @@ function BotContextMenuBody({
             onClose();
             onToggleStatus(bot);
           }}
-          className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left transition-colors hover:bg-white/[.07]"
+          className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left transition-colors hover:bg-[#F5F5F7]"
         >
           {bot.status === "paused" ? (
             <>
-              <Play className="size-3.5 text-emerald-400" />
+              <Play className="size-3.5 text-[#1D7D38]" />
               <span>启动 Agent</span>
             </>
           ) : (
             <>
-              <Pause className="size-3.5 text-amber-300" />
+              <Pause className="size-3.5 text-[#B64400]" />
               <span>暂停 Agent</span>
             </>
           )}
@@ -367,16 +367,16 @@ function BotContextMenuBody({
           type="button"
           role="menuitem"
           onClick={() => void handleCopyId()}
-          className="flex w-full items-center justify-between rounded-xl px-2.5 py-2 text-left transition-colors hover:bg-white/[.07]"
+          className="flex w-full items-center justify-between rounded-xl px-2.5 py-2 text-left transition-colors hover:bg-[#F5F5F7]"
         >
           <span className="flex items-center gap-2.5">
-            <Copy className="size-3.5 text-[var(--text-2)]" />
+            <Copy className="size-3.5 text-[#6E6E73]" />
             <span>{copied ? "已复制 ID" : "复制 Agent ID"}</span>
           </span>
-          {copied && <Check className="size-3.5 text-emerald-400" />}
+          {copied && <Check className="size-3.5 text-[#1D7D38]" />}
         </button>
 
-        <div className="my-1 h-px bg-white/[.06]" />
+        <div className="my-1 h-px bg-[#E8E8ED]" />
 
         <button
           type="button"
@@ -385,7 +385,7 @@ function BotContextMenuBody({
             onClose();
             onDelete(bot);
           }}
-          className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-red-400 transition-colors hover:bg-red-500/12"
+          className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-[#D70015] transition-colors hover:bg-[#FFF0F1]"
         >
           <Trash2 className="size-3.5" />
           <span>删除 Agent</span>
@@ -430,11 +430,11 @@ export function BotInspectorModal({
   return (
     <div
       onClick={onClose}
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/25 p-4 backdrop-blur-sm"
     >
       <div
         onClick={(e) => e.stopPropagation()}
-        className="flex max-h-[86vh] w-full max-w-3xl flex-col overflow-hidden rounded-[22px] border border-border bg-card text-foreground shadow-2xl"
+        className="flex max-h-[86vh] w-full max-w-3xl flex-col overflow-hidden rounded-[22px] bg-white text-[#1D1D1F] shadow-[var(--sh-modal)]"
       >
         <div className="flex items-center justify-between border-b border-border px-6 py-4">
           <div>

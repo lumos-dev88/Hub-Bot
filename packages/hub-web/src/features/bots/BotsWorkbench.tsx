@@ -1,6 +1,10 @@
-import { useMemo, useState } from "react";
-import { Check, FolderGit2, Plus } from "lucide-react";
+import { useEffect, useMemo, useState } from "react";
+import { Check, FolderGit2, Layers, Plus } from "lucide-react";
 import { Avatar } from "@/icons";
+import { ActionsView } from "@/features/desktop/ActionsView";
+import { MyDayView } from "@/features/desktop/MyDayView";
+import { ProjectTablesView } from "@/features/desktop/ProjectTablesView";
+import { useDesktopStore } from "@/features/desktop/useDesktopStore";
 import { apiUpdateBot } from "./api";
 import { BlackboardModal } from "./BlackboardModal";
 import { BotAssistantChat } from "./BotAssistantChat";
@@ -12,6 +16,7 @@ import {
 import { BotSidebar } from "./BotSidebar";
 import {
   DEFAULT_WORKSPACE_ID,
+  formatModelLabel,
   type BotChannelType,
   type BotConfig,
   type BotRoleTier,
@@ -30,6 +35,7 @@ import {
 
 export interface BotsWorkbenchProps {
   hubVersion: string;
+  hubLocked?: boolean;
   onOpenCreate: () => void;
   onOpenEdit: (bot: BotConfig, step?: 1 | 2) => void;
   onOpenBindChannel: (bot: BotConfig, type: BotChannelType) => void;
@@ -37,6 +43,7 @@ export interface BotsWorkbenchProps {
 
 export function BotsWorkbench({
   hubVersion,
+  hubLocked = false,
   onOpenCreate,
   onOpenEdit,
   onOpenBindChannel,
@@ -75,6 +82,13 @@ export function BotsWorkbench({
   const setSelectedProjects = useBotsStore((s) => s.setSelectedProjects);
   const toggleProjectSelection = useBotsStore((s) => s.toggleProjectSelection);
 
+  const activeView = useDesktopStore((s) => s.activeView);
+  const setActiveView = useDesktopStore((s) => s.setActiveView);
+  const desktopCounts = useDesktopStore((s) => s.counts);
+  const selectTable = useDesktopStore((s) => s.selectTable);
+  const openActionDetail = useDesktopStore((s) => s.openActionDetail);
+  const connectWorkspaceEvents = useDesktopStore((s) => s.connectWorkspaceEvents);
+
   const effectiveWorkspaceId = useMemo(
     () => resolveSelectedWorkspaceId(selectedWorkspaceId, workspaces, serverViews),
     [selectedWorkspaceId, workspaces, serverViews],
@@ -97,6 +111,15 @@ export function BotsWorkbench({
     [selectedBotId, serverViews, effectiveWorkspaceId],
   );
 
+  // Connect workspace-scoped global SSE (`GET /api/events?workspaceId=<id>`)
+  useEffect(
+    () =>
+      connectWorkspaceEvents(effectiveWorkspaceId, {
+        onWorkspaceUpdated: () => void refreshBots(),
+      }),
+    [effectiveWorkspaceId, connectWorkspaceEvents, refreshBots],
+  );
+
   const bot = bots.find((item) => item.id === effectiveBotId) ?? bots[0] ?? null;
   const inspectorBot = useMemo(
     () => (inspectorBotId ? allBots.find((b) => b.id === inspectorBotId) ?? null : null),
@@ -113,6 +136,17 @@ export function BotsWorkbench({
     [bot?.selectedProjectIds],
   );
   const selectedSet = useMemo(() => new Set(selectedProjectIds), [selectedProjectIds]);
+
+  const botSubtitle = useMemo(() => {
+    if (!bot) return "";
+    if (bot.roleTitle?.trim()) return bot.roleTitle.trim();
+    const model = formatModelLabel(
+      bot.framework,
+      bot.frameworkConfig.model || bot.currentModelId,
+      bot.availableModels,
+    );
+    return model;
+  }, [bot]);
 
   async function handleMoveTierOrManager(
     targetBot: BotConfig,
@@ -144,14 +178,17 @@ export function BotsWorkbench({
   }
 
   return (
-    <div className="flex h-full w-full overflow-hidden">
+    <div className="flex h-full w-full overflow-hidden bg-[#FFFFFF]">
       <BotSidebar
         workspaces={workspaces}
         selectedWorkspaceId={effectiveWorkspaceId}
         bots={bots}
         selectedBotId={bot?.id ?? null}
+        activeView={activeView}
+        desktopCounts={desktopCounts}
+        streamStateByBot={streamStateByBot}
         hubVersion={hubVersion}
-        totalUnreadMails={totalUnreadMails}
+        hubLocked={hubLocked}
         onSelectWorkspace={selectWorkspace}
         onOpenCreateWorkspace={() => {
           setEditingWorkspace(null);
@@ -162,39 +199,80 @@ export function BotsWorkbench({
           setWorkspaceModalOpen(true);
         }}
         onDeleteWorkspace={(ws) => void deleteWorkspace(ws.id)}
-        onSelect={selectBot}
+        onSelectView={setActiveView}
+        onSelect={(id) => {
+          selectBot(id);
+          setActiveView("chat");
+        }}
         onCreate={onOpenCreate}
-        onOpenSwarmInbox={() => setBlackboardOpen(true)}
         onOpenContextMenu={(targetBot, x, y) => setContextMenu({ bot: targetBot, x, y })}
       />
 
-      <main className="flex min-w-0 flex-1 flex-col bg-background">
-        {!bot ? (
+      <main className="flex min-w-0 flex-1 flex-col bg-[#FFFFFF]">
+        {activeView === "actions" ? (
+          <ActionsView
+            workspaceId={effectiveWorkspaceId}
+            workspaceName={activeWorkspace?.name ?? "当前项目"}
+            onNavigateToTable={(tableId) => {
+              void selectTable(effectiveWorkspaceId, tableId);
+              setActiveView("tables");
+            }}
+          />
+        ) : activeView === "my-day" ? (
+          <MyDayView
+            workspaceId={effectiveWorkspaceId}
+            workspaceName={activeWorkspace?.name ?? "当前项目"}
+            onOpenAction={(actionId) => {
+              void openActionDetail(effectiveWorkspaceId, actionId);
+            }}
+            onNavigateToBot={(botId) => {
+              selectBot(botId);
+              setActiveView("chat");
+            }}
+          />
+        ) : activeView === "tables" ? (
+          <ProjectTablesView
+            workspaceId={effectiveWorkspaceId}
+            workspaceName={activeWorkspace?.name ?? "当前项目"}
+            onNavigateToBot={(botId) => {
+              selectBot(botId);
+              setActiveView("chat");
+            }}
+            onOpenBlackboard={() => setBlackboardOpen(true)}
+          />
+        ) : !bot ? (
           <div className="flex h-full flex-col items-center justify-center gap-3 px-6 text-center">
-            <div className="text-sm font-medium text-[var(--text-1)]">
+            <div className="text-[15px] font-semibold text-[#1D1D1F]">
               项目「{activeWorkspace?.name ?? "当前项目"}」暂无 Agent
             </div>
-            <div className="max-w-sm text-xs leading-relaxed text-[var(--text-4)]">
-              该项目空间与其他项目完全隔离，会话记忆、信箱与任务看板互不串线。
+            <div className="max-w-sm text-xs leading-relaxed text-[#6E6E73]">
+              该项目空间与其他项目完全隔离，会话记忆、信箱与规划表互不串线。
             </div>
             <button
               type="button"
               onClick={onOpenCreate}
-              className="mt-1 rounded-full bg-[#0071e3] px-4 py-1.5 text-xs font-medium text-white transition-colors hover:bg-[#0077ed]"
+              className="mt-1 rounded-full bg-[#0071E3] px-4 py-2 text-xs font-medium text-white transition-colors hover:bg-[#0077ED]"
             >
               + 在此项目创建第一个 Agent
             </button>
           </div>
         ) : (
           <>
-            {/* Minimal Koda-style Chat Header: Name on Left, Per-Agent Avatar Trigger on Right (NO Global Mode Switch Tabs!) */}
-            <div className="flex h-12 shrink-0 items-center gap-2.5 border-b border-white/[.05] px-5">
-              <div className="min-w-0 truncate text-sm font-semibold text-[var(--text-0)]">
-                {bot.name}
+            {/* 48px Apple Translucent Glass Top Bar */}
+            <header className="flex h-12 shrink-0 items-center gap-3 border-b border-[#E8E8ED] bg-white/95 px-6 backdrop-blur-xl">
+              <div className="flex min-w-0 items-baseline gap-2">
+                <span className="truncate text-[15px] font-semibold text-[#1D1D1F]">
+                  {bot.name}
+                </span>
+                {botSubtitle && (
+                  <span className="hidden truncate text-[13px] text-[#6E6E73] sm:inline">
+                    {botSubtitle}
+                  </span>
+                )}
               </div>
 
               <div
-                className="flex min-w-0 items-center gap-1 overflow-x-auto py-1"
+                className="flex min-w-0 items-center gap-1.5 overflow-x-auto py-1"
                 aria-label="当前引导文件夹多选栏"
               >
                 {projects.map((p) => {
@@ -205,14 +283,14 @@ export function BotsWorkbench({
                       type="button"
                       title={`${checked ? "已聚焦目录" : "点击勾选聚焦"}: ${p.workingDir || "~/"}`}
                       onClick={() => void toggleProjectSelection(bot.id, p.id)}
-                      className={`inline-flex shrink-0 items-center gap-1 rounded-full border px-2.5 py-0.5 font-mono text-[11px] transition-colors ${
+                      className={`inline-flex shrink-0 items-center gap-1 rounded-full px-2.5 py-0.5 font-mono text-[11px] transition-colors ${
                         checked
-                          ? "border-sky-500/40 bg-sky-500/15 text-sky-200"
-                          : "border-white/[.08] bg-white/[.03] text-muted-foreground hover:text-foreground"
+                          ? "bg-[#EEF5FE] text-[#0066CC]"
+                          : "bg-[#F5F5F7] text-[#6E6E73] hover:text-[#1D1D1F]"
                       }`}
                     >
                       {checked ? (
-                        <Check className="size-3 text-sky-400" />
+                        <Check className="size-3 text-[#0071E3]" />
                       ) : (
                         <FolderGit2 className="size-3 opacity-60" />
                       )}
@@ -221,7 +299,7 @@ export function BotsWorkbench({
                   );
                 })}
                 {selectedProjectIds.length === 0 && (
-                  <span className="shrink-0 rounded-full border border-emerald-500/25 bg-emerald-500/10 px-2.5 py-0.5 text-[11px] text-emerald-200">
+                  <span className="shrink-0 rounded-full bg-[#F5F5F7] px-2.5 py-0.5 text-[11px] text-[#6E6E73]">
                     全局访问
                   </span>
                 )}
@@ -229,7 +307,7 @@ export function BotsWorkbench({
                   type="button"
                   title="添加引导文件夹"
                   onClick={() => setQuickPickerOpen(true)}
-                  className="inline-flex shrink-0 items-center gap-0.5 rounded-full border border-white/[.08] bg-white/[.03] px-2 py-0.5 text-[11px] text-sky-300 transition-colors hover:bg-white/[.07]"
+                  className="inline-flex shrink-0 items-center gap-0.5 rounded-full bg-[#F5F5F7] px-2 py-0.5 text-[11px] text-[#0066CC] transition-colors hover:bg-[#E8E8ED]"
                 >
                   <Plus className="size-3" />
                   <span>文件夹</span>
@@ -238,7 +316,24 @@ export function BotsWorkbench({
 
               <div className="flex-1" />
 
-              {/* Top-right Per-Agent Avatar Button (Koda Benchmark Style: Click opens THIS Agent's menu) */}
+              {/* Blackboard & Swarm Inbox Quick Trigger */}
+              <button
+                type="button"
+                title="共享黑板、公告与蜂群邮箱"
+                aria-label="打开共享黑板与蜂群邮箱"
+                onClick={() => setBlackboardOpen(true)}
+                className="relative inline-flex h-8 items-center gap-1.5 rounded-full bg-[#F5F5F7] px-3 text-xs font-medium text-[#424245] transition-colors hover:bg-[#E8E8ED] hover:text-[#1D1D1F]"
+              >
+                <Layers className="size-3.5 text-[#6E6E73]" />
+                <span>黑板</span>
+                {(totalUnreadMails > 0 || desktopCounts.announcementCount > 0) && (
+                  <span className="num rounded-full bg-[#EEF5FE] px-1.5 py-0.2 text-[10px] font-semibold text-[#0071E3]">
+                    {totalUnreadMails > 0 ? totalUnreadMails : desktopCounts.announcementCount}
+                  </span>
+                )}
+              </button>
+
+              {/* Top-Right Per-Agent Avatar Trigger (Opens THIS Agent's Menu) */}
               <button
                 type="button"
                 aria-label={`${bot.name} 专属设置菜单`}
@@ -254,11 +349,12 @@ export function BotsWorkbench({
                   size={28}
                 />
               </button>
-            </div>
+            </header>
 
             <div className="min-h-0 flex-1">
               <BotAssistantChat
                 botName={bot.name}
+                botRoleSubtitle={botSubtitle}
                 messages={bot.messages}
                 projects={projects}
                 selectedProjectIds={selectedProjectIds}
@@ -282,21 +378,23 @@ export function BotsWorkbench({
               onClose={() => setQuickPickerOpen(false)}
               onConfirm={(proj) => addProject(bot.id, proj)}
             />
-
-            <BlackboardModal
-              open={blackboardOpen}
-              workspaceId={effectiveWorkspaceId}
-              currentBot={bot}
-              allBots={bots}
-              onClose={() => setBlackboardOpen(false)}
-              onAfterCollab={async () => {
-                await refreshBots();
-                await refetchMessages(bot.id);
-              }}
-            />
           </>
         )}
       </main>
+
+      <BlackboardModal
+        open={blackboardOpen}
+        workspaceId={effectiveWorkspaceId}
+        currentBot={bot}
+        allBots={bots}
+        onClose={() => setBlackboardOpen(false)}
+        onAfterCollab={async () => {
+          await refreshBots();
+          if (bot) {
+            await refetchMessages(bot.id);
+          }
+        }}
+      />
 
       <WorkspaceModal
         open={workspaceModalOpen}

@@ -2,14 +2,16 @@ import { useMemo, useState } from "react";
 import {
   ChevronDown,
   ChevronRight,
-  Crown,
   Inbox,
-  Mail,
+  LayoutList,
   MoreHorizontal,
   Plus,
   Search,
+  Sun,
+  X,
 } from "lucide-react";
 import { Avatar } from "@/icons";
+import type { DesktopSidebarCounts, DesktopView } from "@/features/desktop/useDesktopStore";
 import {
   buildOrgSidebarTree,
   getFrameworkMeta,
@@ -18,6 +20,7 @@ import {
   type WorkspaceSummary,
 } from "./catalog";
 import { getChannelIcon } from "./channelIcons";
+import type { BotStreamViewState } from "./useBotsStore";
 import { WorkspaceSwitcher } from "./WorkspaceSwitcher";
 
 interface Props {
@@ -25,15 +28,18 @@ interface Props {
   selectedWorkspaceId: string;
   bots: BotConfig[];
   selectedBotId: string | null;
+  activeView: DesktopView;
+  desktopCounts: DesktopSidebarCounts;
+  streamStateByBot?: Record<string, BotStreamViewState>;
   hubVersion: string;
-  totalUnreadMails?: number;
+  hubLocked?: boolean;
   onSelectWorkspace: (workspaceId: string) => void;
   onOpenCreateWorkspace: () => void;
   onOpenEditWorkspace: (workspace: WorkspaceRecord) => void;
   onDeleteWorkspace: (workspace: WorkspaceRecord) => void;
+  onSelectView: (view: DesktopView) => void;
   onSelect: (id: string) => void;
   onCreate: () => void;
-  onOpenSwarmInbox: () => void;
   onOpenContextMenu: (bot: BotConfig, x: number, y: number) => void;
 }
 
@@ -42,18 +48,22 @@ export function BotSidebar({
   selectedWorkspaceId,
   bots,
   selectedBotId,
+  activeView,
+  desktopCounts,
+  streamStateByBot = {},
   hubVersion,
-  totalUnreadMails = 0,
+  hubLocked = false,
   onSelectWorkspace,
   onOpenCreateWorkspace,
   onOpenEditWorkspace,
   onDeleteWorkspace,
+  onSelectView,
   onSelect,
   onCreate,
-  onOpenSwarmInbox,
   onOpenContextMenu,
 }: Props) {
   const [query, setQuery] = useState("");
+  const [searchOpen, setSearchOpen] = useState(false);
   const [collapsedLeads, setCollapsedLeads] = useState<Record<string, boolean>>({});
   const botNameById = useMemo(() => new Map(bots.map((b) => [b.id, b.name])), [bots]);
 
@@ -75,25 +85,38 @@ export function BotSidebar({
     setCollapsedLeads((prev) => ({ ...prev, [leadId]: !prev[leadId] }));
   }
 
+  const l0NavItems: Array<{
+    id: Exclude<DesktopView, "chat">;
+    label: string;
+    count: number;
+    icon: typeof Inbox;
+  }> = [
+    { id: "actions", label: "待我处理", count: desktopCounts.unreadActionCount, icon: Inbox },
+    { id: "my-day", label: "我的一天", count: desktopCounts.openTodoCount, icon: Sun },
+    { id: "tables", label: "项目规划", count: desktopCounts.activeTableRowCount, icon: LayoutList },
+  ];
+
   function renderAgentNode(
     bot: BotConfig,
     opts?: {
       compact?: boolean;
-      tierTag?: "L1" | "L2" | "L3";
       memberCount?: number;
       collapsible?: boolean;
       collapsed?: boolean;
       onToggleCollapse?: () => void;
     },
   ) {
-    const selected = bot.id === selectedBotId;
-    const unread = bot.unreadMailCount ?? 0;
+    const selected = activeView === "chat" && bot.id === selectedBotId;
+    const isRunningTurn = Boolean(streamStateByBot[bot.id]?.isStreaming);
+    const isError = bot.status === "error";
+    const isPaused = bot.status === "paused";
     const managerName = bot.reportsTo ? botNameById.get(bot.reportsTo) : undefined;
     const defaultRole =
       bot.tier === "leader" ? "全局统筹" : bot.tier === "lead" ? "部门负责人" : "专职员工";
+
     const subtitleParts: string[] = [];
     if (opts?.memberCount !== undefined && opts.memberCount > 0) {
-      subtitleParts.push(`带队 ${opts.memberCount} 人`);
+      subtitleParts.push(`带队 ${opts.memberCount}`);
     }
     if (bot.roleTitle) {
       subtitleParts.push(bot.roleTitle);
@@ -103,7 +126,7 @@ export function BotSidebar({
       subtitleParts.push(defaultRole);
     }
     if (bot.tier === "worker" && !opts?.compact && managerName) {
-      subtitleParts.push(`直属 ${managerName}`);
+      subtitleParts.push(managerName);
     }
 
     return (
@@ -122,12 +145,12 @@ export function BotSidebar({
           e.preventDefault();
           onOpenContextMenu(bot, e.clientX, e.clientY);
         }}
-        className={`group relative flex w-full cursor-pointer items-center gap-2 rounded-xl border px-2.5 ${
+        className={`group relative flex w-full cursor-pointer items-center gap-2.5 rounded-xl px-3 ${
           opts?.compact ? "py-1.5" : "py-2"
-        } text-left transition-colors ${
+        } text-left transition-all ${
           selected
-            ? "border-indigo-500/35 bg-white/[.09] text-[var(--text-0)] shadow-sm"
-            : "border-transparent hover:bg-white/[.04]"
+            ? "bg-white text-[#1D1D1F] shadow-[var(--sh-card)]"
+            : "text-[#1D1D1F] hover:bg-black/[.04]"
         }`}
       >
         {opts?.collapsible && (
@@ -138,7 +161,7 @@ export function BotSidebar({
               e.stopPropagation();
               opts.onToggleCollapse?.();
             }}
-            className="-ml-1 grid size-5 shrink-0 place-items-center rounded-md text-[var(--text-3)] transition-colors hover:bg-white/[.08] hover:text-[var(--text-0)]"
+            className="-ml-1.5 grid size-5 shrink-0 place-items-center rounded-md text-[#86868B] transition-colors hover:bg-black/[.06] hover:text-[#1D1D1F]"
           >
             {opts.collapsed ? (
               <ChevronRight className="size-3.5" />
@@ -151,56 +174,46 @@ export function BotSidebar({
         <div className="relative shrink-0">
           <Avatar
             ai={{ seed: bot.avatarSeed, shape: bot.avatarShape, name: bot.name }}
-            size={opts?.compact ? 26 : 30}
+            size={opts?.compact ? 24 : 28}
           />
-          {bot.tier === "leader" && (
+          {/* Zero green dots for healthy bots; red dot ONLY on error */}
+          {isError && (
             <span
-              title="L1 领导人"
-              className="absolute -bottom-0.5 -right-0.5 grid size-3.5 place-items-center rounded-full bg-amber-500 text-black ring-1 ring-[#0b0b10]"
-            >
-              <Crown className="size-2 fill-current" />
-            </span>
-          )}
-          {bot.status === "error" && (
-            <span className="absolute -right-0.5 -top-0.5 size-2 rounded-full bg-red-400 ring-2 ring-[#0b0b10]" />
+              title={bot.lastError || "启动异常"}
+              className="absolute -right-0.5 -top-0.5 size-2 rounded-full bg-[#D70015] ring-2 ring-[#F5F5F7]"
+            />
           )}
         </div>
 
         <div className="min-w-0 flex-1">
           <div className="flex items-center gap-1.5">
             <span
-              className={`truncate font-medium text-[var(--text-0)] ${
-                opts?.compact ? "text-xs" : "text-[13px]"
-              }`}
+              className={`truncate font-medium leading-snug ${
+                opts?.compact ? "text-[12.5px]" : "text-[13px]"
+              } ${isPaused ? "text-[#86868B]" : "text-[#1D1D1F]"}`}
             >
               {bot.name}
             </span>
-            {opts?.tierTag && (
-              <span
-                className={`shrink-0 rounded px-1 py-0.2 font-mono text-[9px] font-semibold ${
-                  opts.tierTag === "L1"
-                    ? "bg-amber-500/15 text-amber-300"
-                    : opts.tierTag === "L2"
-                      ? "bg-sky-500/15 text-sky-300"
-                      : "bg-white/[.06] text-[var(--text-3)]"
-                }`}
-              >
-                {opts.tierTag}
+
+            {/* Active turn breathing light-blue capsule */}
+            {isRunningTurn && (
+              <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-[#0071E3]/10 px-1.5 py-0.5 text-[10px] font-medium text-[#0071E3]">
+                <span className="size-1.5 rounded-full bg-[#0071E3] animate-pulse" />
+                运行中
               </span>
             )}
-            {unread > 0 && (
-              <span className="inline-flex shrink-0 items-center gap-0.5 rounded-full bg-sky-500/20 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-sky-300">
-                <Mail className="size-2.5" />
-                {unread}
-              </span>
+
+            {isPaused && !isRunningTurn && (
+              <span className="shrink-0 text-[10px] text-[#86868B]">暂停</span>
             )}
           </div>
+
           <div className="mt-0.5 flex items-center gap-1.5">
-            <span className="truncate text-[10.5px] text-[var(--text-3)]">
+            <span className="truncate text-[11px] leading-tight text-[#6E6E73]">
               {subtitleParts.join(" · ")}
             </span>
             {bot.channels.length > 0 && (
-              <span className="flex shrink-0 items-center gap-1 text-[var(--text-4)]">
+              <span className="flex shrink-0 items-center gap-1 text-[#86868B]">
                 {bot.channels.slice(0, 3).map((channel) => {
                   const Icon = getChannelIcon(channel);
                   return <Icon key={channel} size={10} />;
@@ -219,7 +232,7 @@ export function BotSidebar({
             const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
             onOpenContextMenu(bot, rect.right + 4, rect.top);
           }}
-          className="shrink-0 rounded-lg p-1 text-[var(--text-3)] opacity-0 transition-opacity hover:bg-white/[.08] hover:text-[var(--text-0)] focus:opacity-100 group-hover:opacity-100"
+          className="shrink-0 rounded-lg p-1 text-[#86868B] opacity-0 transition-opacity hover:bg-black/[.06] hover:text-[#1D1D1F] focus:opacity-100 group-hover:opacity-100"
         >
           <MoreHorizontal className="size-3.5" />
         </button>
@@ -228,75 +241,139 @@ export function BotSidebar({
   }
 
   return (
-    <aside className="flex h-full w-[268px] shrink-0 flex-col border-r border-white/[.06] bg-[#0b0b10]">
-      {/* Top-Level Workspace Single-Switch Capsule (100% Isolated Context per Project) */}
-      <WorkspaceSwitcher
-        workspaces={workspaces}
-        selectedWorkspaceId={selectedWorkspaceId}
-        onSelectWorkspace={onSelectWorkspace}
-        onOpenCreateWorkspace={onOpenCreateWorkspace}
-        onOpenEditWorkspace={onOpenEditWorkspace}
-        onDeleteWorkspace={onDeleteWorkspace}
-      />
-
-      {/* Top Pill Search + Quick Circular Buttons (Zero Global Mode Switch Tabs) */}
-      <div className="flex items-center gap-2 px-3 pt-1.5 pb-2">
-        <div className="relative min-w-0 flex-1">
-          <Search className="pointer-events-none absolute left-3 top-1/2 size-3.5 -translate-y-1/2 text-[var(--text-4)]" />
-          <input
-            value={query}
-            onChange={(e) => setQuery(e.target.value)}
-            placeholder="搜索岗位或成员"
-            className="h-8 w-full rounded-full border border-white/[.06] bg-white/[.05] pl-8 pr-3 text-xs text-[var(--text-0)] placeholder:text-[var(--text-4)] outline-none transition-colors focus:border-white/[.16] focus:bg-white/[.08]"
-          />
-        </div>
-        <button
-          type="button"
-          title="三层蜂群邮箱 & 任务看板"
-          aria-label="打开蜂群邮箱与任务看板"
-          onClick={onOpenSwarmInbox}
-          className="relative grid size-8 shrink-0 place-items-center rounded-full border border-white/[.07] bg-white/[.05] text-[var(--text-2)] transition-colors hover:bg-white/[.10] hover:text-[var(--text-0)]"
-        >
-          <Inbox className="size-3.5" />
-          {totalUnreadMails > 0 && (
-            <span className="absolute -right-0.5 -top-0.5 grid min-w-[14px] place-items-center rounded-full bg-sky-500 px-1 font-mono text-[9px] font-bold text-white">
-              {totalUnreadMails}
+    <aside className="flex h-full w-[252px] shrink-0 flex-col border-r border-[#E8E8ED] bg-[#F5F5F7] px-3 py-4">
+      {/* Compact Brand Bar (x=24px left rail, x=228px right rail) */}
+      <div className="flex items-center justify-between px-3 pb-3">
+        <div className="flex min-w-0 items-center gap-2">
+          <span className="text-[13px] font-semibold text-[#1D1D1F]">Hub-Bot</span>
+          <span className="num font-mono text-[10px] text-[#86868B]">v{hubVersion}</span>
+          {hubLocked && (
+            <span
+              title="Hub 已紧急锁定"
+              className="rounded-full bg-[#FFF4E5] px-1.5 py-0.5 text-[10px] font-medium text-[#B64400]"
+            >
+              已锁定
             </span>
           )}
-        </button>
-        <button
-          type="button"
-          title="创建新 Agent"
-          aria-label="创建新 Agent"
-          onClick={onCreate}
-          className="grid size-8 shrink-0 place-items-center rounded-full border border-white/[.07] bg-white/[.05] text-[var(--text-2)] transition-colors hover:bg-white/[.10] hover:text-[var(--text-0)]"
-        >
-          <Plus className="size-4" />
-        </button>
+        </div>
+
+        <div className="flex shrink-0 items-center gap-1">
+          <button
+            type="button"
+            title="搜索成员"
+            aria-label="搜索岗位或成员"
+            onClick={() => {
+              setSearchOpen((prev) => {
+                if (prev) setQuery("");
+                return !prev;
+              });
+            }}
+            className={`grid size-7 place-items-center rounded-full transition-colors ${
+              searchOpen || isSearching
+                ? "bg-white text-[#1D1D1F] shadow-[var(--sh-card)]"
+                : "text-[#6E6E73] hover:bg-black/[.05] hover:text-[#1D1D1F]"
+            }`}
+          >
+            <Search className="size-3.5" />
+          </button>
+          <button
+            type="button"
+            title="创建新 Agent"
+            aria-label="创建新 Agent"
+            onClick={onCreate}
+            className="grid size-7 place-items-center rounded-full text-[#6E6E73] transition-colors hover:bg-black/[.05] hover:text-[#1D1D1F]"
+          >
+            <Plus className="size-4" />
+          </button>
+        </div>
       </div>
 
+      {/* Optional Inline Search Input */}
+      {(searchOpen || isSearching) && (
+        <div className="mb-3 px-0.5">
+          <div className="relative">
+            <Search className="pointer-events-none absolute left-3 top-1/2 size-3.5 -translate-y-1/2 text-[#86868B]" />
+            <input
+              autoFocus
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              placeholder="搜索岗位或成员"
+              className="h-8 w-full rounded-full bg-white pl-8 pr-7 text-xs text-[#1D1D1F] placeholder:text-[#86868B] shadow-[var(--sh-card)] outline-none focus:ring-2 focus:ring-[#0071E3]"
+            />
+            {query && (
+              <button
+                type="button"
+                aria-label="清空搜索"
+                onClick={() => setQuery("")}
+                className="absolute right-2 top-1/2 -translate-y-1/2 text-[#86868B] hover:text-[#1D1D1F]"
+              >
+                <X className="size-3.5" />
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Top L0 Views Nav (3 items: 待我处理 / 我的一天 / 项目规划) */}
+      <nav aria-label="L0 全局视图" className="space-y-1">
+        {l0NavItems.map((item) => {
+          const Icon = item.icon;
+          const active = activeView === item.id;
+          return (
+            <button
+              key={item.id}
+              type="button"
+              onClick={() => onSelectView(item.id)}
+              className={`flex h-9 w-full items-center justify-between rounded-xl px-3 text-left text-[13px] transition-all ${
+                active
+                  ? "bg-white font-semibold text-[#1D1D1F] shadow-[var(--sh-card)]"
+                  : "font-medium text-[#424245] hover:bg-black/[.04] hover:text-[#1D1D1F]"
+              }`}
+            >
+              <span className="flex items-center gap-2.5">
+                <Icon
+                  className={`size-4 shrink-0 ${active ? "text-[#0071E3]" : "text-[#6E6E73]"}`}
+                />
+                <span>{item.label}</span>
+              </span>
+              {item.count > 0 && (
+                <span
+                  className={`num text-xs font-medium ${
+                    active ? "text-[#0071E3]" : "text-[#86868B]"
+                  }`}
+                >
+                  {item.count}
+                </span>
+              )}
+            </button>
+          );
+        })}
+      </nav>
+
+      {/* Proximity Divider separating L0 views from Project Org Tree */}
+      <div className="my-4 h-px bg-[#E8E8ED]" />
+
       {/* Three-Tier Indented Reporting Tree */}
-      <div className="flex-1 space-y-3.5 overflow-y-auto px-2.5 py-2">
+      <div className="flex-1 space-y-4 overflow-y-auto">
         {tree.leaders.length > 0 && (
           <div className="space-y-1">
-            <div className="px-2 font-mono text-[10px] font-semibold tracking-wider text-amber-300/90">
-              L1 · 领导人 (LEADER)
+            <div className="px-3 text-[11px] font-semibold text-[#86868B]">
+              L1 · 领导人
             </div>
-            {tree.leaders.map((leader) => renderAgentNode(leader, { tierTag: "L1" }))}
+            {tree.leaders.map((leader) => renderAgentNode(leader))}
           </div>
         )}
 
         {tree.departments.length > 0 && (
-          <div className="space-y-2">
-            <div className="px-2 font-mono text-[10px] font-semibold tracking-wider text-sky-300/90">
-              L2 / L3 · 部门与汇报树
+          <div className="space-y-1.5">
+            <div className="px-3 text-[11px] font-semibold text-[#86868B]">
+              L2 / L3 · 专职团队
             </div>
             {tree.departments.map(({ lead, members }) => {
               const isCollapsed = !isSearching && Boolean(collapsedLeads[lead.id]);
               return (
                 <div key={lead.id} className="space-y-1">
                   {renderAgentNode(lead, {
-                    tierTag: "L2",
                     memberCount: members.length,
                     collapsible: members.length > 0,
                     collapsed: isCollapsed,
@@ -305,11 +382,9 @@ export function BotSidebar({
                   {!isCollapsed && members.length > 0 && (
                     <div
                       aria-label={`${lead.name} 直属团队`}
-                      className="ml-4 space-y-1 border-l border-white/[.12] pl-2.5"
+                      className="ml-4 space-y-0.5 border-l-[1.5px] border-[#D2D2D7] pl-2.5"
                     >
-                      {members.map((worker) =>
-                        renderAgentNode(worker, { compact: true, tierTag: "L3" }),
-                      )}
+                      {members.map((worker) => renderAgentNode(worker, { compact: true }))}
                     </div>
                   )}
                 </div>
@@ -320,23 +395,28 @@ export function BotSidebar({
 
         {tree.unassignedWorkers.length > 0 && (
           <div className="space-y-1">
-            <div className="px-2 font-mono text-[10px] font-semibold tracking-wider text-[var(--text-4)]">
-              {tree.departments.length > 0 || tree.leaders.length > 0
-                ? "L3 · 直属 / 待分配员工"
-                : "AGENT BOTS"}
+            <div className="px-3 text-[11px] font-semibold text-[#86868B]">
+              {tree.departments.length > 0
+                ? "L3 · 直属专职员工"
+                : tree.leaders.length > 0
+                  ? "L3 · 专职员工"
+                  : "项目成员"}
             </div>
-            {tree.unassignedWorkers.map((worker) =>
-              renderAgentNode(worker, {
-                tierTag: tree.departments.length > 0 || tree.leaders.length > 0 ? "L3" : undefined,
-              }),
-            )}
+            {tree.unassignedWorkers.map((worker) => renderAgentNode(worker))}
           </div>
         )}
       </div>
 
-      <div className="flex items-center justify-between border-t border-white/[.05] px-3.5 py-2.5 text-[11px] text-[var(--text-3)]">
-        <span className="truncate">右键任意节点配专属渠道 / 调部门</span>
-        <span className="shrink-0 font-mono text-[10px] text-[var(--text-4)]">v{hubVersion}</span>
+      {/* Bottom-Left Fixed Workspace Single-Switch Card (Bottom margin 16px via aside py-4) */}
+      <div className="mt-3 border-t border-[#E8E8ED]">
+        <WorkspaceSwitcher
+          workspaces={workspaces}
+          selectedWorkspaceId={selectedWorkspaceId}
+          onSelectWorkspace={onSelectWorkspace}
+          onOpenCreateWorkspace={onOpenCreateWorkspace}
+          onOpenEditWorkspace={onOpenEditWorkspace}
+          onDeleteWorkspace={onDeleteWorkspace}
+        />
       </div>
     </aside>
   );

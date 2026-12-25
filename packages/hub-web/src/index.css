@@ -1,4 +1,3 @@
-@import url('https://fonts.googleapis.com/css2?family=Geist:wght@300;400;500;600;700&family=Geist+Mono:wght@400;500&display=swap');
 @import "tailwindcss";
 @import "tw-animate-css";
 @import "tw-shimmer";
@@ -27,8 +26,8 @@
   --color-border: var(--border);
   --color-input: var(--input);
   --color-ring: var(--ring);
-  --font-sans: var(--font);
-  --font-mono: var(--mono);
+  --font-sans: var(--f-text);
+  --font-mono: var(--f-mono);
   --radius-sm: calc(var(--radius) - 4px);
   --radius-md: calc(var(--radius) - 2px);
   --radius-lg: var(--radius);
@@ -52,84 +51,124 @@
 }
 
 :root {
-  color-scheme: dark;
+  color-scheme: light;
 
-  /* Official shadcn/ui (new-york / zinc) dark theme tokens for assistant-ui */
-  --radius: 0.625rem;
-  --background: oklch(0.141 0.005 285.823);
-  --foreground: oklch(0.985 0 0);
-  --card: oklch(0.21 0.006 285.885);
-  --card-foreground: oklch(0.985 0 0);
-  --popover: oklch(0.21 0.006 285.885);
-  --popover-foreground: oklch(0.985 0 0);
-  --primary: oklch(0.92 0.004 286.32);
-  --primary-foreground: oklch(0.21 0.006 285.885);
-  --secondary: oklch(0.274 0.006 286.033);
-  --secondary-foreground: oklch(0.985 0 0);
-  --muted: oklch(0.274 0.006 286.033);
-  --muted-foreground: oklch(0.705 0.015 286.067);
-  --accent: oklch(0.274 0.006 286.033);
-  --accent-foreground: oklch(0.985 0 0);
-  --destructive: oklch(0.704 0.191 22.216);
-  --destructive-foreground: oklch(0.985 0 0);
-  --border: oklch(1 0 0 / 10%);
-  --input: oklch(1 0 0 / 15%);
-  --ring: oklch(0.552 0.016 285.938);
+  /* ── suzhe-ui Apple Skeleton Font Stack ──────────────────────────────── */
+  --f-text: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "PingFang SC", "Hiragino Sans GB", "Noto Sans CJK SC", "Noto Sans SC", "Microsoft YaHei", sans-serif;
+  --f-display: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Inter", "PingFang SC", "Hiragino Sans GB", "Noto Sans CJK SC", "Noto Sans SC", "Microsoft YaHei", sans-serif;
+  --f-mono: ui-monospace, "SF Mono", SFMono-Regular, "JetBrains Mono", Menlo, Consolas, monospace;
+  --f-serif: "Source Serif 4", "Noto Serif SC", "Source Han Serif SC", "Songti SC", Georgia, serif;
 
-  /* Background layers (TOKENS.md — used by OpsMode / modals) */
-  --bg-0: #08080b;
-  --bg-1: #0b0b10;
-  --bg-2: #111118;
-  --bg-3: #15151d;
+  /* ── suzhe-ui Light-First Three-Surface Palette ────────────────────────── */
+  --bg: #ffffff;
+  --bg-2: #f5f5f7;
+  --bg-3: #e8e8ed;
+  --bg-black: #000000;
 
-  /* Text layers */
-  --text-0: #e9e9f0;
-  --text-1: #c8c8d4;
-  --text-2: #9898a8;
-  --text-3: #6e6e82;
-  --text-4: #4a4a5a;
+  /* Pure Grayscale Text Hierarchy */
+  --ink: #1d1d1f;
+  --ink-2: #6e6e73;
+  --ink-3: #86868b;
+  --ink-4: #424245;
+  --line: #d2d2d7;
+  --line-2: #e8e8ed;
 
-  /* Accent */
-  --indigo: #6366f1;
-  --indigo-soft: #8b8efa;
-  --indigo-bg: rgba(99,102,241,0.12);
-  --indigo-border: rgba(99,102,241,0.35);
+  /* Unique Primary Accent: Apple Blue */
+  --blue: #0071e3;
+  --blue-h: #0077ed;
+  --link: #0066cc;
+  --link-d: #2997ff;
+  --eyebrow: #b64400;
+  --eyebrow-d: #ff9f0a;
 
-  /* Status */
-  --green: #4ade80;
-  --amber: #facc15;
-  --red: #f87171;
+  /* Semantic Status (status only, never decorative) */
+  --ok: #1d7d38;
+  --warn: #b64400;
+  --err: #d70015;
+  --ok-bg: #eaf6ed;
+  --warn-bg: #fff4e5;
+  --err-bg: #fff0f1;
+  --info-bg: #eef5fe;
 
-  /* Borders — Design uses both naming conventions */
-  --border-0: rgba(255,255,255,0.04);
-  --border-1: rgba(255,255,255,0.08);
-  --border-2: rgba(255,255,255,0.12);
-  --border-subtle: rgba(255,255,255,0.04);
-  --border-soft: rgba(255,255,255,0.06);
-  --border-strong: rgba(255,255,255,0.12);
-  --bg-hover: #1f1f2a;
-  --green-glow: rgba(74,222,128,0.5);
+  /* Radii */
+  --radius: 0.75rem;
+  --r-xs: 4px;
+  --r-sm: 8px;
+  --r-md: 12px;
+  --r-lg: 18px;
+  --r-xl: 22px;
+  --pill: 980px;
 
-  /* Radius */
-  --r-xs: 3px;
-  --r-sm: 6px;
-  --r-md: 8px;
-  --r-lg: 12px;
-  --r-xl: 16px;
+  /* Shadows (white cards on gray get soft shadow; gray cards on white get NO shadow) */
+  --sh-card: 0 1px 2px rgba(0, 0, 0, 0.04), 0 4px 12px rgba(0, 0, 0, 0.05);
+  --sh-card-h: 0 2px 6px rgba(0, 0, 0, 0.05), 0 14px 32px rgba(0, 0, 0, 0.09);
+  --sh-modal: 0 28px 80px rgba(0, 0, 0, 0.18), 0 0 0 0.5px rgba(0, 0, 0, 0.08);
+  --sh-popover: 0 12px 36px rgba(0, 0, 0, 0.12), 0 0 0 0.5px rgba(0, 0, 0, 0.08);
 
-  /* Shadows */
-  --shadow-card: 0 1px 0 rgba(255,255,255,0.03) inset, 0 4px 16px rgba(0,0,0,0.3);
-  --shadow-float: 0 8px 32px rgba(0,0,0,0.5), 0 0 0 1px rgba(255,255,255,0.08);
+  /* Apple Easing Curves */
+  --ease: cubic-bezier(0.28, 0.11, 0.32, 1);
+  --ease-out: cubic-bezier(0, 0, 0.5, 1);
+  --spring: cubic-bezier(0.2, 0.9, 0.25, 1.02);
+  --ease-apple: cubic-bezier(0.32, 0.72, 0, 1);
+  --ease-glide: cubic-bezier(0.16, 1, 0.3, 1);
+  --dur-fast: 140ms;
+  --dur-base: 220ms;
+  --dur-slow: 360ms;
 
-  /* Motion */
-  --ease: cubic-bezier(0.2, 0.8, 0.2, 1);
-  --dur-fast: 120ms;
-  --dur-base: 200ms;
-  --dur-slow: 400ms;
+  /* ── shadcn / assistant-ui Light Tokens ──────────────────────────────── */
+  --background: #ffffff;
+  --foreground: #1d1d1f;
+  --card: #ffffff;
+  --card-foreground: #1d1d1f;
+  --popover: #ffffff;
+  --popover-foreground: #1d1d1f;
+  --primary: #0071e3;
+  --primary-foreground: #ffffff;
+  --secondary: #f5f5f7;
+  --secondary-foreground: #1d1d1f;
+  --muted: #f5f5f7;
+  --muted-foreground: #6e6e73;
+  --accent: #f5f5f7;
+  --accent-foreground: #1d1d1f;
+  --destructive: #d70015;
+  --destructive-foreground: #ffffff;
+  --border: #e8e8ed;
+  --input: #d2d2d7;
+  --ring: #0071e3;
 
-  /* Font */
-  --font: 'Geist', system-ui, -apple-system, 'PingFang SC', sans-serif;
-  --mono: 'Geist Mono', 'JetBrains Mono', 'SF Mono', monospace;
+  /* ── Compatibility Aliases for Existing Modals (BotModal / ChannelBindModal) */
+  --font: var(--f-text);
+  --mono: var(--f-mono);
+  --bg-0: #ffffff;
+  --bg-1: #f5f5f7;
+  --text-0: #1d1d1f;
+  --text-1: #1d1d1f;
+  --text-2: #424245;
+  --text-3: #6e6e73;
+  --text-4: #86868b;
+  --indigo: #0071e3;
+  --indigo-soft: #0066cc;
+  --indigo-bg: rgba(0, 113, 227, 0.1);
+  --indigo-border: rgba(0, 113, 227, 0.32);
+  --green: #1d7d38;
+  --amber: #b64400;
+  --red: #d70015;
+  --border-0: rgba(0, 0, 0, 0.04);
+  --border-1: #e8e8ed;
+  --border-2: #d2d2d7;
+  --border-subtle: rgba(0, 0, 0, 0.06);
+  --border-soft: #e8e8ed;
+  --border-strong: #d2d2d7;
+  --bg-hover: #ebebf0;
+  --shadow-card: var(--sh-card);
+  --shadow-float: var(--sh-popover);
+}
+
+/* Inter turns "5x5" into "5×5" via contextual alternates; disable globally */
+html *,
+html *::before,
+html *::after {
+  font-feature-settings: "calt" 0 !important;
 }
 
 @layer base {
@@ -137,70 +176,147 @@
     @apply border-border outline-ring/50;
   }
 
-  html, body, #root {
+  html,
+  body,
+  #root {
     height: 100%;
     overflow: hidden;
   }
 
+  html {
+    background: var(--bg-2);
+    -webkit-text-size-adjust: 100%;
+  }
+
   body {
-    font-family: var(--font);
-    background: var(--bg-0);
-    color: var(--text-0);
+    margin: 0;
+    font-family: var(--f-text);
+    background: var(--bg);
+    color: var(--ink);
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
-    font-size: 13px;
-    line-height: 1.5;
+    font-size: 14px;
+    line-height: 1.43;
     letter-spacing: -0.01em;
   }
 
+  /* CJK zero letter-spacing rule */
+  html[lang^="zh"] body,
+  html[lang^="zh"] h1,
+  html[lang^="zh"] h2,
+  html[lang^="zh"] h3 {
+    letter-spacing: 0;
+  }
+
   .aui-root {
-    font-size: 16px;
-    line-height: 1.5;
-    letter-spacing: normal;
+    font-size: 15px;
+    line-height: 1.55;
+    letter-spacing: 0;
   }
 
   ::selection {
-    background: var(--indigo-bg);
-    color: var(--text-0);
+    background: rgba(0, 113, 227, 0.16);
+    color: var(--ink);
   }
 
-  ::-webkit-scrollbar { width: 5px; }
-  ::-webkit-scrollbar-track { background: transparent; }
-  ::-webkit-scrollbar-thumb { background: var(--border-1); border-radius: 3px; }
-  ::-webkit-scrollbar-thumb:hover { background: var(--text-4); }
-
-  input, textarea, button {
-    font-family: var(--font);
+  ::-webkit-scrollbar {
+    width: 6px;
+    height: 6px;
+  }
+  ::-webkit-scrollbar-track {
+    background: transparent;
+  }
+  ::-webkit-scrollbar-thumb {
+    background: rgba(0, 0, 0, 0.14);
+    border-radius: 999px;
+  }
+  ::-webkit-scrollbar-thumb:hover {
+    background: rgba(0, 0, 0, 0.24);
   }
 
-  #root { display: flex; flex-direction: column; }
+  input,
+  textarea,
+  button,
+  select {
+    font-family: var(--f-text);
+  }
 
-  svg { display: block; }
+  :focus-visible {
+    outline: 2px solid var(--blue);
+    outline-offset: 2px;
+  }
+
+  #root {
+    display: flex;
+    flex-direction: column;
+  }
+
+  svg {
+    display: block;
+  }
 }
 
-body::before {
-  content: ''; position: fixed; inset: 0;
-  background:
-    radial-gradient(ellipse 900px 600px at 15% 0%, rgba(99,102,241,0.08), transparent 60%),
-    radial-gradient(ellipse 700px 500px at 85% 100%, rgba(99,102,241,0.04), transparent 60%),
-    linear-gradient(180deg, #0a0a0f 0%, #08080b 100%);
-  z-index: -1; pointer-events: none;
+.num {
+  font-variant-numeric: tabular-nums;
 }
 
-.hoverable { transition: background 120ms ease, color 120ms ease; }
-.hoverable:hover { background: var(--bg-hover); }
-
-.mode-bar {
-  height: 44px; flex-shrink: 0;
-  display: flex; align-items: center; justify-content: space-between;
-  padding: 0 16px;
-  border-bottom: 1px solid var(--border-subtle);
-  background: rgba(11,11,16,0.5); backdrop-filter: blur(20px);
-  position: relative; z-index: 10;
+.t-soft {
+  color: var(--ink-2);
 }
-.mode-content { flex: 1; min-height: 0; position: relative; overflow: hidden; }
 
+.hoverable {
+  transition: background-color var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
+}
+.hoverable:hover {
+  background: var(--bg-hover);
+}
+
+/* ── Editorial Tone (Identity Moments: Login / About) ──────────────────── */
+.editorial {
+  --ed-bg: #faf9f5;
+  --ed-surface: #f0eee6;
+  --ed-field: #ffffff;
+  --ed-ink: #1f1e1d;
+  --ed-ink-2: #5c5850;
+  --ed-ink-3: #6f6a62;
+  --ed-line: rgba(31, 30, 29, 0.14);
+  --ed-primary: #1f1e1d;
+  --ed-primary-ink: #faf9f5;
+  --ed-focus: #0071e3;
+  --ed-err: #c4111f;
+  background: var(--ed-bg);
+  color: var(--ed-ink);
+}
+
+.editorial-display {
+  font-family: var(--f-serif);
+  font-weight: 500;
+  letter-spacing: 0;
+  line-height: 1.2;
+}
+
+/* ── Apple-style Subtle Motion ─────────────────────────────────────────── */
 @keyframes avatarPulse {
-  0%, 100% { opacity: 0.9; transform: scale(1); }
-  50% { opacity: 0.5; transform: scale(1.06); }
+  0%,
+  100% {
+    opacity: 0.9;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.45;
+    transform: scale(1.06);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
 }

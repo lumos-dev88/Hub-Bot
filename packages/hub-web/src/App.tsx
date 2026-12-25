@@ -25,10 +25,12 @@ class ErrorBoundary extends Component<React.PropsWithChildren, { error: Error | 
   render() {
     if (!this.state.error) return this.props.children;
     return (
-      <div className="h-full bg-[var(--bg-1)] p-10 font-mono text-xs text-red-400">
-        <div className="mb-3 text-base text-[var(--text-0)]">Hub-Bot 渲染错误</div>
+      <div className="h-full bg-[#F5F5F7] p-10 font-mono text-xs text-[#D70015]">
+        <div className="mb-3 font-sans text-base font-semibold text-[#1D1D1F]">
+          Hub-Bot 渲染错误
+        </div>
         <pre className="whitespace-pre-wrap">{String(this.state.error)}</pre>
-        <pre className="mt-2 whitespace-pre-wrap text-[var(--text-3)]">{this.state.error.stack}</pre>
+        <pre className="mt-2 whitespace-pre-wrap text-[#6E6E73]">{this.state.error.stack}</pre>
       </div>
     );
   }
@@ -44,19 +46,22 @@ function HubAuthCard(props: {
   onSubmit: (e: React.FormEvent<HTMLFormElement>) => void;
 }) {
   return (
-    <div className="flex h-full items-center justify-center p-7">
+    <div className="editorial flex h-full items-center justify-center p-6">
       <form
         onSubmit={props.onSubmit}
-        className="w-full max-w-[460px] rounded-[22px] border border-border bg-gradient-to-b from-[#181822eb] to-[#0f0f16fa] p-6 shadow-2xl"
+        className="w-full max-w-[440px] rounded-[24px] border border-[var(--ed-line)] bg-[var(--ed-field)] p-7"
       >
-        <div className="font-mono text-xs uppercase tracking-[0.12em] text-[var(--text-4)]">Hub-Bot</div>
-        <div className="mt-2.5 text-[22px] font-semibold tracking-tight text-[var(--text-0)]">
+        <div className="font-mono text-[11px] font-medium uppercase tracking-[0.08em] text-[var(--ed-ink-3)]">
+          Hub-Bot Desktop
+        </div>
+        <h1 className="editorial-display mt-3 text-[28px] text-[var(--ed-ink)]">
           登录 Hub-Bot 控制台
-        </div>
-        <div className="mt-2 text-sm leading-relaxed text-[var(--text-2)]">
-          请输入管理员账号与密码以管理 Bots、专属渠道与实时对话流。
-        </div>
-        <div className="mt-4 flex flex-col gap-3">
+        </h1>
+        <p className="mt-2 text-sm leading-relaxed text-[var(--ed-ink-2)]">
+          输入管理员账号与密码，进入当前隔离项目的 Agent 团队与工作台。
+        </p>
+
+        <div className="mt-6 flex flex-col gap-3">
           <input
             type="text"
             autoFocus
@@ -64,7 +69,7 @@ function HubAuthCard(props: {
             value={props.username}
             onChange={(e) => props.onUsernameChange(e.target.value)}
             placeholder="用户名（默认 admin）"
-            className="w-full rounded-xl border border-border bg-white/[.04] px-3.5 py-3 text-sm text-[var(--text-0)] outline-none focus:border-indigo-500/50"
+            className="h-11 w-full rounded-[10px] border border-[var(--ed-line)] bg-[var(--ed-field)] px-3.5 text-sm text-[var(--ed-ink)] placeholder:text-[var(--ed-ink-3)] outline-none transition-colors focus:border-[var(--ed-focus)] focus:shadow-[0_0_0_1px_var(--ed-focus)]"
           />
           <input
             type="password"
@@ -72,18 +77,23 @@ function HubAuthCard(props: {
             value={props.password}
             onChange={(e) => props.onPasswordChange(e.target.value)}
             placeholder="密码"
-            className="w-full rounded-xl border border-border bg-white/[.04] px-3.5 py-3 text-sm text-[var(--text-0)] outline-none focus:border-indigo-500/50"
+            className="h-11 w-full rounded-[10px] border border-[var(--ed-line)] bg-[var(--ed-field)] px-3.5 text-sm text-[var(--ed-ink)] placeholder:text-[var(--ed-ink-3)] outline-none transition-colors focus:border-[var(--ed-focus)] focus:shadow-[0_0_0_1px_var(--ed-focus)]"
           />
           <button
             type="submit"
             disabled={props.busy}
-            className="mt-1 self-start rounded-lg bg-indigo-500 px-4 py-2 text-xs font-semibold text-white shadow-md transition hover:bg-indigo-400 disabled:cursor-default disabled:bg-white/[.06] disabled:text-[var(--text-3)] disabled:shadow-none"
+            className="mt-1 inline-flex h-11 items-center justify-center rounded-[10px] bg-[var(--ed-primary)] px-5 text-sm font-medium text-[var(--ed-primary-ink)] transition-transform hover:opacity-90 active:scale-[0.985] disabled:cursor-default disabled:opacity-40"
           >
             {props.busy ? "登录中…" : "进入 Hub-Bot 控制台"}
           </button>
         </div>
-        <div className={`mt-4 border-t border-white/[.04] pt-3.5 font-mono text-xs leading-relaxed ${props.error ? "text-red-300" : "text-[var(--text-3)]"}`}>
-          {props.error || "登录成功后由服务端写入 30 天 HttpOnly Cookie；后续请求与 WebSocket 自动复用。"}
+
+        <div
+          className={`mt-5 border-t border-[var(--ed-line)] pt-3.5 text-xs leading-relaxed ${
+            props.error ? "text-[var(--ed-err)]" : "text-[var(--ed-ink-3)]"
+          }`}
+        >
+          {props.error || "登录成功后写入 30 天 HttpOnly Cookie，后续 API、SSE 与 WebSocket 自动复用。"}
         </div>
       </form>
     </div>
@@ -138,10 +148,16 @@ export default function App() {
 
   useEffect(() => {
     let cancelled = false;
-    const poll = () => void fetchHealth().then((info) => { if (!cancelled && info) setHealth(info); });
+    const poll = () =>
+      void fetchHealth().then((info) => {
+        if (!cancelled && info) setHealth(info);
+      });
     poll();
     const timer = setInterval(poll, 10_000);
-    return () => { cancelled = true; clearInterval(timer); };
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
   }, []);
 
   useEffect(() => (authRequired ? undefined : startPolling(8_000)), [authRequired, startPolling]);
@@ -190,12 +206,18 @@ export default function App() {
 
   if (!health) {
     return (
-      <div className="flex h-full flex-col items-center justify-center gap-4 bg-[var(--bg-1)]">
-        <div className="flex size-16 items-center justify-center rounded-[20px] bg-gradient-to-br from-indigo-400 to-indigo-700 text-[28px] font-bold text-white shadow-lg">H</div>
+      <div className="flex h-full flex-col items-center justify-center gap-4 bg-[#F5F5F7]">
+        <div className="grid size-14 place-items-center rounded-[18px] bg-[#1D1D1F] text-[24px] font-semibold text-white shadow-[var(--sh-card)]">
+          H
+        </div>
         <div className="text-center">
-          <div className="text-lg font-semibold text-[var(--text-0)]">Hub-Bot</div>
-          <div className="mt-1 text-xs text-[var(--text-3)]">
-            正在连接 {typeof window !== "undefined" && window.location.host ? window.location.host : "localhost:9900"}…
+          <div className="text-base font-semibold text-[#1D1D1F]">Hub-Bot</div>
+          <div className="mt-1 text-xs text-[#6E6E73]">
+            正在连接{" "}
+            {typeof window !== "undefined" && window.location.host
+              ? window.location.host
+              : "localhost:9900"}
+            …
           </div>
         </div>
       </div>
@@ -205,52 +227,23 @@ export default function App() {
   const workspaceViews = serverViews.filter(
     (v) => (v.bot.workspaceId || "ws-default") === effectiveWorkspaceId,
   );
-  const runningBotCount = workspaceViews.filter((v) => v.runtime.status === "running").length;
   const activeChannelSummary = bindTarget
-    ? serverViews.find((v) => v.bot.id === bindTarget.bot.id)?.channels.find((c) => c.type === bindTarget.channelType)
+    ? serverViews
+        .find((v) => v.bot.id === bindTarget.bot.id)
+        ?.channels.find((c) => c.type === bindTarget.channelType)
     : undefined;
 
   return (
-    <>
-      <header className="mode-bar" data-screen-label="Hub-Bot">
-        <div className="flex items-center gap-2 font-mono text-xs text-[var(--text-2)]">
-          <span className="size-1.5 rounded-full bg-[var(--green)] shadow-[0_0_8px_var(--green-glow)]" />
-          <span className="font-medium text-[var(--text-1)]">Hub-Bot</span>
-          <span className="text-[var(--text-4)]">·</span>
-          <span>v{health.version}</span>
-          {activeWorkspace && (
-            <>
-              <span className="text-[var(--text-4)]">·</span>
-              <span className="rounded bg-white/[.06] px-1.5 py-0.5 text-[11px] text-sky-300">
-                {activeWorkspace.name}
-              </span>
-            </>
-          )}
-          <span className="text-[var(--text-4)]">·</span>
-          <span>{runningBotCount} / {workspaceViews.length} 个 Bot 运行中</span>
-        </div>
-        <div className="flex items-center gap-2.5 font-mono text-[11px] text-[var(--text-3)]">
-          {health.locked && <span>🔒 已锁定</span>}
-          <button
-            type="button"
-            onClick={() => openBotModal(null, 1)}
-            className="rounded-[7px] bg-[var(--indigo)] px-2.5 py-1 font-sans text-xs font-semibold text-white transition hover:brightness-110"
-          >
-            + 创建 Bot
-          </button>
-        </div>
-      </header>
-
-      <div className="mode-content">
-        <ErrorBoundary>
-          <BotsWorkbench
-            hubVersion={health.version}
-            onOpenCreate={() => openBotModal(null, 1)}
-            onOpenEdit={(bot, step = 1) => openBotModal(bot, step)}
-            onOpenBindChannel={(bot, channelType) => setBindTarget({ bot, channelType })}
-          />
-        </ErrorBoundary>
-      </div>
+    <div className="h-full w-full overflow-hidden bg-[#FFFFFF]" data-screen-label="Hub-Bot">
+      <ErrorBoundary>
+        <BotsWorkbench
+          hubVersion={health.version}
+          hubLocked={health.locked}
+          onOpenCreate={() => openBotModal(null, 1)}
+          onOpenEdit={(bot, step = 1) => openBotModal(bot, step)}
+          onOpenBindChannel={(bot, channelType) => setBindTarget({ bot, channelType })}
+        />
+      </ErrorBoundary>
 
       <BotModal
         open={modalOpen}
@@ -271,6 +264,6 @@ export default function App() {
         onClose={() => setBindTarget(null)}
         onUpdated={(view) => (view ? upsertServerView(view) : void refreshBots())}
       />
-    </>
+    </div>
   );
 }

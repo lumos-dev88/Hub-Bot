@@ -8,8 +8,8 @@ import {
   type AppendMessage,
   type ThreadMessageLike,
 } from "@assistant-ui/react";
-import { ArrowRightLeft, FolderGit2, Plus, X } from "lucide-react";
-import { Thread } from "@/components/assistant-ui/elements/thread.aui";
+import { FolderGit2, Plus, X } from "lucide-react";
+import { Thread, type ThreadComponents } from "@/components/assistant-ui/elements/thread.aui";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import type { BotMessage, BotMessageToolCall, BotProject } from "./catalog";
 import type {
@@ -22,6 +22,7 @@ export type { BotLiveToolItem, BotStreamViewState, BotWsConnectionState } from "
 
 interface Props {
   botName: string;
+  botRoleSubtitle?: string;
   messages: BotMessage[];
   projects?: BotProject[];
   selectedProjectIds?: string[];
@@ -44,8 +45,16 @@ const attachmentAdapter = new CompositeAttachmentAdapter([
 ]);
 
 const DEFAULT_SUGGESTIONS = [
-  { title: "检查当前作用域", label: "确认模型与已选文件夹", prompt: "介绍一下你当前的模型、连续会话状态和允许编辑的文件夹范围" },
-  { title: "团队组织与任务看板", label: "查看三层团队与待办任务", prompt: "调用 get_org_chart 查看当前三层团队组织架构、汇报关系与任务看板状态" },
+  {
+    title: "检查当前作用域",
+    label: "确认模型与已选文件夹",
+    prompt: "介绍一下你当前的模型、连续会话状态和允许编辑的文件夹范围",
+  },
+  {
+    title: "团队组织与任务看板",
+    label: "查看三层团队与待办任务",
+    prompt: "调用 get_org_chart 查看当前三层团队组织架构、汇报关系与任务看板状态",
+  },
 ];
 
 function toToolCallPart(tool: BotMessageToolCall | BotLiveToolItem) {
@@ -97,6 +106,8 @@ function extractAppendText(message: AppendMessage): string {
 }
 
 export function BotAssistantChat({
+  botName,
+  botRoleSubtitle,
   messages,
   projects = [],
   selectedProjectIds = [],
@@ -109,7 +120,6 @@ export function BotAssistantChat({
   onToggleProject,
   onClearProjects,
   onOpenAddFolder,
-  onOpenBlackboard,
 }: Props) {
   const selectedSet = useMemo(() => new Set(selectedProjectIds), [selectedProjectIds]);
 
@@ -121,7 +131,14 @@ export function BotAssistantChat({
         isAssistant && !message.tools?.length && Boolean(message.meta?.startsWith("channel_send"));
 
       const tools: BotMessageToolCall[] = isLegacyChannelSend
-        ? [{ toolId: `legacy-${message.id}`, name: "send_channel_reply", status: "done", summary: message.text }]
+        ? [
+            {
+              toolId: `legacy-${message.id}`,
+              name: "send_channel_reply",
+              status: "done",
+              summary: message.text,
+            },
+          ]
         : (message.tools ?? []);
 
       const formatUserMessage = (): string => {
@@ -136,7 +153,9 @@ export function BotAssistantChat({
           if (ctx.marks && ctx.marks.length > 0) {
             const markLines = ctx.marks.map((mk) => {
               const target = mk.desc || mk.selector;
-              return mk.annotation ? `#${mk.index} [${target}] ${mk.annotation}` : `#${mk.index} [${target}]`;
+              return mk.annotation
+                ? `#${mk.index} [${target}] ${mk.annotation}`
+                : `#${mk.index} [${target}]`;
             });
             parts.push(markLines.join("\n"));
           }
@@ -159,7 +178,9 @@ export function BotAssistantChat({
 
       const bodyText = isAssistant ? (isLegacyChannelSend ? "" : message.text) : formatUserMessage();
       const content = [
-        ...(isAssistant && message.reasoning ? [{ type: "reasoning" as const, text: message.reasoning }] : []),
+        ...(isAssistant && message.reasoning
+          ? [{ type: "reasoning" as const, text: message.reasoning }]
+          : []),
         ...tools.map(toToolCallPart),
         ...(bodyText ? [{ type: "text" as const, text: bodyText }] : []),
       ];
@@ -181,7 +202,9 @@ export function BotAssistantChat({
 
     if (activeStream?.isStreaming) {
       const streamParts = [
-        ...(activeStream.reasoning ? [{ type: "reasoning" as const, text: activeStream.reasoning }] : []),
+        ...(activeStream.reasoning
+          ? [{ type: "reasoning" as const, text: activeStream.reasoning }]
+          : []),
         ...activeStream.tools.map(toToolCallPart),
         ...(activeStream.text ? [{ type: "text" as const, text: activeStream.text }] : []),
       ];
@@ -237,92 +260,98 @@ export function BotAssistantChat({
     },
   });
 
+  const threadComponents = useMemo<ThreadComponents>(() => {
+    const Welcome = () => (
+      <div className="mb-6 flex flex-col px-1">
+        <p className="text-[24px] font-semibold leading-snug text-[#1D1D1F]">
+          {botName}
+          {botRoleSubtitle && (
+            <span className="ml-2 font-normal text-[#6E6E73]">· {botRoleSubtitle}</span>
+          )}
+        </p>
+        <p className="mt-1.5 text-sm text-[#6E6E73]">
+          单连续会话记忆，可随时调整聚焦目录，不重置上下文。
+        </p>
+      </div>
+    );
+
+    const ComposerExtra = () => (
+      <div className="flex flex-wrap items-center gap-1">
+        {projects.slice(0, 4).map((p) => {
+          const checked = selectedSet.has(p.id);
+          return (
+            <button
+              key={p.id}
+              type="button"
+              onClick={() => onToggleProject?.(p.id)}
+              title={p.workingDir || "~/"}
+              className={`inline-flex h-6 items-center gap-1 rounded-full px-2 font-mono text-[11px] transition-colors ${
+                checked
+                  ? "bg-white text-[#0066CC] shadow-[var(--sh-card)]"
+                  : "text-[#6E6E73] hover:bg-black/[.05] hover:text-[#1D1D1F]"
+              }`}
+            >
+              <FolderGit2 className={`size-3 ${checked ? "text-[#0071E3]" : "opacity-60"}`} />
+              <span className="max-w-[100px] truncate">{p.name}</span>
+              {checked && <X className="size-2.5 opacity-60" />}
+            </button>
+          );
+        })}
+        {onOpenAddFolder && (
+          <button
+            type="button"
+            onClick={onOpenAddFolder}
+            className="inline-flex h-6 items-center gap-0.5 rounded-full px-2 text-[11px] text-[#0066CC] transition-colors hover:bg-black/[.05]"
+          >
+            <Plus className="size-3" />
+            <span>目录</span>
+          </button>
+        )}
+        {selectedProjectIds.length > 0 && onClearProjects && (
+          <button
+            type="button"
+            onClick={onClearProjects}
+            className="px-1.5 text-[11px] text-[#86868B] transition-colors hover:text-[#1D1D1F]"
+          >
+            全局
+          </button>
+        )}
+      </div>
+    );
+
+    return { Welcome, ComposerExtra };
+  }, [
+    botName,
+    botRoleSubtitle,
+    projects,
+    selectedSet,
+    selectedProjectIds.length,
+    onToggleProject,
+    onClearProjects,
+    onOpenAddFolder,
+  ]);
+
   return (
     <TooltipProvider>
       <AssistantRuntimeProvider runtime={runtime}>
-        <div className="relative flex h-full min-h-0 flex-col bg-background text-foreground">
+        <div className="relative flex h-full min-h-0 flex-col bg-[#FFFFFF] text-[#1D1D1F]">
           {isDisabled && (
-            <div className="border-b border-border bg-muted/40 px-4 py-2 text-center text-xs text-muted-foreground">
-              该 Agent 当前已暂停，请右键侧栏节点（或点击右上角头像）启动后再发送消息。
+            <div className="border-b border-[#E8E8ED] bg-[#FFF4E5] px-4 py-2 text-center text-xs text-[#B64400]">
+              该 Agent 当前已暂停，请右键侧栏节点或点击右上角头像启动后再发送消息。
             </div>
           )}
           {activeStream?.isStreaming && activeStream.statusLabel && (
             <div
               role="status"
-              className="flex items-center justify-center gap-2 border-b border-border bg-muted/30 px-4 py-1.5 text-xs text-muted-foreground"
+              className="flex items-center justify-center gap-2 border-b border-[#E8E8ED] bg-[#EEF5FE] px-4 py-1.5 text-xs text-[#0066CC]"
             >
-              <span className="size-1.5 rounded-full bg-sky-400 animate-pulse" />
+              <span className="size-1.5 rounded-full bg-[#0071E3] animate-pulse" />
               <span>{activeStream.statusLabel}</span>
             </div>
           )}
           <div className="min-h-0 flex-1 overflow-hidden">
-            <Thread />
+            <Thread components={threadComponents} />
           </div>
-          {(projects.length > 0 || onOpenAddFolder) && (
-            <div className="border-t border-border/60 bg-muted/20 px-4 py-2">
-              <div className="mx-auto flex max-w-3xl flex-wrap items-center justify-between gap-2">
-                <div className="flex flex-wrap items-center gap-1.5">
-                  <span className="text-[11px] font-medium text-muted-foreground">作用目录</span>
-                  {projects.map((p) => {
-                    const checked = selectedSet.has(p.id);
-                    return (
-                      <button
-                        key={p.id}
-                        type="button"
-                        onClick={() => onToggleProject?.(p.id)}
-                        title={p.workingDir || "~/"}
-                        className={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 font-mono text-[11px] transition-colors ${
-                          checked
-                            ? "bg-background text-foreground shadow-sm ring-1 ring-sky-500/40"
-                            : "bg-muted/60 text-muted-foreground hover:text-foreground"
-                        }`}
-                      >
-                        <FolderGit2 className={`size-3 ${checked ? "text-sky-400" : "opacity-50"}`} />
-                        <span>{p.name}</span>
-                        {checked && <X className="size-2.5 opacity-60" />}
-                      </button>
-                    );
-                  })}
-                  {onOpenAddFolder && (
-                    <button
-                      type="button"
-                      onClick={onOpenAddFolder}
-                      className="inline-flex items-center gap-0.5 rounded-full bg-muted/60 px-2.5 py-0.5 text-[11px] text-sky-400 transition-colors hover:bg-muted"
-                    >
-                      <Plus className="size-3" />
-                      <span>选择文件夹</span>
-                    </button>
-                  )}
-                  {selectedProjectIds.length > 0 && onClearProjects && (
-                    <button
-                      type="button"
-                      onClick={onClearProjects}
-                      className="px-1.5 text-[11px] text-muted-foreground transition-colors hover:text-foreground"
-                    >
-                      清空 (全局)
-                    </button>
-                  )}
-                </div>
-                <div className="flex items-center gap-3 text-[11px] text-muted-foreground">
-                  <span>
-                    {selectedProjectIds.length === 0
-                      ? "全局工作区访问 · 会话记忆连续"
-                      : `已引导聚焦 ${selectedProjectIds.length} 个目录 · 记忆连续`}
-                  </span>
-                  {onOpenBlackboard && (
-                    <button
-                      type="button"
-                      onClick={onOpenBlackboard}
-                      className="inline-flex items-center gap-1 text-sky-400 hover:underline"
-                    >
-                      <ArrowRightLeft className="size-3" />
-                      <span>蜂群邮箱 &amp; 黑板</span>
-                    </button>
-                  )}
-                </div>
-              </div>
-            </div>
-          )}
         </div>
       </AssistantRuntimeProvider>
     </TooltipProvider>

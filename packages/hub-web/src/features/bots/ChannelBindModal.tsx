@@ -322,8 +322,8 @@ function ChannelBindModalContent({
         position: "fixed",
         inset: 0,
         zIndex: 110,
-        background: "rgba(4, 4, 8, 0.72)",
-        backdropFilter: "blur(6px)",
+        background: "rgba(0, 0, 0, 0.32)",
+        backdropFilter: "blur(8px)",
         display: "flex",
         alignItems: "center",
         justifyContent: "center",
@@ -337,10 +337,9 @@ function ChannelBindModalContent({
           maxHeight: "88vh",
           display: "flex",
           flexDirection: "column",
-          borderRadius: 18,
-          background: "linear-gradient(180deg, #14141d 0%, #0d0d14 100%)",
-          border: "1px solid var(--border-strong)",
-          boxShadow: "0 24px 80px rgba(0,0,0,0.55)",
+          borderRadius: 22,
+          background: "var(--bg)",
+          boxShadow: "var(--sh-modal)",
           overflow: "hidden",
         }}
       >
@@ -482,7 +481,7 @@ function ChannelBindModalContent({
                       wordBreak: "break-all",
                       padding: "8px 10px",
                       borderRadius: 8,
-                      background: "rgba(255,255,255,0.03)",
+                      background: "var(--bg-2)",
                     }}
                   >
                     {qr.qrUrl}
@@ -769,7 +768,7 @@ function ChannelBindModalContent({
                       style={{
                         padding: "8px 11px",
                         borderRadius: 9,
-                        background: "rgba(255,255,255,0.025)",
+                        background: "var(--bg-2)",
                         border: "1px solid var(--border-soft)",
                         display: "flex",
                         alignItems: "center",

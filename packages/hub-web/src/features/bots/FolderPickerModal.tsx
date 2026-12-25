@@ -102,20 +102,25 @@ function FolderPickerModalBody({ initialPath, onClose, onConfirm }: FolderPicker
   return (
     <div
       onClick={onClose}
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/25 p-4 backdrop-blur-sm"
     >
       <div
         onClick={(e) => e.stopPropagation()}
-        className="flex max-h-[82vh] w-full max-w-lg flex-col overflow-hidden rounded-2xl border border-border bg-card text-foreground shadow-2xl"
+        className="flex max-h-[82vh] w-full max-w-lg flex-col overflow-hidden rounded-[22px] bg-white text-[#1D1D1F] shadow-[var(--sh-modal)]"
       >
-        <div className="flex items-center justify-between border-b border-border px-4 py-3">
+        <div className="flex items-center justify-between border-b border-[#E8E8ED] px-5 py-3.5">
           <div>
             <div className="text-sm font-semibold">添加项目目录</div>
-            <div className="text-xs text-muted-foreground">点击文件夹浏览选择，无需手写路径</div>
+            <div className="text-xs text-[#6E6E73]">点击文件夹浏览选择，无需手写路径</div>
           </div>
-          <Button variant="ghost" size="icon" onClick={onClose} aria-label="关闭">
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="关闭"
+            className="p-1 text-[#86868B] transition-colors hover:text-[#1D1D1F]"
+          >
             <X className="size-4" />
-          </Button>
+          </button>
         </div>
 
         <div className="flex flex-wrap items-center gap-1.5 border-b border-border bg-muted/20 px-4 py-2">
@@ -175,13 +180,13 @@ function FolderPickerModalBody({ initialPath, onClose, onConfirm }: FolderPicker
                     className="flex min-w-0 flex-1 items-center gap-2 text-left"
                   >
                     {d.isGitRepo ? (
-                      <FolderGit2 className="size-4 shrink-0 text-emerald-400" />
+                      <FolderGit2 className="size-4 shrink-0 text-[#0071E3]" />
                     ) : (
-                      <Folder className="size-4 shrink-0 text-muted-foreground" />
+                      <Folder className="size-4 shrink-0 text-[#86868B]" />
                     )}
-                    <span className="truncate font-medium text-foreground">{d.name}</span>
+                    <span className="truncate font-medium text-[#1D1D1F]">{d.name}</span>
                     {d.isGitRepo && (
-                      <span className="rounded bg-emerald-500/15 px-1.5 py-0.5 font-mono text-[10px] text-emerald-300">
+                      <span className="rounded bg-[#EEF5FE] px-1.5 py-0.5 font-mono text-[10px] text-[#0066CC]">
                         git
                       </span>
                     )}

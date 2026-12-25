@@ -176,11 +176,11 @@ function BlackboardModalBody({
   return (
     <div
       onClick={onClose}
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/25 p-4 backdrop-blur-sm"
     >
       <div
         onClick={(e) => e.stopPropagation()}
-        className="flex max-h-[85vh] w-full max-w-2xl flex-col overflow-hidden rounded-[22px] border border-border bg-card text-foreground shadow-2xl"
+        className="flex max-h-[85vh] w-full max-w-2xl flex-col overflow-hidden rounded-[22px] bg-white text-[#1D1D1F] shadow-[var(--sh-modal)]"
       >
         <div className="flex items-center justify-between border-b border-border px-6 py-4">
           <div>
@@ -204,53 +204,53 @@ function BlackboardModalBody({
           </div>
         </div>
 
-        <div className="flex gap-1.5 border-b border-border bg-muted/20 px-6 py-2">
+        <div className="flex gap-1.5 border-b border-[#E8E8ED] bg-[#F5F5F7] px-6 py-2">
           <button
             type="button"
             onClick={() => setActiveTab("mailbox")}
             className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-medium transition-colors ${
               activeTab === "mailbox"
-                ? "bg-sky-500/20 text-sky-200"
-                : "text-muted-foreground hover:text-foreground"
+                ? "bg-white text-[#1D1D1F] shadow-[var(--sh-card)]"
+                : "text-[#6E6E73] hover:text-[#1D1D1F]"
             }`}
           >
             <Mail className="size-3.5" />
-            <span>异步邮箱 ({unreadCount} 未读)</span>
+            <span className="num">异步邮箱 ({unreadCount} 未读)</span>
           </button>
           <button
             type="button"
             onClick={() => setActiveTab("tasks")}
             className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-medium transition-colors ${
               activeTab === "tasks"
-                ? "bg-sky-500/20 text-sky-200"
-                : "text-muted-foreground hover:text-foreground"
+                ? "bg-white text-[#1D1D1F] shadow-[var(--sh-card)]"
+                : "text-[#6E6E73] hover:text-[#1D1D1F]"
             }`}
           >
             <ClipboardList className="size-3.5" />
-            <span>蜂群任务板 ({tasks.length})</span>
+            <span className="num">蜂群任务板 ({tasks.length})</span>
           </button>
           <button
             type="button"
             onClick={() => setActiveTab("blackboard")}
             className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-medium transition-colors ${
               activeTab === "blackboard"
-                ? "bg-sky-500/20 text-sky-200"
-                : "text-muted-foreground hover:text-foreground"
+                ? "bg-white text-[#1D1D1F] shadow-[var(--sh-card)]"
+                : "text-[#6E6E73] hover:text-[#1D1D1F]"
             }`}
           >
             <Layers className="size-3.5" />
-            <span>共享黑板 ({blackboard.entries.length})</span>
+            <span className="num">共享黑板 ({blackboard.entries.length})</span>
           </button>
         </div>
 
         <div className="flex-1 space-y-4 overflow-y-auto p-6">
           {error && (
-            <div className="rounded-xl border border-red-500/25 bg-red-500/10 px-3.5 py-2.5 text-xs text-red-300">
+            <div className="rounded-xl bg-[#FFF0F1] px-3.5 py-2.5 text-xs text-[#D70015]">
               {error}
             </div>
           )}
           {feedback && (
-            <div className="rounded-xl border border-sky-500/25 bg-sky-500/10 px-3.5 py-2.5 text-xs text-sky-200">
+            <div className="rounded-xl bg-[#EEF5FE] px-3.5 py-2.5 text-xs text-[#0066CC]">
               {feedback}
             </div>
           )}
@@ -258,7 +258,7 @@ function BlackboardModalBody({
           {activeTab === "mailbox" && (
             <>
               {currentBot && peerBots.length > 0 && (
-                <div className="space-y-2.5 rounded-xl border border-white/[.06] bg-white/[.02] p-3.5">
+                <div className="space-y-2.5 rounded-xl bg-[#F5F5F7] p-3.5">
                   <div className="text-xs font-semibold">
                     从「{currentBot.name}」投递异步邮件（空闲自动唤醒目标岗位）
                   </div>
@@ -329,7 +329,7 @@ function BlackboardModalBody({
                   )}
                 </div>
                 {mails.length === 0 ? (
-                  <div className="rounded-xl border border-dashed border-white/[.08] p-4 text-center text-xs text-muted-foreground">
+                  <div className="rounded-xl border border-dashed border-[#D2D2D7] p-4 text-center text-xs text-[#6E6E73]">
                     收件箱为空。上级或同组 Agent 调用 `send_message` 后信件将落盘并自动唤醒处理。
                   </div>
                 ) : (
@@ -337,23 +337,23 @@ function BlackboardModalBody({
                     {[...mails].reverse().map((m) => (
                       <div
                         key={m.id}
-                        className={`space-y-1 rounded-xl border p-3.5 ${
+                        className={`space-y-1 rounded-xl p-3.5 ${
                           m.status === "unread"
-                            ? "border-sky-500/35 bg-sky-500/[.08]"
-                            : "border-white/[.06] bg-white/[.02]"
+                            ? "bg-[#EEF5FE]"
+                            : "bg-[#F5F5F7]"
                         }`}
                       >
                         <div className="flex items-center justify-between gap-2">
-                          <span className="font-mono text-[11px] font-semibold text-sky-300">
+                          <span className="font-mono text-[11px] font-semibold text-[#0066CC]">
                             [{m.kind.toUpperCase()}] {m.fromBotName} → {m.toBotName} (hop {m.hopCount})
                           </span>
-                          <span className="text-[11px] text-muted-foreground">
+                          <span className="text-[11px] text-[#6E6E73]">
                             {m.status === "unread" ? "● 未读" : "已读"} ·{" "}
                             {new Date(m.ts).toLocaleTimeString("zh-CN")}
                           </span>
                         </div>
-                        <div className="text-xs font-semibold">{m.subject}</div>
-                        <div className="whitespace-pre-wrap text-xs text-muted-foreground">
+                        <div className="text-xs font-semibold text-[#1D1D1F]">{m.subject}</div>
+                        <div className="whitespace-pre-wrap text-xs text-[#424245]">
                           {m.body}
                         </div>
                       </div>
@@ -367,7 +367,7 @@ function BlackboardModalBody({
           {activeTab === "tasks" && (
             <>
               {allBots.length > 0 && (
-                <div className="space-y-2 rounded-xl border border-white/[.06] bg-white/[.02] p-3.5">
+                <div className="space-y-2 rounded-xl bg-[#F5F5F7] p-3.5">
                   <div className="text-xs font-semibold">创建并派发蜂群任务（自动邮件唤醒执行人）</div>
                   <div className="flex gap-2">
                     <select
@@ -408,7 +408,7 @@ function BlackboardModalBody({
               )}
 
               {tasks.length === 0 ? (
-                <div className="rounded-xl border border-dashed border-white/[.08] p-4 text-center text-xs text-muted-foreground">
+                <div className="rounded-xl border border-dashed border-[#D2D2D7] p-4 text-center text-xs text-[#6E6E73]">
                   暂无任务。L1 领导人或 L2 负责人可通过 `create_team_task` 创建并自动唤醒员工。
                 </div>
               ) : (
@@ -416,27 +416,27 @@ function BlackboardModalBody({
                   {tasks.map((t) => (
                     <div
                       key={t.id}
-                      className="space-y-1.5 rounded-xl border border-white/[.06] bg-white/[.02] p-3.5"
+                      className="space-y-1.5 rounded-xl bg-[#F5F5F7] p-3.5"
                     >
                       <div className="flex items-center justify-between gap-2">
-                        <span className="text-xs font-semibold">
+                        <span className="text-xs font-semibold text-[#1D1D1F]">
                           {t.title}{" "}
-                          <span className="font-mono text-[11px] text-muted-foreground">({t.id})</span>
+                          <span className="font-mono text-[11px] text-[#6E6E73]">({t.id})</span>
                         </span>
-                        <span className="rounded-full bg-sky-500/15 px-2.5 py-0.5 font-mono text-[11px] text-sky-300">
+                        <span className="rounded-full bg-[#EEF5FE] px-2.5 py-0.5 font-mono text-[11px] text-[#0066CC]">
                           {t.status}
                         </span>
                       </div>
-                      <div className="text-[11px] text-muted-foreground">
+                      <div className="text-[11px] text-[#6E6E73]">
                         {t.creatorBotName} → 执行人：{t.assigneeBotName} · 唤醒跳数：{t.wakeHopsUsed}
                       </div>
                       {t.description && (
-                        <div className="whitespace-pre-wrap text-xs text-muted-foreground">
+                        <div className="whitespace-pre-wrap text-xs text-[#424245]">
                           {t.description}
                         </div>
                       )}
                       {t.resultSummary && (
-                        <div className="rounded-lg bg-emerald-500/10 px-2.5 py-1.5 text-xs text-emerald-200">
+                        <div className="rounded-lg bg-[#EAF6ED] px-2.5 py-1.5 text-xs text-[#1D7D38]">
                           结论：{t.resultSummary}
                         </div>
                       )}
@@ -449,22 +449,22 @@ function BlackboardModalBody({
 
           {activeTab === "blackboard" && (
             <>
-              <div className="space-y-2 rounded-xl border border-white/[.06] bg-white/[.02] p-3.5">
-                <div className="flex items-center gap-1.5 font-mono text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
+              <div className="space-y-2 rounded-xl bg-[#F5F5F7] p-3.5">
+                <div className="flex items-center gap-1.5 font-mono text-[11px] font-semibold uppercase tracking-wider text-[#6E6E73]">
                   <Lock className="size-3.5" />
                   <span>目录写租约 (Active Write Leases)</span>
                 </div>
                 {blackboard.writeLeases.length === 0 ? (
-                  <div className="text-xs text-muted-foreground">当前无活跃写锁，所有目录空闲。</div>
+                  <div className="text-xs text-[#6E6E73]">当前无活跃写锁，所有目录空闲。</div>
                 ) : (
                   <div className="space-y-1.5">
                     {blackboard.writeLeases.map((lease) => (
                       <div
                         key={`${lease.holderBotId}:${lease.dir}`}
-                        className="flex items-center justify-between gap-2 rounded-lg bg-black/20 px-3 py-1.5 text-xs"
+                        className="flex items-center justify-between gap-2 rounded-lg bg-white px-3 py-1.5 text-xs"
                       >
                         <span className="truncate font-mono">{lease.dir}</span>
-                        <span className="shrink-0 rounded-full bg-sky-500/15 px-2.5 py-0.5 text-[11px] text-sky-300">
+                        <span className="shrink-0 rounded-full bg-[#EEF5FE] px-2.5 py-0.5 text-[11px] text-[#0066CC]">
                           {botNameById.get(lease.holderBotId) ?? lease.holderBotId} 持有中
                         </span>
                       </div>
@@ -474,7 +474,7 @@ function BlackboardModalBody({
               </div>
 
               {blackboard.entries.length === 0 ? (
-                <div className="rounded-xl border border-dashed border-white/[.08] p-4 text-center text-xs text-muted-foreground">
+                <div className="rounded-xl border border-dashed border-[#D2D2D7] p-4 text-center text-xs text-[#6E6E73]">
                   暂无共享黑板条目。
                 </div>
               ) : (
@@ -482,15 +482,15 @@ function BlackboardModalBody({
                   {blackboard.entries.map((entry) => (
                     <div
                       key={entry.key}
-                      className="space-y-1.5 rounded-xl border border-white/[.06] bg-white/[.02] p-3.5"
+                      className="space-y-1.5 rounded-xl bg-[#F5F5F7] p-3.5"
                     >
                       <div className="flex items-center justify-between gap-2">
-                        <span className="font-mono text-xs font-semibold">{entry.key}</span>
-                        <span className="text-[11px] text-muted-foreground">
+                        <span className="font-mono text-xs font-semibold text-[#1D1D1F]">{entry.key}</span>
+                        <span className="text-[11px] text-[#6E6E73]">
                           {entry.authorBotName} · {new Date(entry.updatedAt).toLocaleTimeString("zh-CN")}
                         </span>
                       </div>
-                      <div className="whitespace-pre-wrap text-xs text-muted-foreground">
+                      <div className="whitespace-pre-wrap text-xs text-[#424245]">
                         {entry.content}
                       </div>
                     </div>

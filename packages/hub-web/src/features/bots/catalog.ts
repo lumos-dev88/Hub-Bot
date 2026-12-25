@@ -24,6 +24,9 @@ export interface WorkspaceSummary {
   botCount: number;
   runningBotCount: number;
   unreadMailCount: number;
+  unreadActionCount?: number;
+  openTodoCount?: number;
+  scheduledTimerCount?: number;
 }
 
 export interface WorkspaceDraft {

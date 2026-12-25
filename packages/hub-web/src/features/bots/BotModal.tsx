@@ -191,8 +191,8 @@ function BotModalContent({
         position: "fixed",
         inset: 0,
         zIndex: 100,
-        background: "rgba(4, 4, 8, 0.72)",
-        backdropFilter: "blur(6px)",
+        background: "rgba(0, 0, 0, 0.32)",
+        backdropFilter: "blur(8px)",
         display: "flex",
         alignItems: "center",
         justifyContent: "center",
@@ -206,10 +206,9 @@ function BotModalContent({
           maxHeight: "88vh",
           display: "flex",
           flexDirection: "column",
-          borderRadius: 18,
-          background: "linear-gradient(180deg, #14141d 0%, #0d0d14 100%)",
-          border: "1px solid var(--border-strong)",
-          boxShadow: "0 24px 80px rgba(0,0,0,0.55)",
+          borderRadius: 22,
+          background: "var(--bg)",
+          boxShadow: "var(--sh-modal)",
           overflow: "hidden",
         }}
       >
@@ -256,7 +255,7 @@ function BotModalContent({
             gap: 8,
             padding: "12px 22px",
             borderBottom: "1px solid var(--border-subtle)",
-            background: "rgba(255,255,255,0.015)",
+            background: "var(--bg-2)",
           }}
         >
           {STEPS.map((s) => {
@@ -321,7 +320,8 @@ function BotModalContent({
                           height: 22,
                           borderRadius: "50%",
                           background: `linear-gradient(135deg, hsl(${seed} 70% 58%) 0%, hsl(${(seed + 40) % 360} 65% 42%) 100%)`,
-                          border: avatarSeed === seed ? "2px solid white" : "1px solid rgba(255,255,255,0.15)",
+                          border: avatarSeed === seed ? "2px solid var(--blue)" : "1px solid rgba(0,0,0,0.12)",
+                          boxShadow: avatarSeed === seed ? "0 0 0 2px #ffffff inset" : "none",
                         }}
                       />
                     ))}
@@ -338,7 +338,7 @@ function BotModalContent({
                           fontSize: 11,
                           fontFamily: "var(--mono)",
                           color: avatarShape === shape ? "var(--text-0)" : "var(--text-3)",
-                          background: avatarShape === shape ? "var(--indigo-bg)" : "rgba(255,255,255,0.03)",
+                          background: avatarShape === shape ? "var(--info-bg)" : "var(--bg-2)",
                           border:
                             avatarShape === shape
                               ? "1px solid var(--indigo-border)"
@@ -383,7 +383,7 @@ function BotModalContent({
                           padding: "9px 10px",
                           borderRadius: 10,
                           textAlign: "left",
-                          background: active ? "rgba(99,102,241,0.14)" : "rgba(255,255,255,0.02)",
+                          background: active ? "var(--info-bg)" : "var(--bg-2)",
                           border: active ? "1px solid var(--indigo-border)" : "1px solid var(--border-soft)",
                           display: "flex",
                           flexDirection: "column",
@@ -460,7 +460,7 @@ function BotModalContent({
                         padding: "13px 14px",
                         borderRadius: 12,
                         textAlign: "left",
-                        background: selected ? "rgba(99,102,241,0.12)" : "rgba(255,255,255,0.02)",
+                        background: selected ? "var(--info-bg)" : "var(--bg-2)",
                         border: selected ? "1px solid var(--indigo-border)" : "1px solid var(--border-soft)",
                         display: "flex",
                         flexDirection: "column",
@@ -478,8 +478,8 @@ function BotModalContent({
                             padding: "2px 6px",
                             borderRadius: 5,
                             color: fw.accent,
-                            background: "rgba(255,255,255,0.05)",
-                            border: "1px solid rgba(255,255,255,0.08)",
+                            background: "var(--bg)",
+                            border: "1px solid var(--border-soft)",
                           }}
                         >
                           {fw.badge}
@@ -497,7 +497,7 @@ function BotModalContent({
                 style={{
                   padding: 14,
                   borderRadius: 12,
-                  background: "rgba(255,255,255,0.02)",
+                  background: "var(--bg-2)",
                   border: "1px solid var(--border-soft)",
                   display: "flex",
                   flexDirection: "column",
@@ -669,12 +669,11 @@ function BotModalContent({
                 onClick={handleSubmit}
                 style={{
                   padding: "7px 18px",
-                  borderRadius: 8,
+                  borderRadius: 980,
                   fontSize: 12.5,
                   fontWeight: 600,
                   color: "white",
-                  background: "var(--indigo)",
-                  boxShadow: "0 4px 16px rgba(99,102,241,0.35)",
+                  background: "var(--blue)",
                 }}
               >
                 {initialBot ? "保存修改" : "完成创建"}
