@@ -40,6 +40,8 @@ export type ApiErrorCode =
   | "CONFLICT"
   | "HUB_LOCKED"
   | "BOT_PAUSED"
+  | "TTS_NOT_CONFIGURED"
+  | "TTS_UPSTREAM_ERROR"
   | "ADAPTER_ERROR"
   | "INTERNAL_ERROR";
 

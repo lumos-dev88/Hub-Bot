@@ -14,11 +14,13 @@ import { resolveHubPort } from "../core/env.js";
 import { AppError } from "../core/http.js";
 import { createLogger, type LogContext, type Logger } from "../core/logger.js";
 import { resolveAsr } from "../services/asr.js";
+import { TtsService, type ChannelVoiceTranscoder, type TtsFetchLike } from "../services/tts.js";
 import { AcpAdapter, antigravityAcpSpec, resolveWorkingDir } from "../adapters/acp-adapter.js";
 import { ClaudeAdapter } from "../adapters/claude-adapter.js";
 import { CodexAdapter } from "../adapters/codex-adapter.js";
-import type { BotChannelRunner } from "../channels/contract.js";
+import type { BotChannelRunner, ChannelVoiceSendResult } from "../channels/contract.js";
 import { chunkText, sendText } from "../channels/wechat/ilink.js";
+import { sendTtsAsMp3File } from "../channels/wechat/media.js";
 import { stripMarkdown } from "../channels/wechat/text-utils.js";
 import {
   BotWechatRunner,
@@ -659,11 +661,26 @@ interface ActiveDirectoryLease {
   acquiredAt: number;
 }
 
+export type ExternalVoiceChannel = "wechat" | "dingtalk" | "feishu";
+
+export interface SendChannelVoiceOptions {
+  text: string;
+  channel?: "auto" | ExternalVoiceChannel;
+  to?: string;
+  voice?: string;
+  speechRate?: number;
+}
+
+export interface SendChannelVoiceResult extends ChannelVoiceSendResult {
+  channel: ExternalVoiceChannel;
+}
+
 interface BotSlot {
   adapter: BotAgentAdapter | null;
   wechat: BotWechatRunner | null;
   dingtalk: BotChannelRunner | null;
   feishu: BotChannelRunner | null;
+  lastExternalChannel?: ExternalVoiceChannel;
   queue: Promise<unknown>;
   activeTurns: number;
   activeTurn: ActiveChannelTurn | null;
@@ -728,6 +745,7 @@ export class BotRuntimeManager {
   readonly tables: ProjectTableStore;
   readonly memory: BotMemoryStore;
   readonly handoffs: BotHandoffStore;
+  readonly tts: TtsService;
   private readonly slots = new Map<string, BotSlot>();
   private readonly activeSleepBots = new Set<string>();
   private readonly eventListeners = new Map<string, Set<(ev: BotStreamEvent) => void>>();
@@ -771,6 +789,8 @@ export class BotRuntimeManager {
     streamCoalesceMs?: number;
     scoutDisableRg?: boolean;
     scoutReposDir?: string;
+    ttsFetchImpl?: TtsFetchLike;
+    ttsTranscoder?: ChannelVoiceTranscoder;
     maxAutoWakeHops?: number;
     maxStaffBots?: number;
     log?: (msg: string) => void;
@@ -806,6 +826,11 @@ export class BotRuntimeManager {
     this.handoffs = new BotHandoffStore({
       getHandoffsDir: (botId) => this.store.handoffsDir(botId),
       now: () => this.nowFn(),
+    });
+    this.tts = new TtsService({
+      hubDir: this.store.hubDir,
+      fetchImpl: opts?.ttsFetchImpl,
+      transcoder: opts?.ttsTranscoder,
     });
     this.announcements = new WorkspaceAnnouncementStore({
       hubDir: this.store.hubDir,
@@ -1117,6 +1142,7 @@ export class BotRuntimeManager {
       (m) => this.logInfo(m, { module: "wechat", botId, channel: "wechat" }),
       (m) => this.logErr(m, { module: "wechat", botId, channel: "wechat" }),
       () => this.isHubLockedFn(),
+      this.tts,
     );
   }
 
@@ -1130,6 +1156,7 @@ export class BotRuntimeManager {
       getAllowlist: () => this.store.getChannelAllowlist(botId, "dingtalk"),
       mediaDir: this.store.mediaDir(botId),
       isLocked: () => this.isHubLockedFn(),
+      tts: this.tts,
       onInboundMessage: async (senderId, text, replySink) => {
         if (this.isHubLockedFn()) return;
         await this.dispatchPrompt(botId, text, "dingtalk", senderId, undefined, replySink);
@@ -1149,6 +1176,7 @@ export class BotRuntimeManager {
       getAllowlist: () => this.store.getChannelAllowlist(botId, "feishu"),
       mediaDir: this.store.mediaDir(botId),
       isLocked: () => this.isHubLockedFn(),
+      tts: this.tts,
       resolveAsr: (audioPath) => resolveAsr("feishu", audioPath),
       onInboundMessage: async (senderId, text, replySink) => {
         if (this.isHubLockedFn()) return;
@@ -4282,6 +4310,9 @@ export class BotRuntimeManager {
           : {}),
       };
       slot.activeTurn = turn;
+      if (channel === "wechat" || channel === "dingtalk" || channel === "feishu") {
+        slot.lastExternalChannel = channel;
+      }
       const effectiveEventKind: BotMessageEventKind | undefined =
         options?.eventKind ?? (!isPeerBotChannel ? "user" : undefined);
       const threadTaskId = options?.threadTaskId?.trim() || undefined;
@@ -4854,6 +4885,124 @@ export class BotRuntimeManager {
       throw AppError.conflict("CONFLICT", `当前 Bot 的 ${channel} 渠道未运行或不支持文件发送`);
     }
     await runner.sendFile(filePath, to);
+  }
+
+  async sendChannelVoice(
+    botId: string,
+    opts: SendChannelVoiceOptions,
+  ): Promise<SendChannelVoiceResult> {
+    if (this.isHubLockedFn()) {
+      throw AppError.locked("Hub 当前已锁定，禁止向外发送渠道语音");
+    }
+    const bot = this.store.getBot(botId);
+    if (!bot) {
+      throw AppError.notFound("BOT_NOT_FOUND", `Bot 不存在: ${botId}`);
+    }
+    const text = opts.text?.trim() ?? "";
+    if (!text) {
+      throw AppError.badRequest("语音文本 text 不能为空", "VALIDATION_ERROR", { field: "text" });
+    }
+
+    const slot = this.slots.get(botId);
+    const getRunner = (ch: ExternalVoiceChannel): BotChannelRunner | null => {
+      if (!slot) return null;
+      return ch === "wechat" ? slot.wechat : ch === "dingtalk" ? slot.dingtalk : slot.feishu;
+    };
+    const isExternalVoiceChannel = (ch: string | undefined): ch is ExternalVoiceChannel =>
+      ch === "wechat" || ch === "dingtalk" || ch === "feishu";
+    const isConnectedRunner = (ch: ExternalVoiceChannel): boolean => {
+      const r = getRunner(ch);
+      return Boolean(r && r.sendVoice && r.status.connected);
+    };
+    const hasMountedRunner = (ch: ExternalVoiceChannel): boolean => {
+      const r = getRunner(ch);
+      return Boolean(r && r.sendVoice);
+    };
+
+    const requested = opts.channel ?? "auto";
+    let targetChannel: ExternalVoiceChannel | null = null;
+
+    if (requested !== "auto") {
+      targetChannel = requested;
+    } else {
+      const activeCh = slot?.activeTurn?.channel;
+      const lastCh = slot?.lastExternalChannel;
+      const preferred: ExternalVoiceChannel[] = [];
+      if (isExternalVoiceChannel(activeCh)) preferred.push(activeCh);
+      if (isExternalVoiceChannel(lastCh) && !preferred.includes(lastCh)) preferred.push(lastCh);
+
+      const defaultOrder: ExternalVoiceChannel[] = ["wechat", "dingtalk", "feishu"];
+      const orderedCandidates: ExternalVoiceChannel[] = [
+        ...preferred,
+        ...defaultOrder.filter((ch) => !preferred.includes(ch)),
+      ];
+
+      // Priority 1: connected runner (prefer active/last inbound external channel first)
+      targetChannel = orderedCandidates.find((ch) => isConnectedRunner(ch)) ?? null;
+      // Priority 2: mounted runner on slot
+      if (!targetChannel) {
+        targetChannel = orderedCandidates.find((ch) => hasMountedRunner(ch)) ?? null;
+      }
+      // Priority 3: bound WeChat target fallback when runner hasn't started yet
+      if (!targetChannel && this.getWechatNotifyTarget(botId)) {
+        targetChannel = "wechat";
+      }
+    }
+
+    if (!targetChannel) {
+      throw AppError.conflict(
+        "CONFLICT",
+        "当前 Bot 未绑定或未上线任何支持语音发送的外部渠道（wechat / dingtalk / feishu）",
+      );
+    }
+
+    const runner = getRunner(targetChannel);
+    if (runner?.sendVoice) {
+      const res = await runner.sendVoice({
+        text,
+        to: opts.to?.trim() || undefined,
+        voice: opts.voice?.trim() || undefined,
+        speechRate: opts.speechRate,
+      });
+      return {
+        channel: targetChannel,
+        ...res,
+      };
+    }
+
+    // Fallback for bound WeChat even if the polling runner is not currently started
+    if (targetChannel === "wechat") {
+      const wxTarget = this.getWechatNotifyTarget(botId);
+      if (wxTarget) {
+        const mediaDir = this.store.mediaDir(botId);
+        fs.mkdirSync(mediaDir, { recursive: true, mode: 0o700 });
+        const effectiveVoice = opts.voice?.trim() || this.tts.getConfig().voice;
+        await sendTtsAsMp3File(
+          wxTarget.baseUrl,
+          wxTarget.token,
+          opts.to?.trim() || wxTarget.toUserId,
+          text,
+          wxTarget.contextToken,
+          mediaDir,
+          {
+            ttsService: this.tts,
+            voice: opts.voice?.trim() || undefined,
+            speechRate: opts.speechRate,
+          },
+        );
+        return {
+          channel: "wechat",
+          delivery: "audio_file",
+          voice: effectiveVoice,
+          note: "微信 iLink 协议暂不支持原生语音条，已自动以 MP3 音频附件发送",
+        };
+      }
+    }
+
+    throw AppError.conflict(
+      "CONFLICT",
+      `当前 Bot 的 ${targetChannel} 渠道未运行或不支持语音发送`,
+    );
   }
 
   private async dispatchTimerWake(timer: ScheduledTimerRecord): Promise<void> {

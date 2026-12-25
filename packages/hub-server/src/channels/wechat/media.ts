@@ -18,7 +18,7 @@ import {
   sanitizeMediaFileName,
   writeResponseToFileWithMediaLimit,
 } from "../../core/media-guard.js";
-import { resolveTtsHookPath } from "../../services/tts.js";
+import { resolveTtsHookPath, type TtsService } from "../../services/tts.js";
 
 // ── Constants ───────────────────────────────────────────────────────────────
 
@@ -343,23 +343,44 @@ export async function sendTtsAsMp3File(
   text: string,
   contextToken: string,
   mediaDir: string,
+  opts?: {
+    ttsService?: TtsService;
+    voice?: string;
+    speechRate?: number;
+    uploadMedia?: typeof uploadAndSendMedia;
+  },
 ): Promise<void> {
-  const ttsHook = getTtsHook();
-  if (!ttsHook) {
-    throw new Error("HUB_BOT_TTS_HOOK 未配置——语音发送需要 TTS hook");
-  }
   const ts = Date.now();
-  const mp3Path = path.join(mediaDir, `voice_out_${ts}.mp3`);
-  await fs.promises.mkdir(mediaDir, { recursive: true });
-  await execFileText("/bin/bash", [ttsHook, text, mp3Path], { timeout: 30_000 });
-  try {
-    await fs.promises.access(mp3Path, fs.constants.F_OK);
-  } catch {
-    throw new Error(`TTS hook 未生成 mp3: ${ttsHook}`);
+  const rand = crypto.randomBytes(3).toString("hex");
+  const mp3Path = path.join(mediaDir, `voice_out_${ts}_${rand}.mp3`);
+  await fs.promises.mkdir(mediaDir, { recursive: true, mode: 0o700 });
+
+  const uploadFn = opts?.uploadMedia ?? uploadAndSendMedia;
+
+  if (opts?.ttsService) {
+    const synth = await opts.ttsService.synthesize({
+      text,
+      format: "mp3",
+      voice: opts.voice,
+      speechRate: opts.speechRate,
+    });
+    await fs.promises.writeFile(mp3Path, synth.audio, { mode: 0o600 });
+  } else {
+    const ttsHook = getTtsHook();
+    if (!ttsHook) {
+      throw new Error("语音合成未配置且 HUB_BOT_TTS_HOOK 未设置——请先在语音设置中配置 TTS");
+    }
+    await execFileText("/bin/bash", [ttsHook, text, mp3Path], { timeout: 30_000 });
+    try {
+      await fs.promises.access(mp3Path, fs.constants.F_OK);
+    } catch {
+      throw new Error(`TTS hook 未生成 mp3: ${ttsHook}`);
+    }
   }
+
   try {
     // uploadAndSendMedia 按 mime 自动把 mp3 判成 itemType=4 file，发成文件附件
-    await uploadAndSendMedia(baseUrl, token, to, mp3Path, contextToken, mediaDir);
+    await uploadFn(baseUrl, token, to, mp3Path, contextToken, mediaDir);
   } finally {
     try { await fs.promises.unlink(mp3Path); } catch { /* cleanup best-effort */ }
   }

@@ -21,6 +21,7 @@ import {
 import { NativeComposer } from "./NativeComposer";
 import { QueuedMessageStrip } from "./QueuedMessageStrip";
 import { LiveTurnRow, TranscriptMessageRow } from "./TranscriptMessageRow";
+import { globalTtsPlayer } from "./useTtsPlayer";
 
 const DEFAULT_SUGGESTIONS: Array<{ title: string; label: string; prompt: string }> = [
   {
@@ -63,6 +64,7 @@ export interface NativeChatViewProps {
   onToggleProject?: (projectId: string) => void;
   onClearProjects?: () => void;
   onOpenAddFolder?: () => void;
+  onOpenTtsSettings?: () => void;
 }
 
 /**
@@ -93,6 +95,7 @@ export function NativeChatView({
   onToggleProject,
   onClearProjects,
   onOpenAddFolder,
+  onOpenTtsSettings,
 }: NativeChatViewProps) {
   const scrollContainerRef = useRef<HTMLDivElement>(null);
   const autoFollowRef = useRef(true);
@@ -151,14 +154,18 @@ export function NativeChatView({
     setShowJumpToLatest((prev) => (prev === !near ? prev : !near));
   }, []);
 
-  // Reset follow lock cleanly when switching bots
+  // Reset follow lock cleanly and stop active TTS playback when switching bots or unmounting
   useEffect(() => {
     autoFollowRef.current = true;
+    globalTtsPlayer.stop();
     const raf = requestAnimationFrame(() => {
       setShowJumpToLatest(false);
       scrollToBottom("auto");
     });
-    return () => cancelAnimationFrame(raf);
+    return () => {
+      cancelAnimationFrame(raf);
+      globalTtsPlayer.stop();
+    };
   }, [botId, scrollToBottom]);
 
   const isEmpty = messages.length === 0 && !isStreaming;
@@ -340,6 +347,7 @@ export function NativeChatView({
                         canRetry={message.role === "bot" && message.id === lastMessageId && !isStreaming}
                         isLatestAssistant={message.role === "bot" && message.id === lastMessageId && !isStreaming}
                         onRetry={handleRetry}
+                        onOpenTtsSettings={onOpenTtsSettings}
                         chainTaskId={continuity?.threadTaskId}
                         chainStart={continuity?.isChainStart}
                         chainConnectsPrev={continuity?.connectsPrev}

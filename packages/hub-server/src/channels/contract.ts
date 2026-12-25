@@ -32,6 +32,20 @@ export type ChannelInboundCallback = (
   replySink: ChannelReplySink,
 ) => Promise<void>;
 
+export interface ChannelVoiceSendOptions {
+  text: string;
+  to?: string;
+  voice?: string;
+  speechRate?: number;
+}
+
+export interface ChannelVoiceSendResult {
+  delivery: "native_voice" | "audio_file";
+  durationMs?: number;
+  voice: string;
+  note: string;
+}
+
 export interface BotChannelRunner {
   readonly botId: string;
   readonly channelType: Exclude<BotChannelType, "devtailor">;
@@ -42,4 +56,6 @@ export interface BotChannelRunner {
   sendText?(text: string, to?: string): Promise<void>;
   /** Proactive file/image send to a target (or most recent conversation target when `to` is omitted). */
   sendFile?(filePath: string, to?: string): Promise<void>;
+  /** Proactive voice synthesis and send to a target (or most recent conversation target when `to` is omitted). */
+  sendVoice?(opts: ChannelVoiceSendOptions): Promise<ChannelVoiceSendResult>;
 }

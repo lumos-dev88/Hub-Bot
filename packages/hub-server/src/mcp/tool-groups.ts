@@ -78,6 +78,7 @@ export type BotToolGroupId =
   | "hub-tables"
   | "hub-memory"
   | "hub-scout"
+  | "channel-voice"
   | BotChannelType;
 
 export interface BotToolGroup {
@@ -292,9 +293,41 @@ const WECHAT_SEND_FILE_ZOD = defineZodMcpTool({
 
 const WECHAT_SEND_VOICE_ZOD = defineZodMcpTool({
   name: "wechat_send_voice",
-  description: "通过当前 Bot 绑定的微信账号发送语音消息（依赖 Hub TTS Hook 合成音频后作为附件发出）。",
+  description: "通过当前 Bot 绑定的微信账号发送语音消息（优先使用 Hub 内置 TTS 引擎合成 MP3，未配置时回退旧 TTS Hook）。",
   schema: z.object({
     text: requiredTrimmedString("text").describe("要合成为语音的中文/英文文本"),
+    voice: z.string().optional().describe("可选：覆盖默认音色（如 longanlingxin / longanlufeng）"),
+    speechRate: z
+      .number()
+      .finite()
+      .min(0.5, "speechRate 不能小于 0.5")
+      .max(2.0, "speechRate 不能大于 2.0")
+      .optional()
+      .describe("可选：语速倍率（0.5..2.0）"),
+  }),
+});
+
+const SEND_CHANNEL_VOICE_ZOD = defineZodMcpTool({
+  name: "send_channel_voice",
+  description:
+    "通过当前 Bot 已绑定的外部渠道（微信 / 钉钉 / 飞书）合成并发送语音消息。channel 默认 auto（优先当前/最近活跃外部渠道，否则按 wechat→dingtalk→feishu 顺序选择）；钉钉（≤58 秒）与飞书在可用 ffmpeg 时发原生语音条，微信或无 ffmpeg 时自动降级 MP3 音频附件。",
+  schema: z.object({
+    text: requiredTrimmedString("text")
+      .refine((s) => s.length <= 2000, "text 长度不能超过 2000 字符")
+      .describe("要合成为语音的文本内容（1..2000 字符）"),
+    channel: z
+      .enum(["auto", "wechat", "dingtalk", "feishu"] as const)
+      .optional()
+      .describe("目标外部渠道（默认 auto 自动路由）"),
+    to: z.string().optional().describe("可选：指定接收人或群会话 ID，省略则发给最近一次交互会话"),
+    voice: z.string().optional().describe("可选：覆盖默认音色 ID"),
+    speechRate: z
+      .number()
+      .finite()
+      .min(0.5, "speechRate 不能小于 0.5")
+      .max(2.0, "speechRate 不能大于 2.0")
+      .optional()
+      .describe("可选：语速倍率（0.5..2.0）"),
   }),
 });
 
@@ -651,6 +684,7 @@ export const ASSIGN_TEAM_ROLE_TOOL: BotMcpToolDefinition = ASSIGN_TEAM_ROLE_ZOD.
 export const PUBLISH_ANNOUNCEMENT_TOOL: BotMcpToolDefinition = PUBLISH_ANNOUNCEMENT_ZOD.definition;
 export const WECHAT_SEND_FILE_TOOL: BotMcpToolDefinition = WECHAT_SEND_FILE_ZOD.definition;
 export const WECHAT_SEND_VOICE_TOOL: BotMcpToolDefinition = WECHAT_SEND_VOICE_ZOD.definition;
+const SEND_CHANNEL_VOICE_TOOL: BotMcpToolDefinition = SEND_CHANNEL_VOICE_ZOD.definition;
 export const DINGTALK_SEND_FILE_TOOL: BotMcpToolDefinition = DINGTALK_SEND_FILE_ZOD.definition;
 export const FEISHU_SEND_FILE_TOOL: BotMcpToolDefinition = FEISHU_SEND_FILE_ZOD.definition;
 export const SCHEDULE_REMINDER_TOOL: BotMcpToolDefinition = SCHEDULE_REMINDER_ZOD.definition;
@@ -1309,11 +1343,68 @@ const WECHAT_GROUP: BotToolGroup = {
     const parsed = WECHAT_SEND_VOICE_ZOD.parseArgs(args);
     if (!parsed.ok) return parsed.error;
     try {
-      const sendVoice = ctx.sendWechatVoice ?? sendTtsAsMp3File;
-      await sendVoice(target.baseUrl, target.token, target.toUserId, parsed.data.text, target.contextToken, mediaDir);
-      return { content: [{ type: "text", text: "已通过微信发送语音消息" }] };
+      if (ctx.sendWechatVoice) {
+        await ctx.sendWechatVoice(
+          target.baseUrl,
+          target.token,
+          target.toUserId,
+          parsed.data.text,
+          target.contextToken,
+          mediaDir,
+        );
+        return { content: [{ type: "text", text: "已通过微信发送语音消息" }] };
+      }
+      const res = await ctx.manager.sendChannelVoice(ctx.botId, {
+        channel: "wechat",
+        text: parsed.data.text,
+        voice: parsed.data.voice?.trim() || undefined,
+        speechRate: parsed.data.speechRate,
+      });
+      return {
+        content: [
+          {
+            type: "text",
+            text: `已通过微信发送语音消息（音色: ${res.voice}，投递方式: ${res.delivery}）`,
+          },
+        ],
+      };
     } catch (err) {
       return { isError: true, content: [{ type: "text", text: `微信发送语音失败: ${String(err)}` }] };
+    }
+  },
+};
+
+const CHANNEL_VOICE_GROUP: BotToolGroup = {
+  id: "channel-voice",
+  label: "三方渠道语音工具",
+  isEnabled: (ctx) =>
+    isChannelBoundForBot(ctx.manager, ctx.botId, "wechat") ||
+    isChannelBoundForBot(ctx.manager, ctx.botId, "dingtalk") ||
+    isChannelBoundForBot(ctx.manager, ctx.botId, "feishu"),
+  listTools: () => [SEND_CHANNEL_VOICE_TOOL],
+  async callTool(ctx, name, args) {
+    if (name !== "send_channel_voice") return null;
+
+    const lockedCheck = ctx.isHubLocked ?? isLocked;
+    if (lockedCheck()) {
+      return { isError: true, content: [{ type: "text", text: "Hub 已锁定，禁止向外发送渠道语音" }] };
+    }
+
+    const parsed = SEND_CHANNEL_VOICE_ZOD.parseArgs(args);
+    if (!parsed.ok) return parsed.error;
+
+    try {
+      const res = await ctx.manager.sendChannelVoice(ctx.botId, {
+        text: parsed.data.text,
+        channel: parsed.data.channel ?? "auto",
+        to: parsed.data.to?.trim() || undefined,
+        voice: parsed.data.voice?.trim() || undefined,
+        speechRate: parsed.data.speechRate,
+      });
+      return { content: [{ type: "text", text: JSON.stringify(res, null, 2) }] };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      return { isError: true, content: [{ type: "text", text: `渠道语音发送失败: ${msg}` }] };
     }
   },
 };
@@ -2170,6 +2261,7 @@ export const BOT_TOOL_GROUPS: readonly BotToolGroup[] = [
   WECHAT_GROUP,
   DINGTALK_GROUP,
   FEISHU_GROUP,
+  CHANNEL_VOICE_GROUP,
 ];
 
 export function isToolGroupEnabledForBot(ctx: BotToolContext, group: BotToolGroup): boolean {

@@ -5,11 +5,17 @@
  * Robot Stream Mode (WebSocket long connection — no public IP / webhook port required).
  */
 
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { AppError } from "../../core/http.js";
 import type { DingTalkBotCredentials } from "../../bots/types.js";
-import type { BotChannelRunner, ChannelRunnerStatus } from "../contract.js";
+import type {
+  BotChannelRunner,
+  ChannelRunnerStatus,
+  ChannelVoiceSendOptions,
+  ChannelVoiceSendResult,
+} from "../contract.js";
 import { SEND_RETRY_DELAY_MS } from "../contract.js";
 import {
   buildStreamWebSocketUrl,
@@ -316,6 +322,74 @@ export class BotDingTalkRunner implements BotChannelRunner {
         fileName,
         fileType,
       });
+    }
+  }
+
+  async sendVoice(opts: ChannelVoiceSendOptions): Promise<ChannelVoiceSendResult> {
+    if (this.options.isLocked?.()) throw AppError.locked("Hub 当前已锁定，禁止钉钉出站发送语音");
+    const tts = this.options.tts;
+    if (!tts) {
+      throw new AppError(503, "TTS_NOT_CONFIGURED", "当前钉钉通道未挂载 TTS 服务");
+    }
+
+    const client = this.ensureClient();
+    const target = resolveDingTalkSendTarget(opts.to, this.lastContext);
+    const synth = await tts.synthesize({
+      text: opts.text,
+      format: "mp3",
+      voice: opts.voice,
+      speechRate: opts.speechRate,
+    });
+
+    await fs.promises.mkdir(this.options.mediaDir, { recursive: true, mode: 0o700 });
+    const stamp = `${Date.now().toString(36)}-${crypto.randomBytes(3).toString("hex")}`;
+    const mp3Path = path.join(this.options.mediaDir, `voice_out_${stamp}.mp3`);
+    await fs.promises.writeFile(mp3Path, synth.audio, { mode: 0o600 });
+
+    let transcodedPath: string | null = null;
+    try {
+      const durationMs = await tts.transcoder.probeDurationMs(mp3Path);
+      if (durationMs !== null && durationMs <= 58_000) {
+        const transcoded = await tts.transcoder.transcodeMp3ToDingTalkVoice(
+          mp3Path,
+          this.options.mediaDir,
+        );
+        if (transcoded) {
+          transcodedPath = transcoded.filePath;
+          const mediaId = await client.uploadMedia(transcoded.filePath, "voice");
+          await client.sendProactiveMessage(target, "sampleAudio", {
+            mediaId,
+            duration: String(durationMs),
+          });
+          return {
+            delivery: "native_voice",
+            durationMs,
+            voice: synth.voice,
+            note: `已通过钉钉发送原生语音条（${transcoded.format.toUpperCase()}，约 ${(durationMs / 1000).toFixed(1)} 秒）`,
+          };
+        }
+      }
+
+      const mediaId = await client.uploadMedia(mp3Path, "file");
+      await client.sendProactiveMessage(target, "sampleFile", {
+        mediaId,
+        fileName: "voice.mp3",
+        fileType: "mp3",
+      });
+      return {
+        delivery: "audio_file",
+        ...(durationMs !== null ? { durationMs } : {}),
+        voice: synth.voice,
+        note:
+          durationMs !== null && durationMs > 58_000
+            ? "语音时长超过钉钉 58 秒原生语音上限，已自动降级为 MP3 文件附件发送"
+            : "未检测到可用 ffmpeg/ffprobe，已自动降级为 MP3 文件附件发送",
+      };
+    } finally {
+      await fs.promises.unlink(mp3Path).catch(() => {});
+      if (transcodedPath) {
+        await fs.promises.unlink(transcodedPath).catch(() => {});
+      }
     }
   }
 

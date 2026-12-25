@@ -46,6 +46,9 @@ const MIME_BY_EXT: Record<string, string> = {
   ".zip": "application/zip",
   ".mp4": "video/mp4",
   ".mp3": "audio/mpeg",
+  ".amr": "audio/amr",
+  ".ogg": "audio/ogg",
+  ".opus": "audio/ogg",
 };
 
 function inferExtFromContentType(contentType: string | null, fallbackExt: string): string {
@@ -350,7 +353,7 @@ export class DingTalkApiClient {
    */
   async sendProactiveMessage(
     target: DingTalkSendTarget,
-    msgKey: "sampleMarkdown" | "sampleImageMsg" | "sampleFile",
+    msgKey: "sampleMarkdown" | "sampleImageMsg" | "sampleFile" | "sampleAudio",
     msgParam: Record<string, unknown>,
   ): Promise<void> {
     await this.withTransientRetry(async () => {
@@ -403,13 +406,15 @@ export class DingTalkApiClient {
   /**
    * Upload a local media file to DingTalk OAPI (`/media/upload`) and return `media_id`.
    */
-  async uploadMedia(filePath: string, type: "image" | "file"): Promise<string> {
+  async uploadMedia(filePath: string, type: "image" | "file" | "voice"): Promise<string> {
     const fileName = path.basename(filePath);
     await assertFileWithinMediaSizeLimit(filePath, fileName);
 
     const fileBuffer = await fs.promises.readFile(filePath);
     const ext = path.extname(filePath).toLowerCase();
-    const mimeType = MIME_BY_EXT[ext] ?? (type === "image" ? "image/png" : "application/octet-stream");
+    const mimeType =
+      MIME_BY_EXT[ext] ??
+      (type === "image" ? "image/png" : type === "voice" ? "audio/amr" : "application/octet-stream");
 
     return this.withTransientRetry(async () => {
       const token = await this.getAccessToken();

@@ -1,8 +1,9 @@
 /**
- * Hub-Bot — Global Settings HTTP Routes (`/api/settings/quiet-hours`, `/api/settings/scout`)
+ * Hub-Bot — Global Settings HTTP Routes (`/api/settings/quiet-hours`, `/api/settings/scout`, `/api/settings/tts`)
  */
 
 import {
+  AppError,
   apiError,
   apiErrorFromUnknown,
   apiOk,
@@ -83,6 +84,39 @@ const PutScoutConfigBodySchema = z.object({
   providers: nullishToUndefined(z.array(ScoutProviderBodySchema, { error: "providers 必须是数组" })),
 });
 
+const PutTtsConfigBodySchema = z.object({
+  enabled: nullishToUndefined(z.boolean({ error: "字段 enabled 必须是布尔值" })),
+  providerType: nullishToUndefined(
+    z.enum(["dashscope", "openai"] as const, { error: "providerType 仅支持 dashscope 或 openai" }),
+  ),
+  baseUrl: nullishToUndefined(z.string({ error: "字段 baseUrl 必须是字符串" })),
+  apiKey: z.string({ error: "字段 apiKey 必须是字符串" }).optional(),
+  clearApiKey: nullishToUndefined(z.boolean({ error: "字段 clearApiKey 必须是布尔值" })),
+  model: nullishToUndefined(z.string({ error: "字段 model 必须是字符串" })),
+  voice: nullishToUndefined(z.string({ error: "字段 voice 必须是字符串" })),
+  speechRate: nullishToUndefined(
+    z
+      .number({ error: "字段 speechRate 必须是 0.5..2.0 的数字" })
+      .finite("字段 speechRate 必须是有限数字")
+      .min(0.5, "speechRate 不能小于 0.5")
+      .max(2.0, "speechRate 不能大于 2.0"),
+  ),
+  sampleRate: nullishToUndefined(
+    z
+      .number({ error: "字段 sampleRate 必须是 8000..48000 的整数" })
+      .int("字段 sampleRate 必须是整数")
+      .min(8000, "sampleRate 不能小于 8000")
+      .max(48000, "sampleRate 不能大于 48000"),
+  ),
+  requestTimeoutSeconds: nullishToUndefined(
+    z
+      .number({ error: "字段 requestTimeoutSeconds 必须是 5..120 的整数" })
+      .int("字段 requestTimeoutSeconds 必须是整数")
+      .min(5, "requestTimeoutSeconds 不能小于 5")
+      .max(120, "requestTimeoutSeconds 不能大于 120"),
+  ),
+});
+
 export async function handleSettingsRoutes(
   req: Request,
   routePath: string,
@@ -118,6 +152,20 @@ export async function handleSettingsRoutes(
         const scout = manager.scout.saveConfig(body);
         const status = await manager.scout.getStatus({ probe: false });
         return apiOk(requestId, { scout, status });
+      }
+    }
+
+    if (routePath === "/settings/tts") {
+      if (req.method === "GET") {
+        return apiOk(requestId, manager.tts.getSettingsSnapshot());
+      }
+      if (req.method === "PUT") {
+        if (manager.isHubLocked()) {
+          throw AppError.locked("Hub 当前已锁定，禁止修改语音合成配置");
+        }
+        const body = await parseBodyWithSchema(req, PutTtsConfigBodySchema);
+        const snapshot = manager.tts.saveConfig(body);
+        return apiOk(requestId, snapshot);
       }
     }
 

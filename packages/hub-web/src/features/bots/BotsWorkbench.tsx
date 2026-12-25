@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { Check, FolderGit2, Layers, PanelRight, Plus } from "lucide-react";
+import { Check, FolderGit2, Layers, PanelRight, Plus, Volume2 } from "lucide-react";
 import { Avatar } from "@/icons";
 import { ActionsView } from "@/features/desktop/ActionsView";
 import { MyDayView } from "@/features/desktop/MyDayView";
@@ -8,6 +8,8 @@ import { useDesktopStore } from "@/features/desktop/useDesktopStore";
 import { BotContextDrawer } from "@/features/native-chat/BotContextDrawer";
 import { HubStatusBar } from "@/features/native-chat/HubStatusBar";
 import { NativeChatView } from "@/features/native-chat/NativeChatView";
+import { TtsSettingsModal } from "@/features/native-chat/TtsSettingsModal";
+import { globalTtsPlayer } from "@/features/native-chat/useTtsPlayer";
 import { apiUpdateBot } from "./api";
 import { BlackboardModal } from "./BlackboardModal";
 import {
@@ -55,6 +57,7 @@ export function BotsWorkbench({
 }: BotsWorkbenchProps) {
   const [quickPickerOpen, setQuickPickerOpen] = useState(false);
   const [blackboardOpen, setBlackboardOpen] = useState(false);
+  const [ttsSettingsOpen, setTtsSettingsOpen] = useState(false);
   const [contextDrawerOpen, setContextDrawerOpen] = useState(false);
   const [contextMenu, setContextMenu] = useState<AgentContextMenuTarget | null>(null);
   const [inspectorBotId, setInspectorBotId] = useState<string | null>(null);
@@ -121,6 +124,13 @@ export function BotsWorkbench({
     () => resolveSelectedBotId(selectedBotId, serverViews, effectiveWorkspaceId),
     [selectedBotId, serverViews, effectiveWorkspaceId],
   );
+
+  // Stop any active chat TTS when leaving chat view
+  useEffect(() => {
+    if (activeView !== "chat") {
+      globalTtsPlayer.stop();
+    }
+  }, [activeView]);
 
   // Connect workspace-scoped global SSE (`GET /api/events?workspaceId=<id>`)
   useEffect(
@@ -377,6 +387,17 @@ export function BotsWorkbench({
 
               <div className="flex-1" />
 
+              {/* Voice / TTS Settings Quick Trigger */}
+              <button
+                type="button"
+                title="语音朗读与模型设置"
+                aria-label="打开语音朗读与模型设置"
+                onClick={() => setTtsSettingsOpen(true)}
+                className="inline-flex size-8 items-center justify-center rounded-full bg-[#F5F5F7] text-[#6E6E73] transition-colors hover:bg-[#E8E8ED] hover:text-[#1D1D1F]"
+              >
+                <Volume2 className="size-3.5" />
+              </button>
+
               {/* Blackboard & Swarm Inbox Quick Trigger */}
               <button
                 type="button"
@@ -456,6 +477,7 @@ export function BotsWorkbench({
                   onToggleProject={(projectId) => void toggleProjectSelection(bot.id, projectId)}
                   onClearProjects={() => void setSelectedProjects(bot.id, [])}
                   onOpenAddFolder={() => setQuickPickerOpen(true)}
+                  onOpenTtsSettings={() => setTtsSettingsOpen(true)}
                 />
               </div>
 
@@ -498,6 +520,11 @@ export function BotsWorkbench({
         workingBotCount={workingBotCount}
         queuedMessageCount={totalQueuedMessages}
         unreadActionCount={desktopCounts.unreadActionCount}
+      />
+
+      <TtsSettingsModal
+        open={ttsSettingsOpen}
+        onClose={() => setTtsSettingsOpen(false)}
       />
 
       <BlackboardModal

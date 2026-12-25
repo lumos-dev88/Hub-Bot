@@ -6,6 +6,7 @@
  */
 
 import type { DingTalkBotCredentials } from "../../bots/types.js";
+import type { TtsService } from "../../services/tts.js";
 import type { ChannelInboundCallback } from "../contract.js";
 
 export interface MinimalMessageEvent {
@@ -146,6 +147,8 @@ export interface BotDingTalkRunnerOptions {
   createWebSocket?: (url: string) => MinimalWebSocket;
   /** Optional Hub emergency lock predicate; blocks outbound sendText/sendFile/reply when true. */
   isLocked?: () => boolean;
+  /** Optional built-in TTS engine for `sendVoice`. */
+  tts?: TtsService;
   /** Override base reconnect backoff delay in ms (default 2000). */
   reconnectBaseDelayMs?: number;
   /** Override max reconnect backoff delay in ms (default 30000). */

@@ -8,8 +8,16 @@
  *   - Independent long-poll loop (`getUpdates` → Bot Agent → `sendText`)
  */
 
+import crypto from "node:crypto";
 import fs from "node:fs";
-import type { BotChannelRunner, ChannelInboundCallback, ChannelRunnerStatus } from "../contract.js";
+import path from "node:path";
+import type {
+  BotChannelRunner,
+  ChannelInboundCallback,
+  ChannelRunnerStatus,
+  ChannelVoiceSendOptions,
+  ChannelVoiceSendResult,
+} from "../contract.js";
 import { getUpdates, sendText } from "./ilink.js";
 import { downloadMediaItem, uploadAndSendMedia, type DownloadedMedia } from "./media.js";
 import { MSG_TYPE_USER, type MessageItem, type WeixinMessage } from "./types.js";
@@ -17,6 +25,7 @@ import { stripMarkdown } from "./text-utils.js";
 import { AppError } from "../../core/http.js";
 import type { BotStore } from "../../bots/store.js";
 import type { WechatBotAccount } from "../../bots/types.js";
+import type { TtsService } from "../../services/tts.js";
 
 const DEFAULT_ILINK_BASE = "https://ilinkai.weixin.qq.com";
 const DEDUP_CAPACITY = 300;
@@ -190,6 +199,8 @@ export class BotWechatRunner implements BotChannelRunner {
     private readonly log: (msg: string) => void,
     private readonly logError: (msg: string) => void,
     private readonly isLockedFn: () => boolean = () => false,
+    private readonly ttsService?: TtsService,
+    private readonly uploadMediaFn: typeof uploadAndSendMedia = uploadAndSendMedia,
   ) {}
 
   get status(): ChannelRunnerStatus {
@@ -215,7 +226,7 @@ export class BotWechatRunner implements BotChannelRunner {
     if (!targetId) throw new Error("无可用微信接收者");
     const mediaDir = this.store.mediaDir(this.botId);
     fs.mkdirSync(mediaDir, { recursive: true, mode: 0o700 });
-    await uploadAndSendMedia(
+    await this.uploadMediaFn(
       account.baseUrl,
       account.token,
       targetId,
@@ -223,6 +234,51 @@ export class BotWechatRunner implements BotChannelRunner {
       this.lastContext?.contextToken || "",
       mediaDir,
     );
+  }
+
+  async sendVoice(opts: ChannelVoiceSendOptions): Promise<ChannelVoiceSendResult> {
+    if (this.isLockedFn()) throw AppError.locked("Hub 当前已锁定，禁止微信出站发送语音");
+    const account = this.store.getWechatAccount(this.botId);
+    if (!account?.token || !account.baseUrl) throw new Error("当前 Bot 未绑定微信账号");
+    const targetId = opts.to?.trim() || this.lastContext?.senderId || account.userId;
+    if (!targetId) throw new Error("无可用微信接收者");
+    if (!this.ttsService) {
+      throw new AppError(503, "TTS_NOT_CONFIGURED", "当前微信通道未挂载 TTS 服务");
+    }
+
+    const mediaDir = this.store.mediaDir(this.botId);
+    fs.mkdirSync(mediaDir, { recursive: true, mode: 0o700 });
+
+    const synth = await this.ttsService.synthesize({
+      text: opts.text,
+      format: "mp3",
+      voice: opts.voice,
+      speechRate: opts.speechRate,
+    });
+
+    const mp3Path = path.join(
+      mediaDir,
+      `voice_out_${Date.now()}_${crypto.randomBytes(3).toString("hex")}.mp3`,
+    );
+    await fs.promises.writeFile(mp3Path, synth.audio, { mode: 0o600 });
+    try {
+      await this.uploadMediaFn(
+        account.baseUrl,
+        account.token,
+        targetId,
+        mp3Path,
+        this.lastContext?.contextToken || "",
+        mediaDir,
+      );
+    } finally {
+      await fs.promises.unlink(mp3Path).catch(() => {});
+    }
+
+    return {
+      delivery: "audio_file",
+      voice: synth.voice,
+      note: "微信 iLink 协议暂不支持原生语音条，已自动以 MP3 音频附件发送",
+    };
   }
 
   getLastContext(): { senderId: string; contextToken: string } | null {

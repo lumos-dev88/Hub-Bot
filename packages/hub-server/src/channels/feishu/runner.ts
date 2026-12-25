@@ -7,6 +7,7 @@
  *   - In-process `@larksuiteoapi/node-sdk` Client + WSClient + EventDispatcher
  */
 
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import type { FeishuBotCredentials } from "../../bots/types.js";
@@ -19,6 +20,8 @@ import {
   type BotChannelRunner,
   type ChannelReplySink,
   type ChannelRunnerStatus,
+  type ChannelVoiceSendOptions,
+  type ChannelVoiceSendResult,
 } from "../contract.js";
 import { isFeishuImageFile, parseFeishuInboundContent } from "./media.js";
 import type {
@@ -242,6 +245,106 @@ export class BotFeishuRunner implements BotChannelRunner {
       content: JSON.stringify({ file_key: fileKey }),
     });
     this.opts.log(`[feishu:${this.botId}] → 文件: ${fileName}`);
+  }
+
+  async sendVoice(opts: ChannelVoiceSendOptions): Promise<ChannelVoiceSendResult> {
+    if (this.opts.isLocked?.()) throw AppError.locked("Hub 当前已锁定，禁止飞书出站发送语音");
+    const tts = this.opts.tts;
+    if (!tts) {
+      throw new AppError(503, "TTS_NOT_CONFIGURED", "当前飞书通道未挂载 TTS 服务");
+    }
+
+    const client = this.requireActiveClient();
+    const target = this.resolveTarget(opts.to);
+    const receiveIdType = resolveReceiveIdType(target);
+    const synth = await tts.synthesize({
+      text: opts.text,
+      format: "mp3",
+      voice: opts.voice,
+      speechRate: opts.speechRate,
+    });
+
+    await this.health?.onOutboundRequest();
+    await fs.promises.mkdir(this.opts.mediaDir, { recursive: true, mode: 0o700 });
+    const stamp = `${Date.now().toString(36)}-${crypto.randomBytes(3).toString("hex")}`;
+    const mp3Path = path.join(this.opts.mediaDir, `voice_out_${stamp}.mp3`);
+    await fs.promises.writeFile(mp3Path, synth.audio, { mode: 0o600 });
+
+    let opusPath: string | null = null;
+    try {
+      let durationMs = await tts.transcoder.probeDurationMs(mp3Path);
+      const transcoded = await tts.transcoder.transcodeMp3ToFeishuOpus(
+        mp3Path,
+        this.opts.mediaDir,
+      );
+      if (transcoded) {
+        opusPath = transcoded.filePath;
+        if (durationMs === null) {
+          durationMs = await tts.transcoder.probeDurationMs(transcoded.filePath);
+        }
+      }
+
+      if (transcoded && durationMs !== null) {
+        const opusData = await fs.promises.readFile(transcoded.filePath);
+        const uploadResp = await client.im.v1.file.create({
+          data: {
+            file_type: "opus",
+            file_name: "voice.opus",
+            duration: durationMs,
+            file: Buffer.from(opusData),
+          },
+        });
+        const fileKey = uploadResp?.file_key ?? uploadResp?.data?.file_key;
+        if (!fileKey) {
+          throw new Error("飞书语音上传失败：未返回 file_key");
+        }
+
+        await this.sendImMessageWithRetry(client, {
+          receiveIdType,
+          target,
+          msgType: "audio",
+          content: JSON.stringify({ file_key: fileKey }),
+        });
+        this.opts.log(`[feishu:${this.botId}] → 原生语音 (${durationMs}ms)`);
+        return {
+          delivery: "native_voice",
+          durationMs,
+          voice: synth.voice,
+          note: `已通过飞书发送原生语音条（Opus，约 ${(durationMs / 1000).toFixed(1)} 秒）`,
+        };
+      }
+
+      const uploadResp = await client.im.v1.file.create({
+        data: {
+          file_type: "stream",
+          file_name: "voice.mp3",
+          file: Buffer.from(synth.audio),
+        },
+      });
+      const fileKey = uploadResp?.file_key ?? uploadResp?.data?.file_key;
+      if (!fileKey) {
+        throw new Error("飞书语音文件上传失败：未返回 file_key");
+      }
+
+      await this.sendImMessageWithRetry(client, {
+        receiveIdType,
+        target,
+        msgType: "file",
+        content: JSON.stringify({ file_key: fileKey }),
+      });
+      this.opts.log(`[feishu:${this.botId}] → 语音文件降级: voice.mp3`);
+      return {
+        delivery: "audio_file",
+        ...(durationMs !== null ? { durationMs } : {}),
+        voice: synth.voice,
+        note: "未检测到可用 ffmpeg/ffprobe，已自动降级为 MP3 文件附件发送",
+      };
+    } finally {
+      await fs.promises.unlink(mp3Path).catch(() => {});
+      if (opusPath) {
+        await fs.promises.unlink(opusPath).catch(() => {});
+      }
+    }
   }
 
   private async connectBundle(gen: number): Promise<void> {

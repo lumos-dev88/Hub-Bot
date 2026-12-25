@@ -1,20 +1,193 @@
 /**
- * Hub-Bot — TTS (Text-to-Speech) Hook Service
+ * Hub-Bot — Built-in TTS (Text-to-Speech) Engine & Legacy Hook Service
  *
- * Hook protocol:
- *   $1 = UTF-8 text to synthesize
- *   $2 = output MP3 file path
+ * Capabilities:
+ *   - Persistent `<HUB_DIR>/tts-config.json` (0600 atomic write, pure read zero-create)
+ *   - DashScope SpeechSynthesizer (SSE base64 chunk concatenation + JSON/URL fallback)
+ *   - OpenAI-compatible `/audio/speech` protocol
+ *   - Markdown speech cleaning (`prepareTextForSpeech`) & sentence-aware chunking (`splitSpeechChunks`)
+ *   - Bounded LRU audio cache (40 entries / 32MB total, invalidated on saveConfig)
+ *   - Backward-compatible fallback to legacy `HUB_BOT_TTS_HOOK` / `FORGE_HUB_TTS_HOOK`
+ *   - Channel voice transcoding helpers (ffmpeg / ffprobe for DingTalk AMR/OGG & Feishu Opus)
  */
 
+import crypto from "node:crypto";
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-import { logError, resolveFfmpeg } from "../core/config.js";
+import { getHubDir, logError, resolveFfmpeg } from "../core/config.js";
+import { AppError } from "../core/http.js";
+import { createLogger, redactSensitiveText } from "../core/logger.js";
+import {
+  assertBufferWithinMediaSizeLimit,
+  responseToBufferWithMediaLimit,
+} from "../core/media-guard.js";
 import { execFileText } from "../core/process-utils.js";
+
+const ttsLogger = createLogger({ module: "tts" });
+
+export type TtsProviderType = "dashscope" | "openai";
+export type TtsAudioFormat = "mp3" | "wav" | "opus";
+
+export interface TtsVoicePreset {
+  id: string;
+  name: string;
+  description: string;
+  gender: "female" | "male";
+  recommended?: boolean;
+}
+
+export interface TtsConfig {
+  enabled: boolean;
+  providerType: TtsProviderType;
+  baseUrl: string;
+  apiKey: string;
+  model: string;
+  voice: string;
+  speechRate: number;
+  sampleRate: number;
+  requestTimeoutSeconds: number;
+}
+
+export interface RedactedTtsConfig {
+  enabled: boolean;
+  providerType: TtsProviderType;
+  baseUrl: string;
+  hasApiKey: boolean;
+  apiKeyPreview: string;
+  model: string;
+  voice: string;
+  speechRate: number;
+  sampleRate: number;
+  requestTimeoutSeconds: number;
+}
+
+export interface TtsConfigPatch {
+  enabled?: boolean;
+  providerType?: TtsProviderType;
+  baseUrl?: string;
+  apiKey?: string;
+  clearApiKey?: boolean;
+  model?: string;
+  voice?: string;
+  speechRate?: number;
+  sampleRate?: number;
+  requestTimeoutSeconds?: number;
+}
+
+export interface TtsSettingsSnapshot {
+  tts: RedactedTtsConfig;
+  presets: readonly TtsVoicePreset[];
+  ready: boolean;
+  fallbackHookConfigured: boolean;
+}
+
+export interface TtsSynthesizeOptions {
+  text: string;
+  voice?: string;
+  speechRate?: number;
+  format?: TtsAudioFormat;
+  skipCache?: boolean;
+  signal?: AbortSignal;
+}
+
+export interface TtsSynthesizeResult {
+  audio: Buffer;
+  contentType: string;
+  format: TtsAudioFormat;
+  voice: string;
+  cached: boolean;
+  chunks: number;
+  provider: TtsProviderType | "hook";
+}
+
+export interface ChannelVoiceTranscoder {
+  probeDurationMs(filePath: string): Promise<number | null>;
+  transcodeMp3ToDingTalkVoice(mp3Path: string, outDir: string): Promise<{ filePath: string; format: "amr" | "ogg" } | null>;
+  transcodeMp3ToFeishuOpus(mp3Path: string, outDir: string): Promise<{ filePath: string } | null>;
+}
+
+export const TTS_VOICE_PRESETS: readonly TtsVoicePreset[] = [
+  {
+    id: "longanlingxin",
+    name: "龙安灵心",
+    description: "知心温暖女声 · 适合日常回复与技术讲解",
+    gender: "female",
+    recommended: true,
+  },
+  {
+    id: "longanlufeng",
+    name: "龙安鲁风",
+    description: "明亮开朗男声 · 清晰干练",
+    gender: "male",
+    recommended: false,
+  },
+  {
+    id: "longanhuan_v3.6",
+    name: "龙安欢",
+    description: "欢脱元气女声 · 轻快活泼",
+    gender: "female",
+    recommended: false,
+  },
+  {
+    id: "longanlingxi",
+    name: "龙安灵希",
+    description: "甜美轻柔女声",
+    gender: "female",
+    recommended: false,
+  },
+] as const;
+
+export const DEFAULT_TTS_CONFIG: Readonly<TtsConfig> = {
+  enabled: false,
+  providerType: "dashscope",
+  baseUrl: "https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1",
+  apiKey: "",
+  model: "qwen-audio-3.0-tts-plus",
+  voice: "longanlingxin",
+  speechRate: 1.0,
+  sampleRate: 24000,
+  requestTimeoutSeconds: 45,
+};
+
+export const TTS_MAX_TEXT_LENGTH = 6000;
+export const TTS_CHUNK_MAX_LENGTH = 450;
+const TTS_MAX_AUDIO_BYTES = 25 * 1024 * 1024;
+const TTS_LRU_MAX_ENTRIES = 40;
+const TTS_LRU_MAX_BYTES = 32 * 1024 * 1024;
+const DASHSCOPE_TTS_PATH = "/api/v1/services/audio/tts/SpeechSynthesizer";
+
+export type TtsFetchLike = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
+
+// ── Legacy Hook Helpers (kept for backward compatibility) ──────────────────
 
 export function resolveTtsHookPath(): string {
   return process.env.HUB_BOT_TTS_HOOK?.trim() || process.env.FORGE_HUB_TTS_HOOK?.trim() || "";
+}
+
+let cachedFfprobe: string | null | undefined;
+
+export function resolveFfprobe(): string | null {
+  const fromEnv = process.env.HUB_BOT_FFPROBE_PATH?.trim() || process.env.FORGE_FFPROBE_PATH?.trim();
+  if (fromEnv) return fromEnv;
+  if (cachedFfprobe !== undefined) return cachedFfprobe;
+
+  const ffmpegPath = resolveFfmpeg();
+  if (ffmpegPath) {
+    const sibling = path.join(path.dirname(ffmpegPath), path.basename(ffmpegPath).replace(/ffmpeg/i, "ffprobe"));
+    if (sibling !== ffmpegPath && fs.existsSync(sibling)) {
+      cachedFfprobe = sibling;
+      return cachedFfprobe;
+    }
+  }
+  try {
+    cachedFfprobe = execFileSync("/usr/bin/which", ["ffprobe"], { encoding: "utf-8" }).trim() || null;
+  } catch {
+    cachedFfprobe = null;
+  }
+  return cachedFfprobe;
 }
 
 export async function synthesizeToOgg(text: string): Promise<string | null> {
@@ -79,5 +252,1127 @@ export async function synthesizeToOgg(text: string): Promise<string | null> {
       // cleanup
     }
     return null;
+  }
+}
+
+export const defaultChannelVoiceTranscoder: ChannelVoiceTranscoder = {
+  async probeDurationMs(filePath: string): Promise<number | null> {
+    const ffprobe = resolveFfprobe();
+    if (!ffprobe) return null;
+    try {
+      const stdout = await execFileText(
+        ffprobe,
+        [
+          "-v",
+          "error",
+          "-show_entries",
+          "format=duration",
+          "-of",
+          "default=noprint_wrappers=1:nokey=1",
+          filePath,
+        ],
+        { timeout: 10_000 },
+      );
+      const sec = Number.parseFloat(stdout.trim());
+      if (!Number.isFinite(sec) || sec <= 0) return null;
+      return Math.max(100, Math.round(sec * 1000));
+    } catch {
+      return null;
+    }
+  },
+
+  async transcodeMp3ToDingTalkVoice(
+    mp3Path: string,
+    outDir: string,
+  ): Promise<{ filePath: string; format: "amr" | "ogg" } | null> {
+    const ffmpeg = resolveFfmpeg();
+    if (!ffmpeg) return null;
+    const stamp = `${Date.now().toString(36)}-${crypto.randomBytes(3).toString("hex")}`;
+
+    // Primary: AMR-NB (8000Hz mono, DingTalk native voice bar preferred)
+    const amrPath = path.join(outDir, `voice_${stamp}.amr`);
+    for (const codec of ["libopencore_amrnb", "amr_nb"]) {
+      try {
+        await execFileText(
+          ffmpeg,
+          ["-y", "-i", mp3Path, "-ar", "8000", "-ac", "1", "-c:a", codec, "-b:a", "12.2k", amrPath],
+          { timeout: 20_000 },
+        );
+        const stat = await fs.promises.stat(amrPath);
+        if (stat.size > 0) {
+          return { filePath: amrPath, format: "amr" };
+        }
+      } catch {
+        await fs.promises.unlink(amrPath).catch(() => {});
+      }
+    }
+
+    // Fallback: OGG Opus
+    const oggPath = path.join(outDir, `voice_${stamp}.ogg`);
+    try {
+      await execFileText(
+        ffmpeg,
+        ["-y", "-i", mp3Path, "-c:a", "libopus", "-b:a", "32k", "-f", "ogg", oggPath],
+        { timeout: 20_000 },
+      );
+      const stat = await fs.promises.stat(oggPath);
+      if (stat.size > 0) {
+        return { filePath: oggPath, format: "ogg" };
+      }
+    } catch {
+      await fs.promises.unlink(oggPath).catch(() => {});
+    }
+    return null;
+  },
+
+  async transcodeMp3ToFeishuOpus(
+    mp3Path: string,
+    outDir: string,
+  ): Promise<{ filePath: string } | null> {
+    const ffmpeg = resolveFfmpeg();
+    if (!ffmpeg) return null;
+    const stamp = `${Date.now().toString(36)}-${crypto.randomBytes(3).toString("hex")}`;
+    const opusPath = path.join(outDir, `voice_${stamp}.opus`);
+    try {
+      await execFileText(
+        ffmpeg,
+        ["-y", "-i", mp3Path, "-c:a", "libopus", "-b:a", "48k", "-f", "ogg", opusPath],
+        { timeout: 20_000 },
+      );
+      const stat = await fs.promises.stat(opusPath);
+      if (stat.size > 0) {
+        return { filePath: opusPath };
+      }
+    } catch {
+      await fs.promises.unlink(opusPath).catch(() => {});
+    }
+    return null;
+  },
+};
+
+// ── Text Cleaning, Chunking & Endpoint Normalization ───────────────────────
+
+export function maskTtsApiKey(apiKey: string): string {
+  const trimmed = apiKey.trim();
+  if (!trimmed) return "";
+  if (trimmed.length <= 6) return "***";
+  const prefixLen = trimmed.length >= 10 ? 7 : 4;
+  return `${trimmed.slice(0, prefixLen)}***`;
+}
+
+export function resolveDashScopeTtsUrl(baseUrl: string): string {
+  const raw = baseUrl.trim();
+  if (!raw) {
+    throw AppError.badRequest("TTS baseUrl 不能为空", "VALIDATION_ERROR", { field: "baseUrl" });
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    throw AppError.badRequest(`TTS baseUrl 不是合法 URL: ${raw}`, "VALIDATION_ERROR", { field: "baseUrl" });
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw AppError.badRequest("TTS baseUrl 仅支持 http 或 https 协议", "VALIDATION_ERROR", { field: "baseUrl" });
+  }
+
+  const cleanPath = parsed.pathname.replace(/\/+$/, "");
+  if (cleanPath.endsWith(DASHSCOPE_TTS_PATH)) {
+    return `${parsed.origin}${cleanPath}`;
+  }
+  if (cleanPath.endsWith("/compatible-mode/v1")) {
+    const prefix = cleanPath.slice(0, -"/compatible-mode/v1".length);
+    return `${parsed.origin}${prefix}${DASHSCOPE_TTS_PATH}`;
+  }
+  if (cleanPath.endsWith("/compatible-mode")) {
+    const prefix = cleanPath.slice(0, -"/compatible-mode".length);
+    return `${parsed.origin}${prefix}${DASHSCOPE_TTS_PATH}`;
+  }
+  if (!cleanPath || cleanPath === "/v1") {
+    return `${parsed.origin}${DASHSCOPE_TTS_PATH}`;
+  }
+  return `${parsed.origin}${DASHSCOPE_TTS_PATH}`;
+}
+
+export function resolveOpenAiTtsUrl(baseUrl: string): string {
+  const raw = baseUrl.trim();
+  if (!raw) {
+    throw AppError.badRequest("TTS baseUrl 不能为空", "VALIDATION_ERROR", { field: "baseUrl" });
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    throw AppError.badRequest(`TTS baseUrl 不是合法 URL: ${raw}`, "VALIDATION_ERROR", { field: "baseUrl" });
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw AppError.badRequest("TTS baseUrl 仅支持 http 或 https 协议", "VALIDATION_ERROR", { field: "baseUrl" });
+  }
+  const cleanBase = raw.replace(/\/+$/, "");
+  if (cleanBase.endsWith("/audio/speech")) {
+    return cleanBase;
+  }
+  return `${cleanBase}/audio/speech`;
+}
+
+export function prepareTextForSpeech(rawText: string): string {
+  let text = String(rawText ?? "").replace(/\r\n/g, "\n");
+
+  // 1. Replace fenced code blocks (closed or trailing unclosed)
+  text = text.replace(/```[\s\S]*?```/g, "\n此处包含代码片段，请查看屏幕。\n");
+  text = text.replace(/```[\s\S]*$/g, "\n此处包含代码片段，请查看屏幕。\n");
+
+  // 2. Unwrap inline code backticks
+  text = text.replace(/`([^`\n]+)`/g, "$1");
+
+  // 3. Markdown images & links -> keep readable text
+  text = text.replace(/!\[([^\]]*)\]\([^)]*\)/g, "$1");
+  text = text.replace(/\[([^\]]+)\]\((?:https?:\/\/|\/|#)[^)]*\)/g, "$1");
+
+  // 4. Bare URLs -> "链接"
+  text = text.replace(/https?:\/\/[^\s<>()[\]"'）】》]+/gi, "链接");
+
+  // 5. Process line-oriented Markdown syntax (tables, headings, blockquotes, hr, list markers)
+  const lines = text.split("\n").map((line) => {
+    const trimmed = line.trim();
+    if (!trimmed) return "";
+    // Horizontal rule
+    if (/^([-*_])\1{2,}$/.test(trimmed)) return "";
+    // Markdown table delimiter row (e.g., | --- | :---: |)
+    if (/^\|?[\s:-]+\|[\s|:-]*$/.test(trimmed)) return "";
+    let cleaned = line;
+    // Strip heading markers
+    cleaned = cleaned.replace(/^\s*#{1,6}\s+/, "");
+    // Strip blockquote markers
+    cleaned = cleaned.replace(/^\s*(?:>\s?)+/, "");
+    // Strip task checkbox & unordered bullet markers
+    cleaned = cleaned.replace(/^\s*[-*+•]\s+(?:\[[ xX]\]\s+)?/, "");
+    // Strip numbered list marker prefix while keeping content
+    cleaned = cleaned.replace(/^\s*\d+[.)]\s+/, "");
+    // Table cells: replace pipes with pauses
+    if (cleaned.includes("|")) {
+      cleaned = cleaned
+        .replace(/^\s*\|/, "")
+        .replace(/\|\s*$/, "")
+        .replace(/\s*\|\s*/g, "，");
+    }
+    return cleaned;
+  });
+  text = lines.join("\n");
+
+  // 6. Strip emphasis & strikethrough markers
+  text = text.replace(/\*\*([^*]+)\*\*/g, "$1");
+  text = text.replace(/__([^_]+)__/g, "$1");
+  text = text.replace(/~~([^~]+)~~/g, "$1");
+  text = text.replace(/(^|[\s（(【「“])\*([^*\n]+)\*(?=[\s.,!?;:，。！？；：）)】」”]|$)/g, "$1$2");
+  text = text.replace(/(^|[\s（(【「“])_([^_\n]+)_(?=[\s.,!?;:，。！？；：）)】」”]|$)/g, "$1$2");
+
+  // 7. Normalize whitespace and blank lines
+  text = text
+    .replace(/[ \t]+/g, " ")
+    .replace(/\n{3,}/g, "\n\n")
+    .split("\n")
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0)
+    .join("\n")
+    .trim();
+
+  return text;
+}
+
+function splitLongSegment(segment: string, maxChunkLen: number): string[] {
+  const trimmed = segment.trim();
+  if (!trimmed) return [];
+  if (trimmed.length <= maxChunkLen) return [trimmed];
+
+  // Try sentence-ending punctuation first
+  const sentenceParts = trimmed.match(/[^。！？；.!?;…\n]+[。！？；.!?;…]*["'”’）)]*/g) ?? [trimmed];
+  const packed: string[] = [];
+  let current = "";
+
+  const flush = () => {
+    if (current.trim()) {
+      packed.push(current.trim());
+      current = "";
+    }
+  };
+
+  const pushOversized = (piece: string) => {
+    // Try secondary clause punctuation (comma/colon)
+    const clauses = piece.match(/[^，,、：:]+[，,、：:]*/g) ?? [piece];
+    let buf = "";
+    for (const clause of clauses) {
+      const c = clause.trim();
+      if (!c) continue;
+      if (c.length > maxChunkLen) {
+        if (buf) {
+          packed.push(buf.trim());
+          buf = "";
+        }
+        for (let i = 0; i < c.length; i += maxChunkLen) {
+          const slice = c.slice(i, i + maxChunkLen).trim();
+          if (slice) packed.push(slice);
+        }
+        continue;
+      }
+      if (buf && buf.length + c.length > maxChunkLen) {
+        packed.push(buf.trim());
+        buf = c;
+      } else {
+        buf = buf ? `${buf}${c}` : c;
+      }
+    }
+    if (buf.trim()) packed.push(buf.trim());
+  };
+
+  for (const rawPart of sentenceParts) {
+    const part = rawPart.trim();
+    if (!part) continue;
+    if (part.length > maxChunkLen) {
+      flush();
+      pushOversized(part);
+      continue;
+    }
+    if (current && current.length + part.length > maxChunkLen) {
+      flush();
+      current = part;
+    } else {
+      current = current ? `${current}${part}` : part;
+    }
+  }
+  flush();
+  return packed;
+}
+
+export function splitSpeechChunks(
+  cleanedText: string,
+  maxChunkLen: number = TTS_CHUNK_MAX_LENGTH,
+  maxTotalLen: number = TTS_MAX_TEXT_LENGTH,
+): string[] {
+  const normalized = cleanedText.trim();
+  if (!normalized) {
+    throw AppError.badRequest("文本清洗后无可朗读内容", "VALIDATION_ERROR", { field: "text" });
+  }
+  if (normalized.length > maxTotalLen) {
+    throw AppError.badRequest(
+      `朗读文本长度超出上限（${normalized.length} > ${maxTotalLen} 字符）`,
+      "VALIDATION_ERROR",
+      { field: "text", maxLength: maxTotalLen },
+    );
+  }
+  if (normalized.length <= maxChunkLen) {
+    return [normalized];
+  }
+
+  const paragraphs = normalized.split(/\n+/).map((p) => p.trim()).filter(Boolean);
+  const chunks: string[] = [];
+  let current = "";
+
+  const flush = () => {
+    if (current.trim()) {
+      chunks.push(current.trim());
+      current = "";
+    }
+  };
+
+  for (const para of paragraphs) {
+    if (para.length > maxChunkLen) {
+      flush();
+      chunks.push(...splitLongSegment(para, maxChunkLen));
+      continue;
+    }
+    const candidate = current ? `${current}\n${para}` : para;
+    if (candidate.length > maxChunkLen) {
+      flush();
+      current = para;
+    } else {
+      current = candidate;
+    }
+  }
+  flush();
+
+  return chunks;
+}
+
+function contentTypeForFormat(format: TtsAudioFormat): string {
+  switch (format) {
+    case "wav":
+      return "audio/wav";
+    case "opus":
+      return "audio/ogg";
+    case "mp3":
+    default:
+      return "audio/mpeg";
+  }
+}
+
+function clampNumber(value: unknown, min: number, max: number, fallback: number): number {
+  if (typeof value !== "number" || !Number.isFinite(value)) return fallback;
+  return Math.min(max, Math.max(min, value));
+}
+
+function normalizeStoredConfig(raw: unknown): TtsConfig {
+  if (!raw || typeof raw !== "object") {
+    return { ...DEFAULT_TTS_CONFIG };
+  }
+  const obj = raw as Record<string, unknown>;
+  const providerType: TtsProviderType = obj.providerType === "openai" ? "openai" : "dashscope";
+  const baseUrl =
+    typeof obj.baseUrl === "string" && obj.baseUrl.trim()
+      ? obj.baseUrl.trim()
+      : DEFAULT_TTS_CONFIG.baseUrl;
+  const apiKey = typeof obj.apiKey === "string" ? obj.apiKey.trim() : "";
+  const model =
+    typeof obj.model === "string" && obj.model.trim()
+      ? obj.model.trim()
+      : DEFAULT_TTS_CONFIG.model;
+  const voice =
+    typeof obj.voice === "string" && obj.voice.trim()
+      ? obj.voice.trim()
+      : DEFAULT_TTS_CONFIG.voice;
+
+  return {
+    enabled: Boolean(obj.enabled),
+    providerType,
+    baseUrl,
+    apiKey,
+    model,
+    voice,
+    speechRate: Math.round(clampNumber(obj.speechRate, 0.5, 2.0, DEFAULT_TTS_CONFIG.speechRate) * 100) / 100,
+    sampleRate: Math.round(clampNumber(obj.sampleRate, 8000, 48000, DEFAULT_TTS_CONFIG.sampleRate)),
+    requestTimeoutSeconds: Math.round(
+      clampNumber(obj.requestTimeoutSeconds, 5, 120, DEFAULT_TTS_CONFIG.requestTimeoutSeconds),
+    ),
+  };
+}
+
+// ── TtsService ──────────────────────────────────────────────────────────────
+
+interface CacheEntry {
+  audio: Buffer;
+  contentType: string;
+  format: TtsAudioFormat;
+  voice: string;
+  chunks: number;
+  provider: TtsProviderType | "hook";
+}
+
+export interface TtsServiceOptions {
+  hubDir?: string;
+  fetchImpl?: TtsFetchLike;
+  transcoder?: ChannelVoiceTranscoder;
+}
+
+export class TtsService {
+  readonly hubDir: string;
+  readonly configPath: string;
+  readonly transcoder: ChannelVoiceTranscoder;
+  private readonly fetchImpl: TtsFetchLike;
+  private readonly cache = new Map<string, CacheEntry>();
+  private cacheTotalBytes = 0;
+
+  constructor(opts?: TtsServiceOptions) {
+    this.hubDir = opts?.hubDir ?? getHubDir();
+    this.configPath = path.join(this.hubDir, "tts-config.json");
+    this.fetchImpl = opts?.fetchImpl ?? globalThis.fetch;
+    this.transcoder = opts?.transcoder ?? defaultChannelVoiceTranscoder;
+  }
+
+  /**
+   * Pure read: returns current config from disk or defaults without creating any files.
+   */
+  getConfig(): TtsConfig {
+    if (!fs.existsSync(this.configPath)) {
+      return { ...DEFAULT_TTS_CONFIG };
+    }
+    try {
+      const raw = fs.readFileSync(this.configPath, "utf-8");
+      return normalizeStoredConfig(JSON.parse(raw));
+    } catch (err) {
+      ttsLogger.warn("读取 tts-config.json 失败，回退默认配置", {
+        configPath: this.configPath,
+        err: String(err),
+      });
+      return { ...DEFAULT_TTS_CONFIG };
+    }
+  }
+
+  getRedactedConfig(): RedactedTtsConfig {
+    const cfg = this.getConfig();
+    return {
+      enabled: cfg.enabled,
+      providerType: cfg.providerType,
+      baseUrl: cfg.baseUrl,
+      hasApiKey: cfg.apiKey.trim().length > 0,
+      apiKeyPreview: maskTtsApiKey(cfg.apiKey),
+      model: cfg.model,
+      voice: cfg.voice,
+      speechRate: cfg.speechRate,
+      sampleRate: cfg.sampleRate,
+      requestTimeoutSeconds: cfg.requestTimeoutSeconds,
+    };
+  }
+
+  isBuiltinReady(cfg: TtsConfig = this.getConfig()): boolean {
+    return (
+      cfg.enabled &&
+      cfg.apiKey.trim().length > 0 &&
+      cfg.baseUrl.trim().length > 0 &&
+      cfg.model.trim().length > 0
+    );
+  }
+
+  isFallbackHookConfigured(): boolean {
+    return resolveTtsHookPath().length > 0;
+  }
+
+  isReady(): boolean {
+    return this.isBuiltinReady() || this.isFallbackHookConfigured();
+  }
+
+  getSettingsSnapshot(): TtsSettingsSnapshot {
+    const cfg = this.getConfig();
+    const fallbackHookConfigured = this.isFallbackHookConfigured();
+    return {
+      tts: {
+        enabled: cfg.enabled,
+        providerType: cfg.providerType,
+        baseUrl: cfg.baseUrl,
+        hasApiKey: cfg.apiKey.trim().length > 0,
+        apiKeyPreview: maskTtsApiKey(cfg.apiKey),
+        model: cfg.model,
+        voice: cfg.voice,
+        speechRate: cfg.speechRate,
+        sampleRate: cfg.sampleRate,
+        requestTimeoutSeconds: cfg.requestTimeoutSeconds,
+      },
+      presets: TTS_VOICE_PRESETS,
+      ready: this.isBuiltinReady(cfg) || fallbackHookConfigured,
+      fallbackHookConfigured,
+    };
+  }
+
+  /**
+   * Atomically persist `<HUB_DIR>/tts-config.json` with 0600 permissions and clear LRU cache.
+   */
+  saveConfig(patch: TtsConfigPatch): TtsSettingsSnapshot {
+    const current = this.getConfig();
+
+    const nextProviderType: TtsProviderType =
+      patch.providerType === "openai" || patch.providerType === "dashscope"
+        ? patch.providerType
+        : current.providerType;
+
+    const nextBaseUrl =
+      typeof patch.baseUrl === "string" && patch.baseUrl.trim()
+        ? patch.baseUrl.trim()
+        : current.baseUrl;
+
+    // Validate baseUrl format
+    if (nextProviderType === "dashscope") {
+      resolveDashScopeTtsUrl(nextBaseUrl);
+    } else {
+      resolveOpenAiTtsUrl(nextBaseUrl);
+    }
+
+    let nextApiKey = current.apiKey;
+    if (patch.clearApiKey === true || patch.apiKey === "__CLEAR__") {
+      nextApiKey = "";
+    } else if (typeof patch.apiKey === "string" && patch.apiKey.trim().length > 0) {
+      nextApiKey = patch.apiKey.trim();
+    }
+
+    const nextConfig: TtsConfig = {
+      enabled: typeof patch.enabled === "boolean" ? patch.enabled : current.enabled,
+      providerType: nextProviderType,
+      baseUrl: nextBaseUrl,
+      apiKey: nextApiKey,
+      model:
+        typeof patch.model === "string" && patch.model.trim()
+          ? patch.model.trim()
+          : current.model,
+      voice:
+        typeof patch.voice === "string" && patch.voice.trim()
+          ? patch.voice.trim()
+          : current.voice,
+      speechRate:
+        typeof patch.speechRate === "number"
+          ? Math.round(clampNumber(patch.speechRate, 0.5, 2.0, current.speechRate) * 100) / 100
+          : current.speechRate,
+      sampleRate:
+        typeof patch.sampleRate === "number"
+          ? Math.round(clampNumber(patch.sampleRate, 8000, 48000, current.sampleRate))
+          : current.sampleRate,
+      requestTimeoutSeconds:
+        typeof patch.requestTimeoutSeconds === "number"
+          ? Math.round(clampNumber(patch.requestTimeoutSeconds, 5, 120, current.requestTimeoutSeconds))
+          : current.requestTimeoutSeconds,
+    };
+
+    fs.mkdirSync(this.hubDir, { recursive: true, mode: 0o700 });
+    try {
+      fs.chmodSync(this.hubDir, 0o700);
+    } catch {
+      // ignore unsupported chmod
+    }
+
+    const tmpPath = `${this.configPath}.tmp.${process.pid}.${Date.now()}.${crypto.randomBytes(4).toString("hex")}`;
+    fs.writeFileSync(tmpPath, `${JSON.stringify(nextConfig, null, 2)}\n`, {
+      encoding: "utf-8",
+      mode: 0o600,
+    });
+    try {
+      fs.chmodSync(tmpPath, 0o600);
+    } catch {
+      // ignore unsupported chmod
+    }
+    fs.renameSync(tmpPath, this.configPath);
+
+    this.clearCache();
+    ttsLogger.info("TTS 配置已更新", {
+      enabled: nextConfig.enabled,
+      providerType: nextConfig.providerType,
+      model: nextConfig.model,
+      voice: nextConfig.voice,
+      hasApiKey: nextConfig.apiKey.length > 0,
+    });
+
+    return this.getSettingsSnapshot();
+  }
+
+  clearCache(): void {
+    this.cache.clear();
+    this.cacheTotalBytes = 0;
+  }
+
+  getCacheStats(): { entries: number; bytes: number } {
+    return { entries: this.cache.size, bytes: this.cacheTotalBytes };
+  }
+
+  async synthesize(opts: TtsSynthesizeOptions): Promise<TtsSynthesizeResult> {
+    const rawText = String(opts.text ?? "");
+    if (rawText.length > TTS_MAX_TEXT_LENGTH * 2) {
+      throw AppError.badRequest(
+        `原始文本过长（超过 ${TTS_MAX_TEXT_LENGTH * 2} 字符）`,
+        "VALIDATION_ERROR",
+        { field: "text" },
+      );
+    }
+
+    const cleanedText = prepareTextForSpeech(rawText);
+    const chunks = splitSpeechChunks(cleanedText, TTS_CHUNK_MAX_LENGTH, TTS_MAX_TEXT_LENGTH);
+
+    const cfg = this.getConfig();
+    const format: TtsAudioFormat = opts.format ?? "mp3";
+    const voice = opts.voice?.trim() || cfg.voice || DEFAULT_TTS_CONFIG.voice;
+    const speechRate =
+      typeof opts.speechRate === "number" && Number.isFinite(opts.speechRate)
+        ? Math.round(clampNumber(opts.speechRate, 0.5, 2.0, cfg.speechRate) * 100) / 100
+        : cfg.speechRate;
+
+    const builtinReady = this.isBuiltinReady(cfg);
+    const hookPath = resolveTtsHookPath();
+
+    if (!builtinReady && !hookPath) {
+      throw new AppError(
+        503,
+        "TTS_NOT_CONFIGURED",
+        "语音合成尚未启用或未配置 API Key，请先在语音设置中完成配置",
+      );
+    }
+
+    const cacheKey = builtinReady
+      ? this.computeCacheKey({
+          providerType: cfg.providerType,
+          baseUrl: cfg.baseUrl,
+          model: cfg.model,
+          voice,
+          speechRate,
+          format,
+          cleanedText,
+        })
+      : this.computeCacheKey({
+          providerType: "hook",
+          baseUrl: hookPath,
+          model: "hook",
+          voice,
+          speechRate,
+          format,
+          cleanedText,
+        });
+
+    if (!opts.skipCache) {
+      const hit = this.getFromCache(cacheKey);
+      if (hit) {
+        return {
+          audio: hit.audio,
+          contentType: hit.contentType,
+          format: hit.format,
+          voice: hit.voice,
+          cached: true,
+          chunks: hit.chunks,
+          provider: hit.provider,
+        };
+      }
+    }
+
+    let audio: Buffer;
+    let provider: TtsProviderType | "hook";
+
+    if (builtinReady) {
+      provider = cfg.providerType;
+      const buffers: Buffer[] = [];
+      let totalSize = 0;
+
+      for (const chunk of chunks) {
+        if (opts.signal?.aborted) {
+          throw new AppError(502, "TTS_UPSTREAM_ERROR", "语音合成请求已取消");
+        }
+        const chunkAudio =
+          cfg.providerType === "dashscope"
+            ? await this.synthesizeDashScopeChunk(cfg, {
+                text: chunk,
+                voice,
+                speechRate,
+                format,
+                signal: opts.signal,
+              })
+            : await this.synthesizeOpenAiChunk(cfg, {
+                text: chunk,
+                voice,
+                speechRate,
+                format,
+                signal: opts.signal,
+              });
+        totalSize += chunkAudio.length;
+        if (totalSize > TTS_MAX_AUDIO_BYTES) {
+          throw new AppError(502, "TTS_UPSTREAM_ERROR", "合成音频体积超过 25MB 安全上限");
+        }
+        buffers.push(chunkAudio);
+      }
+
+      audio = buffers.length === 1 ? buffers[0]! : Buffer.concat(buffers);
+    } else {
+      if (format !== "mp3") {
+        throw new AppError(
+          503,
+          "TTS_NOT_CONFIGURED",
+          "旧版 TTS Hook 仅支持 MP3 输出，请启用内置语音合成配置",
+        );
+      }
+      provider = "hook";
+      audio = await this.synthesizeViaLegacyHook(hookPath, cleanedText);
+    }
+
+    assertBufferWithinMediaSizeLimit(audio, "TTS 合成音频");
+    if (audio.length === 0) {
+      throw new AppError(502, "TTS_UPSTREAM_ERROR", "上游语音合成返回空音频数据");
+    }
+
+    const contentType = contentTypeForFormat(format);
+    const entry: CacheEntry = {
+      audio,
+      contentType,
+      format,
+      voice,
+      chunks: chunks.length,
+      provider,
+    };
+
+    if (!opts.skipCache) {
+      this.putIntoCache(cacheKey, entry);
+    }
+
+    return {
+      audio,
+      contentType,
+      format,
+      voice,
+      cached: false,
+      chunks: chunks.length,
+      provider,
+    };
+  }
+
+  private computeCacheKey(parts: {
+    providerType: string;
+    baseUrl: string;
+    model: string;
+    voice: string;
+    speechRate: number;
+    format: string;
+    cleanedText: string;
+  }): string {
+    return crypto
+      .createHash("sha256")
+      .update(
+        [
+          parts.providerType,
+          parts.baseUrl,
+          parts.model,
+          parts.voice,
+          String(parts.speechRate),
+          parts.format,
+          parts.cleanedText,
+        ].join("|"),
+      )
+      .digest("hex");
+  }
+
+  private getFromCache(key: string): CacheEntry | null {
+    const found = this.cache.get(key);
+    if (!found) return null;
+    // Refresh recency (move to tail)
+    this.cache.delete(key);
+    this.cache.set(key, found);
+    return found;
+  }
+
+  private putIntoCache(key: string, entry: CacheEntry): void {
+    const size = entry.audio.length;
+    if (size > TTS_LRU_MAX_BYTES) return;
+
+    const existing = this.cache.get(key);
+    if (existing) {
+      this.cacheTotalBytes -= existing.audio.length;
+      this.cache.delete(key);
+    }
+
+    while (
+      this.cache.size >= TTS_LRU_MAX_ENTRIES ||
+      this.cacheTotalBytes + size > TTS_LRU_MAX_BYTES
+    ) {
+      const oldestKey = this.cache.keys().next().value;
+      if (oldestKey === undefined) break;
+      const oldest = this.cache.get(oldestKey);
+      this.cache.delete(oldestKey);
+      if (oldest) {
+        this.cacheTotalBytes -= oldest.audio.length;
+      }
+    }
+
+    this.cache.set(key, entry);
+    this.cacheTotalBytes += size;
+  }
+
+  private createTimeoutSignal(timeoutSeconds: number, external?: AbortSignal): {
+    signal: AbortSignal;
+    cleanup: () => void;
+  } {
+    const controller = new AbortController();
+    const timer = setTimeout(() => {
+      controller.abort(new Error(`TTS 上游请求超时 (${timeoutSeconds}s)`));
+    }, Math.max(5, timeoutSeconds) * 1000);
+    if (typeof timer.unref === "function") timer.unref();
+
+    const onExternalAbort = () => {
+      controller.abort(external?.reason ?? new Error("TTS 请求已取消"));
+    };
+    if (external) {
+      if (external.aborted) {
+        onExternalAbort();
+      } else {
+        external.addEventListener("abort", onExternalAbort, { once: true });
+      }
+    }
+
+    return {
+      signal: controller.signal,
+      cleanup: () => {
+        clearTimeout(timer);
+        if (external) {
+          external.removeEventListener("abort", onExternalAbort);
+        }
+      },
+    };
+  }
+
+  private async synthesizeDashScopeChunk(
+    cfg: TtsConfig,
+    req: {
+      text: string;
+      voice: string;
+      speechRate: number;
+      format: TtsAudioFormat;
+      signal?: AbortSignal;
+    },
+  ): Promise<Buffer> {
+    const endpoint = resolveDashScopeTtsUrl(cfg.baseUrl);
+    const { signal, cleanup } = this.createTimeoutSignal(cfg.requestTimeoutSeconds, req.signal);
+
+    try {
+      const res = await this.fetchImpl(endpoint, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${cfg.apiKey}`,
+          "Content-Type": "application/json",
+          "X-DashScope-SSE": "enable",
+        },
+        body: JSON.stringify({
+          model: cfg.model,
+          input: {
+            text: req.text,
+            voice: req.voice,
+            format: req.format,
+            sample_rate: cfg.sampleRate,
+            speech_rate: req.speechRate,
+          },
+        }),
+        signal,
+      });
+
+      if (!res.ok) {
+        const errText = redactSensitiveText(await res.text().catch(() => ""), 280);
+        throw new AppError(
+          502,
+          "TTS_UPSTREAM_ERROR",
+          `DashScope 语音合成失败 (HTTP ${res.status})${errText ? `: ${errText}` : ""}`,
+        );
+      }
+
+      const contentType = (res.headers.get("content-type") ?? "").toLowerCase();
+      if (contentType.startsWith("audio/") || contentType.includes("application/octet-stream")) {
+        const audio = await responseToBufferWithMediaLimit(res, "DashScope TTS 音频");
+        if (audio.length === 0) {
+          throw new AppError(502, "TTS_UPSTREAM_ERROR", "DashScope 返回空音频流");
+        }
+        return audio;
+      }
+
+      const rawBody = await res.text();
+      if (contentType.includes("text/event-stream") || /^\s*(?:id:|event:|data:)/m.test(rawBody)) {
+        return await this.parseDashScopeSse(rawBody, cfg.requestTimeoutSeconds, req.signal);
+      }
+
+      return await this.parseDashScopeJson(rawBody, cfg.requestTimeoutSeconds, req.signal);
+    } catch (err) {
+      if (err instanceof AppError) throw err;
+      throw new AppError(
+        502,
+        "TTS_UPSTREAM_ERROR",
+        `DashScope 语音合成上游异常: ${redactSensitiveText(String(err), 240)}`,
+      );
+    } finally {
+      cleanup();
+    }
+  }
+
+  private async parseDashScopeSse(
+    rawBody: string,
+    timeoutSeconds: number,
+    externalSignal?: AbortSignal,
+  ): Promise<Buffer> {
+    const audioChunks: Buffer[] = [];
+    let totalBytes = 0;
+    let fallbackUrl: string | null = null;
+
+    const lines = rawBody.replace(/\r\n/g, "\n").split("\n");
+    for (const line of lines) {
+      if (!line.startsWith("data:")) continue;
+      const payloadText = line.slice(5).trim();
+      if (!payloadText || payloadText === "[DONE]") continue;
+
+      let parsed: Record<string, unknown>;
+      try {
+        parsed = JSON.parse(payloadText) as Record<string, unknown>;
+      } catch {
+        continue;
+      }
+
+      const errCode = parsed.code;
+      const errMsg = typeof parsed.message === "string" ? parsed.message.trim() : "";
+      const hasErrorCode =
+        (typeof errCode === "string" && errCode.trim() !== "" && errCode.trim() !== "200" && errCode.trim() !== "0") ||
+        (typeof errCode === "number" && errCode !== 200 && errCode !== 0);
+
+      if (hasErrorCode) {
+        throw new AppError(
+          502,
+          "TTS_UPSTREAM_ERROR",
+          `DashScope SSE 错误 (${String(errCode)}): ${redactSensitiveText(errMsg || "未知上游错误", 240)}`,
+        );
+      }
+
+      const output = parsed.output as Record<string, unknown> | undefined;
+      const audio = output?.audio as Record<string, unknown> | undefined;
+      if (typeof audio?.data === "string" && audio.data.length > 0) {
+        const decoded = Buffer.from(audio.data, "base64");
+        totalBytes += decoded.length;
+        if (totalBytes > TTS_MAX_AUDIO_BYTES) {
+          throw new AppError(502, "TTS_UPSTREAM_ERROR", "DashScope 音频流超过 25MB 安全上限");
+        }
+        audioChunks.push(decoded);
+      }
+      if (typeof audio?.url === "string" && audio.url.trim()) {
+        fallbackUrl = audio.url.trim();
+      }
+    }
+
+    if (audioChunks.length > 0) {
+      return audioChunks.length === 1 ? audioChunks[0]! : Buffer.concat(audioChunks);
+    }
+    if (fallbackUrl) {
+      return await this.fetchAudioUrlWithGuard(fallbackUrl, timeoutSeconds, externalSignal);
+    }
+
+    throw new AppError(502, "TTS_UPSTREAM_ERROR", "DashScope SSE 流未返回有效音频数据");
+  }
+
+  private async parseDashScopeJson(
+    rawBody: string,
+    timeoutSeconds: number,
+    externalSignal?: AbortSignal,
+  ): Promise<Buffer> {
+    let parsed: Record<string, unknown>;
+    try {
+      parsed = JSON.parse(rawBody) as Record<string, unknown>;
+    } catch {
+      throw new AppError(502, "TTS_UPSTREAM_ERROR", "DashScope 返回非法的 JSON 响应");
+    }
+
+    const errCode = parsed.code;
+    const errMsg = typeof parsed.message === "string" ? parsed.message.trim() : "";
+    const hasErrorCode =
+      (typeof errCode === "string" && errCode.trim() !== "" && errCode.trim() !== "200" && errCode.trim() !== "0") ||
+      (typeof errCode === "number" && errCode !== 200 && errCode !== 0);
+
+    if (hasErrorCode) {
+      throw new AppError(
+        502,
+        "TTS_UPSTREAM_ERROR",
+        `DashScope 语音合成报错 (${String(errCode)}): ${redactSensitiveText(errMsg || "未知上游错误", 240)}`,
+      );
+    }
+
+    const output = parsed.output as Record<string, unknown> | undefined;
+    const audio = output?.audio as Record<string, unknown> | undefined;
+
+    if (typeof audio?.data === "string" && audio.data.length > 0) {
+      const decoded = Buffer.from(audio.data, "base64");
+      assertBufferWithinMediaSizeLimit(decoded, "DashScope 音频");
+      if (decoded.length > 0) return decoded;
+    }
+
+    if (typeof audio?.url === "string" && audio.url.trim()) {
+      return await this.fetchAudioUrlWithGuard(audio.url.trim(), timeoutSeconds, externalSignal);
+    }
+
+    throw new AppError(502, "TTS_UPSTREAM_ERROR", "DashScope 响应中缺少 output.audio 数据或链接");
+  }
+
+  private async fetchAudioUrlWithGuard(
+    audioUrl: string,
+    timeoutSeconds: number,
+    externalSignal?: AbortSignal,
+  ): Promise<Buffer> {
+    let parsed: URL;
+    try {
+      parsed = new URL(audioUrl);
+    } catch {
+      throw new AppError(502, "TTS_UPSTREAM_ERROR", "DashScope 返回非法的音频下载地址");
+    }
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      throw new AppError(502, "TTS_UPSTREAM_ERROR", "DashScope 音频下载地址协议不受支持");
+    }
+
+    const { signal, cleanup } = this.createTimeoutSignal(timeoutSeconds, externalSignal);
+    try {
+      const res = await this.fetchImpl(audioUrl, { method: "GET", signal });
+      if (!res.ok) {
+        throw new AppError(502, "TTS_UPSTREAM_ERROR", `下载 DashScope 音频失败 (HTTP ${res.status})`);
+      }
+      const buf = await responseToBufferWithMediaLimit(res, "DashScope 音频下载");
+      if (buf.length === 0) {
+        throw new AppError(502, "TTS_UPSTREAM_ERROR", "下载的 DashScope 音频为空");
+      }
+      return buf;
+    } catch (err) {
+      if (err instanceof AppError) throw err;
+      throw new AppError(
+        502,
+        "TTS_UPSTREAM_ERROR",
+        `下载 DashScope 音频异常: ${redactSensitiveText(String(err), 200)}`,
+      );
+    } finally {
+      cleanup();
+    }
+  }
+
+  private async synthesizeOpenAiChunk(
+    cfg: TtsConfig,
+    req: {
+      text: string;
+      voice: string;
+      speechRate: number;
+      format: TtsAudioFormat;
+      signal?: AbortSignal;
+    },
+  ): Promise<Buffer> {
+    const endpoint = resolveOpenAiTtsUrl(cfg.baseUrl);
+    const { signal, cleanup } = this.createTimeoutSignal(cfg.requestTimeoutSeconds, req.signal);
+
+    try {
+      const res = await this.fetchImpl(endpoint, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${cfg.apiKey}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          model: cfg.model,
+          input: req.text,
+          voice: req.voice,
+          response_format: req.format,
+          speed: req.speechRate,
+        }),
+        signal,
+      });
+
+      if (!res.ok) {
+        const errText = redactSensitiveText(await res.text().catch(() => ""), 280);
+        throw new AppError(
+          502,
+          "TTS_UPSTREAM_ERROR",
+          `OpenAI TTS 合成失败 (HTTP ${res.status})${errText ? `: ${errText}` : ""}`,
+        );
+      }
+
+      const audio = await responseToBufferWithMediaLimit(res, "OpenAI TTS 音频");
+      if (audio.length === 0) {
+        throw new AppError(502, "TTS_UPSTREAM_ERROR", "OpenAI TTS 返回空音频流");
+      }
+      return audio;
+    } catch (err) {
+      if (err instanceof AppError) throw err;
+      throw new AppError(
+        502,
+        "TTS_UPSTREAM_ERROR",
+        `OpenAI TTS 上游异常: ${redactSensitiveText(String(err), 240)}`,
+      );
+    } finally {
+      cleanup();
+    }
+  }
+
+  private async synthesizeViaLegacyHook(hookPath: string, text: string): Promise<Buffer> {
+    const tmpDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "hub-tts-hook-"));
+    try {
+      await fs.promises.chmod(tmpDir, 0o700).catch(() => {});
+      const mp3Path = path.join(tmpDir, "out.mp3");
+      await execFileText("/bin/bash", [hookPath, text, mp3Path], { timeout: 30_000 });
+      const buf = await fs.promises.readFile(mp3Path);
+      if (buf.length === 0) {
+        throw new AppError(502, "TTS_UPSTREAM_ERROR", "TTS Hook 生成了空音频文件");
+      }
+      return buf;
+    } catch (err) {
+      if (err instanceof AppError) throw err;
+      throw new AppError(
+        502,
+        "TTS_UPSTREAM_ERROR",
+        `TTS Hook 执行失败: ${redactSensitiveText(String(err), 240)}`,
+      );
+    } finally {
+      await fs.promises.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+    }
   }
 }

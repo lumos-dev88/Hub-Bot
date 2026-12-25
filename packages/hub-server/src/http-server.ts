@@ -16,6 +16,7 @@ import { handleActionRoutes } from "./routes/actions.js";
 import { handleTodoRoutes } from "./routes/todos.js";
 import { handleEventRoutes } from "./routes/events.js";
 import { handleSettingsRoutes } from "./routes/settings.js";
+import { handleTtsRoutes } from "./routes/tts.js";
 import { getBotManager, type BotRuntimeManager } from "./bots/manager.js";
 import { handleBotMcpRequest } from "./mcp/mcp-endpoint.js";
 import {
@@ -170,6 +171,9 @@ export function startHttpServer(
 
         const settingsRes = await handleSettingsRoutes(req, routePath, manager, requestId);
         if (settingsRes) return finish(settingsRes);
+
+        const ttsRes = await handleTtsRoutes(req, routePath, manager, requestId);
+        if (ttsRes) return finish(ttsRes);
 
         const eventsRes = handleEventRoutes(req, routePath, manager, requestId);
         if (eventsRes) return finish(eventsRes);

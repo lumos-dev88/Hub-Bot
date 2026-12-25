@@ -11,11 +11,14 @@ import {
   Clock,
   Copy,
   FileText,
+  Loader2,
   Mail,
   Megaphone,
   Reply,
   RotateCcw,
   SearchCheck,
+  Square,
+  Volume2,
   X,
 } from "lucide-react";
 import { useCopyToClipboard } from "@/hooks/use-copy-to-clipboard";
@@ -31,6 +34,11 @@ import {
 } from "./messageClassification";
 import { StreamingMarkdown } from "./StreamingMarkdown";
 import { LiveTurnWorkBar, SettledTurnWorkBar } from "./TurnWorkAccordion";
+import {
+  formatAudioTime,
+  useIsTtsMessageActive,
+  useTtsMessageState,
+} from "./useTtsPlayer";
 
 function formatUserDisplayText(message: BotMessage): string {
   const parts: string[] = [];
@@ -140,10 +148,97 @@ export interface TranscriptMessageRowProps {
   canRetry?: boolean;
   isLatestAssistant?: boolean;
   onRetry?: (messageId: string) => void;
+  onOpenTtsSettings?: () => void;
   chainTaskId?: string;
   chainStart?: boolean;
   chainConnectsPrev?: boolean;
   chainConnectsNext?: boolean;
+}
+
+function MessageSpeakControl({
+  messageId,
+  text,
+  onOpenTtsSettings,
+}: {
+  messageId: string;
+  text: string;
+  onOpenTtsSettings?: () => void;
+}) {
+  const {
+    isActive: isMine,
+    status: myStatus,
+    currentTime,
+    duration,
+    errorMessage,
+    errorCode,
+    toggleSpeak,
+  } = useTtsMessageState(messageId);
+
+  return (
+    <span className="inline-flex items-center gap-1.5">
+      <button
+        type="button"
+        title={
+          myStatus === "playing"
+            ? "停止朗读"
+            : myStatus === "loading"
+              ? "取消语音合成"
+              : "朗读回复"
+        }
+        aria-label={
+          myStatus === "playing"
+            ? "停止朗读"
+            : myStatus === "loading"
+              ? "取消语音合成"
+              : "朗读回复"
+        }
+        onClick={() => toggleSpeak(messageId, text)}
+        className={`inline-flex items-center gap-1 rounded-full transition-colors ${
+          myStatus === "playing"
+            ? "bg-[#EEF5FE] px-2 py-0.5 font-medium text-[#0066CC] hover:bg-[#DCEBFC]"
+            : myStatus === "loading"
+              ? "bg-[#F5F5F7] px-2 py-0.5 text-[#424245] hover:bg-[#E8E8ED]"
+              : "rounded-md px-1.5 py-1 hover:bg-[#F5F5F7] hover:text-[#1D1D1F]"
+        }`}
+      >
+        {myStatus === "loading" ? (
+          <>
+            <Loader2 className="size-3 animate-spin text-[#0071E3]" />
+            <span>合成中</span>
+          </>
+        ) : myStatus === "playing" ? (
+          <>
+            <Square className="size-2.5 fill-current" />
+            <span>停止</span>
+            {duration > 0 && (
+              <span className="tabular-nums opacity-80">
+                {formatAudioTime(currentTime)} / {formatAudioTime(duration)}
+              </span>
+            )}
+          </>
+        ) : (
+          <Volume2 className="size-3.5" />
+        )}
+      </button>
+
+      {isMine && myStatus === "error" && errorMessage && (
+        <span className="inline-flex items-center gap-1 text-[11px] text-[#D70015]">
+          <span className="max-w-[240px] truncate" title={errorMessage}>
+            {errorMessage}
+          </span>
+          {errorCode === "TTS_NOT_CONFIGURED" && onOpenTtsSettings && (
+            <button
+              type="button"
+              onClick={onOpenTtsSettings}
+              className="shrink-0 font-medium text-[#0066CC] underline-offset-2 hover:underline"
+            >
+              去配置
+            </button>
+          )}
+        </span>
+      )}
+    </span>
+  );
 }
 
 /**
@@ -155,6 +250,7 @@ export const TranscriptMessageRow = memo(function TranscriptMessageRow({
   canRetry = false,
   isLatestAssistant = false,
   onRetry,
+  onOpenTtsSettings,
   chainTaskId,
   chainStart = false,
   chainConnectsPrev = false,
@@ -163,6 +259,7 @@ export const TranscriptMessageRow = memo(function TranscriptMessageRow({
   const { isCopied, copyToClipboard } = useCopyToClipboard();
   const [expanded, setExpanded] = useState(false);
   const [lightboxImage, setLightboxImage] = useState<BotMessageImage | null>(null);
+  const isActiveTtsRow = useIsTtsMessageActive(message.id);
 
   useEffect(() => {
     if (!lightboxImage) return;
@@ -609,11 +706,11 @@ export const TranscriptMessageRow = memo(function TranscriptMessageRow({
           <StreamingMarkdown content={answerText} streaming={false} />
         ) : null}
 
-        {/* Quiet bottom control bar: always visible on latest assistant turn, hover-reveal on history */}
+        {/* Quiet bottom control bar: always visible on latest assistant turn or active TTS playback, hover-reveal on history */}
         {!isError && (
           <div
-            className={`mt-2 flex items-center gap-1.5 text-[11.5px] text-[#86868B] transition-opacity duration-150 ${
-              isLatestAssistant
+            className={`mt-2 flex flex-wrap items-center gap-1.5 text-[11.5px] text-[#86868B] transition-opacity duration-150 ${
+              isLatestAssistant || isActiveTtsRow
                 ? "opacity-100"
                 : "opacity-0 focus-within:opacity-100 group-hover/bot-row:opacity-100"
             }`}
@@ -631,6 +728,13 @@ export const TranscriptMessageRow = memo(function TranscriptMessageRow({
                   <Copy className="size-3.5" />
                 )}
               </button>
+            )}
+            {answerText && (
+              <MessageSpeakControl
+                messageId={message.id}
+                text={answerText}
+                onOpenTtsSettings={onOpenTtsSettings}
+              />
             )}
             {canRetry && onRetry && (
               <button

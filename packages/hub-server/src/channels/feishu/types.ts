@@ -3,6 +3,7 @@
  */
 
 import type { FeishuBotCredentials } from "../../bots/types.js";
+import type { TtsService } from "../../services/tts.js";
 import type { ChannelInboundCallback } from "../contract.js";
 
 export type FeishuReceiveIdType = "chat_id" | "open_id" | "union_id";
@@ -93,4 +94,6 @@ export interface BotFeishuRunnerOptions {
   sendRetryDelayMs?: number;
   /** Optional Hub emergency lock predicate; blocks outbound sendText/sendFile when true. */
   isLocked?: () => boolean;
+  /** Optional built-in TTS engine for `sendVoice`. */
+  tts?: TtsService;
 }

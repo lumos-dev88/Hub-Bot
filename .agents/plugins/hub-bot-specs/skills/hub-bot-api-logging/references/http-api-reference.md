@@ -270,6 +270,17 @@ interface BotRuntimeView {
 | `GET /api/bots/:botId/handoffs` | Query: `?limit=20`（纯只读，零建目录） | `200` → `{ botId, pendingHandoffId?, handoffs: BotHandoffSummary[] }` |
 | `GET /api/bots/:botId/handoffs/:handoffId` | 无（不存在返回 `404 HANDOFF_NOT_FOUND`） | `200` → `{ handoff: BotHandoffRecord }` |
 
+### 3.9 语音合成引擎（TTS）配置与朗读 (`/api/settings/tts` & `/api/tts/*`, `HUB-13`)
+
+配置原子持久化于 `<HUB_BOT_DIR>/tts-config.json`（`0600` 权限，纯只读绝不自动创建；`apiKey` 永远脱敏为 `hasApiKey` + `apiKeyPreview`）。支持阿里云百炼 DashScope `SpeechSynthesizer`（自动从 `/compatible-mode/v1` 推导，SSE base64 拼接）与标准 OpenAI `/audio/speech` 双协议，向下兼容旧 `HUB_BOT_TTS_HOOK`。
+
+| 方法与路径 | 请求参数 / Body | 状态码与 Response `data` / Body |
+| :--- | :--- | :--- |
+| `GET /api/settings/tts` | 无（纯只读，零建文件） | `200` → `{ tts: RedactedTtsConfig, presets: TtsVoicePreset[], ready: boolean, fallbackHookConfigured: boolean }` |
+| `PUT /api/settings/tts` | `{ enabled?, providerType?: "dashscope" \| "openai", baseUrl?, apiKey?, clearApiKey?, model?, voice?, speechRate? (0.5..2.0), sampleRate?, requestTimeoutSeconds? }`（`423 HUB_LOCKED` 保护；`apiKey` 留空/省略保留既有密钥，保存时清空服务端 LRU 缓存） | `200` → `{ tts: RedactedTtsConfig, presets, ready, fallbackHookConfigured }` |
+| `POST /api/tts/speak` | `{ text (1..6000), voice?, speechRate? }`（内置 Markdown 清洗、≤450 字自然句分段拼接与 40 条/32MB LRU 缓存；未配置返回 `503 TTS_NOT_CONFIGURED`，上游失败返回 `502 TTS_UPSTREAM_ERROR`） | `200` → `audio/mpeg` 二进制流（附 `X-Request-Id`、`X-TTS-Cached: 0\|1`、`X-TTS-Voice`、`Content-Length`、`Cache-Control`） |
+| `POST /api/tts/test` | `{ text?, voice?, speechRate? }`（可选空体，默认试听句，`skipCache: true` 直连验证上游连通性） | `200` → `audio/mpeg` 二进制流（`Cache-Control: no-store`） |
+
 ## 4. SSE、WebSocket 与 Streamable HTTP MCP 协议
 
 1. **对话 SSE (`POST /api/bots/:botId/chat/stream`)**：
