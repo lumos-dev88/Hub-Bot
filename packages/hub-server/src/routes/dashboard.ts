@@ -1,10 +1,58 @@
 import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
-import { getHubDir } from "../core/config.js";
-import { apiError, apiErrorFromUnknown, apiOk, optionalString, parseJsonObject, resolveRequestId } from "../core/http.js";
+import { getConfigFile, getHubDir } from "../core/config.js";
+import { apiError, apiErrorFromUnknown, apiOk, resolveRequestId } from "../core/http.js";
+import { nullishToUndefined, parseBodyWithSchema, z } from "../core/schema.js";
 
 const DASHBOARD_AUTH_COOKIE = "hub_bot_dashboard";
+const DASHBOARD_COOKIE_MAX_AGE_SECONDS = 30 * 24 * 60 * 60; // 30 days
+const DEFAULT_DASHBOARD_USERNAME = "admin";
+const DEFAULT_DASHBOARD_PASSWORD = "admin";
+
+const DashboardAuthBodySchema = z.object({
+  username: nullishToUndefined(z.string({ error: "字段 username 必须是字符串" })),
+  password: nullishToUndefined(z.string({ error: "字段 password 必须是字符串" })),
+  token: nullishToUndefined(z.string({ error: "字段 token 必须是字符串" })),
+});
+
+export interface DashboardCredentials {
+  username: string;
+  password: string;
+}
+
+export function resolveDashboardCredentials(): DashboardCredentials {
+  const envUser = process.env.HUB_DASHBOARD_USERNAME?.trim();
+  const envPass = process.env.HUB_DASHBOARD_PASSWORD?.trim();
+  if (envUser && envPass) {
+    return { username: envUser, password: envPass };
+  }
+  try {
+    const configFile = getConfigFile();
+    if (fs.existsSync(configFile)) {
+      const parsed = JSON.parse(fs.readFileSync(configFile, "utf-8")) as {
+        dashboardAuth?: { username?: unknown; password?: unknown };
+      } | null;
+      const cfgUser = typeof parsed?.dashboardAuth?.username === "string" ? parsed.dashboardAuth.username.trim() : "";
+      const cfgPass = typeof parsed?.dashboardAuth?.password === "string" ? parsed.dashboardAuth.password.trim() : "";
+      if (cfgUser && cfgPass) {
+        return { username: cfgUser, password: cfgPass };
+      }
+    }
+  } catch {
+    // fall back to default credentials
+  }
+  return {
+    username: DEFAULT_DASHBOARD_USERNAME,
+    password: DEFAULT_DASHBOARD_PASSWORD,
+  };
+}
+
+function safeEqualSecret(a: string, b: string): boolean {
+  const digestA = crypto.createHash("sha256").update(a, "utf-8").digest();
+  const digestB = crypto.createHash("sha256").update(b, "utf-8").digest();
+  return crypto.timingSafeEqual(digestA, digestB);
+}
 
 const DASHBOARD_MIME_TYPES: Record<string, string> = {
   ".html": "text/html",
@@ -17,8 +65,11 @@ const DASHBOARD_MIME_TYPES: Record<string, string> = {
   ".woff": "font/woff",
 };
 
-function dashboardAuthDigest(apiToken: string): string {
-  return crypto.createHash("sha256").update(`hub-bot-dashboard:${apiToken}`).digest("hex");
+function dashboardAuthDigest(apiToken: string, creds: DashboardCredentials = resolveDashboardCredentials()): string {
+  return crypto
+    .createHash("sha256")
+    .update(`hub-bot-dashboard:${apiToken}:${creds.username}:${creds.password}`)
+    .digest("hex");
 }
 
 function getDashboardDirCandidates(): string[] {
@@ -39,9 +90,15 @@ export function hasDashboardSession(req: Request, apiToken: string): boolean {
   for (const chunk of raw.split(";")) {
     const [name, ...rest] = chunk.trim().split("=");
     if (!name) continue;
-    parsed[name] = decodeURIComponent(rest.join("="));
+    try {
+      parsed[name] = decodeURIComponent(rest.join("="));
+    } catch {
+      parsed[name] = rest.join("=");
+    }
   }
-  return parsed[DASHBOARD_AUTH_COOKIE] === dashboardAuthDigest(apiToken);
+  const provided = parsed[DASHBOARD_AUTH_COOKIE] ?? "";
+  if (!provided) return false;
+  return safeEqualSecret(provided, dashboardAuthDigest(apiToken));
 }
 
 function resolveDashboardDir(): string | null {
@@ -110,20 +167,37 @@ export async function handleDashboardAuth(
     );
   }
   try {
-    const body = await parseJsonObject(req);
-    const token = (optionalString(body, "token") ?? "").trim();
-    if (!token) {
-      return apiError(requestId, 400, "VALIDATION_ERROR", "缺少 API Token", { field: "token" });
+    const body = await parseBodyWithSchema(req, DashboardAuthBodySchema);
+    const username = (body.username ?? "").trim();
+    const password = body.password ?? "";
+    const token = (body.token ?? "").trim();
+
+    const creds = resolveDashboardCredentials();
+    const hasPasswordInput = body.username !== undefined || body.password !== undefined;
+
+    if (hasPasswordInput) {
+      if (!username || !password) {
+        return apiError(requestId, 400, "VALIDATION_ERROR", "请输入用户名和密码", {
+          field: !username ? "username" : "password",
+        });
+      }
+      if (!safeEqualSecret(username, creds.username) || !safeEqualSecret(password, creds.password)) {
+        return apiError(requestId, 401, "UNAUTHORIZED", "用户名或密码不正确");
+      }
+    } else if (token) {
+      if (!safeEqualSecret(token, apiToken)) {
+        return apiError(requestId, 401, "UNAUTHORIZED", "API Token 不正确");
+      }
+    } else {
+      return apiError(requestId, 400, "VALIDATION_ERROR", "请输入用户名和密码", { field: "username" });
     }
-    if (token !== apiToken) {
-      return apiError(requestId, 401, "UNAUTHORIZED", "API Token 不正确");
-    }
+
     return apiOk(
       requestId,
       { authenticated: true, authRequired: false },
       {
         headers: {
-          "Set-Cookie": `${DASHBOARD_AUTH_COOKIE}=${dashboardAuthDigest(apiToken)}; Path=/; HttpOnly; SameSite=Strict`,
+          "Set-Cookie": `${DASHBOARD_AUTH_COOKIE}=${dashboardAuthDigest(apiToken, creds)}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${DASHBOARD_COOKIE_MAX_AGE_SECONDS}`,
         },
       },
     );

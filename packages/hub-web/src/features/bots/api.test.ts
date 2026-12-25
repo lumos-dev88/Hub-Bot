@@ -235,6 +235,9 @@ describe("Unified HTTP ApiEnvelope client contract", () => {
     const authRes = await authenticateDashboard("secret-token");
     expect(authRes).toEqual({ success: true, authRequired: true });
 
+    const passAuthRes = await authenticateDashboard({ username: "admin", password: "admin" });
+    expect(passAuthRes).toEqual({ success: true, authRequired: true });
+
     setDashboardBearerToken("secret-token");
     const loggedOut = await logoutDashboard();
     expect(loggedOut).toBe(true);

@@ -229,15 +229,21 @@ export async function fetchHealth(): Promise<HubHealthInfo | null> {
   }
 }
 
+export type DashboardAuthCredentials = string | { username: string; password: string };
+
 export async function authenticateDashboard(
-  token: string,
+  credentials: DashboardAuthCredentials,
 ): Promise<{ success: boolean; authRequired?: boolean; error?: string }> {
   try {
+    const payload =
+      typeof credentials === "string"
+        ? { token: credentials }
+        : { username: credentials.username, password: credentials.password };
     const res = await fetch(apiUrl("/dashboard-auth"), {
       method: "POST",
       headers: authHeaders({ "Content-Type": "application/json" }),
       credentials: credentialsMode(),
-      body: JSON.stringify({ token }),
+      body: JSON.stringify(payload),
     });
     const data = await unwrapApiResponse<DashboardAuthData>(res);
     if (data.authenticated) {

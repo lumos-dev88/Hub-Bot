@@ -104,7 +104,7 @@ export function startHttpServer(
         }
         const hasBearerToken = providedToken === apiToken;
         if (!hasBearerToken && !hasDashboardCookie) {
-          return finish(apiError(requestId, 401, "UNAUTHORIZED", "未授权访问，请提供有效的 API Token"));
+          return finish(apiError(requestId, 401, "UNAUTHORIZED", "未授权访问，请先登录控制台或提供有效的 API Token"));
         }
       }
 

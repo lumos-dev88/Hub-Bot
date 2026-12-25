@@ -63,7 +63,7 @@ export interface ApiErrorEnvelope {
 | `GET /health` | 公开 | 无 | `200` → `{ name, version, uptime, locked }` |
 | `GET /api/status` | 必需 | 无 | `200` → `{ hub: { name, version, pid, hubDir, uptime, memoryMb, startedAt, locked, lock }, bots: { total, running, items } }` |
 | `GET /api/logs` | 必需 | Query: `?botId=&level=&module=&requestId=&limit=100` | `200` → `{ logs: LogRecord[] }` |
-| `POST /api/dashboard-auth` | 免预先 | `{ token: string }` | `200` → `{ authenticated: true, authRequired: false }` + `Set-Cookie` |
+| `POST /api/dashboard-auth` | 免预先 | `{ username: string, password: string }`（默认 `admin`/`admin`，可通过 `HUB_DASHBOARD_USERNAME`/`HUB_DASHBOARD_PASSWORD` 或 `hub-config.json` `dashboardAuth` 覆盖）或兼容 `{ token: string }` | `200` → `{ authenticated: true, authRequired: false }` + 30 天 `HttpOnly` `Set-Cookie` |
 | `POST /api/dashboard-logout` | 免预先 | 无 | `200` → `{ authenticated: false }` + 清除 Cookie |
 | `POST /api/lock` | 必需 | 无 | `200` → `{ locked: true }` |
 | `POST /api/unlock` | 必需 | 无 | `200` → `{ locked: false }` |

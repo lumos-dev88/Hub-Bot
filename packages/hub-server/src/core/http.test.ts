@@ -109,6 +109,40 @@ describe("core/http.ts — unified envelope, requestId & HTTP server error contr
       expect(unauthBody.ok).toBe(false);
       expect(unauthBody.error.code).toBe("UNAUTHORIZED");
 
+      // 2b. Dashboard username/password auth (default admin/admin) sets 30-day HttpOnly cookie & authorizes /api/status
+      const badPassRes = await fetch(`${base}/api/dashboard-auth`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ username: "admin", password: "wrong-password" }),
+      });
+      expect(badPassRes.status).toBe(401);
+      expect(((await badPassRes.json()) as { error: { code: string } }).error.code).toBe("UNAUTHORIZED");
+
+      const passAuthRes = await fetch(`${base}/api/dashboard-auth`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ username: "admin", password: "admin" }),
+      });
+      expect(passAuthRes.status).toBe(200);
+      const setCookie = passAuthRes.headers.get("Set-Cookie") ?? "";
+      expect(setCookie).toContain("hub_bot_dashboard=");
+      expect(setCookie).toContain("HttpOnly");
+      expect(setCookie).toContain("Max-Age=2592000");
+
+      const cookiePair = setCookie.split(";")[0]!;
+      const cookieStatusRes = await fetch(`${base}/api/status`, {
+        headers: { Cookie: cookiePair },
+      });
+      expect(cookieStatusRes.status).toBe(200);
+
+      // Backward-compatible token login on /api/dashboard-auth still works
+      const tokenAuthRes = await fetch(`${base}/api/dashboard-auth`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ token: "tok_test_secret_123" }),
+      });
+      expect(tokenAuthRes.status).toBe(200);
+
       // 3. Authenticated /api/status returns camelCase hub + bots summary
       const authHeaders = {
         Authorization: "Bearer tok_test_secret_123",
