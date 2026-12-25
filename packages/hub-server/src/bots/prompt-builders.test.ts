@@ -1,0 +1,91 @@
+import { describe, expect, it } from "bun:test";
+import {
+  buildPassiveMailboxUpdatesBlock,
+  buildWorkspaceScopeBlock,
+  dirsOverlap,
+  isFileWriteToolName,
+} from "./prompt-builders.js";
+import {
+  appendReasoningBlock,
+  appendTextBlock,
+  finalizeTurnBlocks,
+  upsertToolBlock,
+} from "./turn-blocks.js";
+import type { BotMessageBlock } from "./types.js";
+
+describe("HUB-16 Wave 1 — prompt-builders & turn-blocks pure units", () => {
+  it("detects overlapping directories and file-write tool variants accurately", () => {
+    expect(dirsOverlap("/tmp/a/b", "/tmp/a")).toBe(true);
+    expect(dirsOverlap("/tmp/a", "/tmp/a/b")).toBe(true);
+    expect(dirsOverlap("/tmp/ab", "/tmp/a")).toBe(false);
+
+    expect(isFileWriteToolName("edit_file")).toBe(true);
+    expect(isFileWriteToolName("mcp__fs__write_file")).toBe(true);
+    expect(isFileWriteToolName("tools:apply_patch")).toBe(true);
+    expect(isFileWriteToolName("read_file")).toBe(false);
+    expect(isFileWriteToolName("")).toBe(false);
+  });
+
+  it("formats workspace scope and passive mailbox blocks cleanly", () => {
+    expect(buildWorkspaceScopeBlock([], false)).toBe("");
+    expect(buildWorkspaceScopeBlock([], false, "hint")).toContain('mode="global"');
+    expect(buildWorkspaceScopeBlock(["/tmp"], true)).toContain('mode="read_only"');
+
+    expect(buildPassiveMailboxUpdatesBlock([])).toBe("");
+    const passive = buildPassiveMailboxUpdatesBlock([
+      {
+        id: "m1",
+        ts: "2026-12-26T04:00:00.000Z",
+        fromBotId: "b1",
+        fromBotName: "hub后端",
+        fromTier: "worker",
+        toBotId: "b2",
+        toBotName: "架构师",
+        kind: "report",
+        subject: "已完成",
+        body: "测试全绿",
+        hopCount: 1,
+        status: "read",
+      },
+    ]);
+    expect(passive).toContain('<passive_mailbox_updates count="1">');
+    expect(passive).toContain("测试全绿");
+  });
+
+  it("merges consecutive reasoning/text blocks, closes reasoning on tool/text, and finalizes running tools", () => {
+    const blocks: BotMessageBlock[] = [];
+    appendReasoningBlock(blocks, "先思考 ", 100);
+    appendReasoningBlock(blocks, "再执行", 110);
+    upsertToolBlock(blocks, { toolId: "t1", name: "read_file", status: "running" }, 120);
+    upsertToolBlock(blocks, { toolId: "t1", name: "read_file", status: "done", durationMs: 30 }, 150);
+    upsertToolBlock(blocks, { toolId: "t2", name: "write_file", status: "running" }, 160);
+    appendTextBlock(blocks, "第一句。", 170);
+    appendTextBlock(blocks, "第二句。", 180);
+
+    const finalized = finalizeTurnBlocks(blocks, "error", 200);
+    expect(finalized).toHaveLength(4);
+    expect(finalized[0]).toEqual({
+      type: "reasoning",
+      text: "先思考 再执行",
+      startedAt: 100,
+      completedAt: 120,
+    });
+    expect(finalized[1]).toEqual({
+      type: "tool",
+      toolId: "t1",
+      name: "read_file",
+      status: "done",
+      durationMs: 30,
+    });
+    expect(finalized[2]).toEqual({
+      type: "tool",
+      toolId: "t2",
+      name: "write_file",
+      status: "error",
+    });
+    expect(finalized[3]).toEqual({
+      type: "text",
+      text: "第一句。第二句。",
+    });
+  });
+});
