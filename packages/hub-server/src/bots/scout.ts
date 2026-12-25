@@ -167,6 +167,70 @@ export class ScoutService {
     return this.configStore.getRedactedConfig();
   }
 
+  getAvailableProvidersForWorkspace(workspaceId: string): RedactedScoutConfig["providers"] {
+    const cfg = this.configStore.getRedactedConfig();
+    if (!cfg.enabled) return [];
+    const wsId = workspaceId.trim();
+    const allowRemote = Boolean(wsId) && cfg.allowRemoteWorkspaceIds.includes(wsId);
+    return cfg.providers.filter((p) => p.localOnly || allowRemote);
+  }
+
+  private resolveWorkspaceDefaultSummary(workspaceId: string): {
+    cfg: RedactedScoutConfig;
+    allowed: RedactedScoutConfig["providers"];
+    defaultLabel: string;
+  } | null {
+    const cfg = this.configStore.getRedactedConfig();
+    if (!cfg.enabled) return null;
+    const allowed = this.getAvailableProvidersForWorkspace(workspaceId);
+    if (allowed.length === 0) return null;
+    const def =
+      (cfg.defaultProvider ? allowed.find((p) => p.name === cfg.defaultProvider) : undefined) ??
+      allowed[0]!;
+    return {
+      cfg,
+      allowed,
+      defaultLabel: `${def.name}/${def.defaultModel}`,
+    };
+  }
+
+  buildMcpInstructions(workspaceId: string): string | undefined {
+    const info = this.resolveWorkspaceDefaultSummary(workspaceId);
+    if (!info) return undefined;
+    return (
+      `Hub-Bot 内置并发只读代码快筛引擎 hub-scout 已就绪（默认 ${info.defaultLabel}，全局共享 ${info.cfg.maxConcurrency} 槽）。` +
+      `面对陌生项目梳理、跨目录检索、调用链追踪或改动前影响面排查时，请主动优先调用 scout_run(tasks: [...]) 并行扇出定位` +
+      `（大范围梳理可传 waitMs: 0 后台运行，整批完成后自动回调唤醒，无需轮询；已知路径的单文件小改无需调用）。` +
+      `快筛结果仅作定位线索，动手改代码前请用本地读文件工具核对关键行。`
+    );
+  }
+
+  buildPromptHint(workspaceId: string): string | undefined {
+    const info = this.resolveWorkspaceDefaultSummary(workspaceId);
+    if (!info) return undefined;
+    return (
+      `【内置并发代码快筛可用 (hub-scout)】默认 ${info.defaultLabel} · 共享 ${info.cfg.maxConcurrency} 槽：` +
+      `做陌生目录梳理、多文件定位、调用链追踪或影响面排查时，请主动优先调用 hub-bot 的 scout_run(tasks:[...]) 并行只读快筛` +
+      `（比逐文件串行翻找更快；大扫描可传 waitMs: 0 后台跑完自动唤醒），单文件已知路径小改无需调用。`
+    );
+  }
+
+  buildScoutRunDescription(workspaceId: string): string {
+    const base =
+      "【主动优先使用】调用 Hub-Bot 内置并发只读代码快筛引擎，用于陌生项目梳理、多目录定位、调用链追踪与改动前影响面排查。" +
+      "支持单路（task）或批量并行扇出（tasks[]）及 waitMs 混合快等（默认 15000ms，传 0 立刻转后台并在整批完成时通过 <scout_results> 自动唤醒，无需轮询）。";
+    const info = this.resolveWorkspaceDefaultSummary(workspaceId);
+    if (!info) return base;
+    const catalog = info.allowed
+      .map((p) => {
+        const capTip = p.maxConcurrency ? `, 限${p.maxConcurrency}并发` : "";
+        const models = p.models.map((m) => (m.id === p.defaultModel ? `${m.id}(默认)` : m.id)).join(", ");
+        return `${p.name}[${p.localOnly ? "本地" : "公网"}${capTip}]: ${models}`;
+      })
+      .join(" | ");
+    return `${base} 当前共享 ${info.cfg.maxConcurrency} 槽，默认 ${info.defaultLabel}；本项目可用网关: ${catalog}`;
+  }
+
   saveConfig(input: Partial<ScoutConfig>): RedactedScoutConfig {
     const saved = this.configStore.saveConfig(input);
     this.gates.configure(saved.maxConcurrency, this.extractProviderLimits(saved));

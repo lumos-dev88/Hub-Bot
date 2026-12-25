@@ -495,4 +495,108 @@ describe("hub-scout end-to-end integration — conditional MCP, REST settings, a
       await manager.stopAll();
     }
   });
+
+  it("exposes workspace-scoped MCP initialize.instructions, dynamic scout_run catalog, and 1-line workspace_scope proactive hint", async () => {
+    const hubDir = makeTempDir("hub-scout-prompt-");
+    const repoDir = makeTempDir("hub-scout-prompt-repo-");
+    const store = new BotStore(hubDir);
+    const wsOpen = store.createWorkspace({ name: "OpenWS", rootDir: repoDir });
+
+    const seenPrompts: string[] = [];
+    const manager = new BotRuntimeManager({
+      store,
+      createAdapter: () => ({
+        framework: "custom",
+        start: async () => {},
+        stop: async () => {},
+        interrupt: async () => {},
+        health: () => ({ ok: true, status: "running" as const }),
+        sendPrompt: async (input: PromptInput) => {
+          seenPrompts.push(input.text);
+          return { finalText: "ok" };
+        },
+      }),
+      log: () => {},
+      logError: () => {},
+    });
+
+    try {
+      const botPrivate = store.createBot({
+        workspaceId: store.defaultWorkspaceId(),
+        name: "PrivateBot",
+        tier: "worker",
+        framework: "custom",
+        frameworkConfig: { workingDir: repoDir },
+      });
+      const botOpen = store.createBot({
+        workspaceId: wsOpen.id,
+        name: "OpenBot",
+        tier: "worker",
+        framework: "custom",
+        frameworkConfig: { workingDir: repoDir },
+      });
+
+      // 1. Unconfigured: initialize has NO instructions, normal prompt has NO scout hint
+      const initBefore = await mcpPost(manager, botPrivate.id, { jsonrpc: "2.0", id: 1, method: "initialize" });
+      expect((initBefore.result as Record<string, unknown>).instructions).toBeUndefined();
+      await manager.dispatchPrompt(botPrivate.id, "hello", "dashboard", "user");
+      expect(seenPrompts.at(-1)).toContain("hello");
+      expect(seenPrompts.at(-1)).not.toContain("内置并发代码快筛可用");
+
+      // 2. Configure local + remote (remote allowed ONLY for wsOpen)
+      manager.scout.saveConfig({
+        enabled: true,
+        defaultProvider: "cloud",
+        maxConcurrency: 12,
+        allowRemoteWorkspaceIds: [wsOpen.id],
+        providers: [
+          {
+            name: "home",
+            baseUrl: "http://127.0.0.1:8080/v1",
+            defaultModel: "deepseek-flash",
+            models: [{ id: "deepseek-flash" }],
+            localOnly: true,
+          },
+          {
+            name: "cloud",
+            baseUrl: "https://api.example.com/v1",
+            defaultModel: "longcat-2.5",
+            models: [{ id: "longcat-2.5" }],
+            localOnly: false,
+          },
+        ],
+      });
+
+      // Private workspace only sees `home` (never `cloud`) in initialize.instructions and scout_run description
+      const initPrivate = await mcpPost(manager, botPrivate.id, { jsonrpc: "2.0", id: 2, method: "initialize" });
+      const instrPrivate = String((initPrivate.result as Record<string, unknown>).instructions ?? "");
+      expect(instrPrivate).toContain("scout_run");
+      expect(instrPrivate).toContain("home/deepseek-flash");
+      expect(instrPrivate).not.toContain("cloud/longcat-2.5");
+
+      const listPrivate = await mcpPost(manager, botPrivate.id, { jsonrpc: "2.0", id: 3, method: "tools/list" });
+      const runToolPrivate = ((listPrivate.result as { tools: Array<{ name: string; description: string }> }).tools).find(
+        (t) => t.name === "scout_run",
+      )!;
+      expect(runToolPrivate.description).toContain("主动优先使用");
+      expect(runToolPrivate.description).toContain("home[本地]");
+      expect(runToolPrivate.description).not.toContain("cloud[公网]");
+
+      // Open workspace sees `cloud` as default
+      const initOpen = await mcpPost(manager, botOpen.id, { jsonrpc: "2.0", id: 4, method: "initialize" });
+      const instrOpen = String((initOpen.result as Record<string, unknown>).instructions ?? "");
+      expect(instrOpen).toContain("cloud/longcat-2.5");
+      expect(instrOpen).toContain("12 槽");
+
+      // Normal dashboard turn gets 1-line proactive scout hint; `"scout"` callback turn does NOT redundantly inject it
+      await manager.dispatchPrompt(botOpen.id, "帮我梳理代码结构", "dashboard", "user");
+      expect(seenPrompts.at(-1)).toContain("内置并发代码快筛可用 (hub-scout)");
+      expect(seenPrompts.at(-1)).toContain("scout_run");
+
+      await manager.dispatchPrompt(botOpen.id, "<scout_results />", "scout", "hub-scout");
+      expect(seenPrompts.at(-1)).not.toContain("内置并发代码快筛可用 (hub-scout)");
+    } finally {
+      await manager.stopAll();
+    }
+  });
 });

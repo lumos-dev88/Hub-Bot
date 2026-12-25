@@ -147,22 +147,28 @@ function dirsOverlap(dirA: string, dirB: string): boolean {
   return a === b || a.startsWith(`${b}${path.sep}`) || b.startsWith(`${a}${path.sep}`);
 }
 
-export function buildWorkspaceScopeBlock(editableDirs: string[], readOnlyScope: boolean): string {
+export function buildWorkspaceScopeBlock(
+  editableDirs: string[],
+  readOnlyScope: boolean,
+  scoutHint?: string,
+): string {
+  const hintLine = scoutHint?.trim() ? `\n${scoutHint.trim()}` : "";
   if (readOnlyScope) {
     return (
       `<workspace_scope mode="read_only">\n` +
-      `【工作目录边界契约】本轮来自只读协同咨询（consult）。仅允许回答问题与只读查阅代码，严禁创建、修改或删除任何文件。\n` +
+      `【工作目录边界契约】本轮来自只读协同咨询（consult）。仅允许回答问题与只读查阅代码，严禁创建、修改或删除任何文件。${hintLine}\n` +
       `</workspace_scope>`
     );
   }
   if (editableDirs.length === 0) {
-    return "";
+    if (!hintLine) return "";
+    return `<workspace_scope mode="global">${hintLine}\n</workspace_scope>`;
   }
   const lines = editableDirs.map((d) => `- ${resolveWorkingDir(d)}`).join("\n");
   return (
     `<workspace_scope mode="guided_dirs" count="${editableDirs.length}">\n` +
     `【当前引导工作目录】用户当前勾选了以下文件夹作为本轮开发与修正的聚焦范围（增减目录不会重置你的会话记忆）：\n` +
-    `${lines}\n` +
+    `${lines}${hintLine}\n` +
     `</workspace_scope>`
   );
 }
@@ -1910,7 +1916,11 @@ export class BotRuntimeManager {
       const editableDirs = [...new Set(rawSelectedDirs.map((d) => resolveWorkingDir(d)).filter(Boolean))];
       // Empty folder selection = full global access (NOT read-only); only explicit `options.readOnlyScope` (e.g. `consult`) restricts writes
       const readOnlyScope = Boolean(options?.readOnlyScope);
-      const scopeBlock = buildWorkspaceScopeBlock(editableDirs, readOnlyScope);
+      const scoutHint =
+        !isInternal && channel !== "scout"
+          ? this.scout.buildPromptHint(bot.workspaceId)
+          : undefined;
+      const scopeBlock = buildWorkspaceScopeBlock(editableDirs, readOnlyScope, scoutHint);
       const promptText = scopeBlock ? `${scopeBlock}\n\n${channelBody}` : channelBody;
       const callChain = options?.callChain ?? [botId];
 

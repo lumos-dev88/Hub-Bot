@@ -1395,10 +1395,16 @@ const HUB_SCOUT_GROUP: BotToolGroup = {
   id: "hub-scout",
   label: "内置并发只读代码快筛引擎",
   isEnabled: (ctx) => ctx.manager.scout.isConfigured(),
-  listTools: (ctx) =>
-    ctx.manager.scout.isConfigured()
-      ? [SCOUT_RUN_TOOL, SCOUT_STATUS_TOOL, SCOUT_RELEASE_TOOL, SCOUT_RESULT_TOOL]
-      : [],
+  listTools: (ctx) => {
+    if (!ctx.manager.scout.isConfigured()) return [];
+    const self = ctx.manager.store.getBot(ctx.botId);
+    const workspaceId = self?.workspaceId ?? ctx.manager.store.defaultWorkspaceId();
+    const dynamicRunTool: BotMcpToolDefinition = {
+      ...SCOUT_RUN_TOOL,
+      description: ctx.manager.scout.buildScoutRunDescription(workspaceId),
+    };
+    return [dynamicRunTool, SCOUT_STATUS_TOOL, SCOUT_RELEASE_TOOL, SCOUT_RESULT_TOOL];
+  },
   async callTool(ctx, name, args) {
     if (
       name !== "scout_run" &&

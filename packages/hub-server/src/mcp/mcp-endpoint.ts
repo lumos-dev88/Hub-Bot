@@ -55,12 +55,17 @@ export async function handleBotMcpRequest(
   const toolCtx = { botId, manager, restartHandler };
 
   switch (msg.method) {
-    case "initialize":
+    case "initialize": {
+      const bot = manager.store.getBot(botId);
+      const workspaceId = bot?.workspaceId ?? manager.store.defaultWorkspaceId();
+      const instructions = manager.scout.buildMcpInstructions(workspaceId);
       return jsonRpcOk(msg.id, {
         protocolVersion: MCP_PROTOCOL_VERSION,
         capabilities: { tools: {} },
         serverInfo: { name: "hub-bot-mcp", version: HUB_VERSION },
+        ...(instructions ? { instructions } : {}),
       });
+    }
 
     case "ping":
       return jsonRpcOk(msg.id, {});
