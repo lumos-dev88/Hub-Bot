@@ -1,6 +1,7 @@
 import { describe, expect, it } from "bun:test";
+import type { ServerBotMessage } from "../bots/api";
 import type { BotMessage } from "../bots/catalog";
-import { EMPTY_STREAM } from "../bots/useBotsStore";
+import { EMPTY_STREAM, mapServerMessage } from "../bots/useBotsStore";
 import {
   deriveActiveTurnLine,
   describeSettledTurnHeadline,
@@ -14,6 +15,10 @@ import {
   splitStreamingMarkdownBlocks,
   UNSETTLED_BLOCKS,
 } from "./markdownBlocks";
+import {
+  computeThreadContinuity,
+  resolveMessageEvent,
+} from "./messageClassification";
 
 describe("markdownBlocks (Orca incremental top-level block splitter + remend)", () => {
   it("reuses settled prefix blocks by identity when streaming appends to tail", () => {
@@ -132,5 +137,250 @@ describe("autoscroll, duration formatting, turn status priority & block folding"
     expect(legacyPart.toolCount).toBe(1);
     expect(legacyPart.answerText).toBe("旧格式回复");
     expect(describeSettledTurnHeadline(legacyPart)).toBe("已执行 1 项工具调用");
+  });
+});
+
+describe("HUB-8 P2 — message source classification, legacy fallback, continuity & store passthrough", () => {
+  it("preserves explicit eventKind, wakeSource, threadTaskId, and sourceMeta through mapServerMessage", () => {
+    const serverMsg: ServerBotMessage = {
+      id: "m-relay-1",
+      ts: "2026-12-25T14:00:00.000Z",
+      role: "user",
+      channel: "mailbox",
+      sender: "bot-be",
+      text: "后端已完成 wait_mailbox 与 blockedBy 单测。",
+      eventKind: "relay",
+      wakeSource: "mailbox",
+      threadTaskId: "task-hub8-01",
+      sourceMeta: {
+        fromBotId: "bot-be",
+        fromBotName: "hub后端",
+        subject: "P0/P1 联调就绪",
+        count: 2,
+      },
+    };
+
+    const mapped = mapServerMessage(serverMsg);
+    expect(mapped.eventKind).toBe("relay");
+    expect(mapped.wakeSource).toBe("mailbox");
+    expect(mapped.threadTaskId).toBe("task-hub8-01");
+    expect(mapped.sourceMeta).toEqual(serverMsg.sourceMeta);
+
+    const resolved = resolveMessageEvent(mapped);
+    expect(resolved.eventKind).toBe("relay");
+    expect(resolved.wakeSource).toBe("mailbox");
+    expect(resolved.sourceLabel).toBe("队友来信 · hub后端 (2)");
+    expect(resolved.summary).toBe("P0/P1 联调就绪");
+    expect(resolved.threadTaskId).toBe("task-hub8-01");
+
+    // Bot reply carrying threadTaskId also preserves it cleanly
+    const botReply = mapServerMessage({
+      id: "m-bot-1",
+      ts: "2026-12-25T14:00:10.000Z",
+      role: "bot",
+      channel: "mailbox",
+      sender: "bot-l1",
+      text: "收到，正在汇总验收。",
+      threadTaskId: "task-hub8-01",
+    });
+    expect(botReply.threadTaskId).toBe("task-hub8-01");
+  });
+
+  it("infers relay/notice accurately for legacy JSONL messages lacking explicit eventKind", () => {
+    const legacyMailbox: BotMessage = {
+      id: "old-mail",
+      role: "user",
+      meta: "mailbox",
+      time: "21:00",
+      text: '<mailbox_inbox count="1">\n<teammate_message from="项目架构师" summary="派单验收" task_id="task-old-9">\n请核对接口。\n</teammate_message>\n</mailbox_inbox>',
+    };
+    const rMail = resolveMessageEvent(legacyMailbox);
+    expect(rMail.eventKind).toBe("relay");
+    expect(rMail.wakeSource).toBe("mailbox");
+    expect(rMail.sourceLabel).toBe("队友来信 · 项目架构师");
+    expect(rMail.summary).toBe("派单验收");
+    expect(rMail.threadTaskId).toBe("task-old-9");
+
+    const legacyPeer: BotMessage = {
+      id: "old-peer",
+      role: "user",
+      meta: "peer-bot",
+      time: "21:01",
+      text: "请只读核对字段",
+      collab: {
+        direction: "inbound",
+        peerBotId: "bot-be",
+        peerBotName: "hub后端",
+        mode: "consult",
+        goal: "核对 API 信封",
+        scopedDirs: [],
+        status: "done",
+      },
+    };
+    const rPeer = resolveMessageEvent(legacyPeer);
+    expect(rPeer.eventKind).toBe("relay");
+    expect(rPeer.wakeSource).toBe("peer-bot");
+    expect(rPeer.sourceLabel).toBe("跨 Bot 协同 · hub后端");
+    expect(rPeer.summary).toBe("核对 API 信封");
+
+    const legacyActionReply: BotMessage = {
+      id: "old-act",
+      role: "user",
+      meta: "action-reply",
+      time: "21:02",
+      text: "同意上线，请直接合并。",
+    };
+    expect(resolveMessageEvent(legacyActionReply)).toMatchObject({
+      eventKind: "relay",
+      wakeSource: "action-reply",
+      sourceLabel: "待处理回复",
+    });
+
+    const legacyScout: BotMessage = {
+      id: "old-scout",
+      role: "user",
+      meta: "scout",
+      time: "21:03",
+      text: "<scout_batch_result>\n已完成 3 路并行快筛\n</scout_batch_result>",
+    };
+    expect(resolveMessageEvent(legacyScout)).toMatchObject({
+      eventKind: "notice",
+      wakeSource: "scout",
+      sourceLabel: "快筛完成",
+      summary: "已完成 3 路并行快筛",
+    });
+
+    const legacyTimer: BotMessage = {
+      id: "old-timer",
+      role: "user",
+      meta: "timer",
+      time: "21:04",
+      text: "【定时提醒】复盘晚间回归",
+    };
+    expect(resolveMessageEvent(legacyTimer)).toMatchObject({
+      eventKind: "notice",
+      wakeSource: "timer",
+      sourceLabel: "定时唤醒",
+    });
+
+    const legacyAnnouncement: BotMessage = {
+      id: "old-ann",
+      role: "user",
+      meta: "announcement",
+      time: "21:05",
+      text: "<workspace_announcements>\n新规范已发布\n</workspace_announcements>",
+    };
+    expect(resolveMessageEvent(legacyAnnouncement)).toMatchObject({
+      eventKind: "notice",
+      wakeSource: "announcement",
+      sourceLabel: "项目公告",
+      summary: "新规范已发布",
+    });
+
+    const normalHuman: BotMessage = {
+      id: "human-1",
+      role: "user",
+      meta: "dashboard",
+      time: "21:06",
+      text: "帮我看看今天的工作进度",
+    };
+    expect(resolveMessageEvent(normalHuman).eventKind).toBe("user");
+  });
+
+  it("computes contiguous threadTaskId continuity chains without linking isolated or different tasks", () => {
+    const msgs: BotMessage[] = [
+      { id: "1", role: "user", meta: "dashboard", time: "21:00", text: "你好" },
+      {
+        id: "2",
+        role: "user",
+        eventKind: "relay",
+        wakeSource: "mailbox",
+        threadTaskId: "task-A",
+        time: "21:01",
+        text: "派单 A",
+      },
+      { id: "3", role: "bot", threadTaskId: "task-A", time: "21:02", text: "执行中 A" },
+      {
+        id: "4",
+        role: "user",
+        eventKind: "relay",
+        wakeSource: "mailbox",
+        threadTaskId: "task-A",
+        time: "21:03",
+        text: "补充要求 A",
+      },
+      { id: "5", role: "bot", threadTaskId: "task-A", time: "21:04", text: "已完成 A" },
+      // Isolated single message with task-B should not render a multi-row chain rail
+      {
+        id: "6",
+        role: "user",
+        eventKind: "relay",
+        wakeSource: "mailbox",
+        threadTaskId: "task-B",
+        time: "21:05",
+        text: "独立通知 B",
+      },
+      { id: "7", role: "user", meta: "dashboard", time: "21:06", text: "谢谢" },
+    ];
+
+    const chain = computeThreadContinuity(msgs);
+    expect(chain[0]).toEqual({
+      inChain: false,
+      isChainStart: false,
+      connectsPrev: false,
+      connectsNext: false,
+    });
+    expect(chain[1]).toEqual({
+      threadTaskId: "task-A",
+      inChain: true,
+      isChainStart: true,
+      connectsPrev: false,
+      connectsNext: true,
+    });
+    expect(chain[2]).toEqual({
+      threadTaskId: "task-A",
+      inChain: true,
+      isChainStart: false,
+      connectsPrev: true,
+      connectsNext: true,
+    });
+    expect(chain[3]).toEqual({
+      threadTaskId: "task-A",
+      inChain: true,
+      isChainStart: false,
+      connectsPrev: true,
+      connectsNext: true,
+    });
+    expect(chain[4]).toEqual({
+      threadTaskId: "task-A",
+      inChain: true,
+      isChainStart: false,
+      connectsPrev: true,
+      connectsNext: false,
+    });
+    expect(chain[5]).toEqual({
+      threadTaskId: "task-B",
+      inChain: false,
+      isChainStart: false,
+      connectsPrev: false,
+      connectsNext: false,
+    });
+    expect(chain[6]?.inChain).toBe(false);
+  });
+
+  it("extracts sender, taskId, and clean summary from legacy mailbox displayText without repeating prefix", () => {
+    const legacyMailbox: BotMessage = {
+      id: "m-legacy-mail",
+      role: "user",
+      meta: "mailbox",
+      time: "18:30",
+      text: "✉ [来自 项目架构师] [任务派单 task-my2mkn2e-b87779] [Phase 5] 项目内置 AI 可定义多维表格引擎",
+    };
+    const resolved = resolveMessageEvent(legacyMailbox);
+    expect(resolved.eventKind).toBe("relay");
+    expect(resolved.wakeSource).toBe("mailbox");
+    expect(resolved.sourceLabel).toBe("队友来信 · 项目架构师");
+    expect(resolved.threadTaskId).toBe("task-my2mkn2e-b87779");
+    expect(resolved.summary).toBe("[Phase 5] 项目内置 AI 可定义多维表格引擎");
   });
 });

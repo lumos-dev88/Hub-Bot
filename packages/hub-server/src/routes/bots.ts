@@ -127,6 +127,7 @@ const CreateTaskBodySchema = z.object({
     .optional(),
   assignee: requiredTrimmedString("任务执行人"),
   parentTaskId: optString("parentTaskId"),
+  blockedBy: optStringArray("blockedBy"),
   guidedDirs: optStringArray("guidedDirs"),
   notifyAssignee: optBoolean("notifyAssignee"),
 });
@@ -135,6 +136,7 @@ const UpdateTaskBodySchema = z.object({
   status: nullishToUndefined(SwarmTaskStatusSchema),
   resultSummary: optString("resultSummary"),
   acceptance: optString("acceptance"),
+  blockedBy: optStringArray("blockedBy"),
   guidedDirs: optStringArray("guidedDirs"),
 });
 
@@ -170,6 +172,11 @@ const SendMailboxBodySchema = z.object({
   to: requiredTrimmedString("收件方 Bot"),
   body: requiredTrimmedString("邮件正文"),
   kind: nullishToUndefined(MailboxMessageKindSchema),
+  deliveryMode: nullishToUndefined(
+    z.enum(["wakeup", "passive"] as const, {
+      error: "deliveryMode 仅支持 wakeup 或 passive",
+    }),
+  ),
   subject: optString("subject"),
   taskId: optString("taskId"),
   guidedDirs: optStringArray("guidedDirs"),
@@ -346,6 +353,7 @@ export async function handleBotRoutes(
           tableRef: body.tableRef,
           assignee: body.assignee,
           parentTaskId: body.parentTaskId,
+          blockedBy: body.blockedBy,
           guidedDirs: body.guidedDirs,
           notifyAssignee: body.notifyAssignee,
         });
@@ -354,10 +362,11 @@ export async function handleBotRoutes(
       if (req.method === "PATCH" && routePath.startsWith("/bots/tasks/")) {
         const taskId = decodeURIComponent(routePath.slice("/bots/tasks/".length));
         const body = await parseBodyWithSchema(req, UpdateTaskBodySchema);
-        const task = manager.store.updateSwarmTask(taskId, {
+        const task = manager.updateTeamTask(taskId, {
           status: body.status,
           resultSummary: body.resultSummary,
           acceptance: body.acceptance,
+          blockedBy: body.blockedBy,
           guidedDirs: body.guidedDirs,
         });
         return apiOk(requestId, { task });
@@ -555,6 +564,7 @@ export async function handleBotRoutes(
           fromBotId: body.fromBotId ?? botId,
           to: body.to,
           kind: body.kind ?? "notice",
+          deliveryMode: body.deliveryMode,
           subject: body.subject,
           body: body.body,
           taskId: body.taskId,

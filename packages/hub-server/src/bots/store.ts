@@ -40,6 +40,7 @@ import {
   type DevTailorTokenRecord,
   type DingTalkBotCredentials,
   type FeishuBotCredentials,
+  type MailboxDeliveryMode,
   type MailboxMessageKind,
   type SwarmTaskRecord,
   type SwarmTaskStatus,
@@ -908,6 +909,10 @@ export class BotStore {
       channel: entry.channel,
       sender: entry.sender,
       text: entry.text,
+      ...(entry.eventKind ? { eventKind: entry.eventKind } : {}),
+      ...(entry.wakeSource ? { wakeSource: entry.wakeSource } : {}),
+      ...(entry.threadTaskId ? { threadTaskId: entry.threadTaskId } : {}),
+      ...(entry.sourceMeta ? { sourceMeta: entry.sourceMeta } : {}),
       ...(entry.context ? { context: entry.context } : {}),
       ...(entry.reasoning ? { reasoning: entry.reasoning } : {}),
       ...(entry.meta ? { meta: entry.meta } : {}),
@@ -1059,6 +1064,7 @@ export class BotStore {
     toBotId: string;
     toBotName: string;
     kind?: MailboxMessageKind;
+    deliveryMode?: MailboxDeliveryMode;
     subject?: string;
     body: string;
     taskId?: string;
@@ -1083,6 +1089,7 @@ export class BotStore {
       toBotId: input.toBotId,
       toBotName: input.toBotName,
       kind,
+      ...(input.deliveryMode ? { deliveryMode: input.deliveryMode } : {}),
       subject,
       body,
       ...(input.taskId?.trim() ? { taskId: input.taskId.trim() } : {}),
@@ -1098,12 +1105,18 @@ export class BotStore {
 
   listMailboxMessages(
     botId: string,
-    opts?: { status?: "unread" | "read" | "all"; limit?: number },
+    opts?: { status?: "unread" | "read" | "all"; limit?: number; deliveryMode?: MailboxDeliveryMode | "all" },
   ): BotMailboxMessage[] {
     if (!this.getBot(botId)) throw AppError.notFound("BOT_NOT_FOUND", `Bot 不存在: ${botId}`);
     const all = this.parseMailboxLines(this.mailboxFile(botId));
     const statusFilter = opts?.status ?? "all";
-    const filtered = statusFilter === "all" ? all : all.filter((m) => m.status === statusFilter);
+    const modeFilter = opts?.deliveryMode ?? "all";
+    const filtered = all.filter((m) => {
+      if (statusFilter !== "all" && m.status !== statusFilter) return false;
+      if (modeFilter === "passive") return m.deliveryMode === "passive";
+      if (modeFilter === "wakeup") return m.deliveryMode !== "passive";
+      return true;
+    });
     const cap = Math.min(Math.max(1, opts?.limit ?? 50), 200);
     return filtered.slice(-cap);
   }
@@ -1117,15 +1130,35 @@ export class BotStore {
     return count;
   }
 
-  consumeUnreadMailbox(botId: string, messageIds?: string[]): BotMailboxMessage[] {
+  countUnreadWakeupMailbox(botId: string): number {
+    const all = this.parseMailboxLines(this.mailboxFile(botId));
+    let count = 0;
+    for (const m of all) {
+      if (m.status === "unread" && m.deliveryMode !== "passive") count++;
+    }
+    return count;
+  }
+
+  consumeUnreadMailbox(
+    botId: string,
+    messageIds?: string[],
+    opts?: { deliveryMode?: MailboxDeliveryMode | "all" },
+  ): BotMailboxMessage[] {
     if (!this.getBot(botId)) throw AppError.notFound("BOT_NOT_FOUND", `Bot 不存在: ${botId}`);
     const all = this.parseMailboxLines(this.mailboxFile(botId));
     if (all.length === 0) return [];
     const targetSet = messageIds && messageIds.length > 0 ? new Set(messageIds) : null;
+    const modeFilter = opts?.deliveryMode ?? "all";
     const now = new Date().toISOString();
     const consumed: BotMailboxMessage[] = [];
     const next = all.map((m) => {
-      if (m.status === "unread" && (!targetSet || targetSet.has(m.id))) {
+      const modeMatches =
+        modeFilter === "all"
+          ? true
+          : modeFilter === "passive"
+            ? m.deliveryMode === "passive"
+            : m.deliveryMode !== "passive";
+      if (m.status === "unread" && modeMatches && (!targetSet || targetSet.has(m.id))) {
         const readMsg: BotMailboxMessage = { ...m, status: "read", readAt: now };
         consumed.push(readMsg);
         return readMsg;
@@ -1177,6 +1210,65 @@ export class BotStore {
     return this.listSwarmTasks({ workspaceId }).find((t) => t.id === id) ?? null;
   }
 
+  private validateSwarmTaskBlockedBy(
+    workspaceId: string,
+    candidateTaskId: string,
+    rawBlockedBy: string[],
+    allTasks: SwarmTaskRecord[],
+  ): string[] {
+    const cleaned = [...new Set(rawBlockedBy.map((id) => id.trim()).filter(Boolean))];
+    if (cleaned.length === 0) return [];
+
+    const wsTaskMap = new Map<string, SwarmTaskRecord>();
+    for (const t of allTasks) {
+      if (t.workspaceId === workspaceId) {
+        wsTaskMap.set(t.id, t);
+      }
+    }
+
+    for (const depId of cleaned) {
+      if (depId === candidateTaskId) {
+        throw AppError.badRequest(`任务不能依赖自身 (${depId})`, "VALIDATION_ERROR", {
+          field: "blockedBy",
+        });
+      }
+      if (!wsTaskMap.has(depId)) {
+        throw AppError.badRequest(
+          `前置依赖任务不存在或不属于当前项目: ${depId}`,
+          "VALIDATION_ERROR",
+          { field: "blockedBy" },
+        );
+      }
+    }
+
+    // DFS cycle detection across workspace task dependency graph
+    const adj = new Map<string, string[]>();
+    for (const t of wsTaskMap.values()) {
+      adj.set(t.id, t.id === candidateTaskId ? cleaned : [...(t.blockedBy ?? [])]);
+    }
+    adj.set(candidateTaskId, cleaned);
+
+    const state = new Map<string, 0 | 1 | 2>();
+    const hasCycle = (nodeId: string): boolean => {
+      state.set(nodeId, 1);
+      for (const nextId of adj.get(nodeId) ?? []) {
+        const s = state.get(nextId) ?? 0;
+        if (s === 1) return true;
+        if (s === 0 && hasCycle(nextId)) return true;
+      }
+      state.set(nodeId, 2);
+      return false;
+    };
+
+    if (hasCycle(candidateTaskId)) {
+      throw AppError.badRequest("任务依赖 blockedBy 存在循环依赖（DAG 成环）", "VALIDATION_ERROR", {
+        field: "blockedBy",
+      });
+    }
+
+    return cleaned;
+  }
+
   createSwarmTask(input: {
     workspaceId?: string;
     title: string;
@@ -1188,6 +1280,8 @@ export class BotStore {
     assigneeBotId: string;
     assigneeBotName: string;
     parentTaskId?: string;
+    blockedBy?: string[];
+    initialStatus?: SwarmTaskStatus;
     guidedDirs?: string[];
   }): SwarmTaskRecord {
     const title = input.title.trim();
@@ -1199,9 +1293,15 @@ export class BotStore {
       this.getBot(input.assigneeBotId)?.workspaceId ||
       this.getBot(input.creatorBotId)?.workspaceId ||
       this.defaultWorkspaceId();
+    const existingAll = this.listSwarmTasks();
+    const taskId = `task-${Date.now().toString(36)}-${crypto.randomBytes(3).toString("hex")}`;
+    const validatedBlockedBy =
+      input.blockedBy && input.blockedBy.length > 0
+        ? this.validateSwarmTaskBlockedBy(wsId, taskId, input.blockedBy, existingAll)
+        : [];
     const now = new Date().toISOString();
     const record: SwarmTaskRecord = {
-      id: `task-${Date.now().toString(36)}-${crypto.randomBytes(3).toString("hex")}`,
+      id: taskId,
       workspaceId: wsId,
       title: title.slice(0, 160),
       description: (input.description ?? "").trim(),
@@ -1215,18 +1315,19 @@ export class BotStore {
             },
           }
         : {}),
-      status: "pending",
+      status: input.initialStatus ?? "pending",
       creatorBotId: input.creatorBotId,
       creatorBotName: input.creatorBotName,
       assigneeBotId: input.assigneeBotId,
       assigneeBotName: input.assigneeBotName,
       ...(input.parentTaskId?.trim() ? { parentTaskId: input.parentTaskId.trim() } : {}),
+      ...(validatedBlockedBy.length > 0 ? { blockedBy: validatedBlockedBy } : {}),
       ...(input.guidedDirs && input.guidedDirs.length > 0 ? { guidedDirs: input.guidedDirs } : {}),
       wakeHopsUsed: 0,
       createdAt: now,
       updatedAt: now,
     };
-    const all = [record, ...this.listSwarmTasks()];
+    const all = [record, ...existingAll];
     writeJsonAtomic(this.swarmTasksFile(), all, 0o600);
     return record;
   }
@@ -1239,6 +1340,7 @@ export class BotStore {
       assigneeBotName?: string;
       resultSummary?: string;
       acceptance?: string;
+      blockedBy?: string[];
       guidedDirs?: string[];
       autoRetryCount?: number;
       lastFailureReason?: TaskInterruptionReason | null;
@@ -1262,6 +1364,11 @@ export class BotStore {
     if (workspaceId?.trim() && cur.workspaceId !== workspaceId.trim()) {
       throw AppError.forbidden("禁止跨项目修改其他隔离项目的任务单");
     }
+    let nextBlockedBy: string[] | undefined = cur.blockedBy;
+    if (patch.blockedBy !== undefined) {
+      const validated = this.validateSwarmTaskBlockedBy(cur.workspaceId, cur.id, patch.blockedBy, all);
+      nextBlockedBy = validated.length > 0 ? validated : undefined;
+    }
     const clearDiagnostics = patch.status === "review" || patch.status === "completed";
     const updated: SwarmTaskRecord = {
       ...cur,
@@ -1274,6 +1381,11 @@ export class BotStore {
       ...(patch.autoRetryCount !== undefined ? { autoRetryCount: Math.max(0, patch.autoRetryCount) } : {}),
       updatedAt: new Date().toISOString(),
     };
+    if (nextBlockedBy && nextBlockedBy.length > 0) {
+      updated.blockedBy = nextBlockedBy;
+    } else {
+      delete updated.blockedBy;
+    }
     if (clearDiagnostics) {
       delete updated.lastFailureReason;
       delete updated.lastFailureMessage;

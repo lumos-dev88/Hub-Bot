@@ -147,9 +147,30 @@ const SEND_MESSAGE_ZOD = defineZodMcpTool({
     subject: z.string().optional().describe("可选：5-10 字简短摘要（展示在 UI 收件箱预览中）"),
     body: requiredTrimmedString("body").describe("消息正文（直接写清上下文、问题或结论）"),
     kind: MailboxMessageKindSchema.optional().describe("可选：仅用于 UI 展示的标签（默认 notice）"),
+    deliveryMode: z
+      .enum(["wakeup", "passive"] as const)
+      .optional()
+      .describe("可选：投递模式；wakeup（默认）空闲自动唤醒，passive 静默入箱随对方下次正常回合顺风搭车送达"),
     taskId: z.string().optional().describe("可选：关联的任务单 ID（如 task-xxx）"),
     guidedDirs: z.array(z.string()).optional().describe("可选：引导对方本轮聚焦的文件夹列表"),
-    autoWake: z.boolean().optional().describe("可选：是否自动唤醒空闲收件方（默认 true）"),
+    autoWake: z.boolean().optional().describe("可选：是否自动唤醒空闲收件方（默认 true；未传 deliveryMode 时 false 等价 passive）"),
+  }),
+});
+
+const WAIT_MAILBOX_ZOD = defineZodMcpTool({
+  name: "wait_mailbox",
+  description:
+    "【L1 领导人 & L2 负责人专属】在当前回合内挂起等待同项目下属/队友的新来信（挂起前自动临时让渡目录写租约防死锁，收到匹配来信后直接带回本回合继续衔接，避免拆成新回合）。",
+  schema: z.object({
+    taskIds: z.array(z.string()).optional().describe("可选：只等待关联这些任务单 ID 的来信"),
+    fromBots: z.array(z.string()).optional().describe("可选：只等待来自这些 Bot ID 或精确名称的来信（校验同项目且非自身）"),
+    timeoutMs: z
+      .number()
+      .int()
+      .min(5_000)
+      .max(120_000)
+      .optional()
+      .describe("可选：等待超时毫秒数（默认 30000，硬约束 5000..120000 整数）"),
   }),
 });
 
@@ -207,6 +228,10 @@ const CREATE_TEAM_TASK_ZOD = defineZodMcpTool({
       .describe("可选：关联到项目多维表格的指定行（将自动实时汇总到行 linkedTasksSummary）"),
     assignee: requiredTrimmedString("assignee").describe("执行人 Bot ID 或精确名称（L2 负责人仅限派给本组直属员工）"),
     parentTaskId: z.string().optional().describe("可选：父任务 ID"),
+    blockedBy: z
+      .array(z.string())
+      .optional()
+      .describe("可选：前置依赖任务 ID 列表（同项目 DAG，存在未完成前置时新任务自动置 blocked，前置全部 completed 后自动解锁并派单唤醒）"),
     guidedDirs: z.array(z.string()).optional().describe("可选：引导聚焦的文件夹列表"),
     notifyAssignee: z.boolean().optional().describe("可选：是否同步发邮件唤醒执行人（默认 true）"),
   }),
@@ -614,6 +639,7 @@ export const GET_CHAT_HISTORY_TOOL: BotMcpToolDefinition = GET_CHAT_HISTORY_ZOD.
 export const BLACKBOARD_READ_TOOL: BotMcpToolDefinition = BLACKBOARD_READ_ZOD.definition;
 export const BLACKBOARD_WRITE_TOOL: BotMcpToolDefinition = BLACKBOARD_WRITE_ZOD.definition;
 export const SEND_MESSAGE_TOOL: BotMcpToolDefinition = SEND_MESSAGE_ZOD.definition;
+export const WAIT_MAILBOX_TOOL: BotMcpToolDefinition = WAIT_MAILBOX_ZOD.definition;
 export const CHECK_MAILBOX_TOOL: BotMcpToolDefinition = CHECK_MAILBOX_ZOD.definition;
 export const GET_ORG_CHART_TOOL: BotMcpToolDefinition = GET_ORG_CHART_ZOD.definition;
 export const LIST_TEAM_TASKS_TOOL: BotMcpToolDefinition = LIST_TEAM_TASKS_ZOD.definition;
@@ -769,16 +795,24 @@ const HUB_SWARM_MAILBOX_GROUP: BotToolGroup = {
       UPDATE_TASK_STATUS_TOOL,
     ];
     if (tier === "lead") {
-      return [...base, CREATE_TEAM_TASK_TOOL];
+      return [...base, WAIT_MAILBOX_TOOL, CREATE_TEAM_TASK_TOOL];
     }
     if (tier === "leader") {
-      return [...base, CREATE_TEAM_TASK_TOOL, RECRUIT_AGENT_TOOL, ASSIGN_TEAM_ROLE_TOOL, PUBLISH_ANNOUNCEMENT_TOOL];
+      return [
+        ...base,
+        WAIT_MAILBOX_TOOL,
+        CREATE_TEAM_TASK_TOOL,
+        RECRUIT_AGENT_TOOL,
+        ASSIGN_TEAM_ROLE_TOOL,
+        PUBLISH_ANNOUNCEMENT_TOOL,
+      ];
     }
     return base;
   },
   async callTool(ctx, name, args) {
     const swarmToolNames = new Set([
       "send_message",
+      "wait_mailbox",
       "check_mailbox",
       "get_org_chart",
       "list_team_tasks",
@@ -812,17 +846,18 @@ const HUB_SWARM_MAILBOX_GROUP: BotToolGroup = {
       }
       const parsed = SEND_MESSAGE_ZOD.parseArgs(args);
       if (!parsed.ok) return parsed.error;
-      const { to, body, kind, subject, taskId, guidedDirs, autoWake } = parsed.data;
+      const { to, body, kind, deliveryMode, subject, taskId, guidedDirs, autoWake } = parsed.data;
       try {
         const result = ctx.manager.sendMailboxMessage({
           fromBotId: ctx.botId,
           to,
           kind: kind ?? "notice",
+          deliveryMode,
           subject,
           body,
           taskId,
           guidedDirs: cleanDirList(guidedDirs),
-          autoWake: autoWake ?? true,
+          autoWake,
         });
         return {
           content: [{ type: "text", text: JSON.stringify(result, null, 2) }],
@@ -831,6 +866,32 @@ const HUB_SWARM_MAILBOX_GROUP: BotToolGroup = {
         return {
           isError: true,
           content: [{ type: "text", text: `邮件发送失败: ${err instanceof Error ? err.message : String(err)}` }],
+        };
+      }
+    }
+
+    if (name === "wait_mailbox") {
+      const parsed = WAIT_MAILBOX_ZOD.parseArgs(args);
+      if (!parsed.ok) return parsed.error;
+      try {
+        const res = await ctx.manager.waitForMailboxMessages(ctx.botId, {
+          taskIds: parsed.data.taskIds,
+          fromBots: parsed.data.fromBots,
+          timeoutMs: parsed.data.timeoutMs,
+        });
+        return {
+          content: [{ type: "text", text: JSON.stringify(res, null, 2) }],
+        };
+      } catch (err) {
+        if (err instanceof AppError) {
+          return {
+            isError: true,
+            content: [{ type: "text", text: `等待邮箱失败: [${err.status} ${err.code}] ${err.message}` }],
+          };
+        }
+        return {
+          isError: true,
+          content: [{ type: "text", text: `等待邮箱失败: ${err instanceof Error ? err.message : String(err)}` }],
         };
       }
     }
@@ -902,7 +963,7 @@ const HUB_SWARM_MAILBOX_GROUP: BotToolGroup = {
       const parsed = UPDATE_TASK_STATUS_ZOD.parseArgs(args);
       if (!parsed.ok) return parsed.error;
       try {
-        const task = ctx.manager.store.updateSwarmTask(
+        const task = ctx.manager.updateTeamTask(
           parsed.data.taskId,
           {
             status: parsed.data.status,
@@ -933,6 +994,7 @@ const HUB_SWARM_MAILBOX_GROUP: BotToolGroup = {
           tableRef: parsed.data.tableRef,
           assignee: parsed.data.assignee,
           parentTaskId: parsed.data.parentTaskId,
+          blockedBy: parsed.data.blockedBy,
           guidedDirs: cleanDirList(parsed.data.guidedDirs),
           notifyAssignee: parsed.data.notifyAssignee ?? true,
         });

@@ -5,6 +5,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import type { BotConfig, BotMessage, BotProject } from "../bots/catalog";
 import { EMPTY_QUEUE, useBotsStore } from "../bots/useBotsStore";
 import { isNearBottom } from "./autoscroll";
+import { computeThreadContinuity, resolveMessageEvent } from "./messageClassification";
 import { NativeComposer } from "./NativeComposer";
 import { QueuedMessageStrip } from "./QueuedMessageStrip";
 import { LiveTurnRow, TranscriptMessageRow } from "./TranscriptMessageRow";
@@ -85,6 +86,8 @@ export function NativeChatView({
 
   const totalItems = messages.length + (isStreaming ? 1 : 0);
 
+  const continuityList = useMemo(() => computeThreadContinuity(messages), [messages]);
+
   // eslint-disable-next-line react-hooks/incompatible-library
   const virtualizer = useVirtualizer({
     count: totalItems,
@@ -92,7 +95,10 @@ export function NativeChatView({
     estimateSize: (index) => {
       const msg = messages[index];
       if (!msg) return 120;
-      if (msg.role === "user") return 68;
+      if (msg.role === "user") {
+        const kind = resolveMessageEvent(msg).eventKind;
+        return kind === "user" ? 68 : 48;
+      }
       const len = msg.text.length;
       return Math.min(480, Math.max(88, Math.ceil(len / 3.5)));
     },
@@ -230,6 +236,7 @@ export function NativeChatView({
               {virtualRows.map((virtualRow) => {
                 const isLiveRow = virtualRow.index >= messages.length;
                 const message = !isLiveRow ? messages[virtualRow.index] : undefined;
+                const continuity = !isLiveRow ? continuityList[virtualRow.index] : undefined;
                 return (
                   <div
                     key={virtualRow.key}
@@ -250,6 +257,10 @@ export function NativeChatView({
                         message={message}
                         canRetry={message.role === "bot" && message.id === lastMessageId && !isStreaming}
                         onRetry={handleRetry}
+                        chainTaskId={continuity?.threadTaskId}
+                        chainStart={continuity?.isChainStart}
+                        chainConnectsPrev={continuity?.connectsPrev}
+                        chainConnectsNext={continuity?.connectsNext}
                       />
                     ) : null}
                   </div>

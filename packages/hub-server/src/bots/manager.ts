@@ -73,6 +73,8 @@ import type {
   BotMailboxMessage,
   BotMessageBlock,
   BotMessageContext,
+  BotMessageEventKind,
+  BotMessageSourceMeta,
   BotMessageToolCall,
   BotQueuedMessageRecord,
   BotQueuePauseReason,
@@ -82,8 +84,10 @@ import type {
   BotStreamEvent,
   BotTurnMeta,
   BotTurnVerdict,
+  BotWakeSource,
   HubGlobalEvent,
   LinkedTasksRollup,
+  MailboxDeliveryMode,
   MailboxMessageKind,
   NormalizedAgentEvent,
   ProjectRowComment,
@@ -107,11 +111,36 @@ export interface SendMailboxInput {
   fromBotId: string;
   to: string;
   kind?: MailboxMessageKind;
+  deliveryMode?: MailboxDeliveryMode;
   subject?: string;
   body: string;
   taskId?: string;
   guidedDirs?: string[];
   autoWake?: boolean;
+}
+
+export interface WaitMailboxInput {
+  taskIds?: string[];
+  fromBots?: string[];
+  timeoutMs?: number;
+}
+
+export interface WaitMailboxResult {
+  timedOut: boolean;
+  interrupted?: boolean;
+  waitedMs: number;
+  messages: Array<{
+    id: string;
+    ts: string;
+    fromBotId: string;
+    fromBotName: string;
+    fromTier: string;
+    kind: MailboxMessageKind;
+    subject: string;
+    body: string;
+    taskId?: string;
+    guidedDirs?: string[];
+  }>;
 }
 
 export interface SendMailboxResult {
@@ -147,6 +176,7 @@ export interface CreateTeamTaskInput {
   tableRef?: TableRowRef;
   assignee: string;
   parentTaskId?: string;
+  blockedBy?: string[];
   guidedDirs?: string[];
   notifyAssignee?: boolean;
 }
@@ -370,6 +400,43 @@ interface ActiveChannelTurn {
   tools: BotMessageToolCall[];
   pendingTools: Map<string, PendingTurnTool>;
   blocks: BotMessageBlock[];
+  heldWriteDirs?: string[];
+  yieldWriteLeases?: () => void;
+  reacquireWriteLeases?: () => Promise<void>;
+}
+
+interface ActiveMailboxWaiter {
+  id: string;
+  botId: string;
+  taskIdSet: Set<string> | null;
+  fromBotIdSet: Set<string> | null;
+  resolve: (result: { timedOut: boolean; interrupted?: boolean; messages: BotMailboxMessage[] }) => void;
+  timer: ReturnType<typeof setTimeout>;
+  keepaliveTimer: ReturnType<typeof setInterval>;
+}
+
+function buildPassiveMailboxUpdatesBlock(messages: BotMailboxMessage[]): string {
+  if (messages.length === 0) return "";
+  const items = messages
+    .map((m) => {
+      const attrs = [
+        `id=${JSON.stringify(m.id)}`,
+        `from=${JSON.stringify(m.fromBotName)}`,
+        `from_id=${JSON.stringify(m.fromBotId)}`,
+        `tier=${JSON.stringify(m.fromTier)}`,
+        `kind=${JSON.stringify(m.kind)}`,
+        ...(m.subject ? [`summary=${JSON.stringify(m.subject)}`] : []),
+        ...(m.taskId ? [`task_id=${JSON.stringify(m.taskId)}`] : []),
+      ].join(" ");
+      return `  <teammate_message ${attrs}>\n${m.body}\n  </teammate_message>`;
+    })
+    .join("\n");
+  return [
+    `<passive_mailbox_updates count=${JSON.stringify(String(messages.length))}>`,
+    `以下为近期静默入箱（passive）的队友进度/通知，已随本轮顺风搭车送达并自动标为已读：`,
+    items,
+    `</passive_mailbox_updates>`,
+  ].join("\n");
 }
 
 function closeOpenReasoningBlock(blocks: BotMessageBlock[], nowMs: number): void {
@@ -554,6 +621,7 @@ export class BotRuntimeManager {
   private readonly activeDirLeases: ActiveDirectoryLease[] = [];
   private readonly dirLeaseWaiters: Array<() => void> = [];
   private readonly pendingMailboxWakes = new Set<string>();
+  private readonly mailboxWaiters = new Map<string, Set<ActiveMailboxWaiter>>();
   private readonly pendingAnnouncementWakes = new Set<string>();
   private readonly mailboxWakePromises = new Set<Promise<void>>();
   private readonly pendingTaskRetryTimers = new Map<string, ReturnType<typeof setTimeout>>();
@@ -1134,6 +1202,7 @@ export class BotRuntimeManager {
     }
 
     this.scout.onBotStopped(botId);
+    this.abortMailboxWaitersForBot(botId);
     this.cancelPendingTaskRetriesForBot(botId);
     this.streamCoalescer.disposeBot(botId);
 
@@ -1169,6 +1238,9 @@ export class BotRuntimeManager {
 
   async stopAll(): Promise<void> {
     this.shuttingDown = true;
+    for (const botId of [...this.mailboxWaiters.keys()]) {
+      this.abortMailboxWaitersForBot(botId);
+    }
     this.clearAllPendingTaskRetries();
     this.streamCoalescer.disposeAll();
     this.timers.stop();
@@ -1540,6 +1612,13 @@ export class BotRuntimeManager {
       {
         displayText: `[跨 Bot 协同 · 来自 ${fromBot.name}] ${goal}`,
         statusLabel: `正在协同处理「${fromBot.name}」的${req.mode === "consult" ? "只读咨询" : "委托修改"}…`,
+        eventKind: "relay",
+        wakeSource: "peer-bot",
+        sourceMeta: {
+          fromBotId: fromBot.id,
+          fromBotName: fromBot.name,
+          subject: goal.slice(0, 120),
+        },
         scopedDirsOverride: req.mode === "delegate_edit" ? effectiveScopedDirs : [],
         readOnlyScope: req.mode === "consult",
         callChain: nextChain,
@@ -1909,6 +1988,9 @@ export class BotRuntimeManager {
       taskHops = this.store.incrementTaskWakeHops(input.taskId.trim());
     }
 
+    const effectiveDeliveryMode: MailboxDeliveryMode =
+      input.deliveryMode ?? (input.autoWake === false ? "passive" : "wakeup");
+
     const message = this.store.appendMailboxMessage({
       fromBotId: input.fromBotId,
       fromBotName,
@@ -1916,18 +1998,12 @@ export class BotRuntimeManager {
       toBotId: recipient.id,
       toBotName: recipient.name,
       kind: input.kind ?? "notice",
+      deliveryMode: effectiveDeliveryMode,
       subject: input.subject,
       body: input.body,
       taskId: input.taskId,
       guidedDirs: input.guidedDirs,
       hopCount: nextHopCount,
-    });
-
-    const unreadMailCount = this.store.countUnreadMailbox(recipient.id);
-    this.emitBotEvent(recipient.id, {
-      type: "mailbox_updated",
-      botId: recipient.id,
-      unreadMailCount,
     });
 
     // Attach concise tool card summary on sender's active turn if running
@@ -1960,8 +2036,30 @@ export class BotRuntimeManager {
       }
     }
 
-    if (input.autoWake === false) {
-      return { message, autoWakeScheduled: false, wakeSkippedReason: "auto_wake_disabled" };
+    // Invariant B: if recipient has an active matching `wait_mailbox` waiter, mark read & deliver directly
+    // without scheduling any duplicate `scheduleMailboxWakeup`.
+    const deliveredToWaiter = this.tryDeliverToActiveMailboxWaiter(recipient.id, message);
+    if (deliveredToWaiter) {
+      return {
+        message: deliveredToWaiter,
+        autoWakeScheduled: false,
+        wakeSkippedReason: "delivered_to_active_waiter",
+      };
+    }
+
+    const unreadMailCount = this.store.countUnreadMailbox(recipient.id);
+    this.emitBotEvent(recipient.id, {
+      type: "mailbox_updated",
+      botId: recipient.id,
+      unreadMailCount,
+    });
+
+    if (effectiveDeliveryMode === "passive" || input.autoWake === false) {
+      return {
+        message,
+        autoWakeScheduled: false,
+        wakeSkippedReason: effectiveDeliveryMode === "passive" ? "passive_delivery" : "auto_wake_disabled",
+      };
     }
     if (!recipient.enabled) {
       return { message, autoWakeScheduled: false, wakeSkippedReason: "recipient_paused" };
@@ -1981,6 +2079,218 @@ export class BotRuntimeManager {
     return { message, autoWakeScheduled: true };
   }
 
+  private matchesMailboxWaiter(waiter: ActiveMailboxWaiter, msg: BotMailboxMessage): boolean {
+    if (waiter.taskIdSet && (!msg.taskId || !waiter.taskIdSet.has(msg.taskId))) {
+      return false;
+    }
+    if (waiter.fromBotIdSet && !waiter.fromBotIdSet.has(msg.fromBotId)) {
+      return false;
+    }
+    return true;
+  }
+
+  private tryDeliverToActiveMailboxWaiter(recipientBotId: string, msg: BotMailboxMessage): BotMailboxMessage | null {
+    const set = this.mailboxWaiters.get(recipientBotId);
+    if (!set || set.size === 0) return null;
+    for (const waiter of set) {
+      if (!this.matchesMailboxWaiter(waiter, msg)) continue;
+      set.delete(waiter);
+      if (set.size === 0) this.mailboxWaiters.delete(recipientBotId);
+      clearTimeout(waiter.timer);
+      clearInterval(waiter.keepaliveTimer);
+      const consumed = this.store.consumeUnreadMailbox(recipientBotId, [msg.id]);
+      const delivered = consumed[0] ?? { ...msg, status: "read" as const, readAt: this.nowFn().toISOString() };
+      this.emitBotEvent(recipientBotId, {
+        type: "mailbox_updated",
+        botId: recipientBotId,
+        unreadMailCount: this.store.countUnreadMailbox(recipientBotId),
+      });
+      waiter.resolve({ timedOut: false, messages: [delivered] });
+      return delivered;
+    }
+    return null;
+  }
+
+  private abortMailboxWaitersForBot(botId: string): void {
+    const set = this.mailboxWaiters.get(botId);
+    if (!set || set.size === 0) return;
+    this.mailboxWaiters.delete(botId);
+    for (const waiter of set) {
+      clearTimeout(waiter.timer);
+      clearInterval(waiter.keepaliveTimer);
+      waiter.resolve({ timedOut: false, interrupted: true, messages: [] });
+    }
+  }
+
+  async waitForMailboxMessages(
+    botId: string,
+    input: WaitMailboxInput = {},
+    opts?: { allowShortTimeoutForTest?: boolean; keepaliveIntervalMs?: number },
+  ): Promise<WaitMailboxResult> {
+    const bot = this.store.getBot(botId);
+    if (!bot) throw AppError.notFound("BOT_NOT_FOUND", `Bot 不存在: ${botId}`);
+    if (bot.tier === "worker") {
+      throw AppError.forbidden("专职员工（worker）不允许调用 wait_mailbox，请通过 send_message 异步汇报后结束本轮");
+    }
+
+    const timeoutMs = input.timeoutMs ?? 30_000;
+    const minTimeout = opts?.allowShortTimeoutForTest ? 10 : 5_000;
+    if (!Number.isInteger(timeoutMs) || timeoutMs < minTimeout || timeoutMs > 120_000) {
+      throw AppError.badRequest(
+        `timeoutMs 必须是 ${minTimeout}..120000 之间的整数（当前 ${String(input.timeoutMs)}）`,
+        "VALIDATION_ERROR",
+        { field: "timeoutMs" },
+      );
+    }
+
+    const cleanedTaskIds = [...new Set((input.taskIds ?? []).map((id) => id.trim()).filter(Boolean))];
+    const taskIdSet = cleanedTaskIds.length > 0 ? new Set(cleanedTaskIds) : null;
+
+    let fromBotIdSet: Set<string> | null = null;
+    const rawFromBots = (input.fromBots ?? []).map((s) => s.trim()).filter(Boolean);
+    if (rawFromBots.length > 0) {
+      const resolvedIds: string[] = [];
+      for (const target of rawFromBots) {
+        const sameWs = this.store.findBotByIdOrName(target, bot.workspaceId);
+        if (!sameWs) {
+          const globalHit = this.store.findBotByIdOrName(target);
+          if (globalHit && globalHit.workspaceId !== bot.workspaceId) {
+            throw AppError.forbidden(`禁止跨项目等待其他隔离项目的 Bot 来信: ${target}`);
+          }
+          throw AppError.notFound("BOT_NOT_FOUND", `当前项目内未找到目标 Bot: ${target}`);
+        }
+        if (sameWs.id === bot.id) {
+          throw AppError.badRequest("wait_mailbox 禁止等待自身来信", "VALIDATION_ERROR", {
+            field: "fromBots",
+          });
+        }
+        resolvedIds.push(sameWs.id);
+      }
+      if (resolvedIds.length > 0) {
+        fromBotIdSet = new Set(resolvedIds);
+      }
+    }
+
+    const formatMessages = (list: BotMailboxMessage[]): WaitMailboxResult["messages"] =>
+      list.map((m) => ({
+        id: m.id,
+        ts: m.ts,
+        fromBotId: m.fromBotId,
+        fromBotName: m.fromBotName,
+        fromTier: m.fromTier,
+        kind: m.kind,
+        subject: m.subject,
+        body: m.body,
+        ...(m.taskId ? { taskId: m.taskId } : {}),
+        ...(m.guidedDirs && m.guidedDirs.length > 0 ? { guidedDirs: m.guidedDirs } : {}),
+      }));
+
+    // Invariant B: sync check existing unread matching messages -> immediate consume & return
+    const existingUnread = this.store.listMailboxMessages(botId, { status: "unread", limit: 200 });
+    const matchedExisting = existingUnread.filter((m) => {
+      if (taskIdSet && (!m.taskId || !taskIdSet.has(m.taskId))) return false;
+      if (fromBotIdSet && !fromBotIdSet.has(m.fromBotId)) return false;
+      return true;
+    });
+    if (matchedExisting.length > 0) {
+      const consumed = this.store.consumeUnreadMailbox(
+        botId,
+        matchedExisting.map((m) => m.id),
+      );
+      this.emitBotEvent(botId, {
+        type: "mailbox_updated",
+        botId,
+        unreadMailCount: this.store.countUnreadMailbox(botId),
+      });
+      const turn = this.slots.get(botId)?.activeTurn;
+      if (turn) turn.lastActivityAt = this.nowFn().getTime();
+      return {
+        timedOut: false,
+        waitedMs: 0,
+        messages: formatMessages(consumed),
+      };
+    }
+
+    if (this.shuttingDown) {
+      return { timedOut: false, interrupted: true, waitedMs: 0, messages: [] };
+    }
+
+    const startedAt = Date.now();
+    const activeTurn = this.slots.get(botId)?.activeTurn ?? null;
+
+    // Invariant A: yield caller's directory write leases BEFORE suspending so subordinate Bots
+    // working on overlapping folders can acquire write leases without deadlocking.
+    activeTurn?.yieldWriteLeases?.();
+
+    let settled: { timedOut: boolean; interrupted?: boolean; messages: BotMailboxMessage[] } = {
+      timedOut: true,
+      messages: [],
+    };
+    try {
+      settled = await new Promise<{ timedOut: boolean; interrupted?: boolean; messages: BotMailboxMessage[] }>(
+        (resolve) => {
+          const waiterId = `wait-${Date.now().toString(36)}-${crypto.randomBytes(3).toString("hex")}`;
+          const keepaliveMs = Math.max(20, opts?.keepaliveIntervalMs ?? 15_000);
+          let done = false;
+
+          const finish = (res: { timedOut: boolean; interrupted?: boolean; messages: BotMailboxMessage[] }) => {
+            if (done) return;
+            done = true;
+            clearTimeout(timer);
+            clearInterval(keepaliveTimer);
+            const set = this.mailboxWaiters.get(botId);
+            if (set) {
+              set.delete(waiter);
+              if (set.size === 0) this.mailboxWaiters.delete(botId);
+            }
+            resolve(res);
+          };
+
+          const keepaliveTimer = setInterval(() => {
+            const curTurn = this.slots.get(botId)?.activeTurn;
+            if (curTurn) curTurn.lastActivityAt = this.nowFn().getTime();
+          }, keepaliveMs);
+          keepaliveTimer.unref?.();
+
+          const timer = setTimeout(() => {
+            finish({ timedOut: true, messages: [] });
+          }, timeoutMs);
+          timer.unref?.();
+
+          const waiter: ActiveMailboxWaiter = {
+            id: waiterId,
+            botId,
+            taskIdSet,
+            fromBotIdSet,
+            resolve: finish,
+            timer,
+            keepaliveTimer,
+          };
+
+          let set = this.mailboxWaiters.get(botId);
+          if (!set) {
+            set = new Set();
+            this.mailboxWaiters.set(botId, set);
+          }
+          set.add(waiter);
+        },
+      );
+    } finally {
+      const curTurn = this.slots.get(botId)?.activeTurn;
+      if (curTurn) curTurn.lastActivityAt = this.nowFn().getTime();
+      if (!this.shuttingDown && !settled.interrupted && !activeTurn?.stopping && !activeTurn?.interruptedByUser) {
+        await activeTurn?.reacquireWriteLeases?.();
+      }
+    }
+
+    return {
+      timedOut: settled.timedOut,
+      ...(settled.interrupted ? { interrupted: true } : {}),
+      waitedMs: Math.max(0, Date.now() - startedAt),
+      messages: formatMessages(settled.messages),
+    };
+  }
+
   private scheduleMailboxWakeup(botId: string): void {
     if (this.shuttingDown || this.pendingMailboxWakes.has(botId)) return;
     this.pendingMailboxWakes.add(botId);
@@ -1997,6 +2307,9 @@ export class BotRuntimeManager {
         if (this.shuttingDown || this.isHubLockedFn()) return;
         const bot = this.store.getBot(botId);
         if (!bot || !bot.enabled) return;
+
+        // Only wake if there is at least one non-passive unread mail
+        if (this.store.countUnreadWakeupMailbox(botId) === 0) return;
 
         const unread = this.store.consumeUnreadMailbox(botId);
         if (unread.length === 0) return;
@@ -2051,11 +2364,22 @@ export class BotRuntimeManager {
           ),
         ];
 
+        const primaryTaskId = unread.find((m) => Boolean(m.taskId?.trim()))?.taskId?.trim();
+
         let settled: TurnSettlementSummary | null = null;
         try {
           await this.dispatchPrompt(botId, wakeupPrompt, "mailbox", latest.fromBotName, undefined, undefined, {
             displayText: displaySummary,
             statusLabel: `正在处理来自「${latest.fromBotName}」的邮箱信件…`,
+            eventKind: "relay",
+            wakeSource: "mailbox",
+            ...(primaryTaskId ? { threadTaskId: primaryTaskId } : {}),
+            sourceMeta: {
+              fromBotId: latest.fromBotId,
+              fromBotName: latest.fromBotName,
+              subject: latest.subject,
+              count: unread.length,
+            },
             mailHopCount: maxHop,
             trackedTaskIds,
             onTurnSettled: (summary) => {
@@ -2086,8 +2410,8 @@ export class BotRuntimeManager {
         this.logErr(`Bot ${botId} 异步邮箱自动唤醒执行失败: ${String(err)}`, { botId });
       } finally {
         this.pendingMailboxWakes.delete(botId);
-        // If new mail arrived while this wakeup turn was executing, schedule one follow-up pass
-        if (!this.shuttingDown && !this.isHubLockedFn() && this.store.countUnreadMailbox(botId) > 0) {
+        // Only schedule follow-up wakeup for non-passive unread mails (passive mails piggyback on normal turns)
+        if (!this.shuttingDown && !this.isHubLockedFn() && this.store.countUnreadWakeupMailbox(botId) > 0) {
           const bot = this.store.getBot(botId);
           if (bot?.enabled) {
             this.scheduleMailboxWakeup(botId);
@@ -2210,7 +2534,7 @@ export class BotRuntimeManager {
       if (outcome.sentMailRecipients.has(task.creatorBotId)) continue;
       if (outcome.delegatedParentTaskIds.has(task.id) || this.hasActiveChildTasks(task)) continue;
       if (outcome.sentMailTaskIds.has(task.id)) continue;
-      if (this.pendingMailboxWakes.has(botId) || this.store.countUnreadMailbox(botId) > 0) continue;
+      if (this.pendingMailboxWakes.has(botId) || this.store.countUnreadWakeupMailbox(botId) > 0) continue;
 
       const escalated = this.escalateTaskInterruption(
         task,
@@ -2478,7 +2802,7 @@ export class BotRuntimeManager {
       // Case B: Assignee is idle (activeTurns === 0)
       if (slot && slot.activeTurns > 0) continue;
       if (this.pendingMailboxWakes.has(task.assigneeBotId)) continue;
-      if (this.store.countUnreadMailbox(task.assigneeBotId) > 0) continue;
+      if (this.store.countUnreadWakeupMailbox(task.assigneeBotId) > 0) continue;
       if (this.hasActiveChildTasks(task)) continue;
 
       const assignee = this.store.getBot(task.assigneeBotId);
@@ -2555,6 +2879,14 @@ export class BotRuntimeManager {
       };
     }
 
+    const blockedBy = [...new Set((input.blockedBy ?? []).map((id) => id.trim()).filter(Boolean))];
+    const hasIncompleteDeps =
+      blockedBy.length > 0 &&
+      blockedBy.some((depId) => {
+        const dep = this.store.getSwarmTask(depId, assignee.workspaceId);
+        return !dep || dep.status !== "completed";
+      });
+
     const guidedDirs = (input.guidedDirs ?? []).map((d) => d.trim()).filter(Boolean);
     const task = this.store.createSwarmTask({
       workspaceId: assignee.workspaceId,
@@ -2567,6 +2899,8 @@ export class BotRuntimeManager {
       assigneeBotId: assignee.id,
       assigneeBotName: assignee.name,
       parentTaskId: input.parentTaskId,
+      ...(blockedBy.length > 0 ? { blockedBy } : {}),
+      initialStatus: hasIncompleteDeps ? "blocked" : "pending",
       guidedDirs,
     });
 
@@ -2575,7 +2909,7 @@ export class BotRuntimeManager {
     }
 
     let mailResult: SendMailboxResult | undefined;
-    if (input.notifyAssignee !== false && assignee.id !== callerBotId) {
+    if (!hasIncompleteDeps && input.notifyAssignee !== false && assignee.id !== callerBotId) {
       const bodyLines = [
         `任务单 ID: ${task.id}`,
         `任务标题: ${task.title}`,
@@ -2594,6 +2928,69 @@ export class BotRuntimeManager {
     }
 
     return { task, ...(mailResult ? { mailResult } : {}) };
+  }
+
+  updateTeamTask(
+    taskId: string,
+    patch: {
+      status?: SwarmTaskStatus;
+      resultSummary?: string;
+      acceptance?: string;
+      blockedBy?: string[];
+      guidedDirs?: string[];
+    },
+    workspaceId?: string,
+  ): SwarmTaskRecord {
+    const updated = this.store.updateSwarmTask(taskId, patch, workspaceId);
+
+    // P1 DAG auto-unlock: when a task becomes completed, scan blocked downstream tasks in the same workspace.
+    if (updated.status === "completed") {
+      const wsTasks = this.store.listSwarmTasks({ workspaceId: updated.workspaceId });
+      const statusById = new Map(wsTasks.map((t) => [t.id, t.status]));
+      for (const candidate of wsTasks) {
+        if (candidate.status !== "blocked") continue;
+        if (!candidate.blockedBy || candidate.blockedBy.length === 0) continue;
+        if (!candidate.blockedBy.includes(updated.id)) continue;
+
+        const allDepsCompleted = candidate.blockedBy.every((depId) => statusById.get(depId) === "completed");
+        if (!allDepsCompleted) continue;
+
+        const unlocked = this.store.updateSwarmTask(
+          candidate.id,
+          { status: "pending" },
+          updated.workspaceId,
+        );
+        statusById.set(unlocked.id, "pending");
+
+        if (!this.shuttingDown && !this.isHubLockedFn()) {
+          try {
+            const bodyLines = [
+              `任务单 ID: ${unlocked.id}`,
+              `任务标题: ${unlocked.title}`,
+              `前置依赖已全部完成（触发解锁任务: ${updated.id}），请开始执行：`,
+              ...(unlocked.description ? [`任务说明:\n${unlocked.description}`] : []),
+              ...(unlocked.acceptance ? [`验收标准:\n${unlocked.acceptance}`] : []),
+            ];
+            this.sendMailboxMessage({
+              fromBotId: unlocked.creatorBotId,
+              to: unlocked.assigneeBotId,
+              kind: "assign",
+              subject: `[依赖就绪 · 任务派单 ${unlocked.id}] ${unlocked.title}`,
+              body: bodyLines.join("\n\n"),
+              taskId: unlocked.id,
+              guidedDirs: unlocked.guidedDirs,
+            });
+          } catch (err) {
+            this.logErr(`任务 ${unlocked.id} 解锁后唤醒执行人失败: ${String(err)}`, {
+              botId: unlocked.assigneeBotId,
+              taskId: unlocked.id,
+            });
+          }
+        }
+      }
+    }
+
+    return updated;
   }
 
   // ── Real-time Event Bus (WebSocket broadcast per Bot) ─────────────────────
@@ -2855,6 +3252,10 @@ export class BotRuntimeManager {
       internal?: boolean;
       statusLabel?: string;
       displayText?: string;
+      eventKind?: BotMessageEventKind;
+      wakeSource?: BotWakeSource;
+      threadTaskId?: string;
+      sourceMeta?: BotMessageSourceMeta;
       context?: BotMessageContext;
       scopedDirsOverride?: string[];
       readOnlyScope?: boolean;
@@ -2912,6 +3313,7 @@ export class BotRuntimeManager {
 
       let onboardingBlock = "";
       let announcementsBlock = "";
+      let passiveMailboxBlock = "";
       let pendingSilentAnnouncements: { workspaceId: string; items: Array<{ key: string; version: number }> } | null =
         null;
       if (!isInternal && channel !== "scout" && channel !== "announcement") {
@@ -2955,14 +3357,25 @@ export class BotRuntimeManager {
             items: unreadAnnouncements.map((a) => ({ key: a.key, version: a.version })),
           };
         }
+
+        // P1 Passive piggyback: consume any unread passive mails and merge into this normal turn
+        const passiveMails = this.store.consumeUnreadMailbox(botId, undefined, { deliveryMode: "passive" });
+        if (passiveMails.length > 0) {
+          this.emitBotEvent(botId, {
+            type: "mailbox_updated",
+            botId,
+            unreadMailCount: this.store.countUnreadMailbox(botId),
+          });
+          passiveMailboxBlock = buildPassiveMailboxUpdatesBlock(passiveMails);
+        }
       }
 
-      const promptText = [scopeBlock, onboardingBlock, announcementsBlock, channelBody]
+      const promptText = [scopeBlock, onboardingBlock, announcementsBlock, passiveMailboxBlock, channelBody]
         .filter(Boolean)
         .join("\n\n");
       const callChain = options?.callChain ?? [botId];
 
-      const releaseLeases = readOnlyScope
+      let currentReleaseLeases = readOnlyScope
         ? () => {}
         : await this.acquireDirectoryWriteLeases(botId, editableDirs, callChain);
 
@@ -2991,8 +3404,24 @@ export class BotRuntimeManager {
         tools: [],
         pendingTools: new Map(),
         blocks: [],
+        ...(!readOnlyScope && editableDirs.length > 0
+          ? {
+              heldWriteDirs: editableDirs,
+              yieldWriteLeases: () => {
+                currentReleaseLeases();
+                currentReleaseLeases = () => {};
+              },
+              reacquireWriteLeases: async () => {
+                if (this.shuttingDown || turn.stopping || turn.interruptedByUser) return;
+                currentReleaseLeases = await this.acquireDirectoryWriteLeases(botId, editableDirs, callChain);
+              },
+            }
+          : {}),
       };
       slot.activeTurn = turn;
+      const effectiveEventKind: BotMessageEventKind | undefined =
+        options?.eventKind ?? (!isPeerBotChannel ? "user" : undefined);
+      const threadTaskId = options?.threadTaskId?.trim() || undefined;
       if (isInternal) {
         this.emitBotEvent(botId, {
           type: "turn_start",
@@ -3010,6 +3439,10 @@ export class BotRuntimeManager {
           channel,
           sender,
           text: storedText,
+          ...(effectiveEventKind ? { eventKind: effectiveEventKind } : {}),
+          ...(options?.wakeSource ? { wakeSource: options.wakeSource } : {}),
+          ...(threadTaskId ? { threadTaskId } : {}),
+          ...(options?.sourceMeta ? { sourceMeta: options.sourceMeta } : {}),
           ...(options?.context ? { context: options.context } : {}),
           ...(editableDirs.length > 0 ? { scopedDirs: editableDirs } : {}),
           ...(options?.collab ? { collab: options.collab } : {}),
@@ -3204,6 +3637,7 @@ export class BotRuntimeManager {
           channel,
           sender: bot.name,
           text: finalText,
+          ...(threadTaskId ? { threadTaskId } : {}),
           ...(turn.reasoningText.trim() ? { reasoning: turn.reasoningText.trim() } : {}),
           meta: upstreamErrorCheck.isError ? "error" : `${bot.framework}${channel ? ` · ${channel}` : ""}`,
           ...(turn.tools.length > 0 ? { tools: turn.tools } : {}),
@@ -3254,6 +3688,7 @@ export class BotRuntimeManager {
             channel,
             sender: bot.name,
             text: finalText,
+            ...(threadTaskId ? { threadTaskId } : {}),
             ...(turn.reasoningText.trim() ? { reasoning: turn.reasoningText.trim() } : {}),
             meta: `${bot.framework}${channel ? ` · ${channel}` : ""}`,
             ...(turn.tools.length > 0 ? { tools: turn.tools } : {}),
@@ -3299,6 +3734,7 @@ export class BotRuntimeManager {
           text: isUserInterrupted
             ? turn.streamText.trim() || "本轮已停止"
             : `执行失败：${slot.lastError}`,
+          ...(threadTaskId ? { threadTaskId } : {}),
           ...(turn.reasoningText.trim() ? { reasoning: turn.reasoningText.trim() } : {}),
           meta: isUserInterrupted ? `${bot.framework}${channel ? ` · ${channel}` : ""}` : "error",
           ...(turn.tools.length > 0 ? { tools: turn.tools } : {}),
@@ -3332,7 +3768,7 @@ export class BotRuntimeManager {
         });
         throw err;
       } finally {
-        releaseLeases();
+        currentReleaseLeases();
         if (slot.activeTurn === turn) slot.activeTurn = null;
         slot.activeTurns = Math.max(0, slot.activeTurns - 1);
         if (slot.activeTurns === 0 && slot.queuedMessages.length > 0 && !this.shuttingDown) {
@@ -3512,6 +3948,11 @@ export class BotRuntimeManager {
       {
         displayText: `[定时唤醒 · ${timer.title}] ${timer.message}`,
         statusLabel: `定时任务「${timer.title}」已唤醒…`,
+        eventKind: "notice",
+        wakeSource: "timer",
+        sourceMeta: {
+          timerTitle: timer.title,
+        },
       },
     );
   }
@@ -4153,6 +4594,11 @@ export class BotRuntimeManager {
           {
             displayText: `[项目全局公告 · ${headline}]`,
             statusLabel: `收到项目全局公告「${headline}」…`,
+            eventKind: "notice",
+            wakeSource: "announcement",
+            sourceMeta: {
+              subject: headline,
+            },
             readOnlyScope: true,
           },
         );
@@ -4229,6 +4675,12 @@ export class BotRuntimeManager {
         await this.dispatchPrompt(botId, wakePrompt, "scout", "hub-scout", undefined, undefined, {
           displayText: `[并发代码快筛回传 · ${batches.length} 批 / ${totalItems} 项]`,
           statusLabel: `并发快筛已完成（${totalItems} 项），正在汇总结果…`,
+          eventKind: "notice",
+          wakeSource: "scout",
+          sourceMeta: {
+            batchId: batches[0]?.batchId,
+            count: totalItems,
+          },
         });
       } catch (err) {
         this.logErr(`快筛批次异步回调唤醒 Bot ${botId} 失败: ${String(err)}`, {
@@ -4349,6 +4801,13 @@ export class BotRuntimeManager {
         await this.dispatchPrompt(targetBot.id, wakePrompt, "action-reply", "human", undefined, undefined, {
           displayText: `[待我处理回复 · ${item.subject}] ${reply.text}`,
           statusLabel: `收到用户对「${item.subject}」的回复…`,
+          eventKind: "relay",
+          wakeSource: "action-reply",
+          ...(item.taskId ? { threadTaskId: item.taskId } : {}),
+          sourceMeta: {
+            actionId: item.id,
+            subject: item.subject,
+          },
         });
       } catch (err) {
         this.logErr(`Action Queue 回复唤醒 Bot ${targetBot.id} 失败: ${String(err)}`, {
@@ -4400,6 +4859,7 @@ export class BotRuntimeManager {
 
   async interruptBot(botId: string): Promise<boolean> {
     this.scout.onBotStopped(botId);
+    this.abortMailboxWaitersForBot(botId);
     this.cancelPendingTaskRetriesForBot(botId);
 
     const slot = this.slots.get(botId);

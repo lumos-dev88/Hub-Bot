@@ -200,6 +200,10 @@ export function mapServerMessage(m: ServerBotMessage): BotMessage {
     ...(m.turnMeta ? { turnMeta: m.turnMeta } : {}),
     ...(m.scopedDirs && m.scopedDirs.length > 0 ? { scopedDirs: m.scopedDirs } : {}),
     ...(m.collab ? { collab: m.collab } : {}),
+    ...(m.eventKind ? { eventKind: m.eventKind } : {}),
+    ...(m.wakeSource ? { wakeSource: m.wakeSource } : {}),
+    ...(m.threadTaskId ? { threadTaskId: m.threadTaskId } : {}),
+    ...(m.sourceMeta ? { sourceMeta: m.sourceMeta } : {}),
   };
 }
 

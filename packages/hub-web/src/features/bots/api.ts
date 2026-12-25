@@ -20,6 +20,8 @@ import type {
   BotMailboxMessage,
   BotMessageBlock,
   BotMessageContext,
+  BotMessageEventKind,
+  BotMessageSourceMeta,
   BotMessageToolCall,
   BotModelOption,
   BotProject,
@@ -27,6 +29,7 @@ import type {
   BotQueuePauseReason,
   BotRoleTier,
   BotTurnMeta,
+  BotWakeSource,
   MailboxMessageKind,
   SwarmTaskRecord,
   SwarmTaskStatus,
@@ -199,6 +202,10 @@ export interface ServerBotMessage {
   turnMeta?: BotTurnMeta;
   scopedDirs?: string[];
   collab?: BotCollabSummary;
+  eventKind?: BotMessageEventKind;
+  wakeSource?: BotWakeSource;
+  threadTaskId?: string;
+  sourceMeta?: BotMessageSourceMeta;
 }
 
 export interface BotQueueStateResponse {

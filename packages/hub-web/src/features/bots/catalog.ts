@@ -291,6 +291,26 @@ export interface BotQueuedMessage {
   queuedAt: string;
 }
 
+export type BotMessageEventKind = "user" | "relay" | "notice";
+
+export type BotWakeSource =
+  | "mailbox"
+  | "scout"
+  | "timer"
+  | "action-reply"
+  | "announcement"
+  | "peer-bot";
+
+export interface BotMessageSourceMeta {
+  fromBotId?: string;
+  fromBotName?: string;
+  subject?: string;
+  count?: number;
+  batchId?: string;
+  timerTitle?: string;
+  actionId?: string;
+}
+
 export interface BotMessage {
   id: string;
   role: "user" | "bot";
@@ -305,6 +325,10 @@ export interface BotMessage {
   turnMeta?: BotTurnMeta;
   scopedDirs?: string[];
   collab?: BotCollabSummary;
+  eventKind?: BotMessageEventKind;
+  wakeSource?: BotWakeSource;
+  threadTaskId?: string;
+  sourceMeta?: BotMessageSourceMeta;
 }
 
 export interface BotProject {

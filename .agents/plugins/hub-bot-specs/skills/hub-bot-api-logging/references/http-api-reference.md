@@ -163,10 +163,10 @@ interface BotRuntimeView {
 | `GET /api/bots/org-chart` | 无 | `200` → `{ leaders, leads, workers, tasksSummary }` |
 | `POST /api/bots/recruit` | `{ callerBotId?, name, tier: "lead" \| "worker", roleTitle?, description?, reportsTo?, framework?, guidedDirs? }` | `201` → `{ bot: BotRuntimeView }` |
 | `GET /api/bots/tasks` | Query: `?assigneeBotId=&status=` | `200` → `{ tasks: SwarmTaskRecord[] }` |
-| `POST /api/bots/tasks` | `{ callerBotId?, title, assignee, description?, acceptance?, guidedDirs?, notifyAssignee? }` | `201` → `{ task, mailResult? }` |
-| `PATCH /api/bots/tasks/:taskId` | `{ status?, resultSummary?, acceptance?, guidedDirs? }` | `200` → `{ task: SwarmTaskRecord }` |
+| `POST /api/bots/tasks` | `{ callerBotId?, title, assignee, description?, acceptance?, tableRef?, parentTaskId?, blockedBy?: string[], guidedDirs?, notifyAssignee? }`（`blockedBy` 校验同项目存在且 DFS 无环，含未完成前置时初始状态为 `blocked` 并延迟唤醒） | `201` → `{ task, mailResult? }` |
+| `PATCH /api/bots/tasks/:taskId` | `{ status?, resultSummary?, acceptance?, blockedBy?: string[], guidedDirs? }`（推至 `completed` 时自动解锁依赖全完成的同项目 `blocked` 下游任务并派单唤醒） | `200` → `{ task: SwarmTaskRecord }` |
 | `GET /api/bots/:botId/mailbox` | Query: `?status=all\|unread\|read&limit=50` | `200` → `{ unreadCount, messages: BotMailboxMessage[] }` |
-| `POST /api/bots/:botId/mailbox/send` | `{ to, body, kind?, subject?, taskId?, guidedDirs?, autoWake? }` | `201` → `{ message, autoWakeScheduled, wakeSkippedReason? }` |
+| `POST /api/bots/:botId/mailbox/send` | `{ to, body, kind?, deliveryMode?: "wakeup" \| "passive", subject?, taskId?, guidedDirs?, autoWake? }`（`passive` 静默入箱不唤醒空闲 Bot，随下次正常回合搭车注入；命中活跃 `wait_mailbox` waiter 时直投并返回 `delivered_to_active_waiter`） | `201` → `{ message, autoWakeScheduled, wakeSkippedReason? }` |
 | `POST /api/bots/:botId/mailbox/read` | `{ messageIds?: string[] }` | `200` → `{ markedCount, unreadCount }` |
 | `GET /api/bots/fs/browse` | Query: `?path=<dir>` | `200` → `{ currentPath, parentPath, dirs: Array<{ name, path, isGitRepo }> }` |
 | `GET /api/bots/blackboard` | 无 | `200` → `{ entries: BotBlackboardEntry[], writeLeases: Array<{ dir, holderBotId, acquiredAt }> }` |
@@ -185,7 +185,7 @@ interface BotRuntimeView {
 | `POST /api/bots/:botId/queue/resume` | 无（恢复因中断/失败暂停的队列） | `200` → `{ items, pausedReason }` |
 | `POST /api/bots/:botId/queue/:queueId/send-now` | 无（将指定排队项提至队首并立即插队发送） | `200` → `{ dispatched: boolean, items, pausedReason }` |
 | `POST /api/bots/:botId/collaborate` | `{ toBotId, goal, mode?: "consult" \| "delegate_edit", scopedDirs?, acceptance? }` | `200` → `{ collaboration: PeerBotCollabResult }` |
-| `GET /api/bots/:botId/messages` | Query: `?limit=200` | `200` → `{ messages: BotMessageRecord[] }`（单 Bot 统一连续时间线） |
+| `GET /api/bots/:botId/messages` | Query: `?limit=200` | `200` → `{ messages: BotMessageRecord[] }`（单 Bot 统一连续时间线，含向后兼容 `blocks[]`、`turnMeta` 及 `eventKind`/`wakeSource`/`threadTaskId`/`sourceMeta` 来源分级元数据） |
 | `GET /api/bots/:botId/logs` | Query: `?level=&module=&limit=100` | `200` → `{ logs: LogRecord[] }` |
 | `POST /api/bots/:botId/test-message` | `{ text: string }` | `200` → `{ reply, sessionId?, stopReason? }` |
 | `GET /api/bots/:botId/projects` | 无 | `200` → `{ activeProjectId, selectedProjectIds, selectedDirs, projects }` |

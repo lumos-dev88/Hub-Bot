@@ -577,6 +577,11 @@ describe("Bot MCP tool groups (auto-mounted by channel binding)", () => {
     expect(leadTools).not.toContain("publish_announcement");
     expect(workerTools).not.toContain("publish_announcement");
 
+    // wait_mailbox: exposed ONLY to L1 leader and L2 lead, NOT L3 worker
+    expect(leaderTools).toContain("wait_mailbox");
+    expect(leadTools).toContain("wait_mailbox");
+    expect(workerTools).not.toContain("wait_mailbox");
+
     // hub-tables role tiering: all tiers get read-only tools, ONLY L1 leader gets write tools, NO tier gets physical delete tools
     for (const t of ["list_tables", "query_rows", "get_row"]) {
       expect(leaderTools).toContain(t);
@@ -596,7 +601,7 @@ describe("Bot MCP tool groups (auto-mounted by channel binding)", () => {
       manager,
       restartHandler: () => ({ accepted: false, message: "noop" }),
     });
-    expect(leaderSummary.find((g) => g.id === "hub-swarm")).toMatchObject({ enabled: true, toolCount: 9 });
+    expect(leaderSummary.find((g) => g.id === "hub-swarm")).toMatchObject({ enabled: true, toolCount: 10 });
     expect(leaderSummary.find((g) => g.id === "hub-tables")).toMatchObject({ enabled: true, toolCount: 6 });
 
     await manager.stopAll();

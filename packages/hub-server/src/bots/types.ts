@@ -47,6 +47,8 @@ export type BotRoleTier = "leader" | "lead" | "worker";
 
 export type MailboxMessageKind = "assign" | "report" | "ask" | "notice";
 
+export type MailboxDeliveryMode = "wakeup" | "passive";
+
 export interface BotMailboxMessage {
   id: string;
   ts: string;
@@ -56,6 +58,7 @@ export interface BotMailboxMessage {
   toBotId: string;
   toBotName: string;
   kind: MailboxMessageKind;
+  deliveryMode?: MailboxDeliveryMode;
   subject: string;
   body: string;
   taskId?: string;
@@ -372,6 +375,7 @@ export interface SwarmTaskRecord {
   assigneeBotId: string;
   assigneeBotName: string;
   parentTaskId?: string;
+  blockedBy?: string[];
   guidedDirs?: string[];
   resultSummary?: string;
   wakeHopsUsed: number;
@@ -680,6 +684,26 @@ export interface BotQueuedMessageRecord {
   queuedAt: string;
 }
 
+export type BotMessageEventKind = "user" | "relay" | "notice";
+
+export type BotWakeSource =
+  | "mailbox"
+  | "scout"
+  | "timer"
+  | "action-reply"
+  | "announcement"
+  | "peer-bot";
+
+export interface BotMessageSourceMeta {
+  fromBotId?: string;
+  fromBotName?: string;
+  subject?: string;
+  count?: number;
+  batchId?: string;
+  timerTitle?: string;
+  actionId?: string;
+}
+
 export interface BotMessageRecord {
   id: string;
   ts: string;
@@ -687,6 +711,10 @@ export interface BotMessageRecord {
   channel: string;
   sender: string;
   text: string;
+  eventKind?: BotMessageEventKind;
+  wakeSource?: BotWakeSource;
+  threadTaskId?: string;
+  sourceMeta?: BotMessageSourceMeta;
   context?: BotMessageContext;
   reasoning?: string;
   meta?: string;
