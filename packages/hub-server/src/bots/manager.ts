@@ -481,8 +481,13 @@ export function buildDirectChatOrgPolicyBlock(params: {
 
   const policyRule =
     policy === "direct_execute"
-      ? `【特批直做 · direct_execute】本轮已获老板特批授权直接执行修改与验证；完成后务必调用 send_message(to=${JSON.stringify(target.superiorBotName)}, kind="report", deliveryMode="passive") 向直属上级静默同步变更文件与结论，确保项目信息不失联。`
-      : `【默认先报后做 · report_first】只读调研、查代码、出方案可直接回复老板；若涉及方案拍板、修改代码、立项或跨模块同步，默认不要直接改文件，请先调用 send_message(to=${JSON.stringify(target.superiorBotName)}, kind="proposal", deliveryMode="wakeup") 上报上级统筹后再回复老板。仅当老板本轮明确要求直接修改时可执行修改，并务必补发 send_message(to=${JSON.stringify(target.superiorBotName)}, kind="report", deliveryMode="passive") 静默报备。`;
+      ? `【特批直做 · direct_execute】老板已授权本轮直接修改代码并验证；完成后请自觉调用 send_message(to=${JSON.stringify(target.superiorBotName)}, kind="report", deliveryMode="passive") 静默同步改动文件与结论（不唤醒打扰），保证项目上下文连续。`
+      : [
+          `【直聊协作规范 · report_first】当前为老板（L0）直接对话，请自主判断阶段并用标准 send_message 保持项目同步：`,
+          `1. 讨论、调研、查代码与排查问题：直接回复老板，无需打扰上级；`,
+          `2. 老板拍板定方案、明确推进立项或涉及改代码/跨模块协作：默认不要私自改文件，自觉调用 send_message(to=${JSON.stringify(target.superiorBotName)}, kind="proposal", deliveryMode="wakeup") 将拍板结论、关键代码路径与建议方案同步给上级统筹，再简洁告知老板已上报；`,
+          `3. 若老板本轮明确口头要求「不用报上级直接改」：改完后自觉补发 send_message(to=${JSON.stringify(target.superiorBotName)}, kind="report", deliveryMode="passive") 静默报备变更摘要。`,
+        ].join("\n");
 
   return [
     `<team_context ${attrs}>`,
@@ -3182,7 +3187,7 @@ export class BotRuntimeManager {
     const chainText = target.chain.map((n) => `${n.name}(${n.tier})`).join(" -> ");
     return (
       `【组织协作与上报契约】你是 ${bot.name}（tier=${bot.tier}${bot.roleTitle ? ` · ${bot.roleTitle}` : ""}），直属上级：${target.superiorBotName}（${target.superiorTier}，汇报链：${chainText}）。` +
-      `在人类直聊场景中：只读调研与方案讨论可直接回复；涉及改代码、拍板立项或跨模块同步时，默认先调用 send_message(to=${JSON.stringify(target.superiorBotName)}, kind="proposal", deliveryMode="wakeup") 上报上级统筹；特批直做完成修改后，务必补发 send_message(to=${JSON.stringify(target.superiorBotName)}, kind="report", deliveryMode="passive") 静默同步变更。`
+      `人类直聊中请自主判断阶段：日常讨论与只读调研直接回复，不频繁打扰上级；一旦方案拍板或涉及改代码、立项与跨模块推进，自觉先调用 send_message(to=${JSON.stringify(target.superiorBotName)}, kind="proposal", deliveryMode="wakeup") 上报上级统筹；特批直接改动完成后，自觉补发 send_message(to=${JSON.stringify(target.superiorBotName)}, kind="report", deliveryMode="passive") 静默同步变更。`
     );
   }
 

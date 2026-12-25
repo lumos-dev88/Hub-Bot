@@ -340,7 +340,7 @@ export function NativeComposer({
             )}
           </div>
 
-          {/* Right: direct-chat policy pill (non-L1 only) + model pill + Send / Queue / Steer / Stop */}
+          {/* Right: quiet superior indicator (click to toggle direct_execute) + model pill + Send / Queue / Steer / Stop */}
           <div className="flex shrink-0 items-center gap-1.5">
             {superiorName && (
               <button
@@ -349,8 +349,8 @@ export function NativeComposer({
                 aria-pressed={directPolicy === "direct_execute"}
                 title={
                   directPolicy === "direct_execute"
-                    ? `本轮「特批直做」：授权直接修改并验证，完成后自动静默报备「${superiorName}」（发送一次后自动回弹默认）`
-                    : `当前默认「报上级 · ${superiorName}」：拍板或涉及改代码时先上报「${superiorName}」统筹；点击切为本轮「特批直做」`
+                    ? `本轮「特批直做」：直接改代码并验证，完成后自动静默报备「${superiorName}」（发送一次后自动回弹）`
+                    : `上级：${superiorName}（拍板方案将自动同步给上级统筹；点击可临时切为本轮「特批直做」）`
                 }
                 onClick={() =>
                   setPolicyState({
@@ -359,10 +359,10 @@ export function NativeComposer({
                       directPolicy === "report_first" ? "direct_execute" : "report_first",
                   })
                 }
-                className={`inline-flex h-6 items-center gap-1 rounded-full px-2.5 text-[11px] font-medium transition-colors disabled:opacity-50 ${
+                className={`inline-flex h-6 items-center gap-1 rounded-full px-2 text-[11px] transition-colors disabled:opacity-50 ${
                   directPolicy === "direct_execute"
-                    ? "bg-[#FFF4E5] text-[#B64400] hover:bg-[#FFEAD0]"
-                    : "bg-white text-[#424245] shadow-[var(--sh-card)] hover:text-[#1D1D1F]"
+                    ? "bg-[#FFF4E5] font-medium text-[#B64400] hover:bg-[#FFEAD0]"
+                    : "text-[#86868B] hover:bg-black/[.05] hover:text-[#1D1D1F]"
                 }`}
               >
                 {directPolicy === "direct_execute" ? (
@@ -372,8 +372,8 @@ export function NativeComposer({
                   </>
                 ) : (
                   <>
-                    <ArrowUpRight className="size-3 shrink-0 text-[#6E6E73]" />
-                    <span className="max-w-[130px] truncate">报上级 · {superiorName}</span>
+                    <ArrowUpRight className="size-3 shrink-0 opacity-75" />
+                    <span className="max-w-[130px] truncate">上级 · {superiorName}</span>
                   </>
                 )}
               </button>

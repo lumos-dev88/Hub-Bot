@@ -2,14 +2,12 @@ import { memo, useMemo, useState, type ReactNode } from "react";
 import {
   AlertTriangle,
   ArrowRightLeft,
-  ArrowUpRight,
   Bell,
   Check,
   ChevronDown,
   ChevronRight,
   Clock,
   Copy,
-  Loader2,
   Mail,
   Megaphone,
   Reply,
@@ -146,9 +144,6 @@ export interface TranscriptMessageRowProps {
   message: BotMessage;
   canRetry?: boolean;
   onRetry?: (messageId: string) => void;
-  superiorName?: string;
-  isEscalated?: boolean;
-  onEscalate?: (messageId: string) => Promise<void>;
   chainTaskId?: string;
   chainStart?: boolean;
   chainConnectsPrev?: boolean;
@@ -163,9 +158,6 @@ export const TranscriptMessageRow = memo(function TranscriptMessageRow({
   message,
   canRetry = false,
   onRetry,
-  superiorName,
-  isEscalated = false,
-  onEscalate,
   chainTaskId,
   chainStart = false,
   chainConnectsPrev = false,
@@ -173,11 +165,6 @@ export const TranscriptMessageRow = memo(function TranscriptMessageRow({
 }: TranscriptMessageRowProps) {
   const { isCopied, copyToClipboard } = useCopyToClipboard();
   const [expanded, setExpanded] = useState(false);
-  const [escalateState, setEscalateState] = useState<"idle" | "sending" | "escalated" | "error">(
-    "idle",
-  );
-  const [escalateError, setEscalateError] = useState("");
-  const effectiveEscalateState = isEscalated ? "escalated" : escalateState;
 
   const timeLabel = useMemo(() => formatMessageTime(message), [message]);
   const resolvedEvent = useMemo(
@@ -370,11 +357,7 @@ export const TranscriptMessageRow = memo(function TranscriptMessageRow({
 
         {/* Orca-style quiet bottom control bar */}
         {!isError && (
-          <div
-            className={`mt-2 flex flex-wrap items-center gap-1.5 text-[11.5px] text-[#86868B] transition-opacity duration-150 focus-within:opacity-100 group-hover/bot-row:opacity-100 ${
-              effectiveEscalateState !== "idle" ? "opacity-100" : "opacity-0"
-            }`}
-          >
+          <div className="mt-2 flex items-center gap-1.5 text-[11.5px] text-[#86868B] opacity-0 transition-opacity duration-150 focus-within:opacity-100 group-hover/bot-row:opacity-100">
             {answerText && (
               <button
                 type="button"
@@ -398,66 +381,6 @@ export const TranscriptMessageRow = memo(function TranscriptMessageRow({
               >
                 <RotateCcw className="size-3.5" />
               </button>
-            )}
-            {answerText.trim() && superiorName && onEscalate && (
-              effectiveEscalateState === "escalated" ? (
-                <span
-                  data-escalate-state="escalated"
-                  className="inline-flex items-center gap-1 rounded-md px-1.5 py-1 text-[11.5px] font-medium text-[#1D7D38]"
-                >
-                  <Check className="size-3.5 text-[#1D7D38]" />
-                  <span>已转报 {superiorName}</span>
-                </span>
-              ) : effectiveEscalateState === "sending" ? (
-                <span
-                  data-escalate-state="sending"
-                  className="inline-flex items-center gap-1 rounded-md px-1.5 py-1 text-[11.5px] text-[#6E6E73]"
-                >
-                  <Loader2 className="size-3 animate-spin" />
-                  <span>转报中…</span>
-                </span>
-              ) : (
-                <button
-                  type="button"
-                  data-escalate-state={effectiveEscalateState}
-                  title={
-                    effectiveEscalateState === "error"
-                      ? `${escalateError || "转报失败"}，点击重试`
-                      : `将该回复转报给上级「${superiorName}」并唤醒统筹`
-                  }
-                  onClick={() => {
-                    setEscalateState("sending");
-                    setEscalateError("");
-                    void onEscalate(message.id)
-                      .then(() => {
-                        setEscalateState("escalated");
-                      })
-                      .catch((err) => {
-                        setEscalateError(err instanceof Error ? err.message : "转报失败");
-                        setEscalateState("error");
-                      });
-                  }}
-                  className={`inline-flex items-center gap-1 rounded-md px-1.5 py-1 text-[11.5px] transition-colors ${
-                    effectiveEscalateState === "error"
-                      ? "text-[#D70015] hover:bg-[#FFF0F1]"
-                      : "text-[#6E6E73] hover:bg-[#F5F5F7] hover:text-[#1D1D1F]"
-                  }`}
-                >
-                  {effectiveEscalateState === "error" ? (
-                    <>
-                      <AlertTriangle className="size-3 shrink-0" />
-                      <span className="max-w-[180px] truncate">
-                        {escalateError || "转报失败"} · 重试
-                      </span>
-                    </>
-                  ) : (
-                    <>
-                      <ArrowUpRight className="size-3.5 shrink-0" />
-                      <span>转报 {superiorName}</span>
-                    </>
-                  )}
-                </button>
-              )
             )}
             {timeLabel && <span className="ml-1 tabular-nums">{timeLabel}</span>}
           </div>

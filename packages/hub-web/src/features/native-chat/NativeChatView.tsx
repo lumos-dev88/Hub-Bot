@@ -40,7 +40,6 @@ export interface NativeChatViewProps {
     deliveryMode?: "queue" | "steer",
     directPolicy?: DirectChatPolicy,
   ) => void;
-  onEscalate?: (messageId: string) => Promise<void>;
   onInterrupt: () => void;
   onToggleProject?: (projectId: string) => void;
   onClearProjects?: () => void;
@@ -67,7 +66,6 @@ export function NativeChatView({
   isLoading = false,
   isDisabled = false,
   onSend,
-  onEscalate,
   onInterrupt,
   onToggleProject,
   onClearProjects,
@@ -76,7 +74,6 @@ export function NativeChatView({
   const scrollContainerRef = useRef<HTMLDivElement>(null);
   const autoFollowRef = useRef(true);
   const [showJumpToLatest, setShowJumpToLatest] = useState(false);
-  const [escalatedKeys, setEscalatedKeys] = useState<ReadonlySet<string>>(() => new Set());
 
   // Narrow subscriptions: only boolean/count flags at viewport level; full text stays inside LiveTurnRow
   const isStreaming = useBotsStore((s) => Boolean(s.streamStateByBot[botId]?.isStreaming));
@@ -177,21 +174,6 @@ export function NativeChatView({
     [onSend, scrollToBottom],
   );
 
-  const handleEscalateTracked = useCallback(
-    async (messageId: string) => {
-      if (!onEscalate) return;
-      await onEscalate(messageId);
-      const key = `${botId}:${messageId}`;
-      setEscalatedKeys((prev) => {
-        if (prev.has(key)) return prev;
-        const next = new Set(prev);
-        next.add(key);
-        return next;
-      });
-    },
-    [botId, onEscalate],
-  );
-
   const lastMessageId = useMemo(() => messages.at(-1)?.id ?? null, [messages]);
 
   return (
@@ -281,9 +263,6 @@ export function NativeChatView({
                         message={message}
                         canRetry={message.role === "bot" && message.id === lastMessageId && !isStreaming}
                         onRetry={handleRetry}
-                        superiorName={superiorName}
-                        isEscalated={escalatedKeys.has(`${botId}:${message.id}`)}
-                        onEscalate={onEscalate ? handleEscalateTracked : undefined}
                         chainTaskId={continuity?.threadTaskId}
                         chainStart={continuity?.isChainStart}
                         chainConnectsPrev={continuity?.connectsPrev}

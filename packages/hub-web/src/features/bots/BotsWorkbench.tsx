@@ -8,7 +8,7 @@ import { useDesktopStore } from "@/features/desktop/useDesktopStore";
 import { BotContextDrawer } from "@/features/native-chat/BotContextDrawer";
 import { HubStatusBar } from "@/features/native-chat/HubStatusBar";
 import { NativeChatView } from "@/features/native-chat/NativeChatView";
-import { apiUpdateBot, escalateBotMessage } from "./api";
+import { apiUpdateBot } from "./api";
 import { BlackboardModal } from "./BlackboardModal";
 import {
   BotContextMenu,
@@ -197,17 +197,6 @@ export function BotsWorkbench({
       sendMessage(activeBotId, text, mode, directPolicy);
     },
     [activeBotId, sendMessage],
-  );
-
-  const handleEscalateMessage = useCallback(
-    async (messageId: string) => {
-      if (!activeBotId) return;
-      await escalateBotMessage(activeBotId, {
-        messageId,
-        deliveryMode: "wakeup",
-      });
-    },
-    [activeBotId],
   );
 
   async function handleMoveTierOrManager(
@@ -451,7 +440,6 @@ export function BotsWorkbench({
                   isLoading={!(bot.id in messagesByBot) || Boolean(loadingMessagesByBot[bot.id])}
                   isDisabled={bot.status !== "running"}
                   onSend={handleSendToBot}
-                  onEscalate={escalationSuperior ? handleEscalateMessage : undefined}
                   onInterrupt={() => interruptBot(bot.id)}
                   onToggleProject={(projectId) => void toggleProjectSelection(bot.id, projectId)}
                   onClearProjects={() => void setSelectedProjects(bot.id, [])}
