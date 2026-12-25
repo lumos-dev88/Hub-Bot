@@ -65,7 +65,10 @@ export async function handleBotMcpRequest(
       const workspaceId = bot?.workspaceId ?? manager.store.defaultWorkspaceId();
       const orgInstructions = manager.buildOrgMcpInstructions(botId);
       const scoutInstructions = manager.scout.buildMcpInstructions(workspaceId);
-      const instructions = [orgInstructions, scoutInstructions].filter(Boolean).join("\n\n") || undefined;
+      const memoryInstructions =
+        "你拥有私域长期记忆工具 memory_remember / memory_journal / memory_search / memory_forget，可跨会话沉淀长期偏好与工作日记，并按需检索复活归档记忆（严禁存入任何明文密钥）。";
+      const instructions =
+        [orgInstructions, scoutInstructions, memoryInstructions].filter(Boolean).join("\n\n") || undefined;
       return jsonRpcOk(msg.id, {
         protocolVersion: MCP_PROTOCOL_VERSION,
         capabilities: { tools: {} },

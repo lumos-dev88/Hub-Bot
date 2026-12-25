@@ -540,9 +540,11 @@ describe("hub-scout end-to-end integration — conditional MCP, REST settings, a
         frameworkConfig: { workingDir: repoDir },
       });
 
-      // 1. Unconfigured: initialize has NO instructions, normal prompt has NO scout hint
+      // 1. Unconfigured: initialize has NO scout instructions, normal prompt has NO scout hint
       const initBefore = await mcpPost(manager, botPrivate.id, { jsonrpc: "2.0", id: 1, method: "initialize" });
-      expect((initBefore.result as Record<string, unknown>).instructions).toBeUndefined();
+      const initBeforeInstr = String((initBefore.result as Record<string, unknown>).instructions ?? "");
+      expect(initBeforeInstr).not.toContain("scout_run");
+      expect(initBeforeInstr).toContain("memory_remember");
       await manager.dispatchPrompt(botPrivate.id, "hello", "dashboard", "user");
       expect(seenPrompts.at(-1)).toContain("hello");
       expect(seenPrompts.at(-1)).not.toContain("内置并发代码快筛可用");

@@ -999,3 +999,364 @@ export async function apiUnbindChannel(
   );
   return data.bot;
 }
+
+// ── Per-Bot Bionic Tiered Memory API (`contract/bot-memory-v1`) ─────────────
+
+export const BOT_MEMORY_MAX_SOUL_CHARS = 4000;
+export const BOT_MEMORY_MAX_FACT_CHARS = 500;
+export const BOT_MEMORY_MAX_JOURNAL_ENTRY_CHARS = 500;
+
+export type BotMemoryFactStatus = "active" | "archived";
+export type BotMemoryFactSource = "user" | "bot" | "sleep" | "revived";
+export type BotMemoryArchiveReason =
+  | "decayed"
+  | "superseded"
+  | "cap_evicted"
+  | "forgotten"
+  | "merged";
+export type BotMemoryHistoryKind =
+  | "soul_updated"
+  | "fact_added"
+  | "fact_updated"
+  | "fact_archived"
+  | "fact_revived"
+  | "journal_appended"
+  | "sleep_consolidated"
+  | "undo";
+export type BotMemoryActor = "user" | "bot" | "sleep";
+
+export interface BotMemoryFact {
+  id: string;
+  text: string;
+  pinned: boolean;
+  strength: number;
+  halfLifeDays: number;
+  createdAt: string;
+  updatedAt: string;
+  lastRecalledAt: string;
+  recallCount: number;
+  status: BotMemoryFactStatus;
+  source: BotMemoryFactSource;
+  archivedAt?: string;
+  archivedReason?: BotMemoryArchiveReason;
+  supersededBy?: string;
+}
+
+export interface BotMemoryFactView extends BotMemoryFact {
+  effectiveStrength: number;
+  daysSinceRecall: number;
+}
+
+export interface BotMemoryJournalDay {
+  date: string;
+  entries: string[];
+  lineCount: number;
+}
+
+export interface BotMemoryHistoryView {
+  id: string;
+  ts: string;
+  kind: BotMemoryHistoryKind;
+  actor: BotMemoryActor;
+  summary: string;
+  canUndo: boolean;
+  undoneAt?: string;
+}
+
+export interface BotMemorySleepInfo {
+  lastSleepAt?: string;
+  lastSleepDate?: string;
+  lastSleepSummary?: string;
+  quietHoursEnabled: boolean;
+  inQuietHours: boolean;
+  llmAvailable: boolean;
+}
+
+export interface BotMemoryStats {
+  activeCount: number;
+  pinnedCount: number;
+  fadingSoonCount: number;
+  archivedCount: number;
+  todayJournalCount: number;
+}
+
+export interface BotMemorySnapshot {
+  botId: string;
+  soul: string;
+  maxActiveFacts: number;
+  fadeThreshold: number;
+  activeFacts: BotMemoryFactView[];
+  archivedFacts: BotMemoryFactView[];
+  recentJournals: BotMemoryJournalDay[];
+  history: BotMemoryHistoryView[];
+  sleep: BotMemorySleepInfo;
+  stats: BotMemoryStats;
+}
+
+export interface BotMemorySleepReport {
+  botId: string;
+  ranAt: string;
+  mode: "llm_and_decay" | "decay_only" | "skipped";
+  skippedReason?: "no_changes" | "already_slept_today" | "hub_locked" | "busy";
+  promotedCount: number;
+  mergedCount: number;
+  supersededCount: number;
+  decayedCount: number;
+  evictedCount: number;
+  rejectedBlockedCount?: number;
+  unsafeBlockedCount?: number;
+  lossCapTriggered: boolean;
+  summary: string;
+  modelUsed?: string;
+  fallbackReason?: string;
+}
+
+export type BotMemoryStrengthTier = "pinned" | "strong" | "fading";
+
+export interface BotMemoryStrengthDisplay {
+  tier: BotMemoryStrengthTier;
+  percent: number;
+  barColor: string;
+  label: string;
+}
+
+export function classifyBotMemoryStrength(
+  fact: Pick<BotMemoryFactView, "pinned" | "effectiveStrength">,
+): BotMemoryStrengthDisplay {
+  if (fact.pinned) {
+    return {
+      tier: "pinned",
+      percent: 100,
+      barColor: "#0071E3",
+      label: "永久",
+    };
+  }
+  const raw = Number.isFinite(fact.effectiveStrength) ? fact.effectiveStrength : 0;
+  const clamped = Math.max(0, Math.min(1, raw));
+  const percent = Math.round(clamped * 100);
+  if (clamped < 0.5) {
+    return {
+      tier: "fading",
+      percent,
+      barColor: "#D97706",
+      label: `${percent}%`,
+    };
+  }
+  return {
+    tier: "strong",
+    percent,
+    barColor: "#0071E3",
+    label: `${percent}%`,
+  };
+}
+
+export function formatBotMemoryArchiveReason(reason?: BotMemoryArchiveReason): string {
+  switch (reason) {
+    case "decayed":
+      return "自然淡忘";
+    case "superseded":
+      return "已被替代";
+    case "cap_evicted":
+      return "空间淘汰";
+    case "forgotten":
+      return "手动遗忘";
+    case "merged":
+      return "合并归档";
+    default:
+      return "已归档";
+  }
+}
+
+export function formatBotMemoryHistoryKind(kind: BotMemoryHistoryKind): string {
+  switch (kind) {
+    case "soul_updated":
+      return "更新人格";
+    case "fact_added":
+      return "新增记忆";
+    case "fact_updated":
+      return "编辑记忆";
+    case "fact_archived":
+      return "归档记忆";
+    case "fact_revived":
+      return "复活记忆";
+    case "journal_appended":
+      return "记录日记";
+    case "sleep_consolidated":
+      return "睡眠整理";
+    case "undo":
+      return "撤销操作";
+  }
+}
+
+export function formatBotMemorySleepReport(report: BotMemorySleepReport): {
+  headline: string;
+  detail: string;
+  tone: "neutral" | "blue" | "amber";
+} {
+  if (report.mode === "skipped") {
+    const reasonText =
+      report.skippedReason === "no_changes"
+        ? "暂无新增日记或待衰减记忆"
+        : report.skippedReason === "already_slept_today"
+          ? "今日已完成睡眠整理"
+          : report.skippedReason === "hub_locked"
+            ? "Hub 已锁定，本次已跳过"
+            : report.skippedReason === "busy"
+              ? "Agent 正在执行回合，稍后再试"
+              : "已跳过本次整理";
+    return {
+      headline: "无需整理",
+      detail: report.summary?.trim() || reasonText,
+      tone: "neutral",
+    };
+  }
+
+  const parts: string[] = [];
+  if (report.promotedCount > 0) parts.push(`提炼 ${report.promotedCount}`);
+  if (report.mergedCount > 0) parts.push(`合并 ${report.mergedCount}`);
+  if (report.supersededCount > 0) parts.push(`替代 ${report.supersededCount}`);
+  if (report.decayedCount > 0) parts.push(`淡忘 ${report.decayedCount}`);
+  if (report.evictedCount > 0) parts.push(`淘汰 ${report.evictedCount}`);
+  const blockedTotal = (report.rejectedBlockedCount ?? 0) + (report.unsafeBlockedCount ?? 0);
+  if (blockedTotal > 0) parts.push(`安全拦截 ${blockedTotal}`);
+
+  const statsText = parts.length > 0 ? parts.join(" · ") : "记忆库保持清晰，无新增归档";
+  const suffixParts: string[] = [];
+  if (report.lossCapTriggered) suffixParts.push("触发 25% 安全保护");
+  if (report.mode === "decay_only" && report.fallbackReason) {
+    suffixParts.push(`仅数学衰减（${report.fallbackReason}）`);
+  }
+
+  const detail =
+    suffixParts.length > 0 ? `${statsText}；${suffixParts.join("；")}` : statsText;
+
+  return {
+    headline: report.mode === "llm_and_decay" ? "睡眠整理完成" : "衰减整理完成",
+    detail: report.summary?.trim() || detail,
+    tone: report.lossCapTriggered ? "amber" : "blue",
+  };
+}
+
+export function sortBotMemoryActiveFacts(facts: BotMemoryFactView[]): BotMemoryFactView[] {
+  return [...facts].sort((a, b) => {
+    if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
+    if (b.effectiveStrength !== a.effectiveStrength) {
+      return b.effectiveStrength - a.effectiveStrength;
+    }
+    return b.updatedAt.localeCompare(a.updatedAt);
+  });
+}
+
+export async function apiFetchBotMemory(botId: string): Promise<BotMemorySnapshot> {
+  return await botFetch<BotMemorySnapshot>(
+    `/bots/${encodeURIComponent(botId)}/memory`,
+  );
+}
+
+export async function apiUpdateBotSoul(
+  botId: string,
+  soul: string,
+): Promise<{ snapshot: BotMemorySnapshot }> {
+  return await botFetch<{ snapshot: BotMemorySnapshot }>(
+    `/bots/${encodeURIComponent(botId)}/memory/soul`,
+    {
+      method: "PUT",
+      body: JSON.stringify({ soul }),
+    },
+  );
+}
+
+export async function apiAddBotMemoryFact(
+  botId: string,
+  input: { text: string; pinned?: boolean },
+): Promise<{
+  fact: BotMemoryFactView;
+  deduplicated: boolean;
+  similarFacts?: Array<{ id: string; text: string }>;
+  snapshot: BotMemorySnapshot;
+}> {
+  return await botFetch<{
+    fact: BotMemoryFactView;
+    deduplicated: boolean;
+    similarFacts?: Array<{ id: string; text: string }>;
+    snapshot: BotMemorySnapshot;
+  }>(`/bots/${encodeURIComponent(botId)}/memory/facts`, {
+    method: "POST",
+    body: JSON.stringify({
+      text: input.text,
+      ...(input.pinned !== undefined ? { pinned: input.pinned } : {}),
+    }),
+  });
+}
+
+export async function apiUpdateBotMemoryFact(
+  botId: string,
+  factId: string,
+  patch: { text?: string; pinned?: boolean },
+): Promise<{ fact: BotMemoryFactView; snapshot: BotMemorySnapshot }> {
+  return await botFetch<{ fact: BotMemoryFactView; snapshot: BotMemorySnapshot }>(
+    `/bots/${encodeURIComponent(botId)}/memory/facts/${encodeURIComponent(factId)}`,
+    {
+      method: "PATCH",
+      body: JSON.stringify(patch),
+    },
+  );
+}
+
+export async function apiDeleteBotMemoryFact(
+  botId: string,
+  factId: string,
+  opts?: { permanent?: boolean },
+): Promise<{ snapshot: BotMemorySnapshot }> {
+  const qs = opts?.permanent ? "?permanent=true" : "";
+  return await botFetch<{ snapshot: BotMemorySnapshot }>(
+    `/bots/${encodeURIComponent(botId)}/memory/facts/${encodeURIComponent(factId)}${qs}`,
+    { method: "DELETE" },
+  );
+}
+
+export async function apiReviveBotMemoryFact(
+  botId: string,
+  factId: string,
+): Promise<{ fact: BotMemoryFactView; snapshot: BotMemorySnapshot }> {
+  return await botFetch<{ fact: BotMemoryFactView; snapshot: BotMemorySnapshot }>(
+    `/bots/${encodeURIComponent(botId)}/memory/facts/${encodeURIComponent(factId)}/revive`,
+    { method: "POST" },
+  );
+}
+
+export async function apiAppendBotMemoryJournal(
+  botId: string,
+  entry: string,
+): Promise<{ date: string; entry: string; snapshot: BotMemorySnapshot }> {
+  return await botFetch<{ date: string; entry: string; snapshot: BotMemorySnapshot }>(
+    `/bots/${encodeURIComponent(botId)}/memory/journal`,
+    {
+      method: "POST",
+      body: JSON.stringify({ entry }),
+    },
+  );
+}
+
+export async function apiRunBotMemorySleep(
+  botId: string,
+  opts?: { force?: boolean },
+): Promise<{ report: BotMemorySleepReport; snapshot: BotMemorySnapshot }> {
+  return await botFetch<{ report: BotMemorySleepReport; snapshot: BotMemorySnapshot }>(
+    `/bots/${encodeURIComponent(botId)}/memory/sleep`,
+    {
+      method: "POST",
+      body: JSON.stringify({ force: opts?.force ?? true }),
+    },
+  );
+}
+
+export async function apiUndoBotMemoryHistory(
+  botId: string,
+  historyId: string,
+): Promise<{ undoneId: string; snapshot: BotMemorySnapshot }> {
+  return await botFetch<{ undoneId: string; snapshot: BotMemorySnapshot }>(
+    `/bots/${encodeURIComponent(botId)}/memory/history/${encodeURIComponent(historyId)}/undo`,
+    { method: "POST" },
+  );
+}

@@ -224,6 +224,33 @@ const UploadBotMediaJsonBodySchema = z.object({
   name: optString("name"),
 });
 
+const UpdateBotMemorySoulBodySchema = z.object({
+  soul: z.string({ error: "字段 soul 必须是字符串" }),
+});
+
+const AddBotMemoryFactBodySchema = z.object({
+  text: requiredTrimmedString("记忆内容"),
+  pinned: optBoolean("pinned"),
+});
+
+const UpdateBotMemoryFactBodySchema = z
+  .object({
+    text: nullishToUndefined(z.string({ error: "字段 text 必须是字符串" })),
+    pinned: optBoolean("pinned"),
+  })
+  .refine((data) => data.text !== undefined || data.pinned !== undefined, {
+    message: "至少提供 text 或 pinned 之一",
+    path: ["text"],
+  });
+
+const AppendBotMemoryJournalBodySchema = z.object({
+  entry: requiredTrimmedString("日记内容"),
+});
+
+const TriggerBotMemorySleepBodySchema = z.object({
+  force: optBoolean("force"),
+});
+
 const ChatTextBodySchema = z
   .object({
     text: z
@@ -689,6 +716,110 @@ export async function handleBotRoutes(
         deliveryMode: body.deliveryMode,
       });
       return apiOk(requestId, result, { status: 201 });
+    }
+
+    // Per-Bot Bionic Memory routes: /bots/:botId/memory...
+    if (segments[2] === "memory") {
+      if (!manager.store.getBot(botId)) {
+        throw AppError.notFound("BOT_NOT_FOUND", `Bot 不存在: ${botId}`);
+      }
+
+      // 1. GET /bots/:botId/memory
+      if (req.method === "GET" && segments.length === 3) {
+        return apiOk(requestId, manager.getBotMemorySnapshot(botId));
+      }
+
+      // 2. PUT /bots/:botId/memory/soul
+      if (req.method === "PUT" && segments.length === 4 && segments[3] === "soul") {
+        const body = await parseBodyWithSchema(req, UpdateBotMemorySoulBodySchema);
+        const snapshot = manager.updateBotMemorySoul(botId, body.soul, "user");
+        return apiOk(requestId, { snapshot });
+      }
+
+      // 3-6. /bots/:botId/memory/facts...
+      if (segments[3] === "facts") {
+        if (req.method === "POST" && segments.length === 4) {
+          const body = await parseBodyWithSchema(req, AddBotMemoryFactBodySchema);
+          const result = manager.rememberBotMemoryFact(botId, {
+            text: body.text,
+            pinned: body.pinned,
+            actor: "user",
+          });
+          return apiOk(requestId, result, { status: 201 });
+        }
+        const factId = segments[4] ? decodeURIComponent(segments[4]) : "";
+        if (!factId) {
+          throw AppError.badRequest("缺少 factId", "VALIDATION_ERROR", { field: "factId" });
+        }
+        if (req.method === "PATCH" && segments.length === 5) {
+          const body = await parseBodyWithSchema(req, UpdateBotMemoryFactBodySchema);
+          const result = manager.updateBotMemoryFact(botId, factId, {
+            text: body.text,
+            pinned: body.pinned,
+          });
+          return apiOk(requestId, result);
+        }
+        if (req.method === "DELETE" && segments.length === 5) {
+          const url = new URL(req.url);
+          const permanent = url.searchParams.get("permanent") === "true";
+          const snapshot = manager.deleteBotMemoryFact(botId, factId, {
+            permanent,
+            actor: "user",
+          });
+          return apiOk(requestId, { snapshot });
+        }
+        if (req.method === "POST" && segments.length === 6 && segments[5] === "revive") {
+          const result = manager.reviveBotMemoryFact(botId, factId, "user");
+          return apiOk(requestId, result);
+        }
+      }
+
+      // 7. POST /bots/:botId/memory/journal
+      if (req.method === "POST" && segments.length === 4 && segments[3] === "journal") {
+        const body = await parseBodyWithSchema(req, AppendBotMemoryJournalBodySchema);
+        const result = manager.appendBotMemoryJournal(botId, body.entry, "user");
+        return apiOk(requestId, result, { status: 201 });
+      }
+
+      // 8. POST /bots/:botId/memory/sleep
+      if (req.method === "POST" && segments.length === 4 && segments[3] === "sleep") {
+        if (manager.isHubLocked()) {
+          throw AppError.locked("Hub 当前处于紧急锁定状态，禁止执行记忆睡眠整理");
+        }
+        let force = true;
+        const contentLength = req.headers.get("content-length");
+        const contentType = (req.headers.get("content-type") ?? "").toLowerCase();
+        if (contentType.includes("application/json") || (contentLength && Number(contentLength) > 0)) {
+          const rawText = await req.text();
+          if (rawText.trim()) {
+            const parsed = await parseBodyWithSchema(
+              new Request(req.url, {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: rawText,
+              }),
+              TriggerBotMemorySleepBodySchema,
+            );
+            if (parsed.force !== undefined) force = parsed.force;
+          }
+        }
+        const report = await manager.runBotMemorySleep(botId, { force });
+        const snapshot = manager.getBotMemorySnapshot(botId);
+        return apiOk(requestId, { report, snapshot });
+      }
+
+      // 9. POST /bots/:botId/memory/history/:historyId/undo
+      if (
+        req.method === "POST" &&
+        segments.length === 6 &&
+        segments[3] === "history" &&
+        segments[4] &&
+        segments[5] === "undo"
+      ) {
+        const historyId = decodeURIComponent(segments[4]);
+        const result = manager.undoBotMemoryHistory(botId, historyId);
+        return apiOk(requestId, result);
+      }
     }
 
     // Per-Bot Chat Media routes: POST /bots/:botId/media & GET /bots/:botId/media/:fileName

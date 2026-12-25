@@ -19,8 +19,9 @@ import {
   type BotConfig,
 } from "../bots/catalog";
 import { getChannelIcon } from "../bots/channelIcons";
+import { BotMemoryTab } from "./BotMemoryTab";
 
-type DrawerTab = "needs-you" | "roadmap" | "context";
+type DrawerTab = "needs-you" | "roadmap" | "memory" | "context";
 
 export interface BotContextDrawerProps {
   workspaceId: string;
@@ -107,15 +108,16 @@ export function BotContextDrawer({
   return (
     <aside
       aria-label={`${bot.name} 上下文面板`}
-      className="flex h-full w-[296px] shrink-0 flex-col border-l border-[#E8E8ED] bg-[#F5F5F7]"
+      className="flex h-full w-[336px] shrink-0 flex-col border-l border-[#E8E8ED] bg-[#F5F5F7]"
     >
       {/* Header + Apple segmented control */}
-      <div className="flex h-12 shrink-0 items-center justify-between border-b border-[#E8E8ED] px-3">
-        <div className="flex items-center rounded-[10px] bg-[#E8E8ED] p-0.5 text-[11.5px] font-medium">
+      <div className="flex h-12 shrink-0 items-center justify-between gap-2 border-b border-[#E8E8ED] px-3">
+        <div className="flex min-w-0 items-center rounded-[10px] bg-[#E8E8ED] p-0.5 text-[11.5px] font-medium">
           {(
             [
               { id: "needs-you", label: "待处理", count: botActions.length },
               { id: "roadmap", label: "规划", count: botRows.length },
+              { id: "memory", label: "记忆", count: 0 },
               { id: "context", label: "详情", count: 0 },
             ] as const
           ).map((item) => {
@@ -125,7 +127,7 @@ export function BotContextDrawer({
                 key={item.id}
                 type="button"
                 onClick={() => setTab(item.id)}
-                className={`inline-flex items-center gap-1 rounded-[8px] px-2.5 py-1 transition-all ${
+                className={`inline-flex shrink-0 items-center justify-center gap-1 whitespace-nowrap rounded-[8px] px-2 py-1 transition-all ${
                   active
                     ? "bg-white text-[#1D1D1F] shadow-[var(--sh-card)]"
                     : "text-[#6E6E73] hover:text-[#1D1D1F]"
@@ -151,7 +153,7 @@ export function BotContextDrawer({
           aria-label="收起上下文面板"
           title="收起面板"
           onClick={onClose}
-          className="p-1 text-[#86868B] transition-colors hover:text-[#1D1D1F]"
+          className="shrink-0 p-1 text-[#86868B] transition-colors hover:text-[#1D1D1F]"
         >
           <X className="size-4" />
         </button>
@@ -318,6 +320,8 @@ export function BotContextDrawer({
             )}
           </>
         )}
+
+        {tab === "memory" && <BotMemoryTab bot={bot} />}
 
         {tab === "context" && (
           <>

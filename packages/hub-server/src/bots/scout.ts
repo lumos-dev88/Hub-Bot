@@ -263,6 +263,35 @@ export class ScoutService {
     return this.configStore.getRedactedConfig();
   }
 
+  /**
+   * Read-only helper resolving a workspace-compliant LLM target (honoring `localOnly`
+   * and `allowRemoteWorkspaceIds`). Returns `null` if scout is disabled/unconfigured
+   * or if no compliant provider exists for the given workspace.
+   */
+  resolveTargetForWorkspace(workspaceId: string): ResolvedScoutTarget | null {
+    const cfg = this.configStore.getConfig();
+    if (!cfg.enabled || cfg.providers.length === 0) return null;
+    const wsId = workspaceId.trim();
+    const allowRemote = Boolean(wsId) && cfg.allowRemoteWorkspaceIds.includes(wsId);
+    const allowedProviders = cfg.providers.filter((p) => p.localOnly || allowRemote);
+    if (allowedProviders.length === 0) return null;
+    const preferred =
+      (cfg.defaultProvider ? allowedProviders.find((p) => p.name === cfg.defaultProvider) : undefined) ??
+      allowedProviders[0]!;
+    try {
+      return this.configStore.resolveTarget({
+        provider: preferred.name,
+        workspaceId: wsId,
+      });
+    } catch {
+      return null;
+    }
+  }
+
+  getFetchImpl(): ScoutFetchLike {
+    return this.fetchImpl;
+  }
+
   getAvailableProvidersForWorkspace(workspaceId: string): RedactedScoutConfig["providers"] {
     const cfg = this.configStore.getRedactedConfig();
     if (!cfg.enabled) return [];

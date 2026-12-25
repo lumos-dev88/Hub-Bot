@@ -665,6 +665,153 @@ export interface FeishuBotCredentials {
   savedAt: string;
 }
 
+// ── Bionic Layered Bot Memory Types (HUB-11) ────────────────────────────────
+
+export type BotMemoryFactStatus = "active" | "archived";
+
+export type BotMemoryFactSource = "user" | "bot" | "sleep" | "revived";
+
+export type BotMemoryArchiveReason =
+  | "decayed"
+  | "superseded"
+  | "cap_evicted"
+  | "forgotten"
+  | "merged";
+
+export type BotMemoryHistoryKind =
+  | "soul_updated"
+  | "fact_added"
+  | "fact_updated"
+  | "fact_archived"
+  | "fact_revived"
+  | "journal_appended"
+  | "sleep_consolidated"
+  | "undo";
+
+export type BotMemoryActor = "user" | "bot" | "sleep";
+
+export interface BotMemoryFact {
+  id: string;
+  text: string;
+  pinned: boolean;
+  strength: number;
+  halfLifeDays: number;
+  createdAt: string;
+  updatedAt: string;
+  lastRecalledAt: string;
+  recallCount: number;
+  status: BotMemoryFactStatus;
+  source: BotMemoryFactSource;
+  archivedAt?: string;
+  archivedReason?: BotMemoryArchiveReason;
+  supersededBy?: string;
+}
+
+export interface BotMemoryFactView extends BotMemoryFact {
+  effectiveStrength: number;
+  daysSinceRecall: number;
+}
+
+export interface BotMemoryRejectedEntry {
+  norm: string;
+  textPreview: string;
+  rejectedAt: string;
+}
+
+export interface BotMemoryStateFile {
+  version: 1;
+  facts: BotMemoryFact[];
+  rejectedEntries?: BotMemoryRejectedEntry[];
+  lastSleepAt?: string;
+  lastSleepDate?: string;
+  lastSleepSummary?: string;
+  lastJournalDigest?: string;
+}
+
+export interface BotMemoryJournalDay {
+  date: string;
+  entries: string[];
+  lineCount: number;
+}
+
+export interface BotMemorySleepMetaSnapshot {
+  lastSleepAt?: string;
+  lastSleepDate?: string;
+  lastSleepSummary?: string;
+  lastJournalDigest?: string;
+}
+
+export interface BotMemoryHistorySnapshot {
+  soul?: string;
+  facts?: BotMemoryFact[];
+  rejectedEntries?: BotMemoryRejectedEntry[];
+  sleepMeta?: BotMemorySleepMetaSnapshot;
+}
+
+export interface BotMemoryHistoryEntry {
+  id: string;
+  ts: string;
+  kind: BotMemoryHistoryKind;
+  actor: BotMemoryActor;
+  summary: string;
+  snapshotBefore?: BotMemoryHistorySnapshot;
+  undoneAt?: string;
+}
+
+export interface BotMemoryHistoryView {
+  id: string;
+  ts: string;
+  kind: BotMemoryHistoryKind;
+  actor: BotMemoryActor;
+  summary: string;
+  canUndo: boolean;
+  undoneAt?: string;
+}
+
+export interface BotMemorySnapshot {
+  botId: string;
+  soul: string;
+  maxActiveFacts: number;
+  fadeThreshold: number;
+  activeFacts: BotMemoryFactView[];
+  archivedFacts: BotMemoryFactView[];
+  recentJournals: BotMemoryJournalDay[];
+  history: BotMemoryHistoryView[];
+  sleep: {
+    lastSleepAt?: string;
+    lastSleepDate?: string;
+    lastSleepSummary?: string;
+    quietHoursEnabled: boolean;
+    inQuietHours: boolean;
+    llmAvailable: boolean;
+  };
+  stats: {
+    activeCount: number;
+    pinnedCount: number;
+    fadingSoonCount: number;
+    archivedCount: number;
+    todayJournalCount: number;
+  };
+}
+
+export interface BotMemorySleepReport {
+  botId: string;
+  ranAt: string;
+  mode: "llm_and_decay" | "decay_only" | "skipped";
+  skippedReason?: "no_changes" | "already_slept_today" | "hub_locked" | "busy";
+  promotedCount: number;
+  mergedCount: number;
+  supersededCount: number;
+  decayedCount: number;
+  evictedCount: number;
+  lossCapTriggered: boolean;
+  rejectedBlockedCount?: number;
+  unsafeBlockedCount?: number;
+  summary: string;
+  modelUsed?: string;
+  fallbackReason?: string;
+}
+
 // ── Per-Bot Messages & Stream Events ────────────────────────────────────────
 
 export interface BotMessageToolCall {
@@ -845,6 +992,7 @@ export type BotStreamEvent =
       seq?: number;
     }
   | { type: "mailbox_updated"; botId: string; unreadMailCount: number; seq?: number }
+  | { type: "memory_updated"; botId: string; seq?: number }
   | { type: "error"; botId: string; code: string; message: string; seq?: number }
   | { type: "pong" };
 

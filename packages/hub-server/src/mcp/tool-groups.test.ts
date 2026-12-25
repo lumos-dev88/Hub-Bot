@@ -93,6 +93,10 @@ describe("Bot MCP tool groups (auto-mounted by channel binding)", () => {
       "list_tables",
       "query_rows",
       "get_row",
+      "memory_remember",
+      "memory_journal",
+      "memory_search",
+      "memory_forget",
     ]);
 
     // Calling an unbound channel tool must be rejected
@@ -135,6 +139,10 @@ describe("Bot MCP tool groups (auto-mounted by channel binding)", () => {
       "list_tables",
       "query_rows",
       "get_row",
+      "memory_remember",
+      "memory_journal",
+      "memory_search",
+      "memory_forget",
       "get_page_snapshot",
       "click_page",
     ]);
@@ -151,6 +159,7 @@ describe("Bot MCP tool groups (auto-mounted by channel binding)", () => {
     expect(summaryBound.find((g) => g.id === "hub-inbox")).toMatchObject({ enabled: true, toolCount: 2 });
     expect(summaryBound.find((g) => g.id === "hub-todos")).toMatchObject({ enabled: true, toolCount: 3 });
     expect(summaryBound.find((g) => g.id === "hub-tables")).toMatchObject({ enabled: true, toolCount: 3 });
+    expect(summaryBound.find((g) => g.id === "hub-memory")).toMatchObject({ enabled: true, toolCount: 4 });
     expect(summaryBound.find((g) => g.id === "devtailor")).toMatchObject({ enabled: true, toolCount: 2 });
 
     // Calling a DevTailor browser tool now succeeds
@@ -190,6 +199,10 @@ describe("Bot MCP tool groups (auto-mounted by channel binding)", () => {
       "list_tables",
       "query_rows",
       "get_row",
+      "memory_remember",
+      "memory_journal",
+      "memory_search",
+      "memory_forget",
     ]);
   });
 

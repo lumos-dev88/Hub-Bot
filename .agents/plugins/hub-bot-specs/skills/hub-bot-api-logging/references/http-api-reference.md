@@ -53,6 +53,8 @@ export interface ApiErrorEnvelope {
 | `TABLE_NOT_FOUND` | `404` | 指定项目多维表格 `tableId` 不存在 |
 | `TABLE_ROW_NOT_FOUND` | `404` | 指定项目多维表格行 `rowId` 不存在 |
 | `BLACKBOARD_ENTRY_NOT_FOUND` | `404` | 指定共享黑板 `key` 不存在 |
+| `MEDIA_NOT_FOUND` | `404` | 指定 Bot 聊天图片媒体文件不存在 |
+| `MEMORY_NOT_FOUND` | `404` | 指定 Bot 长期记忆事实或变更历史记录不存在 |
 | `TOKEN_NOT_FOUND` | `404` | 待吊销的 DevTailor 设备 `tokenId` 不存在 |
 | `ROUTE_NOT_FOUND` | `404` | 请求的 HTTP 方法或 API 路径未注册 |
 | `CONFLICT` | `409` | 资源状态冲突（如尝试删除最后一个保留项目或渠道未运行） |
@@ -240,6 +242,22 @@ interface BotRuntimeView {
 | `PATCH /api/todos/:todoId` | `{ title?, notes?, steps?, status?: "open" \| "done", myDayDate?, starred?, dueAt?, remindAt?, repeatRule?, urgent?, important?, linkedBotId?, linkedTaskId? }`（不存在返回 `404 TODO_NOT_FOUND`） | `200` → `{ todo: TodoItemRecord }` |
 | `DELETE /api/todos/:todoId` | 无（不存在返回 `404 TODO_NOT_FOUND`） | `200` → `{ deleted: true, todoId }` |
 
+### 3.7 仿生分层 Bot 长期记忆 (`/api/bots/:botId/memory`, `HUB-11`)
+
+完全由宿主自控持久化于 `<HUB_BOT_DIR>/state/bots/<botId>/memory/`（`0700/0600` 原子写，`SOUL.md` / `memory-state.json` / `MEMORY.md` / Archive-First `archive.md` / `history.json` / `journal/YYYY-MM-DD.md`）。写接口受 `423 HUB_LOCKED` 保护，明文密钥与不可见控制字符自动拒存；删除/遗忘自动记录负样本防睡眠复生。
+
+| 方法与路径 | 请求参数 / Body | 状态码与 Response `data` |
+| :--- | :--- | :--- |
+| `GET /api/bots/:botId/memory` | 无（纯只读，零建目录） | `200` → `BotMemorySnapshot`（含 `soul`、`activeFacts`、`archivedFacts`、`recentJournals`、`history`、`sleep` 与 `stats`） |
+| `PUT /api/bots/:botId/memory/soul` | `{ soul: string }`（`<= 4000` 字） | `200` → `{ snapshot: BotMemorySnapshot }` |
+| `POST /api/bots/:botId/memory/facts` | `{ text: string (1..500), pinned?: boolean }`（手动添加自动清除同文本负样本；返回最多 2 条词面相近提醒 `similarFacts`） | `201` → `{ fact: BotMemoryFactView, deduplicated: boolean, similarFacts?, snapshot: BotMemorySnapshot }` |
+| `PATCH /api/bots/:botId/memory/facts/:factId` | `{ text?: string, pinned?: boolean }`（不存在返回 `404 MEMORY_NOT_FOUND`） | `200` → `{ fact: BotMemoryFactView, snapshot: BotMemorySnapshot }` |
+| `DELETE /api/bots/:botId/memory/facts/:factId` | Query: `?permanent=true`（可选，仅对已归档条目彻底清除；默认软归档 `forgotten` 并记负样本） | `200` → `{ snapshot: BotMemorySnapshot }` |
+| `POST /api/bots/:botId/memory/facts/:factId/revive` | 无（复活冷归档并刷新半衰期阶梯，同时清除同文本负样本） | `200` → `{ fact: BotMemoryFactView, snapshot: BotMemorySnapshot }` |
+| `POST /api/bots/:botId/memory/journal` | `{ entry: string (<=500) }`（自动剥离隐形字符并脱敏，单日上限 200 行） | `201` → `{ date, entry, snapshot: BotMemorySnapshot }` |
+| `POST /api/bots/:botId/memory/sleep` | `{ force?: boolean }`（默认 `force: true`；复用 `hub-scout` 合规模型与 `localOnly` 边界，不满足自动降级 `decay_only`，内置 25% 熔断与 `pinned`/`source=user` 保护） | `200` → `{ report: BotMemorySleepReport, snapshot: BotMemorySnapshot }` |
+| `POST /api/bots/:botId/memory/history/:historyId/undo` | 无（原子恢复 `soul` / `facts` / `rejectedEntries` / 睡眠水位） | `200` → `{ undoneId, snapshot: BotMemorySnapshot }` |
+
 ## 4. SSE、WebSocket 与 Streamable HTTP MCP 协议
 
 1. **对话 SSE (`POST /api/bots/:botId/chat/stream`)**：
@@ -251,7 +269,7 @@ interface BotRuntimeView {
    - 事件帧 `HubGlobalEvent`：`connected`、`action_updated`（`pushed | updated | replied | deleted | snooze_resurfaced`）、`todo_updated`（`created | updated | deleted`）、`timer_updated`（`created | updated | fired | cancelled | deleted | deferred`）、`workspace_updated`（`created | updated | deleted`）。
 3. **Per-Bot WebSocket (`GET /ws?bot=:botId`)**：
    - 握手前校验鉴权与 `botId`（失败返回 401/400/404 `ApiErrorEnvelope`）。
-   - 下行帧（内置 60ms 后端 delta 合批与单调递增 `seq`）：`connected`（含进行中回合 `activeTurn` 含 `turnId`/`startedAt`/`blocks`/`stopping` 与 `queuedMessages`/`queuePausedReason`/`seq` 恢复快照）、`turn_start`、`reasoning_delta`、`delta`、`tool_start`、`tool_update`、`tool_end`、`turn_stopping`、`turn_end`（`botMessage` 附带向后兼容有序 `blocks[]` 与 `turnMeta`）、`queue_updated`、`project_switched`、`mailbox_updated`、`error`、`pong`。
+   - 下行帧（内置 60ms 后端 delta 合批与单调递增 `seq`）：`connected`（含进行中回合 `activeTurn` 含 `turnId`/`startedAt`/`blocks`/`stopping` 与 `queuedMessages`/`queuePausedReason`/`seq` 恢复快照）、`turn_start`、`reasoning_delta`、`delta`、`tool_start`、`tool_update`、`tool_end`、`turn_stopping`、`turn_end`（`botMessage` 附带向后兼容有序 `blocks[]` 与 `turnMeta`）、`queue_updated`、`project_switched`、`mailbox_updated`、`memory_updated`、`error`、`pong`。
    - 上行帧：`{ type: "ping" }`、`{ type: "send", text?, deliveryMode?: "queue" | "steer", directPolicy?: "report_first" | "direct_execute", images?: BotMessageImageInputRef[] }`、`{ type: "interrupt" }`、`{ type: "queue_cancel", queueId }`、`{ type: "queue_clear" }`、`{ type: "queue_resume" }`、`{ type: "queue_send_now", queueId }`。
 4. **Per-Bot Streamable HTTP MCP (`POST /mcp/bots/:botId`, 协议版本 `2025-03-26`)**：
    - 鉴权：`Authorization: Bearer <api-token>`。

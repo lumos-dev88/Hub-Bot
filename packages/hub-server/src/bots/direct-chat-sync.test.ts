@@ -238,9 +238,15 @@ describe("HUB-9 — Cross-tier direct chat sync protocol, MCP instructions, Code
         framework: "custom",
       });
 
-      // 1. Standalone worker & L1 leader without scout -> instructions omitted (undefined)
-      expect((await mcpInit(soloBot.id)).result.instructions).toBeUndefined();
-      expect((await mcpInit(leader.id)).result.instructions).toBeUndefined();
+      // 1. Standalone worker & L1 leader without scout -> no org escalation or scout instructions (only baseline memory hint)
+      const soloInstr = (await mcpInit(soloBot.id)).result.instructions ?? "";
+      const leaderInstr = (await mcpInit(leader.id)).result.instructions ?? "";
+      expect(soloInstr).not.toContain("send_message");
+      expect(soloInstr).not.toContain("scout_run");
+      expect(soloInstr).toContain("memory_remember");
+      expect(leaderInstr).not.toContain("send_message");
+      expect(leaderInstr).not.toContain("scout_run");
+      expect(leaderInstr).toContain("memory_remember");
 
       // 2. Worker with superior (scout unconfigured) -> org instructions present
       const workerInit1 = (await mcpInit(worker.id)).result.instructions;

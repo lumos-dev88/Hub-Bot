@@ -152,6 +152,10 @@ export class BotStore {
     return path.join(this.botDir(botId), "media");
   }
 
+  memoryDir(botId: string): string {
+    return path.join(this.botDir(botId), "memory");
+  }
+
   // ── Top-Level Isolated Workspaces (<HUB_DIR>/state/workspaces.json) ───────
 
   private workspacesFile(): string {

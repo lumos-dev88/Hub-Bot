@@ -76,6 +76,7 @@ export type BotToolGroupId =
   | "hub-inbox"
   | "hub-todos"
   | "hub-tables"
+  | "hub-memory"
   | "hub-scout"
   | BotChannelType;
 
@@ -1984,6 +1985,177 @@ const HUB_TABLES_GROUP: BotToolGroup = {
   },
 };
 
+const MEMORY_REMEMBER_ZOD = defineZodMcpTool({
+  name: "memory_remember",
+  description:
+    "将一条长期有价值的事实、偏好或规范写入你自己的私域长期记忆（若内容已存在则自动去重并强化半衰期）。严禁保存任何明文密钥、Token 或密码。",
+  schema: z.object({
+    text: requiredTrimmedString("text").describe("单行记忆内容（1..500 字符，严禁包含密钥或临时流水账）"),
+    pinned: z.boolean().optional().describe("可选：是否标记为固定红线（pinned=true 永不衰减）"),
+  }),
+});
+
+const MEMORY_JOURNAL_ZOD = defineZodMcpTool({
+  name: "memory_journal",
+  description:
+    "向今日情景工作日记（journal/YYYY-MM-DD.md）追加一条简短进展、上下文线索或踩坑笔记，供夜间睡眠整理自动提炼。",
+  schema: z.object({
+    entry: requiredTrimmedString("entry").describe("单行日记内容（自动脱敏，<= 500 字符）"),
+  }),
+});
+
+const MEMORY_SEARCH_ZOD = defineZodMcpTool({
+  name: "memory_search",
+  description:
+    "检索你自己的活跃长期记忆、冷归档（默认只读返回，仅显式传 reviveOnHit: true 时复活非主动遗忘条目）以及近 30 天工作日记。",
+  schema: z.object({
+    query: requiredTrimmedString("query").describe("检索关键词"),
+    includeArchive: z.boolean().optional().describe("是否检索冷归档（默认 true，默认仅只读返回不自动复活）"),
+    includeJournal: z.boolean().optional().describe("是否检索近 30 天工作日记（默认 true）"),
+    reviveOnHit: z
+      .boolean()
+      .optional()
+      .describe("可选：命中衰减/淘汰等冷归档条目时是否自动复活回活跃层（默认 false；用户主动遗忘的 forgotten 永不自动复活）"),
+    limit: z.number().int().min(1).max(50).optional().describe("每类最多返回条数（默认 12）"),
+  }),
+});
+
+const MEMORY_FORGET_ZOD = defineZodMcpTool({
+  name: "memory_forget",
+  description:
+    "将匹配的非固定活跃记忆移入冷归档（archivedReason=forgotten）。受保护的固定记忆（pinned=true）无法由 Bot 遗忘，需由用户在侧边栏取消固定。",
+  schema: z
+    .object({
+      factId: z.string().optional().describe("要遗忘的精确记忆 ID（如 mem-xxx）"),
+      query: z.string().optional().describe("或按关键词匹配活跃记忆"),
+    })
+    .refine((data) => Boolean(data.factId?.trim() || data.query?.trim()), {
+      message: "factId 与 query 至少提供一个",
+    }),
+});
+
+const HUB_MEMORY_GROUP: BotToolGroup = {
+  id: "hub-memory",
+  label: "仿生分层私域长期记忆（衰减/日记/检索复活）",
+  alwaysEnabled: true,
+  listTools: () => [
+    MEMORY_REMEMBER_ZOD.definition,
+    MEMORY_JOURNAL_ZOD.definition,
+    MEMORY_SEARCH_ZOD.definition,
+    MEMORY_FORGET_ZOD.definition,
+  ],
+  callTool: async (ctx, name, args) => {
+    if (
+      name !== "memory_remember" &&
+      name !== "memory_journal" &&
+      name !== "memory_search" &&
+      name !== "memory_forget"
+    ) {
+      return null;
+    }
+
+    const formatErr = (prefix: string, err: unknown): BotMcpToolCallResult => ({
+      isError: true,
+      content: [{ type: "text", text: `${prefix}: ${err instanceof Error ? err.message : String(err)}` }],
+    });
+
+    if (name === "memory_search") {
+      const parsed = MEMORY_SEARCH_ZOD.parseArgs(args);
+      if (!parsed.ok) return parsed.error;
+      try {
+        const res = ctx.manager.searchBotMemory(ctx.botId, {
+          query: parsed.data.query,
+          includeArchive: parsed.data.includeArchive,
+          includeJournal: parsed.data.includeJournal,
+          reviveOnHit: parsed.data.reviveOnHit,
+          limit: parsed.data.limit,
+        });
+        return { content: [{ type: "text", text: JSON.stringify(res, null, 2) }] };
+      } catch (err) {
+        return formatErr("检索长期记忆失败", err);
+      }
+    }
+
+    const lockedCheck = ctx.isHubLocked ?? isLocked;
+    if (lockedCheck()) {
+      return {
+        isError: true,
+        content: [{ type: "text", text: "Hub 已锁定（423 HUB_LOCKED），当前禁止修改 Bot 记忆" }],
+      };
+    }
+
+    if (name === "memory_remember") {
+      const parsed = MEMORY_REMEMBER_ZOD.parseArgs(args);
+      if (!parsed.ok) return parsed.error;
+      try {
+        const res = ctx.manager.rememberBotMemoryFact(ctx.botId, {
+          text: parsed.data.text,
+          pinned: parsed.data.pinned,
+          actor: "bot",
+        });
+        return {
+          content: [
+            {
+              type: "text",
+              text: JSON.stringify(
+                {
+                  fact: res.fact,
+                  deduplicated: res.deduplicated,
+                  activeCount: res.snapshot.stats.activeCount,
+                  ...(res.similarFacts && res.similarFacts.length > 0 ? { similarFacts: res.similarFacts } : {}),
+                },
+                null,
+                2,
+              ),
+            },
+          ],
+        };
+      } catch (err) {
+        return formatErr("保存长期记忆失败", err);
+      }
+    }
+
+    if (name === "memory_journal") {
+      const parsed = MEMORY_JOURNAL_ZOD.parseArgs(args);
+      if (!parsed.ok) return parsed.error;
+      try {
+        const res = ctx.manager.appendBotMemoryJournal(ctx.botId, parsed.data.entry, "bot");
+        return {
+          content: [
+            {
+              type: "text",
+              text: JSON.stringify(
+                {
+                  date: res.date,
+                  entry: res.entry,
+                  todayJournalCount: res.snapshot.stats.todayJournalCount,
+                },
+                null,
+                2,
+              ),
+            },
+          ],
+        };
+      } catch (err) {
+        return formatErr("写入工作日记失败", err);
+      }
+    }
+
+    // memory_forget
+    const parsed = MEMORY_FORGET_ZOD.parseArgs(args);
+    if (!parsed.ok) return parsed.error;
+    try {
+      const res = ctx.manager.forgetBotMemoryForBot(ctx.botId, {
+        factId: parsed.data.factId,
+        query: parsed.data.query,
+      });
+      return { content: [{ type: "text", text: JSON.stringify(res, null, 2) }] };
+    } catch (err) {
+      return formatErr("遗忘长期记忆失败", err);
+    }
+  },
+};
+
 export const BOT_TOOL_GROUPS: readonly BotToolGroup[] = [
   HUB_CORE_GROUP,
   HUB_COLLAB_GROUP,
@@ -1992,6 +2164,7 @@ export const BOT_TOOL_GROUPS: readonly BotToolGroup[] = [
   HUB_INBOX_GROUP,
   HUB_TODOS_GROUP,
   HUB_TABLES_GROUP,
+  HUB_MEMORY_GROUP,
   HUB_SCOUT_GROUP,
   DEVTAILOR_GROUP,
   WECHAT_GROUP,

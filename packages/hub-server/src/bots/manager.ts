@@ -41,6 +41,13 @@ import {
   type SaveBotUploadedImageInput,
 } from "./bot-media.js";
 import {
+  BotMemoryStore,
+  formatMemoryLocalDate,
+  type BotMemorySearchResult,
+} from "./bot-memory.js";
+import { runBotMemorySleepConsolidation } from "./bot-memory-sleep.js";
+import { QuietHoursStore, isInQuietHours } from "./quiet-hours.js";
+import {
   ProjectTableStore,
   type DefineTableSchemaInput,
   type ProjectTableGroup,
@@ -48,7 +55,6 @@ import {
   type UpsertTableRowInput,
 } from "./project-tables.js";
 import { BotStore, type ActivePairCode } from "./store.js";
-import { QuietHoursStore } from "./quiet-hours.js";
 import { ScoutService, ensureSafeScoutReposDir } from "./scout.js";
 import type { ScoutBatchSnapshot } from "./scout-pool.js";
 import type { ScoutFetchLike } from "./scout-runner.js";
@@ -80,6 +86,10 @@ import type {
   BotFrameworkConfig,
   BotLiveToolState,
   BotMailboxMessage,
+  BotMemoryActor,
+  BotMemoryFactView,
+  BotMemorySleepReport,
+  BotMemorySnapshot,
   BotMessageBlock,
   BotMessageContext,
   BotMessageEventKind,
@@ -656,6 +666,8 @@ interface BotSlot {
   steerPending: boolean;
   drainingQueue: boolean;
   lastError?: string;
+  lastMemorySessionId?: string;
+  lastMemoryFingerprint?: string;
 }
 
 function buildBotMcpServers(botId: string, hubDir: string): AcpHttpMcpServer[] {
@@ -707,7 +719,9 @@ export class BotRuntimeManager {
   readonly todos: TodoStore;
   readonly announcements: WorkspaceAnnouncementStore;
   readonly tables: ProjectTableStore;
+  readonly memory: BotMemoryStore;
   private readonly slots = new Map<string, BotSlot>();
+  private readonly activeSleepBots = new Set<string>();
   private readonly eventListeners = new Map<string, Set<(ev: BotStreamEvent) => void>>();
   private readonly globalEventListeners = new Set<(ev: HubGlobalEvent) => void>();
   private readonly nowFn: () => Date;
@@ -773,6 +787,14 @@ export class BotRuntimeManager {
     this.customLogError = opts?.logError;
     this.nowFn = opts?.timerOptions?.now ?? (() => new Date());
     this.quietHours = new QuietHoursStore(this.store.hubDir);
+    this.memory = new BotMemoryStore({
+      getMemoryDir: (botId) => this.store.memoryDir(botId),
+      getTimezoneOffsetMinutes: () => this.quietHours.getConfig().timezoneOffsetMinutes,
+      now: () => this.nowFn(),
+      onMemoryChanged: (botId) => {
+        this.emitBotEvent(botId, { type: "memory_updated", botId });
+      },
+    });
     this.announcements = new WorkspaceAnnouncementStore({
       hubDir: this.store.hubDir,
       now: () => this.nowFn(),
@@ -813,6 +835,9 @@ export class BotRuntimeManager {
       onTickMaintenance: () => {
         this.actions.resurfaceDueSnoozed();
         this.runTaskWatchdogSweep();
+        void this.triggerQuietHoursMemorySleepSweep().catch((err) => {
+          this.logErr(`夜间记忆睡眠整理巡检异常: ${String(err)}`, { module: "bot-memory-sleep" });
+        });
       },
       onEvent: (ev) => {
         this.emitGlobalEvent({
@@ -1231,6 +1256,8 @@ export class BotRuntimeManager {
 
     if (!slot.adapter) {
       slot.adapter = this.createAdapter(bot);
+      slot.lastMemorySessionId = undefined;
+      slot.lastMemoryFingerprint = undefined;
     }
     if (slot.adapter && !slot.adapter.health().ok) {
       try {
@@ -1306,6 +1333,8 @@ export class BotRuntimeManager {
       slot.queuePausedReason = null;
       slot.steerPending = false;
       slot.drainingQueue = false;
+      slot.lastMemorySessionId = undefined;
+      slot.lastMemoryFingerprint = undefined;
       slot.wechat?.stop();
       slot.wechat = null;
       if (slot.dingtalk) {
@@ -3315,6 +3344,208 @@ export class BotRuntimeManager {
     });
   }
 
+  // ── Bionic Layered Bot Memory & Sleep Consolidation (HUB-11) ──────────────
+
+  private requireBotForMemory(botId: string): BotRecord {
+    const bot = this.store.getBot(botId);
+    if (!bot) throw AppError.notFound("BOT_NOT_FOUND", `Bot 不存在: ${botId}`);
+    return bot;
+  }
+
+  getBotMemorySnapshot(botId: string): BotMemorySnapshot {
+    const bot = this.requireBotForMemory(botId);
+    const qh = this.quietHours.getConfig();
+    const now = this.nowFn();
+    return this.memory.getSnapshot(botId, {
+      quietHoursEnabled: qh.enabled,
+      inQuietHours: isInQuietHours(qh, now),
+      llmAvailable: Boolean(this.scout.resolveTargetForWorkspace(bot.workspaceId)),
+    });
+  }
+
+  updateBotMemorySoul(botId: string, soul: string, actor: BotMemoryActor = "user"): BotMemorySnapshot {
+    this.requireBotForMemory(botId);
+    if (this.isHubLockedFn()) {
+      throw AppError.locked("Hub 当前处于紧急锁定状态，禁止修改 Bot 记忆");
+    }
+    this.memory.updateSoul(botId, soul, actor);
+    return this.getBotMemorySnapshot(botId);
+  }
+
+  rememberBotMemoryFact(
+    botId: string,
+    input: { text: string; pinned?: boolean; actor: "user" | "bot" },
+  ): {
+    fact: BotMemoryFactView;
+    deduplicated: boolean;
+    similarFacts?: Array<{ id: string; text: string }>;
+    snapshot: BotMemorySnapshot;
+  } {
+    this.requireBotForMemory(botId);
+    if (this.isHubLockedFn()) {
+      throw AppError.locked("Hub 当前处于紧急锁定状态，禁止写入 Bot 记忆");
+    }
+    const res = this.memory.rememberFact(botId, input);
+    return {
+      ...res,
+      snapshot: this.getBotMemorySnapshot(botId),
+    };
+  }
+
+  updateBotMemoryFact(
+    botId: string,
+    factId: string,
+    patch: { text?: string; pinned?: boolean },
+  ): { fact: BotMemoryFactView; snapshot: BotMemorySnapshot } {
+    this.requireBotForMemory(botId);
+    if (this.isHubLockedFn()) {
+      throw AppError.locked("Hub 当前处于紧急锁定状态，禁止修改 Bot 记忆");
+    }
+    const fact = this.memory.updateFact(botId, factId, patch, "user");
+    return { fact, snapshot: this.getBotMemorySnapshot(botId) };
+  }
+
+  deleteBotMemoryFact(
+    botId: string,
+    factId: string,
+    opts: { permanent?: boolean; actor: "user" | "bot" },
+  ): BotMemorySnapshot {
+    this.requireBotForMemory(botId);
+    if (this.isHubLockedFn()) {
+      throw AppError.locked("Hub 当前处于紧急锁定状态，禁止修改 Bot 记忆");
+    }
+    this.memory.deleteOrArchiveFact(botId, factId, opts);
+    return this.getBotMemorySnapshot(botId);
+  }
+
+  reviveBotMemoryFact(
+    botId: string,
+    factId: string,
+    actor: "user" | "bot" = "user",
+  ): { fact: BotMemoryFactView; snapshot: BotMemorySnapshot } {
+    this.requireBotForMemory(botId);
+    if (this.isHubLockedFn()) {
+      throw AppError.locked("Hub 当前处于紧急锁定状态，禁止修改 Bot 记忆");
+    }
+    const fact = this.memory.reviveFact(botId, factId, actor);
+    return { fact, snapshot: this.getBotMemorySnapshot(botId) };
+  }
+
+  appendBotMemoryJournal(
+    botId: string,
+    entry: string,
+    actor: "user" | "bot",
+  ): { date: string; entry: string; snapshot: BotMemorySnapshot } {
+    this.requireBotForMemory(botId);
+    if (this.isHubLockedFn()) {
+      throw AppError.locked("Hub 当前处于紧急锁定状态，禁止写入 Bot 工作日记");
+    }
+    const appended = this.memory.appendJournal(botId, entry, actor);
+    return { ...appended, snapshot: this.getBotMemorySnapshot(botId) };
+  }
+
+  searchBotMemory(
+    botId: string,
+    opts: {
+      query: string;
+      includeArchive?: boolean;
+      includeJournal?: boolean;
+      reviveOnHit?: boolean;
+      limit?: number;
+    },
+  ): BotMemorySearchResult {
+    this.requireBotForMemory(botId);
+    return this.memory.searchMemory(botId, opts);
+  }
+
+  forgetBotMemoryForBot(
+    botId: string,
+    input: { factId?: string; query?: string },
+  ): { archivedCount: number; archivedIds: string[] } {
+    this.requireBotForMemory(botId);
+    if (this.isHubLockedFn()) {
+      throw AppError.locked("Hub 当前处于紧急锁定状态，禁止遗忘 Bot 记忆");
+    }
+    return this.memory.forgetForBot(botId, input);
+  }
+
+  undoBotMemoryHistory(
+    botId: string,
+    historyId: string,
+  ): { undoneId: string; snapshot: BotMemorySnapshot } {
+    this.requireBotForMemory(botId);
+    if (this.isHubLockedFn()) {
+      throw AppError.locked("Hub 当前处于紧急锁定状态，禁止撤销 Bot 记忆变更");
+    }
+    const res = this.memory.undoHistory(botId, historyId);
+    return { ...res, snapshot: this.getBotMemorySnapshot(botId) };
+  }
+
+  async runBotMemorySleep(
+    botId: string,
+    opts?: { force?: boolean },
+  ): Promise<BotMemorySleepReport> {
+    const bot = this.requireBotForMemory(botId);
+    const now = this.nowFn();
+    if (this.activeSleepBots.has(botId)) {
+      return {
+        botId,
+        ranAt: now.toISOString(),
+        mode: "skipped",
+        skippedReason: "busy",
+        promotedCount: 0,
+        mergedCount: 0,
+        supersededCount: 0,
+        decayedCount: 0,
+        evictedCount: 0,
+        lossCapTriggered: false,
+        summary: "该 Bot 正在执行睡眠整理，已跳过重入",
+      };
+    }
+    this.activeSleepBots.add(botId);
+    try {
+      return await runBotMemorySleepConsolidation({
+        botId,
+        workspaceId: bot.workspaceId,
+        force: opts?.force === true,
+        memoryStore: this.memory,
+        scout: this.scout,
+        quietHoursConfig: this.quietHours.getConfig(),
+        now,
+        isLocked: () => this.isHubLockedFn(),
+        isBusy: () => (this.slots.get(botId)?.activeTurns ?? 0) > 0,
+      });
+    } finally {
+      this.activeSleepBots.delete(botId);
+    }
+  }
+
+  /**
+   * Staggered nighttime sweep invoked by `timers.onTickMaintenance`:
+   * during quiet hours, consolidates at most 1 eligible idle enabled Bot per tick.
+   */
+  async triggerQuietHoursMemorySleepSweep(): Promise<BotMemorySleepReport | null> {
+    if (this.shuttingDown || this.isHubLockedFn()) return null;
+    const qh = this.quietHours.getConfig();
+    const now = this.nowFn();
+    if (!isInQuietHours(qh, now)) return null;
+
+    const todayLocalDate = formatMemoryLocalDate(now, qh.timezoneOffsetMinutes);
+    for (const bot of this.store.listBots()) {
+      if (!bot.enabled) continue;
+      if ((this.slots.get(bot.id)?.activeTurns ?? 0) > 0) continue;
+      if (this.activeSleepBots.has(bot.id)) continue;
+      const state = this.memory.readState(bot.id);
+      if (state.lastSleepDate === todayLocalDate) continue;
+
+      const report = await this.runBotMemorySleep(bot.id, { force: false });
+      if (report.mode !== "skipped") {
+        return report;
+      }
+    }
+    return null;
+  }
+
   // ── Per-Bot Chat Image Media (Save / Resolve / Cross-Bot Isolation) ──────
 
   async saveBotMedia(botId: string, input: SaveBotUploadedImageInput): Promise<BotMessageImage> {
@@ -3665,12 +3896,26 @@ export class BotRuntimeManager {
           effectiveDirectPolicy === "report_first" &&
           bot.framework === "codex");
 
+      let memoryBlock = "";
+      let pendingMemoryFingerprint: string | null = null;
       let onboardingBlock = "";
       let announcementsBlock = "";
       let passiveMailboxBlock = "";
       let pendingSilentAnnouncements: { workspaceId: string; items: Array<{ key: string; version: number }> } | null =
         null;
       if (!isInternal && channel !== "scout" && channel !== "announcement") {
+        const memInjection = this.memory.buildPromptInjection(botId);
+        if (!memInjection.empty) {
+          const preSessionKey =
+            slot.adapter?.health().sessionId ?? this.store.getSavedSessionId(botId) ?? "__active__";
+          if (!slot.lastMemoryFingerprint || slot.lastMemorySessionId !== preSessionKey) {
+            memoryBlock = memInjection.fullBlock;
+            pendingMemoryFingerprint = memInjection.fingerprint;
+          } else if (slot.lastMemoryFingerprint !== memInjection.fingerprint) {
+            memoryBlock = memInjection.updatedBlock;
+            pendingMemoryFingerprint = memInjection.fingerprint;
+          }
+        }
         const latestBot = this.store.getBot(botId) ?? bot;
         const workspace = this.store.getWorkspace(latestBot.workspaceId);
         const unreadAnnouncements = this.announcements.peekUnreadForBot(
@@ -3727,6 +3972,7 @@ export class BotRuntimeManager {
       const promptText = [
         scopeBlock,
         directChatOrgBlock,
+        memoryBlock,
         onboardingBlock,
         announcementsBlock,
         passiveMailboxBlock,
@@ -3965,6 +4211,14 @@ export class BotRuntimeManager {
           );
         }
         if (res.sessionId) this.store.saveSessionId(bot.id, res.sessionId, primaryWorkingDir);
+        if (pendingMemoryFingerprint) {
+          slot.lastMemorySessionId =
+            res.sessionId ??
+            slot.adapter?.health().sessionId ??
+            this.store.getSavedSessionId(bot.id) ??
+            "__active__";
+          slot.lastMemoryFingerprint = pendingMemoryFingerprint;
+        }
         this.logInfo(`对话轮次完成`, {
           botId,
           channel,
