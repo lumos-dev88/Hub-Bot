@@ -14,6 +14,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { readJsonSafeWithQuarantine, writeJsonAtomicSafe } from "../core/atomic-store.js";
 import { AppError } from "../core/http.js";
 import { createLogger } from "../core/logger.js";
 import type {
@@ -38,31 +39,6 @@ const VALID_SOURCES = new Set<TodoSource>(["desktop", "wechat", "bot", "system"]
 const VALID_REPEAT_RULES = new Set<TimerRepeatRule>(["none", "daily", "weekdays", "weekly"]);
 
 const todosLogger = createLogger({ module: "todos" });
-
-function ensureDir(dir: string, mode = 0o700): void {
-  fs.mkdirSync(dir, { recursive: true, mode });
-}
-
-function writeJsonAtomic(filePath: string, data: unknown, mode = 0o600): void {
-  ensureDir(path.dirname(filePath), 0o700);
-  const tmp = `${filePath}.tmp.${process.pid}.${Date.now()}.${crypto.randomBytes(3).toString("hex")}`;
-  fs.writeFileSync(tmp, JSON.stringify(data, null, 2), { encoding: "utf-8", mode });
-  try {
-    fs.chmodSync(tmp, mode);
-  } catch {
-    // best-effort on non-POSIX
-  }
-  fs.renameSync(tmp, filePath);
-}
-
-function readJsonSafe<T>(filePath: string, fallback: T): T {
-  try {
-    if (!fs.existsSync(filePath)) return fallback;
-    return JSON.parse(fs.readFileSync(filePath, "utf-8")) as T;
-  } catch {
-    return fallback;
-  }
-}
 
 export function formatUtcDateYmd(date: Date): string {
   const y = date.getUTCFullYear();
@@ -283,7 +259,10 @@ export class TodoStore {
   }
 
   private loadFile(filePath: string, expectedScope: TodoScope, forcedWorkspaceId?: string): TodoItemRecord[] {
-    const raw = readJsonSafe<unknown>(filePath, []);
+    const raw = readJsonSafeWithQuarantine<unknown>(filePath, [], {
+      validate: Array.isArray,
+      logger: todosLogger,
+    });
     if (!Array.isArray(raw)) return [];
     const out: TodoItemRecord[] = [];
     for (const entry of raw) {
@@ -342,7 +321,7 @@ export class TodoStore {
       delete copy.workspaceId;
       return copy;
     });
-    writeJsonAtomic(this.personalFile(), sanitized, 0o600);
+    writeJsonAtomicSafe(this.personalFile(), sanitized, { fileMode: 0o600, logger: todosLogger });
   }
 
   private loadWorkspace(workspaceId: string): TodoItemRecord[] {
@@ -351,7 +330,7 @@ export class TodoStore {
 
   private saveWorkspace(workspaceId: string, items: TodoItemRecord[]): void {
     const sanitized = items.map((item) => ({ ...item, scope: "workspace" as const, workspaceId }));
-    writeJsonAtomic(this.workspaceFile(workspaceId), sanitized, 0o600);
+    writeJsonAtomicSafe(this.workspaceFile(workspaceId), sanitized, { fileMode: 0o600, logger: todosLogger });
   }
 
   // ── RBAC & Validation Helpers ─────────────────────────────────────────────

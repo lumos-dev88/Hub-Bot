@@ -197,7 +197,16 @@ export class DingTalkApiClient {
   /**
    * Register a Stream connection ticket with DingTalk Gateway.
    */
-  async openStreamConnection(): Promise<DingTalkGatewayTicket> {
+  async openStreamConnection(signal?: AbortSignal): Promise<DingTalkGatewayTicket> {
+    if (signal?.aborted) {
+      const reason = signal.reason;
+      if (reason instanceof Error) throw reason;
+      const err = new Error(typeof reason === "string" && reason ? reason : "The operation was aborted");
+      err.name = "AbortError";
+      throw err;
+    }
+    const timeoutSignal = AbortSignal.timeout(HTTP_TIMEOUT_MS);
+    const combinedSignal = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
     const res = await this.fetchImpl(`${DINGTALK_API_BASE}/v1.0/gateway/connections/open`, {
       method: "POST",
       headers: { "content-type": "application/json" },
@@ -207,7 +216,7 @@ export class DingTalkApiClient {
         subscriptions: [{ type: "CALLBACK", topic: DINGTALK_BOT_MESSAGE_TOPIC }],
         ua: DINGTALK_STREAM_UA,
       }),
-      signal: AbortSignal.timeout(HTTP_TIMEOUT_MS),
+      signal: combinedSignal,
     });
 
     if (!res.ok) {

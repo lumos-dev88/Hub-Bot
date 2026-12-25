@@ -100,17 +100,36 @@ async function main() {
 
   log(`Hub-Bot 已启动 ✦ (${manager.listBotViews().length} 个已配置 Bot)${isLocked() ? " 🔒 已锁定" : ""}`);
 
-  async function shutdown(signal: string) {
-    const uptime = Math.round(process.uptime());
-    log("────────────────────────────────────────");
-    log(`收到 ${signal}，正常关闭（运行 ${uptime}s）`);
-    log("────────────────────────────────────────");
-    manager.timers.stop();
-    await manager.stopAll();
-    httpServer.stop();
-    removePid();
-    await drainQueuedWrites();
-    process.exit(0);
+  let shutdownPromise: Promise<void> | null = null;
+  function shutdown(signal: string): Promise<void> {
+    if (shutdownPromise) {
+      log(`收到重复停机信号 ${signal}，正在等待首次停机流程完成...`);
+      return shutdownPromise;
+    }
+    shutdownPromise = (async () => {
+      const uptime = Math.round(process.uptime());
+      log("────────────────────────────────────────");
+      log(`收到 ${signal}，正常关闭（运行 ${uptime}s）`);
+      log("────────────────────────────────────────");
+      const hardExitTimer = setTimeout(() => {
+        logError("优雅停机超时 (12s)，强制退出");
+        removePid();
+        process.exit(1);
+      }, 12_000);
+      hardExitTimer.unref?.();
+      try {
+        await manager.stopAll();
+        httpServer.stop();
+      } catch (err) {
+        logError(`停机清理异常: ${String(err)}`);
+      } finally {
+        clearTimeout(hardExitTimer);
+        removePid();
+        await drainQueuedWrites().catch(() => {});
+      }
+      process.exit(0);
+    })();
+    return shutdownPromise;
   }
 
   process.on("SIGTERM", () => void shutdown("SIGTERM"));

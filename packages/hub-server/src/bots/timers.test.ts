@@ -735,4 +735,111 @@ describe("BotRuntimeManager integration — notify_user zero-token, wake_bot wor
       await manager.stopAll();
     }
   });
+
+  it("isolates throwing or hanging onTickMaintenance with timeout protection so normal timers and subsequent ticks never stall", async () => {
+    const dir = makeTempDir("hub-timers-maint-");
+    let fakeNow = new Date("2026-12-25T10:00:00.000Z");
+    const firedTexts: string[] = [];
+
+    // 1. Synchronous & async throwing maintenance never blocks normal timer firing or next tick
+    let throwMode: "sync" | "async" = "sync";
+    let throwCalls = 0;
+    const throwingScheduler = new TimerScheduler({
+      hubDir: dir,
+      now: () => fakeNow,
+      isLocked: () => false,
+      maintenanceTimeoutMs: 50,
+      onTickMaintenance: () => {
+        throwCalls++;
+        if (throwMode === "sync") {
+          throw new Error("sync maintenance crash");
+        }
+        return Promise.reject(new Error("async maintenance crash"));
+      },
+      sendWechatText: async (_botId, text) => {
+        firedTexts.push(text);
+      },
+    });
+
+    throwingScheduler.createTimer({
+      title: "维护同步抛错时仍应触发",
+      targetBotId: "bot-a",
+      fireAt: "2026-12-25T10:00:00.000Z",
+    });
+    const r1 = await throwingScheduler.tick();
+    expect(r1.skippedInFlight).toBe(false);
+    expect(r1.fired).toBe(1);
+    expect(throwCalls).toBe(1);
+
+    throwMode = "async";
+    throwingScheduler.createTimer({
+      title: "维护异步抛错时仍应触发",
+      targetBotId: "bot-a",
+      fireAt: "2026-12-25T10:00:00.000Z",
+    });
+    const r2 = await throwingScheduler.tick();
+    expect(r2.skippedInFlight).toBe(false);
+    expect(r2.fired).toBe(1);
+    expect(throwCalls).toBe(2);
+    expect(firedTexts).toHaveLength(2);
+
+    // 2. Hanging maintenance times out cleanly, fires due timers, releases tick lock, and next tick works!
+    const dir2 = makeTempDir("hub-timers-maint-hang-");
+    const hangFired: string[] = [];
+    let releaseHangingMaint!: () => void;
+    let hangCallCount = 0;
+
+    const hangingScheduler = new TimerScheduler({
+      hubDir: dir2,
+      now: () => fakeNow,
+      isLocked: () => false,
+      maintenanceTimeoutMs: 40,
+      onTickMaintenance: () => {
+        hangCallCount++;
+        if (hangCallCount === 1) {
+          return new Promise<void>((resolve) => {
+            releaseHangingMaint = resolve;
+          });
+        }
+        return Promise.resolve();
+      },
+      sendWechatText: async (_botId, text) => {
+        hangFired.push(text);
+      },
+    });
+
+    hangingScheduler.createTimer({
+      title: "维护超时期间仍需正常触发-1",
+      targetBotId: "bot-a",
+      fireAt: "2026-12-25T10:00:00.000Z",
+    });
+
+    const tStart = Date.now();
+    const hr1 = await hangingScheduler.tick();
+    const elapsedMs = Date.now() - tStart;
+    expect(hr1.skippedInFlight).toBe(false);
+    expect(hr1.fired).toBe(1);
+    expect(elapsedMs).toBeLessThan(1000);
+    expect(hangFired).toHaveLength(1);
+
+    // Next tick while first maintenance is still hanging: tick lock MUST be released,
+    // duplicate maintenance MUST be skipped, and newly due timer MUST still fire!
+    hangingScheduler.createTimer({
+      title: "上一轮维护挂起时下一轮仍应触发-2",
+      targetBotId: "bot-a",
+      fireAt: "2026-12-25T10:00:00.000Z",
+    });
+    const hr2 = await hangingScheduler.tick();
+    expect(hr2.skippedInFlight).toBe(false);
+    expect(hr2.fired).toBe(1);
+    expect(hangCallCount).toBe(1); // did not spawn overlapping duplicate maintenance
+    expect(hangFired).toHaveLength(2);
+
+    // Once hanging maintenance finally resolves, future tick resumes maintenance normally
+    releaseHangingMaint();
+    await new Promise((r) => setTimeout(r, 10));
+    const hr3 = await hangingScheduler.tick();
+    expect(hr3.skippedInFlight).toBe(false);
+    expect(hangCallCount).toBe(2);
+  });
 });

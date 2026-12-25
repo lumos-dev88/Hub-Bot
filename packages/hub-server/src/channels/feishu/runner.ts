@@ -102,6 +102,7 @@ export class BotFeishuRunner implements BotChannelRunner {
 
   private bundle: FeishuSdkBundle | null = null;
   private health: ChannelHealth | null = null;
+  private runAbortController: AbortController | null = null;
   private activeSecret: string | undefined;
   private running = false;
   private generation = 0;
@@ -139,6 +140,7 @@ export class BotFeishuRunner implements BotChannelRunner {
 
     this.running = true;
     const gen = ++this.generation;
+    this.runAbortController = new AbortController();
     this.activeSecret = creds.appSecret;
 
     this.health = new ChannelHealth({
@@ -160,6 +162,14 @@ export class BotFeishuRunner implements BotChannelRunner {
     this.generation++;
     this.connected = false;
     this.detail = "stopped";
+    this.seenMessageIds.clear();
+    this.seenMessageQueue.length = 0;
+
+    if (this.runAbortController) {
+      const ac = this.runAbortController;
+      this.runAbortController = null;
+      ac.abort();
+    }
 
     const currentBundle = this.bundle;
     this.bundle = null;
@@ -468,7 +478,6 @@ export class BotFeishuRunner implements BotChannelRunner {
     const chatType = String(message.chat_type ?? "").trim();
 
     if (!senderId || !chatId) return;
-    if (this.recordAndCheckDuplicate(messageId)) return;
 
     const isGroup = chatType === "group" || chatType === "topic_group";
     if (!this.isAllowedInbound(senderId, chatId, isGroup)) {
@@ -477,6 +486,8 @@ export class BotFeishuRunner implements BotChannelRunner {
       );
       return;
     }
+
+    if (this.recordAndCheckDuplicate(messageId)) return;
 
     const content = await parseFeishuInboundContent({
       msgType,
@@ -522,6 +533,21 @@ export class BotFeishuRunner implements BotChannelRunner {
     return target;
   }
 
+  private sleepWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
+    if (ms <= 0 || signal?.aborted) return Promise.resolve();
+    return new Promise<void>((resolve) => {
+      const onAbort = () => {
+        clearTimeout(timer);
+        resolve();
+      };
+      const timer = setTimeout(() => {
+        signal?.removeEventListener("abort", onAbort);
+        resolve();
+      }, ms);
+      signal?.addEventListener("abort", onAbort, { once: true });
+    });
+  }
+
   private async sendImMessageWithRetry(
     client: FeishuImClient,
     payload: {
@@ -531,6 +557,8 @@ export class BotFeishuRunner implements BotChannelRunner {
       content: string;
     },
   ): Promise<void> {
+    const gen = this.generation;
+    const signal = this.runAbortController?.signal;
     const request = {
       params: { receive_id_type: payload.receiveIdType },
       data: {
@@ -545,10 +573,16 @@ export class BotFeishuRunner implements BotChannelRunner {
     } catch (err) {
       const safeErr = redactSecret(String(err), this.activeSecret);
       if (isNetworkError(err)) {
+        if (!this.running || gen !== this.generation || signal?.aborted) {
+          throw new Error(`[feishu:${this.botId}] 飞书通道已停止，取消重试发送`);
+        }
         this.opts.logError(
           `[feishu:${this.botId}] 发送失败（网络抖动），${this.sendRetryDelayMs}ms 后重试: ${safeErr}`,
         );
-        await new Promise((resolve) => setTimeout(resolve, this.sendRetryDelayMs));
+        await this.sleepWithAbort(this.sendRetryDelayMs, signal);
+        if (!this.running || gen !== this.generation || signal?.aborted) {
+          throw new Error(`[feishu:${this.botId}] 飞书通道已停止，取消重试发送`);
+        }
         try {
           await client.im.v1.message.create(request);
           return;

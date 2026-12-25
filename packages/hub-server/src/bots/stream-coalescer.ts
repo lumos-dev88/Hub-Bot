@@ -94,13 +94,15 @@ export class BotStreamCoalescer {
         return;
       }
 
+      const timer = setTimeout(() => {
+        this.flushBot(botId);
+      }, this.coalesceMs);
+      timer.unref?.();
       const buffer: PendingBuffer = {
         kind: event.type,
         text: event.text,
         bytes: chunkBytes,
-        timer: setTimeout(() => {
-          this.flushBot(botId);
-        }, this.coalesceMs),
+        timer,
       };
       this.pendingByBot.set(botId, buffer);
       return;
@@ -124,6 +126,12 @@ export class BotStreamCoalescer {
       this.dispatchWithSeq(botId, { type: "delta", botId, text: buffer.text });
     } else {
       this.dispatchWithSeq(botId, { type: "reasoning_delta", botId, text: buffer.text });
+    }
+  }
+
+  flushAll(): void {
+    for (const botId of [...this.pendingByBot.keys()]) {
+      this.flushBot(botId);
     }
   }
 

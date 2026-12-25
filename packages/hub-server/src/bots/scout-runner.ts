@@ -723,12 +723,115 @@ function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
   });
 }
 
+export class ScoutTimeoutError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "ScoutTimeoutError";
+  }
+}
+
+function abortReasonToError(signal: AbortSignal): Error {
+  const reason = signal.reason;
+  if (reason instanceof Error) return reason;
+  if (typeof reason === "string" && reason.trim()) return new Error(reason);
+  return new Error("aborted");
+}
+
+function cancelResponseBodyBestEffort(res: Response): void {
+  try {
+    const body = res.body;
+    if (body && typeof body.cancel === "function") {
+      void Promise.resolve(body.cancel()).catch(() => {
+        // ignore cancel error (e.g. stream already locked or closed)
+      });
+    }
+  } catch {
+    // ignore synchronous cancel error
+  }
+}
+
+async function fetchWithAbort(
+  fetchImpl: ScoutFetchLike,
+  url: string,
+  init: RequestInit & { signal: AbortSignal },
+): Promise<Response> {
+  const { signal } = init;
+  if (signal.aborted) {
+    throw abortReasonToError(signal);
+  }
+  let onAbort: (() => void) | null = null;
+  const abortPromise = new Promise<never>((_resolve, reject) => {
+    onAbort = () => reject(abortReasonToError(signal));
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+
+  const fetchPromise = fetchImpl(url, init);
+  fetchPromise
+    .then((res) => {
+      if (signal.aborted) cancelResponseBodyBestEffort(res);
+    })
+    .catch(() => {});
+
+  try {
+    return await Promise.race([fetchPromise, abortPromise]);
+  } finally {
+    if (onAbort) {
+      signal.removeEventListener("abort", onAbort);
+    }
+  }
+}
+
+async function raceResponseReadWithAbort<T>(
+  res: Response,
+  readFn: () => Promise<T>,
+  signal: AbortSignal,
+): Promise<T> {
+  if (signal.aborted) {
+    cancelResponseBodyBestEffort(res);
+    throw abortReasonToError(signal);
+  }
+
+  let onAbort: (() => void) | null = null;
+  const abortPromise = new Promise<never>((_resolve, reject) => {
+    onAbort = () => {
+      cancelResponseBodyBestEffort(res);
+      reject(abortReasonToError(signal));
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+
+  const readPromise = readFn();
+  // Prevent unhandled rejection if abort wins the race and the body read later rejects
+  readPromise.catch(() => {});
+
+  try {
+    return await Promise.race([readPromise, abortPromise]);
+  } finally {
+    if (onAbort) {
+      signal.removeEventListener("abort", onAbort);
+    }
+  }
+}
+
+function isTimeoutError(err: unknown, timedOut: boolean): boolean {
+  if (timedOut) return true;
+  if (err instanceof ScoutTimeoutError) return true;
+  if (err instanceof Error) {
+    if (err.name === "TimeoutError") return true;
+    if (err.name === "AbortError" && /timeout|超时/i.test(err.message)) return true;
+    if (/timeout|timed out|请求超时/i.test(err.message)) return true;
+  }
+  return false;
+}
+
 function combineSignals(parent?: AbortSignal, timeoutMs?: number): {
   signal: AbortSignal;
+  isTimedOut: () => boolean;
   cleanup: () => void;
 } {
   const controller = new AbortController();
   let timer: ReturnType<typeof setTimeout> | null = null;
+  let timedOut = false;
   const onParentAbort = () => controller.abort(parent?.reason ?? new Error("aborted"));
 
   if (parent) {
@@ -739,17 +842,27 @@ function combineSignals(parent?: AbortSignal, timeoutMs?: number): {
     }
   }
 
-  if (timeoutMs && timeoutMs > 0) {
-    timer = setTimeout(() => {
-      controller.abort(new Error(`请求超时 (${timeoutMs}ms)`));
-    }, timeoutMs);
-    timer.unref?.();
+  if (timeoutMs !== undefined) {
+    if (timeoutMs <= 0) {
+      timedOut = true;
+      controller.abort(new ScoutTimeoutError(`请求超时 (${timeoutMs}ms)`));
+    } else {
+      timer = setTimeout(() => {
+        timedOut = true;
+        controller.abort(new ScoutTimeoutError(`请求超时 (${timeoutMs}ms)`));
+      }, timeoutMs);
+      timer.unref?.();
+    }
   }
 
   return {
     signal: controller.signal,
+    isTimedOut: () => timedOut,
     cleanup: () => {
-      if (timer) clearTimeout(timer);
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
       parent?.removeEventListener("abort", onParentAbort);
     },
   };
@@ -778,10 +891,13 @@ export async function probeProvider(
 
   const { signal, cleanup } = combineSignals(undefined, timeoutMs);
   try {
-    const res = await fetchImpl(url, { method: "GET", headers, signal });
-    const latencyMs = Math.max(0, Date.now() - started);
+    const res = await fetchWithAbort(fetchImpl, url, { method: "GET", headers, signal });
     if (!res.ok) {
-      const txt = await res.text().catch(() => "");
+      const txt = await raceResponseReadWithAbort(res, () => res.text(), signal).catch((err) => {
+        if (signal.aborted) throw err;
+        return "";
+      });
+      const latencyMs = Math.max(0, Date.now() - started);
       return {
         ok: false,
         status: res.status,
@@ -789,7 +905,11 @@ export async function probeProvider(
         error: redactSensitiveText(`HTTP ${res.status}: ${txt.slice(0, 200)}`, 240),
       };
     }
-    const parsed = (await res.json().catch(() => ({}))) as { data?: Array<{ id?: unknown }> };
+    const parsed = (await raceResponseReadWithAbort(res, () => res.json(), signal).catch((err) => {
+      if (signal.aborted) throw err;
+      return {};
+    })) as { data?: Array<{ id?: unknown }> };
+    const latencyMs = Math.max(0, Date.now() - started);
     const modelIds = Array.isArray(parsed.data)
       ? parsed.data.map((m) => (typeof m?.id === "string" ? m.id : "")).filter(Boolean)
       : [];
@@ -825,6 +945,7 @@ export interface ScoutRunTaskInput {
   maxRepeat?: number;
   toolResultCap?: number;
   requestTimeoutSeconds?: number;
+  requestTimeoutMs?: number;
   signal?: AbortSignal;
 }
 
@@ -926,66 +1047,101 @@ export class ScoutRunner {
     };
     const bodyJson = JSON.stringify(bodyObj);
 
+    const totalBudgetMs = Math.max(10, Math.floor(timeoutMs));
+    const deadline = Date.now() + totalBudgetMs;
+
     let lastErr: unknown;
     for (let attempt = 0; attempt <= MAX_HTTP_RETRIES; attempt++) {
       if (parentSignal?.aborted) {
         throw new Error("快筛请求已取消");
       }
-      const { signal, cleanup } = combineSignals(parentSignal, timeoutMs);
+
+      const remainingMs = deadline - Date.now();
+      if (remainingMs <= 0) {
+        const detail = lastErr
+          ? redactSensitiveText(lastErr instanceof Error ? lastErr.message : String(lastErr), 260)
+          : `超出总时间预算 (${totalBudgetMs}ms)`;
+        throw new AppError(504, "ADAPTER_ERROR", `快筛上游请求超时 (${provider.name}): ${detail}`);
+      }
+
+      const { signal, isTimedOut, cleanup } = combineSignals(parentSignal, remainingMs);
+      let retryDelayMs: number | null = null;
+
       try {
-        const res = await this.fetchImpl(url, {
+        const res = await fetchWithAbort(this.fetchImpl, url, {
           method: "POST",
           headers,
           body: bodyJson,
           signal,
         });
-        cleanup();
 
         if (!res.ok) {
-          const errText = await res.text().catch(() => "");
+          const errText = await raceResponseReadWithAbort(res, () => res.text(), signal).catch((err) => {
+            if (signal.aborted) throw err;
+            return "";
+          });
           const safeMsg = redactSensitiveText(`HTTP ${res.status}: ${errText.slice(0, 300)}`, 320);
           if (RETRYABLE_HTTP_STATUSES.has(res.status) && attempt < MAX_HTTP_RETRIES) {
             lastErr = new Error(safeMsg);
-            await sleepAbortable(this.retryBaseDelayMs * 2 ** attempt, parentSignal);
-            continue;
+            const backoffMs = this.retryBaseDelayMs * 2 ** attempt;
+            if (deadline - Date.now() > backoffMs) {
+              retryDelayMs = backoffMs;
+            } else {
+              throw new AppError(502, "ADAPTER_ERROR", `快筛上游调用失败 (${provider.name}): ${safeMsg}`);
+            }
+          } else {
+            throw new AppError(502, "ADAPTER_ERROR", `快筛上游调用失败 (${provider.name}): ${safeMsg}`);
           }
-          throw new AppError(502, "ADAPTER_ERROR", `快筛上游调用失败 (${provider.name}): ${safeMsg}`);
+        } else {
+          const data = (await raceResponseReadWithAbort(res, () => res.json(), signal)) as {
+            choices?: Array<{
+              message?: {
+                role?: string;
+                content?: string | null;
+                reasoning_content?: string;
+                tool_calls?: ScoutToolCallMessage[];
+              };
+            }>;
+            usage?: unknown;
+          };
+          const msg = data.choices?.[0]?.message;
+          if (!msg) {
+            throw new AppError(502, "ADAPTER_ERROR", `快筛上游返回缺少 choices[0].message (${provider.name})`);
+          }
+          return {
+            message: msg,
+            usage: extractUsageStats(data.usage),
+          };
         }
-
-        const data = (await res.json()) as {
-          choices?: Array<{
-            message?: {
-              role?: string;
-              content?: string | null;
-              reasoning_content?: string;
-              tool_calls?: ScoutToolCallMessage[];
-            };
-          }>;
-          usage?: unknown;
-        };
-        const msg = data.choices?.[0]?.message;
-        if (!msg) {
-          throw new AppError(502, "ADAPTER_ERROR", `快筛上游返回缺少 choices[0].message (${provider.name})`);
-        }
-        return {
-          message: msg,
-          usage: extractUsageStats(data.usage),
-        };
       } catch (err) {
-        cleanup();
         if (parentSignal?.aborted) {
           throw new Error("快筛请求已取消");
         }
         if (err instanceof AppError) {
           throw err;
         }
-        lastErr = err;
-        if (attempt < MAX_HTTP_RETRIES) {
-          await sleepAbortable(this.retryBaseDelayMs * 2 ** attempt, parentSignal);
-          continue;
+        if (isTimeoutError(err, isTimedOut())) {
+          const safeErr = redactSensitiveText(err instanceof Error ? err.message : String(err), 300);
+          throw new AppError(504, "ADAPTER_ERROR", `快筛上游请求超时 (${provider.name}): ${safeErr}`);
         }
-        const safeErr = redactSensitiveText(err instanceof Error ? err.message : String(err), 300);
-        throw new AppError(502, "ADAPTER_ERROR", `快筛上游网络异常 (${provider.name}): ${safeErr}`);
+        lastErr = err;
+        const backoffMs = this.retryBaseDelayMs * 2 ** attempt;
+        if (attempt < MAX_HTTP_RETRIES && deadline - Date.now() > backoffMs) {
+          retryDelayMs = backoffMs;
+        } else {
+          const safeErr = redactSensitiveText(err instanceof Error ? err.message : String(err), 300);
+          throw new AppError(502, "ADAPTER_ERROR", `快筛上游网络异常 (${provider.name}): ${safeErr}`);
+        }
+      } finally {
+        cleanup();
+      }
+
+      if (retryDelayMs !== null) {
+        try {
+          await sleepAbortable(retryDelayMs, parentSignal);
+        } catch {
+          throw new Error("快筛请求已取消");
+        }
       }
     }
 
@@ -1077,7 +1233,10 @@ export class ScoutRunner {
     const maxSteps = Math.max(1, input.maxSteps ?? 16);
     const maxRepeat = Math.max(2, input.maxRepeat ?? 16);
     const toolResultCap = Math.max(256, input.toolResultCap ?? 12_000);
-    const timeoutMs = Math.max(1_000, (input.requestTimeoutSeconds ?? 60) * 1000);
+    const timeoutMs =
+      input.requestTimeoutMs !== undefined
+        ? Math.max(10, Math.floor(input.requestTimeoutMs))
+        : Math.max(10, Math.floor((input.requestTimeoutSeconds ?? 60) * 1000));
 
     // Validate sandbox roots upfront
     resolveScoutPath(input.allowedRoots, ".", input.forbiddenRoots ?? []);

@@ -184,13 +184,29 @@ export async function extractInboundContent(
   return parts.join("\n").trim();
 }
 
+export interface BotWechatRunnerOptions {
+  getUpdatesFn?: typeof getUpdates;
+  sendTextFn?: typeof sendText;
+  downloadMediaFn?: BotDownloadMediaFn;
+  backoffBaseMs?: number;
+  backoffMaxMs?: number;
+}
+
 export class BotWechatRunner implements BotChannelRunner {
   readonly channelType = "wechat" as const;
   private running = false;
   private stopped = true;
+  private generation = 0;
+  private abortController: AbortController | null = null;
+  private activeLoopPromise: Promise<void> | null = null;
   private lastError: string | undefined;
   private lastContext: { senderId: string; contextToken: string } | null = null;
   private readonly seen = new Set<string>();
+  private readonly getUpdatesFn: typeof getUpdates;
+  private readonly sendTextFn: typeof sendText;
+  private readonly downloadMediaFn: BotDownloadMediaFn;
+  private readonly backoffBaseMs: number;
+  private readonly backoffMaxMs: number;
 
   constructor(
     readonly botId: string,
@@ -201,7 +217,14 @@ export class BotWechatRunner implements BotChannelRunner {
     private readonly isLockedFn: () => boolean = () => false,
     private readonly ttsService?: TtsService,
     private readonly uploadMediaFn: typeof uploadAndSendMedia = uploadAndSendMedia,
-  ) {}
+    runnerOptions?: BotWechatRunnerOptions,
+  ) {
+    this.getUpdatesFn = runnerOptions?.getUpdatesFn ?? getUpdates;
+    this.sendTextFn = runnerOptions?.sendTextFn ?? sendText;
+    this.downloadMediaFn = runnerOptions?.downloadMediaFn ?? downloadMediaItem;
+    this.backoffBaseMs = runnerOptions?.backoffBaseMs ?? 2_000;
+    this.backoffMaxMs = runnerOptions?.backoffMaxMs ?? 30_000;
+  }
 
   get status(): ChannelRunnerStatus {
     return { connected: this.running && !this.lastError, lastError: this.lastError };
@@ -215,7 +238,7 @@ export class BotWechatRunner implements BotChannelRunner {
     if (!targetId) throw new Error("无可用微信接收者");
     const cleaned = stripMarkdown(text).trim();
     if (!cleaned) return;
-    await sendText(account.baseUrl, account.token, targetId, cleaned, this.lastContext?.contextToken || "");
+    await this.sendTextFn(account.baseUrl, account.token, targetId, cleaned, this.lastContext?.contextToken || "");
   }
 
   async sendFile(filePath: string, to?: string): Promise<void> {
@@ -292,19 +315,58 @@ export class BotWechatRunner implements BotChannelRunner {
   }
 
   start(): void {
-    if (this.running) return;
     const account = this.store.getWechatAccount(this.botId);
     if (!account) return;
 
+    if (this.abortController) {
+      this.abortController.abort();
+      this.abortController = null;
+    }
+
+    const gen = ++this.generation;
+    const ac = new AbortController();
+    this.abortController = ac;
     this.running = true;
     this.stopped = false;
     this.lastError = undefined;
-    void this.pollLoop(account);
+    const prevLoop = this.activeLoopPromise;
+    const loopPromise = this.pollLoop(account, gen, ac, prevLoop);
+    this.activeLoopPromise = loopPromise;
+    void loopPromise.finally(() => {
+      if (this.activeLoopPromise === loopPromise) {
+        this.activeLoopPromise = null;
+      }
+    });
   }
 
   stop(): void {
     this.stopped = true;
     this.running = false;
+    this.generation++;
+    if (this.abortController) {
+      const ac = this.abortController;
+      this.abortController = null;
+      ac.abort();
+    }
+  }
+
+  private isCurrentGeneration(gen: number, signal: AbortSignal): boolean {
+    return !this.stopped && gen === this.generation && !signal.aborted;
+  }
+
+  private sleep(ms: number, signal: AbortSignal): Promise<void> {
+    if (ms <= 0 || signal.aborted) return Promise.resolve();
+    return new Promise<void>((resolve) => {
+      const onAbort = () => {
+        clearTimeout(timer);
+        resolve();
+      };
+      const timer = setTimeout(() => {
+        signal.removeEventListener("abort", onAbort);
+        resolve();
+      }, ms);
+      signal.addEventListener("abort", onAbort, { once: true });
+    });
   }
 
   private isDuplicate(msgId?: string): boolean {
@@ -318,34 +380,42 @@ export class BotWechatRunner implements BotChannelRunner {
     return false;
   }
 
-  private async pollLoop(account: WechatBotAccount): Promise<void> {
+  private async pollLoop(
+    account: WechatBotAccount,
+    gen: number,
+    ac: AbortController,
+    prevLoop: Promise<void> | null = null,
+  ): Promise<void> {
+    if (prevLoop) {
+      await prevLoop.catch(() => {});
+      if (!this.isCurrentGeneration(gen, ac.signal)) return;
+    }
+
     let syncBuf = this.store.getWechatSyncBuf(this.botId);
-    let backoffMs = 2_000;
+    let backoffMs = this.backoffBaseMs;
     this.log(`[bot:${this.botId}:wechat] 启动独立长轮询 (account=${account.accountId || "unknown"})`);
 
-    while (!this.stopped) {
+    while (this.isCurrentGeneration(gen, ac.signal)) {
       try {
-        const resp = await getUpdates(account.baseUrl, account.token, syncBuf);
-        if (this.stopped) break;
+        const resp = await this.getUpdatesFn(account.baseUrl, account.token, syncBuf, ac.signal);
+        if (!this.isCurrentGeneration(gen, ac.signal)) break;
 
         if (typeof resp.ret === "number" && resp.ret !== 0) {
           throw new Error(`getUpdates ret=${resp.ret} errmsg=${resp.errmsg ?? ""}`);
         }
 
-        backoffMs = 2_000;
+        backoffMs = this.backoffBaseMs;
         this.lastError = undefined;
 
-        if (resp.get_updates_buf && resp.get_updates_buf !== syncBuf) {
-          syncBuf = resp.get_updates_buf;
-          this.store.saveWechatSyncBuf(this.botId, syncBuf);
-        }
-
         const allowlist = new Set(this.store.getWechatAllowlist(this.botId));
+        let batchCompleted = true;
+        let batchFailed = false;
         for (const msg of resp.msgs ?? []) {
-          if (this.stopped) break;
+          if (!this.isCurrentGeneration(gen, ac.signal)) {
+            batchCompleted = false;
+            break;
+          }
           if (msg.message_type !== MSG_TYPE_USER) continue;
-          const msgId = msg.message_id ? String(msg.message_id) : undefined;
-          if (this.isDuplicate(msgId)) continue;
 
           const senderId = msg.from_user_id ?? "";
           if (!senderId) continue;
@@ -354,12 +424,29 @@ export class BotWechatRunner implements BotChannelRunner {
             continue;
           }
 
-          const text = await extractInboundContent(
-            msg,
-            this.store.mediaDir(this.botId),
-            downloadMediaItem,
-            (m) => this.log(`[bot:${this.botId}:wechat] ${m}`),
-          );
+          const msgId = msg.message_id ? String(msg.message_id) : undefined;
+          if (this.isDuplicate(msgId)) continue;
+
+          let text: string;
+          try {
+            text = await extractInboundContent(
+              msg,
+              this.store.mediaDir(this.botId),
+              this.downloadMediaFn,
+              (m) => this.log(`[bot:${this.botId}:wechat] ${m}`),
+            );
+          } catch (err) {
+            if (msgId) this.seen.delete(msgId);
+            batchFailed = true;
+            this.logError(`[bot:${this.botId}:wechat] 解析入站消息失败: ${String(err)}`);
+            continue;
+          }
+
+          if (!this.isCurrentGeneration(gen, ac.signal)) {
+            if (msgId) this.seen.delete(msgId);
+            batchCompleted = false;
+            break;
+          }
           if (!text) continue;
 
           const ctxToken = msg.context_token ?? "";
@@ -368,24 +455,42 @@ export class BotWechatRunner implements BotChannelRunner {
             await this.onInboundMessage(senderId, text, async (replyText) => {
               if (this.isLockedFn()) throw AppError.locked("Hub 当前已锁定，禁止微信出站回复");
               const cleaned = stripMarkdown(replyText).trim();
-              if (cleaned && !this.stopped) {
-                await sendText(account.baseUrl, account.token, senderId, cleaned, ctxToken);
+              if (cleaned && this.isCurrentGeneration(gen, ac.signal)) {
+                await this.sendTextFn(account.baseUrl, account.token, senderId, cleaned, ctxToken);
               }
             });
           } catch (err) {
+            if (msgId) this.seen.delete(msgId);
+            batchFailed = true;
             this.logError(`[bot:${this.botId}:wechat] 处理或回复消息失败: ${String(err)}`);
           }
         }
+
+        if (
+          batchCompleted &&
+          !batchFailed &&
+          this.isCurrentGeneration(gen, ac.signal) &&
+          resp.get_updates_buf &&
+          resp.get_updates_buf !== syncBuf
+        ) {
+          syncBuf = resp.get_updates_buf;
+          this.store.saveWechatSyncBuf(this.botId, syncBuf);
+        }
       } catch (err) {
-        if (this.stopped) break;
+        if (!this.isCurrentGeneration(gen, ac.signal)) break;
         this.lastError = String(err);
         this.logError(`[bot:${this.botId}:wechat] 轮询异常，${backoffMs}ms 后重试: ${this.lastError}`);
-        await new Promise((r) => setTimeout(r, backoffMs));
-        backoffMs = Math.min(backoffMs * 2, 30_000);
+        await this.sleep(backoffMs, ac.signal);
+        backoffMs = Math.min(backoffMs * 2, this.backoffMaxMs);
       }
     }
 
-    this.running = false;
+    if (gen === this.generation) {
+      this.running = false;
+      if (this.abortController === ac) {
+        this.abortController = null;
+      }
+    }
     this.log(`[bot:${this.botId}:wechat] 独立长轮询已停止`);
   }
 }

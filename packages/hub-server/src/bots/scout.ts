@@ -189,6 +189,8 @@ export interface ScoutServiceOptions {
   isLocked?: () => boolean;
   fetchImpl?: ScoutFetchLike;
   retryBaseDelayMs?: number;
+  requestTimeoutMs?: number;
+  maxBusyMs?: number;
   disableRg?: boolean;
   coalesceWindowMs?: number;
   onBatchesReady?: (ownerBotId: string, batches: ScoutBatchSnapshot[]) => void | Promise<void>;
@@ -215,12 +217,14 @@ export class ScoutService {
   readonly runner: ScoutRunner;
   private readonly isLockedFn: () => boolean;
   private readonly fetchImpl: ScoutFetchLike;
+  private readonly requestTimeoutMsOverride?: number;
 
   constructor(opts: ScoutServiceOptions) {
     this.hubDir = opts.hubDir;
     this.reposDir = path.resolve(opts.scoutReposDir?.trim() || resolveDefaultScoutReposDir());
     this.isLockedFn = opts.isLocked ?? isLocked;
     this.fetchImpl = opts.fetchImpl ?? fetch;
+    this.requestTimeoutMsOverride = opts.requestTimeoutMs;
     this.configStore = new ScoutConfigStore(opts.hubDir);
 
     const initialCfg = this.configStore.getConfig();
@@ -231,6 +235,7 @@ export class ScoutService {
     this.leases = new ScoutLeasePool({
       maxSessions: initialCfg.maxSessions,
       defaultIdleTtlMs: initialCfg.idleTtlSeconds * 1000,
+      ...(opts.maxBusyMs !== undefined ? { maxBusyMs: opts.maxBusyMs } : {}),
     });
     this.batches = new ScoutBatchTracker({
       coalesceWindowMs: opts.coalesceWindowMs ?? 300,
@@ -577,6 +582,9 @@ export class ScoutService {
               maxRepeat: cfg.maxRepeat,
               toolResultCap: cfg.toolResultCap,
               requestTimeoutSeconds: cfg.requestTimeoutSeconds,
+              ...(this.requestTimeoutMsOverride !== undefined
+                ? { requestTimeoutMs: this.requestTimeoutMsOverride }
+                : {}),
               signal: controller.signal,
             });
 

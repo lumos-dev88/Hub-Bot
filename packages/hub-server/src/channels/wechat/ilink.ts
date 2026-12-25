@@ -50,6 +50,29 @@ function isRetryable(err: unknown): boolean {
   return false;
 }
 
+function createAbortError(reason?: unknown): Error {
+  if (reason instanceof Error) return reason;
+  const err = new Error(typeof reason === "string" && reason ? reason : "The operation was aborted");
+  err.name = "AbortError";
+  return err;
+}
+
+function sleepWithSignal(ms: number, signal?: AbortSignal): Promise<void> {
+  if (ms <= 0) return Promise.resolve();
+  if (signal?.aborted) return Promise.reject(createAbortError(signal.reason));
+  return new Promise<void>((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(createAbortError(signal?.reason));
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
 export async function apiFetch(params: {
   baseUrl: string;
   endpoint: string;
@@ -57,6 +80,7 @@ export async function apiFetch(params: {
   token?: string;
   timeoutMs: number;
   retries?: number;
+  signal?: AbortSignal;
 }): Promise<{ text: string; status: number }> {
   const base = params.baseUrl.endsWith("/") ? params.baseUrl : `${params.baseUrl}/`;
   const url = new URL(params.endpoint, base).toString();
@@ -64,9 +88,14 @@ export async function apiFetch(params: {
   let lastErr: unknown;
 
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    if (params.signal?.aborted) {
+      throw createAbortError(params.signal.reason);
+    }
     const headers = buildHeaders(params.token, params.body);
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), params.timeoutMs);
+    const onExternalAbort = () => controller.abort(params.signal?.reason);
+    params.signal?.addEventListener("abort", onExternalAbort, { once: true });
     try {
       const res = await fetch(url, {
         method: "POST",
@@ -75,15 +104,20 @@ export async function apiFetch(params: {
         signal: controller.signal,
       });
       clearTimeout(timer);
+      params.signal?.removeEventListener("abort", onExternalAbort);
       const text = await res.text();
       if (!res.ok) throw new Error(`HTTP ${res.status}: ${text}`);
       return { text, status: res.status };
     } catch (err) {
       clearTimeout(timer);
+      params.signal?.removeEventListener("abort", onExternalAbort);
+      if (params.signal?.aborted) {
+        throw createAbortError(params.signal.reason);
+      }
       lastErr = err;
       if (attempt < maxRetries && isRetryable(err)) {
         const delay = RETRY_BASE_MS * (2 ** attempt);
-        await new Promise(r => setTimeout(r, delay));
+        await sleepWithSignal(delay, params.signal);
         continue;
       }
       throw err;
@@ -98,6 +132,7 @@ export async function getUpdates(
   baseUrl: string,
   token: string,
   syncBuf: string,
+  signal?: AbortSignal,
 ): Promise<GetUpdatesResp> {
   try {
     const result = await apiFetch({
@@ -110,10 +145,14 @@ export async function getUpdates(
       token,
       timeoutMs: LONG_POLL_TIMEOUT_MS,
       retries: 0,
+      signal,
     });
     return JSON.parse(result.text) as GetUpdatesResp;
   } catch (err) {
-    if (err instanceof Error && err.name === "AbortError") {
+    if (signal?.aborted) {
+      throw err;
+    }
+    if (err instanceof Error && (err.name === "AbortError" || err.name === "TimeoutError")) {
       return { ret: 0, msgs: [], get_updates_buf: syncBuf };
     }
     throw err;

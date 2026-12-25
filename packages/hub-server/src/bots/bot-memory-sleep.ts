@@ -47,6 +47,192 @@ const MAX_PROMOTE_PER_SLEEP = 5;
 const MAX_PROMPT_REJECTED_SAMPLES = 15;
 const SLEEP_LLM_TIMEOUT_MS = 30_000;
 
+interface SleepPreSnapshot {
+  factsById: Map<string, BotMemoryFact>;
+  rejectedNorms: Set<string>;
+  soulDigest: string;
+  stateFingerprint: string;
+  journalDigest: string;
+  historyTailId: string | null;
+  lastSleepAt?: string;
+  lastSleepDate?: string;
+}
+
+interface SleepReconcileResult {
+  conflictReason?: string;
+  latestState: BotMemoryStateFile;
+  latestJournalDigest: string;
+  concurrentAddedIds: Set<string>;
+  concurrentModifiedIds: Set<string>;
+  concurrentRemovedNorms: Set<string>;
+  stateChangedDuringLlm: boolean;
+  journalChangedDuringLlm: boolean;
+}
+
+function computeStateFingerprint(state: BotMemoryStateFile): string {
+  const canonicalFacts = [...state.facts]
+    .sort((a, b) => a.id.localeCompare(b.id))
+    .map((f) => ({
+      id: f.id,
+      text: f.text,
+      pinned: f.pinned,
+      status: f.status,
+      source: f.source,
+      updatedAt: f.updatedAt,
+      archivedReason: f.archivedReason ?? null,
+    }));
+  const canonicalRejected = (state.rejectedEntries ?? [])
+    .map((r) => `${r.norm}|${r.rejectedAt}`)
+    .sort();
+  return crypto
+    .createHash("sha256")
+    .update(
+      JSON.stringify({
+        facts: canonicalFacts,
+        rejected: canonicalRejected,
+        lastSleepAt: state.lastSleepAt ?? null,
+        lastSleepDate: state.lastSleepDate ?? null,
+      }),
+      "utf-8",
+    )
+    .digest("hex");
+}
+
+function captureSleepPreSnapshot(
+  memoryStore: BotMemoryStore,
+  botId: string,
+  state: BotMemoryStateFile,
+  journalDigest: string,
+): SleepPreSnapshot {
+  const history = memoryStore.readHistory(botId);
+  const soul = memoryStore.readSoul(botId);
+  const soulDigest = crypto.createHash("sha256").update(soul, "utf-8").digest("hex");
+  return {
+    factsById: new Map(state.facts.map((f) => [f.id, { ...f }])),
+    rejectedNorms: new Set((state.rejectedEntries ?? []).map((r) => r.norm)),
+    soulDigest,
+    stateFingerprint: computeStateFingerprint(state),
+    journalDigest,
+    historyTailId: history.length > 0 ? history[history.length - 1]!.id : null,
+    ...(state.lastSleepAt ? { lastSleepAt: state.lastSleepAt } : {}),
+    ...(state.lastSleepDate ? { lastSleepDate: state.lastSleepDate } : {}),
+  };
+}
+
+function reconcileAfterLlm(
+  memoryStore: BotMemoryStore,
+  botId: string,
+  pre: SleepPreSnapshot,
+): SleepReconcileResult {
+  const latestState = memoryStore.readState(botId);
+  const latestHistory = memoryStore.readHistory(botId);
+  const { digest: latestJournalDigest } = memoryStore.getRecentJournalsDigest(botId, 2);
+  const latestFingerprint = computeStateFingerprint(latestState);
+  const stateChangedDuringLlm = latestFingerprint !== pre.stateFingerprint;
+  const journalChangedDuringLlm = latestJournalDigest !== pre.journalDigest;
+
+  const concurrentAddedIds = new Set<string>();
+  const concurrentModifiedIds = new Set<string>();
+  const concurrentRemovedNorms = new Set<string>();
+
+  if (
+    latestState.lastSleepAt !== pre.lastSleepAt ||
+    latestState.lastSleepDate !== pre.lastSleepDate
+  ) {
+    return {
+      conflictReason: "concurrent_sleep_meta_changed",
+      latestState,
+      latestJournalDigest,
+      concurrentAddedIds,
+      concurrentModifiedIds,
+      concurrentRemovedNorms,
+      stateChangedDuringLlm,
+      journalChangedDuringLlm,
+    };
+  }
+
+  let newHistoryEntries = latestHistory;
+  if (pre.historyTailId !== null) {
+    const tailIdx = latestHistory.findIndex((h) => h.id === pre.historyTailId);
+    if (tailIdx === -1) {
+      return {
+        conflictReason: "history_reset_or_overflow",
+        latestState,
+        latestJournalDigest,
+        concurrentAddedIds,
+        concurrentModifiedIds,
+        concurrentRemovedNorms,
+        stateChangedDuringLlm,
+        journalChangedDuringLlm,
+      };
+    }
+    newHistoryEntries = latestHistory.slice(tailIdx + 1);
+  }
+
+  if (newHistoryEntries.some((h) => h.kind === "undo")) {
+    return {
+      conflictReason: "concurrent_undo",
+      latestState,
+      latestJournalDigest,
+      concurrentAddedIds,
+      concurrentModifiedIds,
+      concurrentRemovedNorms,
+      stateChangedDuringLlm,
+      journalChangedDuringLlm,
+    };
+  }
+
+  if (newHistoryEntries.some((h) => h.kind === "sleep_consolidated")) {
+    return {
+      conflictReason: "concurrent_sleep",
+      latestState,
+      latestJournalDigest,
+      concurrentAddedIds,
+      concurrentModifiedIds,
+      concurrentRemovedNorms,
+      stateChangedDuringLlm,
+      journalChangedDuringLlm,
+    };
+  }
+
+  if (stateChangedDuringLlm) {
+    const latestById = new Map(latestState.facts.map((f) => [f.id, f]));
+    for (const f of latestState.facts) {
+      const prev = pre.factsById.get(f.id);
+      if (!prev) {
+        concurrentAddedIds.add(f.id);
+      } else if (
+        prev.text !== f.text ||
+        prev.pinned !== f.pinned ||
+        prev.status !== f.status ||
+        prev.updatedAt !== f.updatedAt ||
+        prev.source !== f.source ||
+        prev.archivedReason !== f.archivedReason
+      ) {
+        concurrentModifiedIds.add(f.id);
+        if (prev.status === "active" && f.status === "archived") {
+          concurrentRemovedNorms.add(normalizeMemoryLine(prev.text).toLowerCase());
+        }
+      }
+    }
+    for (const [id, prev] of pre.factsById.entries()) {
+      if (!latestById.has(id)) {
+        concurrentRemovedNorms.add(normalizeMemoryLine(prev.text).toLowerCase());
+      }
+    }
+  }
+
+  return {
+    latestState,
+    latestJournalDigest,
+    concurrentAddedIds,
+    concurrentModifiedIds,
+    concurrentRemovedNorms,
+    stateChangedDuringLlm,
+    journalChangedDuringLlm,
+  };
+}
+
 function isUnsafeSleepFactText(rawText: string, cleanText: string): boolean {
   if (containsInvisibleChars(rawText)) return true;
   if (detectPlaintextSecret(cleanText)) return true;
@@ -325,8 +511,8 @@ export async function runBotMemorySleepConsolidation(
     };
   }
 
-  const nextFacts: BotMemoryFact[] = prevFacts.map((f) => ({ ...f }));
-  const protectedIds = new Set<string>();
+  const preSnapshot = captureSleepPreSnapshot(memoryStore, botId, state, journalDigest);
+  const rejectedEntriesForPrompt = (state.rejectedEntries ?? []).map((r) => ({ ...r }));
 
   let mode: "llm_and_decay" | "decay_only" = "decay_only";
   let modelUsed: string | undefined;
@@ -338,9 +524,7 @@ export async function runBotMemorySleepConsolidation(
   let rejectedBlockedCount = 0;
   let unsafeBlockedCount = 0;
   let refreshedExistingCount = 0;
-
-  const rejectedEntries = (state.rejectedEntries ?? []).map((r) => ({ ...r }));
-  const rejectedNormSet = new Set(rejectedEntries.map((r) => r.norm));
+  let llmPlan: SleepLlmPlan | null = null;
 
   const target = scout.resolveTargetForWorkspace(workspaceId);
   const shouldAttemptLlm = target !== null && (recentJournals.length > 0 || activeFacts.length >= 2);
@@ -355,7 +539,7 @@ export async function runBotMemorySleepConsolidation(
       scout,
       activeFacts,
       recentJournals,
-      rejectedEntries,
+      rejectedEntries: rejectedEntriesForPrompt,
     });
     if (!llmRes.plan) {
       fallbackReason = llmRes.error ?? "睡眠整理模型调用失败，已降级为纯数学衰减整理";
@@ -365,182 +549,270 @@ export async function runBotMemorySleepConsolidation(
         reason: fallbackReason,
       });
     } else {
+      llmPlan = llmRes.plan;
       mode = "llm_and_decay";
       modelUsed = `${target.provider.name}/${target.model.id}`;
+    }
+  }
 
-      const byId = new Map(nextFacts.map((f) => [f.id, f]));
-      const pinnedIds = new Set(nextFacts.filter((f) => f.status === "active" && f.pinned).map((f) => f.id));
-      const userAuthoredIds = new Set(
-        nextFacts.filter((f) => f.status === "active" && f.source === "user").map((f) => f.id),
-      );
-      const nonPinnedActiveCount = nextFacts.filter((f) => f.status === "active" && !f.pinned).length;
-      const maxAllowedLoss = Math.max(2, Math.floor(nonPinnedActiveCount * 0.25));
+  // Re-check lock & reconcile against latest disk state before applying any mutations or committing
+  if (opts.isLocked()) {
+    return {
+      botId,
+      ranAt,
+      mode: "skipped",
+      skippedReason: "hub_locked",
+      promotedCount: 0,
+      mergedCount: 0,
+      supersededCount: 0,
+      decayedCount: 0,
+      evictedCount: 0,
+      lossCapTriggered: false,
+      summary: "睡眠整理期间 Hub 已锁定，已安全放弃本次写入",
+      ...(modelUsed ? { modelUsed } : {}),
+    };
+  }
 
-      // Filter valid merges & supersedes respecting pinned + user-authored + safety + negative-sample guards
-      const validMerges: Array<{ keepId: string; dropIds: string[]; mergedText: string }> = [];
-      const claimedIds = new Set<string>();
-      for (const m of llmRes.plan.merges) {
-        if (pinnedIds.has(m.keepId)) continue;
-        const keepFact = byId.get(m.keepId);
-        if (!keepFact || keepFact.status !== "active" || keepFact.pinned) continue;
-        if (claimedIds.has(m.keepId)) continue;
+  const reconcile = reconcileAfterLlm(memoryStore, botId, preSnapshot);
+  if (reconcile.conflictReason) {
+    sleepLogger.warn("睡眠整理检测到并发撤销/覆写冲突，已安全放弃本次写入", {
+      botId,
+      workspaceId,
+      conflictReason: reconcile.conflictReason,
+    });
+    return {
+      botId,
+      ranAt,
+      mode: "skipped",
+      skippedReason: "busy",
+      promotedCount: 0,
+      mergedCount: 0,
+      supersededCount: 0,
+      decayedCount: 0,
+      evictedCount: 0,
+      lossCapTriggered: false,
+      summary: `睡眠整理期间检测到并发冲突（${reconcile.conflictReason}），已安全放弃本次写入以保护最新记忆`,
+      ...(modelUsed ? { modelUsed } : {}),
+      fallbackReason: `concurrent_conflict_aborted:${reconcile.conflictReason}`,
+    };
+  }
 
-        const cleanMerged = normalizeMemoryLine(m.mergedText);
-        if (!cleanMerged || cleanMerged.length > BOT_MEMORY_MAX_FACT_CHARS) continue;
-        if (isUnsafeSleepFactText(m.mergedText, cleanMerged)) {
-          unsafeBlockedCount += 1;
-          continue;
-        }
-        if (rejectedNormSet.has(cleanMerged.toLowerCase())) {
-          rejectedBlockedCount += 1;
-          continue;
-        }
+  const latestState = reconcile.latestState;
+  const commitBaseFacts = latestState.facts.map((f) => ({ ...f }));
+  const nextFacts: BotMemoryFact[] = latestState.facts.map((f) => ({ ...f }));
+  const protectedIds = new Set<string>();
+  const concurrentTouchedIds = new Set<string>([
+    ...reconcile.concurrentAddedIds,
+    ...reconcile.concurrentModifiedIds,
+  ]);
+  for (const id of concurrentTouchedIds) {
+    protectedIds.add(id);
+  }
 
-        // Item 5: never drop pinned OR source === "user" facts
-        const cleanDropIds = [...new Set(m.dropIds)].filter((id) => {
-          if (id === m.keepId || pinnedIds.has(id) || userAuthoredIds.has(id) || claimedIds.has(id)) {
-            return false;
-          }
-          const f = byId.get(id);
-          return Boolean(f && f.status === "active" && !f.pinned && f.source !== "user");
-        });
-        if (cleanDropIds.length === 0) continue;
+  const rejectedEntries = (latestState.rejectedEntries ?? []).map((r) => ({ ...r }));
+  const rejectedNormSet = new Set(rejectedEntries.map((r) => r.norm));
+  const blockedNorms = new Set<string>([
+    ...rejectedNormSet,
+    ...reconcile.concurrentRemovedNorms,
+  ]);
 
-        claimedIds.add(m.keepId);
-        for (const d of cleanDropIds) claimedIds.add(d);
-        validMerges.push({ keepId: m.keepId, dropIds: cleanDropIds, mergedText: cleanMerged });
+  if (reconcile.stateChangedDuringLlm || reconcile.journalChangedDuringLlm) {
+    sleepLogger.info("睡眠整理检测到并发记忆变更，已按最新磁盘状态合入保护", {
+      botId,
+      workspaceId,
+      concurrentAdded: reconcile.concurrentAddedIds.size,
+      concurrentModified: reconcile.concurrentModifiedIds.size,
+      concurrentRemoved: reconcile.concurrentRemovedNorms.size,
+      journalChangedDuringLlm: reconcile.journalChangedDuringLlm,
+    });
+  }
+
+  if (llmPlan) {
+    const byId = new Map(nextFacts.map((f) => [f.id, f]));
+    const pinnedIds = new Set(nextFacts.filter((f) => f.status === "active" && f.pinned).map((f) => f.id));
+    const userAuthoredIds = new Set(
+      nextFacts.filter((f) => f.status === "active" && f.source === "user").map((f) => f.id),
+    );
+    const nonPinnedActiveCount = nextFacts.filter((f) => f.status === "active" && !f.pinned).length;
+    const maxAllowedLoss = Math.max(2, Math.floor(nonPinnedActiveCount * 0.25));
+
+    // Filter valid merges & supersedes respecting pinned + user-authored + concurrent-touched + safety + negative-sample guards
+    const validMerges: Array<{ keepId: string; dropIds: string[]; mergedText: string }> = [];
+    const claimedIds = new Set<string>();
+    for (const m of llmPlan.merges) {
+      if (pinnedIds.has(m.keepId) || concurrentTouchedIds.has(m.keepId)) continue;
+      const keepFact = byId.get(m.keepId);
+      if (!keepFact || keepFact.status !== "active" || keepFact.pinned) continue;
+      if (claimedIds.has(m.keepId)) continue;
+
+      const cleanMerged = normalizeMemoryLine(m.mergedText);
+      if (!cleanMerged || cleanMerged.length > BOT_MEMORY_MAX_FACT_CHARS) continue;
+      if (isUnsafeSleepFactText(m.mergedText, cleanMerged)) {
+        unsafeBlockedCount += 1;
+        continue;
+      }
+      if (blockedNorms.has(cleanMerged.toLowerCase())) {
+        rejectedBlockedCount += 1;
+        continue;
       }
 
-      const validSupersedes: Array<{ oldId: string; newText: string }> = [];
-      for (const s of llmRes.plan.supersedes) {
-        // Item 5: never supersede pinned OR source === "user" facts
-        if (pinnedIds.has(s.oldId) || userAuthoredIds.has(s.oldId) || claimedIds.has(s.oldId)) continue;
-        const oldFact = byId.get(s.oldId);
-        if (!oldFact || oldFact.status !== "active" || oldFact.pinned || oldFact.source === "user") continue;
-
-        const cleanNew = normalizeMemoryLine(s.newText);
-        if (!cleanNew || cleanNew.length > BOT_MEMORY_MAX_FACT_CHARS) continue;
-        if (isUnsafeSleepFactText(s.newText, cleanNew)) {
-          unsafeBlockedCount += 1;
-          continue;
+      // Item 5: never drop pinned, source === "user", or concurrently touched facts
+      const cleanDropIds = [...new Set(m.dropIds)].filter((id) => {
+        if (
+          id === m.keepId ||
+          pinnedIds.has(id) ||
+          userAuthoredIds.has(id) ||
+          concurrentTouchedIds.has(id) ||
+          claimedIds.has(id)
+        ) {
+          return false;
         }
-        if (rejectedNormSet.has(cleanNew.toLowerCase())) {
-          rejectedBlockedCount += 1;
-          continue;
-        }
+        const f = byId.get(id);
+        return Boolean(f && f.status === "active" && !f.pinned && f.source !== "user");
+      });
+      if (cleanDropIds.length === 0) continue;
 
-        claimedIds.add(s.oldId);
-        validSupersedes.push({ oldId: s.oldId, newText: cleanNew });
+      claimedIds.add(m.keepId);
+      for (const d of cleanDropIds) claimedIds.add(d);
+      validMerges.push({ keepId: m.keepId, dropIds: cleanDropIds, mergedText: cleanMerged });
+    }
+
+    const validSupersedes: Array<{ oldId: string; newText: string }> = [];
+    for (const s of llmPlan.supersedes) {
+      // Item 5: never supersede pinned, source === "user", or concurrently touched facts
+      if (
+        pinnedIds.has(s.oldId) ||
+        userAuthoredIds.has(s.oldId) ||
+        concurrentTouchedIds.has(s.oldId) ||
+        claimedIds.has(s.oldId)
+      ) {
+        continue;
+      }
+      const oldFact = byId.get(s.oldId);
+      if (!oldFact || oldFact.status !== "active" || oldFact.pinned || oldFact.source === "user") continue;
+
+      const cleanNew = normalizeMemoryLine(s.newText);
+      if (!cleanNew || cleanNew.length > BOT_MEMORY_MAX_FACT_CHARS) continue;
+      if (isUnsafeSleepFactText(s.newText, cleanNew)) {
+        unsafeBlockedCount += 1;
+        continue;
+      }
+      if (blockedNorms.has(cleanNew.toLowerCase())) {
+        rejectedBlockedCount += 1;
+        continue;
       }
 
-      // Guardrail 3: 25% max loss circuit breaker
-      const plannedLossIds = new Set<string>();
+      claimedIds.add(s.oldId);
+      validSupersedes.push({ oldId: s.oldId, newText: cleanNew });
+    }
+
+    // Guardrail 3: 25% max loss circuit breaker
+    const plannedLossIds = new Set<string>();
+    for (const m of validMerges) {
+      for (const d of m.dropIds) plannedLossIds.add(d);
+    }
+    for (const s of validSupersedes) {
+      plannedLossIds.add(s.oldId);
+    }
+
+    if (plannedLossIds.size > maxAllowedLoss) {
+      lossCapTriggered = true;
+      sleepLogger.warn("睡眠整理触发 25% 最大损失熔断，已丢弃本轮 merges/supersedes", {
+        botId,
+        plannedLoss: plannedLossIds.size,
+        maxAllowedLoss,
+        nonPinnedActiveCount,
+      });
+    } else {
       for (const m of validMerges) {
-        for (const d of m.dropIds) plannedLossIds.add(d);
+        const keepFact = byId.get(m.keepId)!;
+        keepFact.text = m.mergedText;
+        keepFact.updatedAt = ranAt;
+        protectedIds.add(keepFact.id);
+        for (const dropId of m.dropIds) {
+          const dropFact = byId.get(dropId)!;
+          dropFact.status = "archived";
+          dropFact.archivedAt = ranAt;
+          dropFact.archivedReason = "merged";
+          dropFact.supersededBy = keepFact.id;
+          dropFact.updatedAt = ranAt;
+          mergedCount += 1;
+        }
       }
+
       for (const s of validSupersedes) {
-        plannedLossIds.add(s.oldId);
-      }
-
-      if (plannedLossIds.size > maxAllowedLoss) {
-        lossCapTriggered = true;
-        sleepLogger.warn("睡眠整理触发 25% 最大损失熔断，已丢弃本轮 merges/supersedes", {
-          botId,
-          plannedLoss: plannedLossIds.size,
-          maxAllowedLoss,
-          nonPinnedActiveCount,
-        });
-      } else {
-        for (const m of validMerges) {
-          const keepFact = byId.get(m.keepId)!;
-          keepFact.text = m.mergedText;
-          keepFact.updatedAt = ranAt;
-          protectedIds.add(keepFact.id);
-          for (const dropId of m.dropIds) {
-            const dropFact = byId.get(dropId)!;
-            dropFact.status = "archived";
-            dropFact.archivedAt = ranAt;
-            dropFact.archivedReason = "merged";
-            dropFact.supersededBy = keepFact.id;
-            dropFact.updatedAt = ranAt;
-            mergedCount += 1;
-          }
-        }
-
-        for (const s of validSupersedes) {
-          const oldFact = byId.get(s.oldId)!;
-          const replacement: BotMemoryFact = {
-            id: `mem-${Date.now().toString(36)}-${crypto.randomBytes(3).toString("hex")}`,
-            text: s.newText,
-            pinned: false,
-            strength: Math.max(0.85, oldFact.strength),
-            halfLifeDays: oldFact.halfLifeDays || BOT_MEMORY_HALF_LIFE_STEPS[0],
-            createdAt: ranAt,
-            updatedAt: ranAt,
-            lastRecalledAt: ranAt,
-            recallCount: oldFact.recallCount,
-            status: "active",
-            source: "sleep",
-          };
-          oldFact.status = "archived";
-          oldFact.archivedAt = ranAt;
-          oldFact.archivedReason = "superseded";
-          oldFact.supersededBy = replacement.id;
-          oldFact.updatedAt = ranAt;
-          nextFacts.push(replacement);
-          protectedIds.add(replacement.id);
-          supersededCount += 1;
-        }
-      }
-
-      // Always keep valid promotes (up to 5, strength=0.7, pinned=false)
-      const activeLowerSet = new Set(
-        nextFacts.filter((f) => f.status === "active").map((f) => normalizeMemoryLine(f.text).toLowerCase()),
-      );
-      for (const rawPromote of llmRes.plan.promote) {
-        if (promotedCount >= MAX_PROMOTE_PER_SLEEP) break;
-        const clean = normalizeMemoryLine(rawPromote);
-        if (!clean || clean.length > BOT_MEMORY_MAX_FACT_CHARS) continue;
-        if (isUnsafeSleepFactText(rawPromote, clean)) {
-          unsafeBlockedCount += 1;
-          continue;
-        }
-        const lower = clean.toLowerCase();
-        if (rejectedNormSet.has(lower)) {
-          rejectedBlockedCount += 1;
-          continue;
-        }
-        if (activeLowerSet.has(lower)) continue;
-
-        // Item 3: high lexical overlap (>= 0.70) refreshes existing active fact updatedAt without creating a duplicate
-        const highOverlapExisting = nextFacts.find(
-          (f) => f.status === "active" && sharesEnoughTerms(clean, f.text, 0.7),
-        );
-        if (highOverlapExisting) {
-          highOverlapExisting.updatedAt = ranAt;
-          protectedIds.add(highOverlapExisting.id);
-          refreshedExistingCount += 1;
-          continue;
-        }
-
-        const created: BotMemoryFact = {
+        const oldFact = byId.get(s.oldId)!;
+        const replacement: BotMemoryFact = {
           id: `mem-${Date.now().toString(36)}-${crypto.randomBytes(3).toString("hex")}`,
-          text: clean,
+          text: s.newText,
           pinned: false,
-          strength: 0.7,
-          halfLifeDays: BOT_MEMORY_HALF_LIFE_STEPS[0],
+          strength: Math.max(0.85, oldFact.strength),
+          halfLifeDays: oldFact.halfLifeDays || BOT_MEMORY_HALF_LIFE_STEPS[0],
           createdAt: ranAt,
           updatedAt: ranAt,
           lastRecalledAt: ranAt,
-          recallCount: 0,
+          recallCount: oldFact.recallCount,
           status: "active",
           source: "sleep",
         };
-        nextFacts.push(created);
-        protectedIds.add(created.id);
-        activeLowerSet.add(lower);
-        promotedCount += 1;
+        oldFact.status = "archived";
+        oldFact.archivedAt = ranAt;
+        oldFact.archivedReason = "superseded";
+        oldFact.supersededBy = replacement.id;
+        oldFact.updatedAt = ranAt;
+        nextFacts.push(replacement);
+        protectedIds.add(replacement.id);
+        supersededCount += 1;
       }
+    }
+
+    // Always keep valid promotes (up to 5, strength=0.7, pinned=false)
+    const activeLowerSet = new Set(
+      nextFacts.filter((f) => f.status === "active").map((f) => normalizeMemoryLine(f.text).toLowerCase()),
+    );
+    for (const rawPromote of llmPlan.promote) {
+      if (promotedCount >= MAX_PROMOTE_PER_SLEEP) break;
+      const clean = normalizeMemoryLine(rawPromote);
+      if (!clean || clean.length > BOT_MEMORY_MAX_FACT_CHARS) continue;
+      if (isUnsafeSleepFactText(rawPromote, clean)) {
+        unsafeBlockedCount += 1;
+        continue;
+      }
+      const lower = clean.toLowerCase();
+      if (blockedNorms.has(lower)) {
+        rejectedBlockedCount += 1;
+        continue;
+      }
+      if (activeLowerSet.has(lower)) continue;
+
+      // Item 3: high lexical overlap (>= 0.70) refreshes existing active fact updatedAt without creating a duplicate
+      const highOverlapExisting = nextFacts.find(
+        (f) => f.status === "active" && sharesEnoughTerms(clean, f.text, 0.7),
+      );
+      if (highOverlapExisting) {
+        highOverlapExisting.updatedAt = ranAt;
+        protectedIds.add(highOverlapExisting.id);
+        refreshedExistingCount += 1;
+        continue;
+      }
+
+      const created: BotMemoryFact = {
+        id: `mem-${Date.now().toString(36)}-${crypto.randomBytes(3).toString("hex")}`,
+        text: clean,
+        pinned: false,
+        strength: 0.7,
+        halfLifeDays: BOT_MEMORY_HALF_LIFE_STEPS[0],
+        createdAt: ranAt,
+        updatedAt: ranAt,
+        lastRecalledAt: ranAt,
+        recallCount: 0,
+        status: "active",
+        source: "sleep",
+      };
+      nextFacts.push(created);
+      protectedIds.add(created.id);
+      activeLowerSet.add(lower);
+      promotedCount += 1;
     }
   }
 
@@ -571,6 +843,11 @@ export async function runBotMemorySleepConsolidation(
     evictedCount > 0 ||
     refreshedExistingCount > 0;
 
+  // Preserve pre-sleep journal watermark if new journals arrived mid-flight so next sleep won't skip them
+  const committedJournalDigest = reconcile.journalChangedDuringLlm
+    ? preSnapshot.journalDigest
+    : journalDigest;
+
   const nextState: BotMemoryStateFile = {
     version: 1,
     facts: nextFacts,
@@ -578,17 +855,17 @@ export async function runBotMemorySleepConsolidation(
     lastSleepAt: ranAt,
     lastSleepDate: todayLocalDate,
     lastSleepSummary: summary,
-    lastJournalDigest: journalDigest,
+    lastJournalDigest: committedJournalDigest,
   };
 
   // Guardrail 4: Archive-First atomic commit + reversible sleep_consolidated history
   memoryStore.commitSleepConsolidation(botId, {
-    prevFacts,
+    prevFacts: commitBaseFacts,
     prevSleepMeta: {
-      ...(state.lastSleepAt ? { lastSleepAt: state.lastSleepAt } : {}),
-      ...(state.lastSleepDate ? { lastSleepDate: state.lastSleepDate } : {}),
-      ...(state.lastSleepSummary ? { lastSleepSummary: state.lastSleepSummary } : {}),
-      ...(state.lastJournalDigest ? { lastJournalDigest: state.lastJournalDigest } : {}),
+      ...(latestState.lastSleepAt ? { lastSleepAt: latestState.lastSleepAt } : {}),
+      ...(latestState.lastSleepDate ? { lastSleepDate: latestState.lastSleepDate } : {}),
+      ...(latestState.lastSleepSummary ? { lastSleepSummary: latestState.lastSleepSummary } : {}),
+      ...(latestState.lastJournalDigest ? { lastJournalDigest: latestState.lastJournalDigest } : {}),
     },
     nextState,
     summary,

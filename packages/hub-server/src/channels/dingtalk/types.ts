@@ -153,6 +153,8 @@ export interface BotDingTalkRunnerOptions {
   reconnectBaseDelayMs?: number;
   /** Override max reconnect backoff delay in ms (default 30000). */
   reconnectMaxDelayMs?: number;
+  /** Minimum alive duration in ms before resetting reconnect backoff on disconnect (default 15000). */
+  stableConnectionResetMs?: number;
   /** Override transient network send retry delay in ms (default SEND_RETRY_DELAY_MS = 3000). */
   sendRetryDelayMs?: number;
   /** Override clock for deterministic expiry tests. */

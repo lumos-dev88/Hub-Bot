@@ -410,3 +410,351 @@ describe("Adapter executable verification & MCP mounting", () => {
     expect(roCapture.argv.slice(0, 3)).toEqual(["exec", "-s", "read-only"]);
   });
 });
+
+function isPidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+describe("Adapter process-tree lifecycle, ACP state cleanup & concurrency guards", () => {
+  let tmpDir = "";
+
+  beforeEach(() => {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "hub-bot-adapters-p05-"));
+  });
+
+  afterEach(() => {
+    if (tmpDir) {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  test("AcpAdapter clears loadedSessions and contextUsage on abnormal exit, and discards oversized stdout lines without blocking", async () => {
+    const rpcLogFile = path.join(tmpDir, "acp-crash-rpc.jsonl");
+    const mockAcp = writeExecutableBunMock(
+      tmpDir,
+      "mock-acp-crash",
+      `
+      import fs from "node:fs";
+      import readline from "node:readline";
+      const rl = readline.createInterface({ input: process.stdin });
+      rl.on("line", (line) => {
+        if (!line.trim()) return;
+        const msg = JSON.parse(line);
+        fs.appendFileSync(${JSON.stringify(rpcLogFile)}, JSON.stringify(msg) + "\\n");
+        if (msg.method === "initialize") {
+          process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1 } }) + "\\n");
+        } else if (msg.method === "session/new") {
+          process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "acp-crash-" + process.pid } }) + "\\n");
+        } else if (msg.method === "session/resume") {
+          process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { sessionId: msg.params.sessionId } }) + "\\n");
+        } else if (msg.method === "session/prompt") {
+          const text = msg.params?.prompt?.[0]?.text ?? "";
+          if (text === "__OVERSIZED__") {
+            // Emit an oversized line (> 512 chars) followed by a valid update + response
+            process.stdout.write("X".repeat(2048) + "\\n");
+            process.stdout.write(JSON.stringify({
+              jsonrpc: "2.0",
+              method: "session/update",
+              params: { update: { sessionUpdate: "usage_update", used: 12000, size: 100000 } }
+            }) + "\\n");
+            process.stdout.write(JSON.stringify({
+              jsonrpc: "2.0",
+              method: "session/update",
+              params: { update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "after-oversized-ok" } } }
+            }) + "\\n");
+            process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } }) + "\\n");
+          } else if (text === "__CRASH__") {
+            process.exit(42);
+          }
+        }
+      });
+      `,
+    );
+
+    const adapter = new AcpAdapter({
+      framework: "antigravity",
+      command: mockAcp,
+      args: () => ["acp"],
+      maxStdoutLineBytes: 512,
+    });
+    const { ctx, errors } = createTestContext(tmpDir);
+
+    try {
+      await adapter.start(ctx);
+      const firstSessionId = adapter.health().sessionId;
+      expect(firstSessionId).toBeTruthy();
+
+      // 1. Oversized stdout line is dropped without blocking subsequent valid JSON-RPC frames
+      const res = await adapter.sendPrompt({ text: "__OVERSIZED__" });
+      expect(res.finalText).toBe("after-oversized-ok");
+      expect(errors.some((e) => e.includes("stdout 单行超出上限"))).toBe(true);
+      expect(adapter.health().contextUsage?.usedTokens).toBe(12000);
+
+      // 2. Crash the ACP subprocess -> watchExit must clear contextUsage and loadedSessions
+      await expect(adapter.sendPrompt({ text: "__CRASH__" })).rejects.toThrow(/exited \(code=42\)/);
+      expect(adapter.health().status).toBe("stopped");
+      expect(adapter.health().contextUsage).toBeUndefined();
+      expect(adapter.health().lastError).toContain("42");
+
+      // 3. Restart (new process gets a new sessionId) and call switchSession with firstSessionId:
+      //    if loadedSessions had NOT been cleared by watchExit, switchSession would skip session/resume RPC.
+      await adapter.start(ctx);
+      expect(adapter.health().sessionId).not.toBe(firstSessionId);
+      await adapter.switchSession({ cwd: tmpDir, resumeSessionId: firstSessionId });
+      const rpcCalls = fs
+        .readFileSync(rpcLogFile, "utf8")
+        .trim()
+        .split("\n")
+        .map((line) => JSON.parse(line) as { method?: string; params?: { sessionId?: string } });
+      expect(
+        rpcCalls.some((m) => m.method === "session/resume" && m.params?.sessionId === firstSessionId),
+      ).toBe(true);
+    } finally {
+      await adapter.stop();
+    }
+  });
+
+  test("AcpAdapter pumpStderr continuous noise cannot bypass maxPromptDurationMs timeout cap", async () => {
+    const mockAcpNoisy = writeExecutableBunMock(
+      tmpDir,
+      "mock-acp-noisy-stderr",
+      `
+      import readline from "node:readline";
+      const rl = readline.createInterface({ input: process.stdin });
+      let noiseTimer = null;
+      rl.on("line", (line) => {
+        if (!line.trim()) return;
+        const msg = JSON.parse(line);
+        if (msg.method === "initialize") {
+          process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1 } }) + "\\n");
+        } else if (msg.method === "session/new") {
+          process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "acp-noisy-1" } }) + "\\n");
+        } else if (msg.method === "session/prompt") {
+          // Continuously spam stderr every 15ms and never reply
+          noiseTimer = setInterval(() => {
+            process.stderr.write("noisy progress tick\\n");
+          }, 15);
+        } else if (msg.method === "session/cancel") {
+          if (noiseTimer) clearInterval(noiseTimer);
+        }
+      });
+      `,
+    );
+
+    const adapter = new AcpAdapter({
+      framework: "antigravity",
+      command: mockAcpNoisy,
+      args: () => ["acp"],
+      promptTimeoutMs: 120,
+      maxPromptDurationMs: 260,
+      stderrTouchThrottleMs: 10,
+      stopGraceMs: 150,
+    });
+    const { ctx } = createTestContext(tmpDir);
+
+    try {
+      await adapter.start(ctx);
+      const startedAt = Date.now();
+      await expect(adapter.sendPrompt({ text: "hang with stderr" })).rejects.toThrow(/timed out/i);
+      const elapsed = Date.now() - startedAt;
+      expect(elapsed).toBeGreaterThanOrEqual(200);
+      expect(elapsed).toBeLessThan(1_500);
+    } finally {
+      await adapter.stop();
+    }
+  });
+
+  test("AcpAdapter stop() escalates to SIGKILL via terminateProcessTree when child ignores EOF and SIGTERM", async () => {
+    const pidFile = path.join(tmpDir, "acp-stubborn.pid");
+    const mockAcpStubborn = writeExecutableBunMock(
+      tmpDir,
+      "mock-acp-stubborn",
+      `
+      import fs from "node:fs";
+      import readline from "node:readline";
+      process.on("SIGTERM", () => {});
+      fs.writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));
+      // Keep event loop alive even after stdin EOF
+      setInterval(() => {}, 1000);
+      const rl = readline.createInterface({ input: process.stdin });
+      rl.on("line", (line) => {
+        if (!line.trim()) return;
+        const msg = JSON.parse(line);
+        if (msg.method === "initialize") {
+          process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1 } }) + "\\n");
+        } else if (msg.method === "session/new") {
+          process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "acp-stubborn-1" } }) + "\\n");
+        }
+      });
+      `,
+    );
+
+    const adapter = new AcpAdapter({
+      framework: "antigravity",
+      command: mockAcpStubborn,
+      args: () => ["acp"],
+      stopGraceMs: 150,
+    });
+    const { ctx } = createTestContext(tmpDir);
+    await adapter.start(ctx);
+
+    const pid = Number(fs.readFileSync(pidFile, "utf8").trim());
+    expect(isPidAlive(pid)).toBe(true);
+
+    const stopStart = Date.now();
+    await adapter.stop();
+    expect(Date.now() - stopStart).toBeLessThan(2_500);
+    expect(isPidAlive(pid)).toBe(false);
+    expect(adapter.health().status).toBe("stopped");
+  });
+
+  test("ClaudeAdapter rejects concurrent sendPrompt via inFlightPrompt mutex, converges on stop() (even ignoring SIGTERM), and bounds post-exit stream drain", async () => {
+    const pidFile = path.join(tmpDir, "claude-stubborn.pid");
+    const mockClaude = writeExecutableBunMock(
+      tmpDir,
+      "mock-claude-lifecycle",
+      `
+      import fs from "node:fs";
+      const argv = process.argv.slice(2);
+      const prompt = argv[argv.length - 1];
+      if (prompt === "__STUBBORN__") {
+        process.on("SIGTERM", () => {});
+        fs.writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));
+        process.stdout.write(JSON.stringify({ type: "system", session_id: "claude-stub-1" }) + "\\n");
+        setInterval(() => {}, 1000);
+      } else if (prompt === "__SLOW__") {
+        process.stdout.write(JSON.stringify({ type: "system", session_id: "claude-slow-1" }) + "\\n");
+        setTimeout(() => {
+          process.stdout.write(JSON.stringify({ type: "result", session_id: "claude-slow-1", result: "slow-done" }) + "\\n");
+          process.exit(0);
+        }, 180);
+      }
+      `,
+    );
+
+    const adapter = new ClaudeAdapter(mockClaude, {
+      stopGraceMs: 150,
+      killGraceMs: 1_000,
+      postExitDrainMs: 200,
+    });
+    const { ctx } = createTestContext(tmpDir);
+    await adapter.start(ctx);
+
+    // 1. Concurrent sendPrompt rejected by mutex while first prompt completes normally
+    const first = adapter.sendPrompt({ text: "__SLOW__" });
+    await expect(adapter.sendPrompt({ text: "__SLOW__" })).rejects.toThrow(/in-flight prompt/i);
+    const firstRes = await first;
+    expect(firstRes.finalText).toBe("slow-done");
+
+    // 2. stop() reliably escalates SIGTERM->SIGKILL on stubborn child and converges
+    const stubbornPrompt = adapter.sendPrompt({ text: "__STUBBORN__" });
+    const waitDeadline = Date.now() + 2_000;
+    while (!fs.existsSync(pidFile) && Date.now() < waitDeadline) {
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    const stubbornPid = Number(fs.readFileSync(pidFile, "utf8").trim());
+    expect(isPidAlive(stubbornPid)).toBe(true);
+
+    const stopStart = Date.now();
+    await adapter.stop();
+    expect(Date.now() - stopStart).toBeLessThan(2_000);
+    expect(isPidAlive(stubbornPid)).toBe(false);
+    await expect(stubbornPrompt).rejects.toThrow();
+
+    // 3. Post-exit bounded drain: grandchild holds stdout/stderr fd open, sendPrompt still converges
+    const gcPidFile = path.join(tmpDir, "claude-gc.pid");
+    const mockClaudeInheritedFd = path.join(tmpDir, "mock-claude-fd");
+    fs.writeFileSync(
+      mockClaudeInheritedFd,
+      `#!/bin/sh
+sleep 30 &
+echo $! > ${JSON.stringify(gcPidFile)}
+printf '{"type":"system","session_id":"claude-fd-1"}\\n'
+printf '{"type":"result","session_id":"claude-fd-1","result":"fd-converged"}\\n'
+exit 0
+`,
+      { mode: 0o755 },
+    );
+    fs.chmodSync(mockClaudeInheritedFd, 0o755);
+
+    const fdAdapter = new ClaudeAdapter(mockClaudeInheritedFd, { postExitDrainMs: 150 });
+    await fdAdapter.start(ctx);
+    try {
+      const t0 = Date.now();
+      const fdRes = await fdAdapter.sendPrompt({ text: "test-fd" });
+      expect(fdRes.finalText).toBe("fd-converged");
+      expect(Date.now() - t0).toBeLessThan(1_500);
+    } finally {
+      if (fs.existsSync(gcPidFile)) {
+        const gcPid = Number(fs.readFileSync(gcPidFile, "utf8").trim());
+        if (Number.isInteger(gcPid) && gcPid > 0) {
+          try {
+            process.kill(gcPid, "SIGKILL");
+          } catch {
+            // already dead
+          }
+        }
+      }
+      await fdAdapter.stop();
+    }
+  });
+
+  test("CodexAdapter rejects concurrent sendPrompt via inFlightPrompt mutex and converges on stop() (even ignoring SIGTERM)", async () => {
+    const pidFile = path.join(tmpDir, "codex-stubborn.pid");
+    const mockCodex = writeExecutableBunMock(
+      tmpDir,
+      "mock-codex-lifecycle",
+      `
+      import fs from "node:fs";
+      const argv = process.argv.slice(2);
+      const prompt = argv[argv.length - 1];
+      if (prompt === "__STUBBORN__") {
+        process.on("SIGTERM", () => {});
+        fs.writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));
+        process.stdout.write(JSON.stringify({ type: "thread.started", thread_id: "codex-stub-1" }) + "\\n");
+        setInterval(() => {}, 1000);
+      } else if (prompt === "__SLOW__") {
+        process.stdout.write(JSON.stringify({ type: "thread.started", thread_id: "codex-slow-1" }) + "\\n");
+        setTimeout(() => {
+          process.stdout.write(JSON.stringify({ type: "item.completed", item: { type: "agent_message", text: "codex-slow-done" } }) + "\\n");
+          process.exit(0);
+        }, 180);
+      }
+      `,
+    );
+
+    const adapter = new CodexAdapter(mockCodex, {
+      stopGraceMs: 150,
+      killGraceMs: 1_000,
+      postExitDrainMs: 200,
+    });
+    const { ctx } = createTestContext(tmpDir);
+    await adapter.start(ctx);
+
+    // 1. Concurrent sendPrompt rejected by mutex while first completes normally
+    const first = adapter.sendPrompt({ text: "__SLOW__" });
+    await expect(adapter.sendPrompt({ text: "__SLOW__" })).rejects.toThrow(/in-flight prompt/i);
+    const firstRes = await first;
+    expect(firstRes.finalText).toBe("codex-slow-done");
+
+    // 2. stop() reliably escalates SIGTERM->SIGKILL on stubborn child and converges
+    const stubbornPrompt = adapter.sendPrompt({ text: "__STUBBORN__" });
+    const waitDeadline = Date.now() + 2_000;
+    while (!fs.existsSync(pidFile) && Date.now() < waitDeadline) {
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    const stubbornPid = Number(fs.readFileSync(pidFile, "utf8").trim());
+    expect(isPidAlive(stubbornPid)).toBe(true);
+
+    const stopStart = Date.now();
+    await adapter.stop();
+    expect(Date.now() - stopStart).toBeLessThan(2_000);
+    expect(isPidAlive(stubbornPid)).toBe(false);
+    await expect(stubbornPrompt).rejects.toThrow();
+  });
+});

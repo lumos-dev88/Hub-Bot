@@ -1046,4 +1046,157 @@ describe("HUB-11 — Bionic layered Bot memory, forgetting curve, sleep consolid
       await manager.stopAll();
     }
   });
+
+  it("P0-2 sleep concurrency — preserves concurrent rememberFact additions, blocks concurrently deleted/rejected facts from resurrecting, and aborts safely on concurrent Undo", async () => {
+    const hubDir = makeTempDir("hub-bot-mem-sleep-concurrency-");
+    const store = new BotStore(hubDir);
+    let fakeNow = new Date("2026-12-24T16:00:00.000Z");
+
+    let onLlmInFlight: (() => void) | null = null;
+    let nextLlmPayload: Record<string, unknown> = { promote: [], merges: [], supersedes: [] };
+
+    const manager = new BotRuntimeManager({
+      store,
+      timerOptions: { now: () => fakeNow },
+      scoutFetchImpl: async () => {
+        // Simulate async LLM latency during which concurrent user/bot memory mutations happen
+        await new Promise((r) => setTimeout(r, 15));
+        onLlmInFlight?.();
+        await new Promise((r) => setTimeout(r, 15));
+        return Response.json({
+          choices: [{ message: { content: JSON.stringify(nextLlmPayload) } }],
+        });
+      },
+      log: () => {},
+      logError: () => {},
+    });
+
+    try {
+      const ws = store.createWorkspace({ name: "SleepConcurrencyWS" });
+      const bot = store.createBot({
+        workspaceId: ws.id,
+        name: "SleepConcurrencyBot",
+        tier: "worker",
+        framework: "custom",
+      });
+
+      manager.scout.saveConfig({
+        enabled: true,
+        defaultProvider: "local-sleep-conc",
+        providers: [
+          {
+            name: "local-sleep-conc",
+            baseUrl: "https://mock-sleep-conc.local/v1",
+            apiKey: "k",
+            defaultModel: "m1",
+            models: [{ id: "m1" }],
+            localOnly: true,
+          },
+        ],
+      });
+
+      const baseFactA = manager.rememberBotMemoryFact(bot.id, {
+        text: "数据库迁移必须先做离线备份",
+        actor: "bot",
+      }).fact;
+      const factToDeleteMidFlight = manager.rememberBotMemoryFact(bot.id, {
+        text: "旧构建脚本使用 webpack4 打包",
+        actor: "bot",
+      }).fact;
+      manager.appendBotMemoryJournal(bot.id, "今天核对了迁移规范与打包脚本", "bot");
+
+      // ── Scenario 1: Concurrent rememberFact + concurrent user delete/reject during LLM flight ──
+      let concurrentAddedId = "";
+      nextLlmPayload = {
+        promote: [
+          "旧构建脚本使用 webpack4 打包", // concurrently deleted & rejected by user -> MUST be blocked!
+          "睡眠提炼：服务启动前校验关键配置文件权限", // valid new promotion
+        ],
+        merges: [],
+        supersedes: [
+          // Stale LLM plan tries to supersede the fact user just deleted -> MUST be skipped!
+          { oldId: factToDeleteMidFlight.id, newText: "旧构建脚本升级为 webpack5" },
+        ],
+      };
+
+      onLlmInFlight = () => {
+        // 1. Concurrent rememberFact during 30s LLM window
+        const added = manager.rememberBotMemoryFact(bot.id, {
+          text: "并发回合新写入：所有持久化写入必须走原子落盘",
+          actor: "bot",
+        }).fact;
+        concurrentAddedId = added.id;
+
+        // 2. Concurrent user deletion (adds to rejectedEntries)
+        manager.deleteBotMemoryFact(bot.id, factToDeleteMidFlight.id, { actor: "user" });
+
+        // 3. Concurrent journal append
+        manager.appendBotMemoryJournal(bot.id, "并发回合追加的新工作日记条目", "bot");
+      };
+
+      fakeNow = new Date("2026-12-24T17:00:00.000Z");
+      const report1 = await manager.runBotMemorySleep(bot.id, { force: true });
+      expect(report1.mode).toBe("llm_and_decay");
+      expect(report1.promotedCount).toBe(1);
+      expect(report1.supersededCount).toBe(0);
+      expect(report1.rejectedBlockedCount).toBe(1);
+
+      const snap1 = manager.getBotMemorySnapshot(bot.id);
+      // Concurrently added fact MUST survive intact!
+      expect(snap1.activeFacts.some((f) => f.id === concurrentAddedId)).toBe(true);
+      // LLM-promoted valid fact is also present
+      expect(snap1.activeFacts.some((f) => f.text.includes("服务启动前校验关键配置文件权限"))).toBe(true);
+      // Concurrently deleted fact MUST NOT be resurrected or superseded!
+      expect(snap1.activeFacts.some((f) => f.id === factToDeleteMidFlight.id)).toBe(false);
+      expect(snap1.activeFacts.some((f) => f.text.includes("webpack4"))).toBe(false);
+      expect(snap1.activeFacts.some((f) => f.text.includes("webpack5"))).toBe(false);
+      // Concurrent negative sample entry MUST be preserved in memory-state.json
+      const stateAfter1 = manager.memory.readState(bot.id);
+      expect(stateAfter1.rejectedEntries?.some((r) => r.norm === "旧构建脚本使用 webpack4 打包")).toBe(true);
+      // Concurrent journal watermark was NOT falsely advanced past the mid-flight journal entry
+      const latestDigest = manager.memory.getRecentJournalsDigest(bot.id, 2).digest;
+      expect(stateAfter1.lastJournalDigest).not.toBe(latestDigest);
+
+      // Undo sleep consolidation MUST STILL keep the concurrently added fact!
+      const sleepHist = snap1.history.find((h) => h.kind === "sleep_consolidated");
+      expect(sleepHist?.canUndo).toBe(true);
+      manager.undoBotMemoryHistory(bot.id, sleepHist!.id);
+      const snapAfterUndo = manager.getBotMemorySnapshot(bot.id);
+      expect(snapAfterUndo.activeFacts.some((f) => f.id === concurrentAddedId)).toBe(true);
+      expect(snapAfterUndo.activeFacts.some((f) => f.text.includes("服务启动前校验关键配置文件权限"))).toBe(false);
+
+      // ── Scenario 2: Concurrent Undo during LLM flight -> sleep safely aborts without overwriting ──
+      const addedBeforeUndo = manager.rememberBotMemoryFact(bot.id, {
+        text: "即将被并发撤销的临时事实",
+        actor: "user",
+      }).fact;
+      const addHistId = manager
+        .getBotMemorySnapshot(bot.id)
+        .history.find((h) => h.kind === "fact_added")!.id;
+
+      nextLlmPayload = {
+        promote: ["并发冲突期间不应落盘的睡眠提炼"],
+        merges: [],
+        supersedes: [{ oldId: baseFactA.id, newText: "不应覆盖的旧事实" }],
+      };
+      onLlmInFlight = () => {
+        manager.undoBotMemoryHistory(bot.id, addHistId);
+      };
+
+      fakeNow = new Date("2026-12-25T17:00:00.000Z");
+      const report2 = await manager.runBotMemorySleep(bot.id, { force: true });
+      expect(report2.mode).toBe("skipped");
+      expect(report2.fallbackReason).toContain("concurrent_conflict_aborted:concurrent_undo");
+      expect(report2.promotedCount).toBe(0);
+      expect(report2.supersededCount).toBe(0);
+
+      const snap2 = manager.getBotMemorySnapshot(bot.id);
+      // User's Undo took effect and was NOT overwritten by stale sleep output
+      expect(snap2.activeFacts.some((f) => f.id === addedBeforeUndo.id)).toBe(false);
+      expect(snap2.activeFacts.some((f) => f.text.includes("并发冲突期间不应落盘"))).toBe(false);
+      expect(snap2.activeFacts.find((f) => f.id === baseFactA.id)?.text).toBe("数据库迁移必须先做离线备份");
+    } finally {
+      await manager.stopAll();
+    }
+  });
 });

@@ -6,6 +6,16 @@
  */
 
 import type { Subprocess } from "bun";
+import { createLogger } from "../core/logger.js";
+import {
+  appendBoundedBuffer,
+  awaitWithBoundedTimeout,
+  DEFAULT_MAX_BUFFER_BYTES,
+  DEFAULT_SIGKILL_GRACE_MS,
+  DEFAULT_SIGTERM_GRACE_MS,
+  DETACHED_PROCESS_GROUP,
+  terminateProcessTree,
+} from "../core/managed-subprocess.js";
 import { resolveWorkingDir, sealChildEnv, verifyExecutable } from "./acp-adapter.js";
 import type {
   AdapterHealth,
@@ -16,6 +26,20 @@ import type {
   PromptInput,
   PromptResult,
 } from "../bots/types.js";
+
+const codexLogger = createLogger({ module: "codex-adapter" });
+const DEFAULT_CODEX_PROMPT_TIMEOUT_MS = 4 * 60 * 60 * 1000;
+const DEFAULT_CODEX_POST_EXIT_DRAIN_MS = 1_500;
+const DEFAULT_CODEX_MAX_LINE_BYTES = 8 * 1024 * 1024;
+
+export interface CodexAdapterOptions {
+  promptTimeoutMs?: number;
+  postExitDrainMs?: number;
+  stopGraceMs?: number;
+  killGraceMs?: number;
+  maxLineBytes?: number;
+  maxStderrBytes?: number;
+}
 
 interface CodexStreamItem {
   id?: string;
@@ -60,11 +84,24 @@ export class CodexAdapter implements BotAgentAdapter {
   private contextUsage: BotContextUsage | undefined;
   private lastError: string | undefined;
   private activeProc: Subprocess<"ignore", "pipe", "pipe"> | null = null;
+  private inFlightPrompt = false;
   private readonly command: string;
+  private readonly promptTimeoutMs: number;
+  private readonly postExitDrainMs: number;
+  private readonly stopGraceMs: number;
+  private readonly killGraceMs: number;
+  private readonly maxLineBytes: number;
+  private readonly maxStderrBytes: number;
   private resolvedCommand: string | undefined;
 
-  constructor(commandOverride?: string) {
+  constructor(commandOverride?: string, options: CodexAdapterOptions = {}) {
     this.command = commandOverride || "codex";
+    this.promptTimeoutMs = options.promptTimeoutMs ?? DEFAULT_CODEX_PROMPT_TIMEOUT_MS;
+    this.postExitDrainMs = options.postExitDrainMs ?? DEFAULT_CODEX_POST_EXIT_DRAIN_MS;
+    this.stopGraceMs = options.stopGraceMs ?? DEFAULT_SIGTERM_GRACE_MS;
+    this.killGraceMs = options.killGraceMs ?? DEFAULT_SIGKILL_GRACE_MS;
+    this.maxLineBytes = options.maxLineBytes ?? DEFAULT_CODEX_MAX_LINE_BYTES;
+    this.maxStderrBytes = options.maxStderrBytes ?? DEFAULT_MAX_BUFFER_BYTES;
   }
 
   health(): AdapterHealth {
@@ -125,130 +162,269 @@ export class CodexAdapter implements BotAgentAdapter {
     if (!this.ctx || this.status !== "running") {
       throw new Error(`CodexAdapter not running (status=${this.status})`);
     }
+    if (this.inFlightPrompt) {
+      throw new Error("CodexAdapter already has an in-flight prompt; concurrent sendPrompt is not allowed");
+    }
+    this.inFlightPrompt = true;
 
-    const cwd = resolveWorkingDir(
-      input.primaryWorkingDir || this.ctx.workingDir || this.ctx.config.workingDir,
-    );
-    const additionalDirs = [...new Set((input.editableDirs ?? []).map((d) => resolveWorkingDir(d)))].filter(
-      (dir) => dir && dir !== cwd,
-    );
-    const args: string[] = ["exec"];
-    if (input.readOnlyScope) {
-      args.push("-s", "read-only");
-    } else {
-      for (const extraDir of additionalDirs) {
-        args.push("--add-dir", extraDir);
+    let proc: Subprocess<"ignore", "pipe", "pipe"> | null = null;
+    let cancelReaders: (() => Promise<void>) | null = null;
+
+    try {
+      const cwd = resolveWorkingDir(
+        input.primaryWorkingDir || this.ctx.workingDir || this.ctx.config.workingDir,
+      );
+      const additionalDirs = [...new Set((input.editableDirs ?? []).map((d) => resolveWorkingDir(d)))].filter(
+        (dir) => dir && dir !== cwd,
+      );
+      const args: string[] = ["exec"];
+      if (input.readOnlyScope) {
+        args.push("-s", "read-only");
+      } else {
+        for (const extraDir of additionalDirs) {
+          args.push("--add-dir", extraDir);
+        }
       }
-    }
-    if (this.sessionId) {
-      args.push("resume", this.sessionId, "--all");
-    }
-    // Place `-i <filePath>` before `--json` so clap's variadic `-i <FILE>...` in `codex exec`
-    // is terminated by `--json` and never swallows the trailing positional prompt.
-    for (const img of input.images ?? []) {
-      args.push("-i", img.filePath);
-    }
-    args.push("--json", "--skip-git-repo-check");
-    if (this.ctx.config.model?.trim()) {
-      args.push("--model", this.ctx.config.model.trim());
-    }
-    if (this.ctx.config.approvalMode === "auto" && !this.sessionId && !input.readOnlyScope) {
-      args.push("--full-auto");
-    }
+      if (this.sessionId) {
+        args.push("resume", this.sessionId, "--all");
+      }
+      // Place `-i <filePath>` before `--json` so clap's variadic `-i <FILE>...` in `codex exec`
+      // is terminated by `--json` and never swallows the trailing positional prompt.
+      for (const img of input.images ?? []) {
+        args.push("-i", img.filePath);
+      }
+      args.push("--json", "--skip-git-repo-check");
+      if (this.ctx.config.model?.trim()) {
+        args.push("--model", this.ctx.config.model.trim());
+      }
+      if (this.ctx.config.approvalMode === "auto" && !this.sessionId && !input.readOnlyScope) {
+        args.push("--full-auto");
+      }
 
-    const extraEnv: Record<string, string> = {};
-    if (this.ctx.mcpServers && this.ctx.mcpServers.length > 0) {
-      for (let i = 0; i < this.ctx.mcpServers.length; i++) {
-        const srv = this.ctx.mcpServers[i];
-        const safeName = srv.name.replace(/[^a-zA-Z0-9_]/g, "_") || `mcp_${i}`;
-        args.push("-c", `mcp_servers.${safeName}.url=${JSON.stringify(srv.url)}`);
+      const extraEnv: Record<string, string> = {};
+      if (this.ctx.mcpServers && this.ctx.mcpServers.length > 0) {
+        for (let i = 0; i < this.ctx.mcpServers.length; i++) {
+          const srv = this.ctx.mcpServers[i];
+          const safeName = srv.name.replace(/[^a-zA-Z0-9_]/g, "_") || `mcp_${i}`;
+          args.push("-c", `mcp_servers.${safeName}.url=${JSON.stringify(srv.url)}`);
 
-        const authHeader = (srv.headers ?? []).find(
-          (h) => h.name.toLowerCase() === "authorization" && /^Bearer\s+/i.test(h.value),
-        );
-        if (authHeader) {
-          const bearerToken = authHeader.value.replace(/^Bearer\s+/i, "").trim();
-          if (bearerToken) {
-            const envVarName = `HUB_BOT_MCP_TOKEN_${i}`;
-            extraEnv[envVarName] = bearerToken;
-            args.push("-c", `mcp_servers.${safeName}.bearer_token_env_var=${JSON.stringify(envVarName)}`);
+          const authHeader = (srv.headers ?? []).find(
+            (h) => h.name.toLowerCase() === "authorization" && /^Bearer\s+/i.test(h.value),
+          );
+          if (authHeader) {
+            const bearerToken = authHeader.value.replace(/^Bearer\s+/i, "").trim();
+            if (bearerToken) {
+              const envVarName = `HUB_BOT_MCP_TOKEN_${i}`;
+              extraEnv[envVarName] = bearerToken;
+              args.push("-c", `mcp_servers.${safeName}.bearer_token_env_var=${JSON.stringify(envVarName)}`);
+            }
           }
         }
       }
-    }
 
-    args.push(input.text);
+      args.push(input.text);
 
-    const proc = Bun.spawn([this.resolvedCommand || this.command, ...args], {
-      cwd,
-      env: sealChildEnv(extraEnv),
-      stdin: "ignore",
-      stdout: "pipe",
-      stderr: "pipe",
-    });
-    this.activeProc = proc;
+      proc = Bun.spawn([this.resolvedCommand || this.command, ...args], {
+        cwd,
+        env: sealChildEnv(extraEnv),
+        stdin: "ignore",
+        stdout: "pipe",
+        stderr: "pipe",
+        detached: DETACHED_PROCESS_GROUP,
+      });
+      this.activeProc = proc;
 
-    let finalText = "";
-    let stderrText = "";
-    const startedTools = new Set<string>();
+      let finalText = "";
+      let stderrRaw = "";
+      let stderrBytes = 0;
+      let stderrTruncated = false;
+      let readersCancelled = false;
+      const startedTools = new Set<string>();
 
-    const callbacks: CodexLineCallbacks = {
-      onMessage: (text) => {
-        finalText = finalText ? `${finalText}\n${text}` : text;
-        onEvent?.({ type: "delta", text });
-      },
-      onThought: (thought) => {
-        onEvent?.({ type: "reasoning_delta", text: thought });
-      },
-      onToolStart: (toolId, name) => {
-        if (startedTools.has(toolId)) return;
-        startedTools.add(toolId);
-        onEvent?.({ type: "tool_start", toolId, name });
-      },
-      onToolEnd: (toolId, ok) => {
-        onEvent?.({ type: "tool_end", toolId, ok });
-      },
-      onContextCompacted: (summary) => {
-        onEvent?.({
-          type: "context_compacted",
-          source: "codex_compaction",
-          ...(summary ? { summary } : {}),
-        });
-      },
-      onContextUsage: (usedTokens, windowTokens) => {
-        onEvent?.({
-          type: "context_usage",
-          usedTokens,
-          ...(windowTokens ? { windowTokens } : {}),
-        });
-      },
-    };
+      const callbacks: CodexLineCallbacks = {
+        onMessage: (text) => {
+          finalText = finalText ? `${finalText}\n${text}` : text;
+          onEvent?.({ type: "delta", text });
+        },
+        onThought: (thought) => {
+          onEvent?.({ type: "reasoning_delta", text: thought });
+        },
+        onToolStart: (toolId, name) => {
+          if (startedTools.has(toolId)) return;
+          startedTools.add(toolId);
+          onEvent?.({ type: "tool_start", toolId, name });
+        },
+        onToolEnd: (toolId, ok) => {
+          onEvent?.({ type: "tool_end", toolId, ok });
+        },
+        onContextCompacted: (summary) => {
+          onEvent?.({
+            type: "context_compacted",
+            source: "codex_compaction",
+            ...(summary ? { summary } : {}),
+          });
+        },
+        onContextUsage: (usedTokens, windowTokens) => {
+          onEvent?.({
+            type: "context_usage",
+            usedTokens,
+            ...(windowTokens ? { windowTokens } : {}),
+          });
+        },
+      };
 
-    const stderrDone = new Response(proc.stderr)
-      .text()
-      .then((t) => {
-        stderrText = t.trim();
-      })
-      .catch(() => {});
+      const stdoutReader = proc.stdout.getReader();
+      const stderrReader = proc.stderr.getReader();
+      cancelReaders = async () => {
+        if (readersCancelled) return;
+        readersCancelled = true;
+        await Promise.allSettled([
+          awaitWithBoundedTimeout(stdoutReader.cancel().catch(() => {}), 500, undefined),
+          awaitWithBoundedTimeout(stderrReader.cancel().catch(() => {}), 500, undefined),
+        ]);
+      };
 
-    const decoder = new TextDecoder();
-    let buf = "";
-
-    try {
-      for await (const chunk of proc.stdout) {
-        buf += decoder.decode(chunk, { stream: true });
-        const lines = buf.split("\n");
-        buf = lines.pop() ?? "";
-        for (const line of lines) {
-          this.parseLine(line, callbacks);
+      const stderrDecoder = new TextDecoder();
+      const stderrDone = (async () => {
+        try {
+          while (true) {
+            const { value, done } = await stderrReader.read();
+            if (done) break;
+            const text = stderrDecoder.decode(value, { stream: true });
+            const next = appendBoundedBuffer(stderrRaw, text, this.maxStderrBytes, stderrBytes);
+            stderrRaw = next.text;
+            stderrBytes = next.bytes;
+            if (next.truncated && !stderrTruncated) {
+              stderrTruncated = true;
+              codexLogger.warn("Codex stderr exceeded maxBuffer; truncating further output", {
+                botId: this.ctx?.botId,
+                maxStderrBytes: this.maxStderrBytes,
+              });
+            }
+          }
+          const trailing = stderrDecoder.decode();
+          if (trailing) {
+            const next = appendBoundedBuffer(stderrRaw, trailing, this.maxStderrBytes, stderrBytes);
+            stderrRaw = next.text;
+            stderrBytes = next.bytes;
+          }
+        } catch {
+          // Stream closed or reader cancelled
         }
-      }
-      if (buf.trim()) {
-        this.parseLine(buf, callbacks);
+      })();
+
+      const stdoutDecoder = new TextDecoder();
+      let buf = "";
+      let discardingOversizedLine = false;
+
+      const stdoutDone = (async () => {
+        try {
+          while (true) {
+            const { value, done } = await stdoutReader.read();
+            if (done) break;
+            let text = stdoutDecoder.decode(value, { stream: true });
+            if (discardingOversizedLine) {
+              const nlIdx = text.indexOf("\n");
+              if (nlIdx === -1) continue;
+              discardingOversizedLine = false;
+              text = text.slice(nlIdx + 1);
+            }
+            let start = 0;
+            while (true) {
+              const nlIdx = text.indexOf("\n", start);
+              if (nlIdx === -1) {
+                const tail = text.slice(start);
+                if (buf.length + tail.length > this.maxLineBytes) {
+                  codexLogger.error("Codex stdout line exceeded max buffer limit; discarding oversized buffer", {
+                    botId: this.ctx?.botId,
+                    maxLineBytes: this.maxLineBytes,
+                    observedLength: buf.length + tail.length,
+                  });
+                  buf = "";
+                  discardingOversizedLine = true;
+                } else {
+                  buf += tail;
+                }
+                break;
+              }
+              const segment = text.slice(start, nlIdx);
+              start = nlIdx + 1;
+              if (buf.length + segment.length > this.maxLineBytes) {
+                codexLogger.error("Codex stdout line exceeded max buffer limit; discarding oversized buffer", {
+                  botId: this.ctx?.botId,
+                  maxLineBytes: this.maxLineBytes,
+                  observedLength: buf.length + segment.length,
+                });
+                buf = "";
+              } else {
+                const line = buf ? buf + segment : segment;
+                buf = "";
+                this.parseLine(line, callbacks);
+              }
+            }
+          }
+          const trailing = stdoutDecoder.decode();
+          if (!discardingOversizedLine) {
+            const remaining = buf + trailing;
+            if (remaining.trim()) {
+              this.parseLine(remaining, callbacks);
+            }
+          }
+        } catch (err) {
+          if (!readersCancelled) {
+            codexLogger.warn("Codex stdout reader exited with error", {
+              botId: this.ctx?.botId,
+              error: String(err),
+            });
+          }
+        }
+      })();
+
+      let timedOut = false;
+      let code = -1;
+      const exitPromise = proc.exited.then((c) => {
+        code = c;
+        return true;
+      });
+
+      if (this.promptTimeoutMs > 0) {
+        const exitedInTime = await awaitWithBoundedTimeout(exitPromise, this.promptTimeoutMs, false);
+        if (!exitedInTime) {
+          timedOut = true;
+          await terminateProcessTree(proc, {
+            graceMs: this.stopGraceMs,
+            killGraceMs: this.killGraceMs,
+            label: "codex",
+          });
+        }
+      } else {
+        await exitPromise;
       }
 
-      const code = await proc.exited;
-      await stderrDone;
+      const drainMs = timedOut ? Math.min(this.postExitDrainMs, 250) : this.postExitDrainMs;
+      const streamsConverged = await awaitWithBoundedTimeout(
+        Promise.all([stdoutDone, stderrDone]).then(() => true),
+        drainMs,
+        false,
+      );
+      if (!streamsConverged) {
+        codexLogger.warn("Codex stdio streams remained open after process exit; cancelling readers", {
+          botId: this.ctx?.botId,
+          pid: proc.pid,
+          drainMs,
+        });
+        await cancelReaders();
+        await awaitWithBoundedTimeout(Promise.allSettled([stdoutDone, stderrDone]), 500, undefined);
+      }
+
+      if (timedOut) {
+        const msg = `codex prompt timed out after ${this.promptTimeoutMs}ms`;
+        this.lastError = msg;
+        onEvent?.({ type: "error", code: "CODEX_TIMEOUT", message: msg });
+        throw new Error(msg);
+      }
+
+      const stderrText = stderrRaw.trim();
       if (code !== 0) {
         const msg = stderrText || `codex exited with code ${code}`;
         this.lastError = msg;
@@ -261,7 +437,13 @@ export class CodexAdapter implements BotAgentAdapter {
       onEvent?.({ type: "done", finalText: resolvedText, sessionId: this.sessionId });
       return { finalText: resolvedText, sessionId: this.sessionId, stopReason: "end_turn" };
     } finally {
-      if (this.activeProc === proc) this.activeProc = null;
+      if (cancelReaders) {
+        await cancelReaders().catch(() => {});
+      }
+      if (proc && this.activeProc === proc) {
+        this.activeProc = null;
+      }
+      this.inFlightPrompt = false;
     }
   }
 
@@ -379,18 +561,19 @@ export class CodexAdapter implements BotAgentAdapter {
   }
 
   async interrupt(): Promise<void> {
-    if (!this.activeProc) return;
-    try {
-      this.activeProc.kill("SIGTERM");
-    } catch {
-      // ignore
-    }
+    const proc = this.activeProc;
+    if (!proc) return;
+    await terminateProcessTree(proc, {
+      graceMs: this.stopGraceMs,
+      killGraceMs: this.killGraceMs,
+      label: "codex",
+    });
   }
 
   async stop(): Promise<void> {
+    this.status = "stopped";
+    this.contextUsage = undefined;
     await this.interrupt();
     this.activeProc = null;
-    this.contextUsage = undefined;
-    this.status = "stopped";
   }
 }

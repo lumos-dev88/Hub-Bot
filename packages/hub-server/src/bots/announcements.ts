@@ -13,9 +13,9 @@
  *   - Per-Bot read cursor (`readBy[botId] = version`) persisted atomically on consumption
  */
 
-import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { readJsonSafeWithQuarantine, writeJsonAtomicSafe } from "../core/atomic-store.js";
 import { AppError } from "../core/http.js";
 import { createLogger } from "../core/logger.js";
 import type { WorkspaceAnnouncementRecord } from "./types.js";
@@ -29,31 +29,6 @@ export const MAX_ANNOUNCEMENT_BODY_LEN = 1500;
 const MAX_BLACKBOARD_REFS = 16;
 
 const announcementsLogger = createLogger({ module: "announcements" });
-
-function ensureDir(dir: string, mode = 0o700): void {
-  fs.mkdirSync(dir, { recursive: true, mode });
-}
-
-function writeJsonAtomic(filePath: string, data: unknown, mode = 0o600): void {
-  ensureDir(path.dirname(filePath), 0o700);
-  const tmp = `${filePath}.tmp.${process.pid}.${Date.now()}.${crypto.randomBytes(3).toString("hex")}`;
-  fs.writeFileSync(tmp, JSON.stringify(data, null, 2), { encoding: "utf-8", mode });
-  try {
-    fs.chmodSync(tmp, mode);
-  } catch {
-    // best-effort on non-POSIX
-  }
-  fs.renameSync(tmp, filePath);
-}
-
-function readJsonSafe<T>(filePath: string, fallback: T): T {
-  try {
-    if (!fs.existsSync(filePath)) return fallback;
-    return JSON.parse(fs.readFileSync(filePath, "utf-8")) as T;
-  } catch {
-    return fallback;
-  }
-}
 
 function cloneRecord(rec: WorkspaceAnnouncementRecord): WorkspaceAnnouncementRecord {
   return {
@@ -191,7 +166,10 @@ export class WorkspaceAnnouncementStore {
 
   private loadAll(workspaceId: string): WorkspaceAnnouncementRecord[] {
     const filePath = this.announcementsFilePath(workspaceId);
-    const raw = readJsonSafe<unknown>(filePath, []);
+    const raw = readJsonSafeWithQuarantine<unknown>(filePath, [], {
+      validate: Array.isArray,
+      logger: announcementsLogger,
+    });
     if (!Array.isArray(raw)) return [];
     const out: WorkspaceAnnouncementRecord[] = [];
     for (const item of raw) {
@@ -230,7 +208,7 @@ export class WorkspaceAnnouncementStore {
 
   private saveAll(workspaceId: string, items: WorkspaceAnnouncementRecord[]): void {
     const filePath = this.announcementsFilePath(workspaceId);
-    writeJsonAtomic(filePath, items, 0o600);
+    writeJsonAtomicSafe(filePath, items, { fileMode: 0o600, logger: announcementsLogger });
   }
 
   upsertAnnouncement(

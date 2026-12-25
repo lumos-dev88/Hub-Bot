@@ -11,6 +11,12 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { resolveExtraPath } from "../core/env.js";
+import { createLogger } from "../core/logger.js";
+import {
+  awaitWithBoundedTimeout,
+  DETACHED_PROCESS_GROUP,
+  terminateProcessTree,
+} from "../core/managed-subprocess.js";
 import { MAX_CHAT_IMAGE_BYTES } from "../bots/bot-media.js";
 import type {
   AcpPromptCapabilities,
@@ -33,7 +39,17 @@ export interface AcpLaunchSpec {
   env?: Record<string, string>;
   promptTimeoutMs?: number;
   maxPromptDurationMs?: number;
+  maxStdoutLineBytes?: number;
+  stderrTouchThrottleMs?: number;
+  stopGraceMs?: number;
 }
+
+const acpLogger = createLogger({ module: "acp-adapter" });
+const MAX_ACP_STDOUT_LINE_BYTES = 8 * 1024 * 1024;
+const STDERR_TOUCH_THROTTLE_MS = 5_000;
+const ACP_STDIN_EOF_GRACE_MS = 500;
+const ACP_STOP_GRACE_MS = 2_000;
+const ACP_KILL_GRACE_MS = 2_000;
 
 const SEALED_ENV_KEYS = [
   "ANTIGRAVITY_CONVERSATION_ID",
@@ -285,6 +301,7 @@ export class AcpAdapter implements BotAgentAdapter {
       stdin: "pipe",
       stdout: "pipe",
       stderr: "pipe",
+      detached: DETACHED_PROCESS_GROUP,
     });
     this.proc = proc;
 
@@ -695,20 +712,21 @@ export class AcpAdapter implements BotAgentAdapter {
       // ignore
     }
 
-    const exitedCleanly = await Promise.race([
-      proc.exited.then(() => true),
-      new Promise<boolean>((r) => setTimeout(() => r(false), 2_000)),
-    ]);
+    const exitedCleanly = await awaitWithBoundedTimeout(
+      proc.exited.then(
+        () => true,
+        () => true,
+      ),
+      ACP_STDIN_EOF_GRACE_MS,
+      false,
+    );
 
     if (!exitedCleanly) {
-      try { proc.kill("SIGTERM"); } catch { /* ignore */ }
-      const exitedAfterTerm = await Promise.race([
-        proc.exited.then(() => true),
-        new Promise<boolean>((r) => setTimeout(() => r(false), 1_500)),
-      ]);
-      if (!exitedAfterTerm) {
-        try { proc.kill("SIGKILL"); } catch { /* ignore */ }
-      }
+      await terminateProcessTree(proc, {
+        graceMs: this.spec.stopGraceMs ?? ACP_STOP_GRACE_MS,
+        killGraceMs: ACP_KILL_GRACE_MS,
+        label: `acp:${this.framework}`,
+      });
     }
 
     if (this.status !== "error") this.status = "stopped";
@@ -735,11 +753,12 @@ export class AcpAdapter implements BotAgentAdapter {
 
       const makeTimer = (delayMs: number) =>
         setTimeout(() => {
+          if (!this.pending.has(id)) return;
           this.pending.delete(id);
           const elapsed = Date.now() - startedAt;
           const hitCap = Boolean(opts?.slidingIdle && Date.now() >= deadlineMs && elapsed > timeoutMs);
           reject(new AcpRpcTimeoutError(method, hitCap ? maxTotalMs : timeoutMs));
-        }, delayMs);
+        }, Math.max(0, delayMs));
 
       const entry: PendingRpc = {
         method,
@@ -752,7 +771,12 @@ export class AcpAdapter implements BotAgentAdapter {
         entry.touch = () => {
           if (!this.pending.has(id)) return;
           const remainingTotal = deadlineMs - Date.now();
-          if (remainingTotal <= 0) return;
+          if (remainingTotal <= 0) {
+            clearTimeout(entry.timer);
+            this.pending.delete(id);
+            reject(new AcpRpcTimeoutError(method, maxTotalMs));
+            return;
+          }
           clearTimeout(entry.timer);
           entry.timer = makeTimer(Math.min(timeoutMs, remainingTotal));
         };
@@ -770,7 +794,7 @@ export class AcpAdapter implements BotAgentAdapter {
   }
 
   private touchPendingPrompts(): void {
-    for (const pending of this.pending.values()) {
+    for (const pending of Array.from(this.pending.values())) {
       pending.touch?.();
     }
   }
@@ -962,18 +986,68 @@ export class AcpAdapter implements BotAgentAdapter {
 
   private pumpStdout(proc: Subprocess<"pipe", "pipe", "pipe">): void {
     const decoder = new TextDecoder();
+    const maxLineBytes = this.spec.maxStdoutLineBytes ?? MAX_ACP_STDOUT_LINE_BYTES;
     let buf = "";
+    let discardingOversizedLine = false;
     (async () => {
       try {
         for await (const chunk of proc.stdout) {
-          buf += decoder.decode(chunk, { stream: true });
-          const lines = buf.split("\n");
-          buf = lines.pop() ?? "";
-          for (const line of lines) {
-            this.handleIncomingLine(line);
+          let text = decoder.decode(chunk, { stream: true });
+          if (discardingOversizedLine) {
+            const nlIdx = text.indexOf("\n");
+            if (nlIdx === -1) continue;
+            discardingOversizedLine = false;
+            text = text.slice(nlIdx + 1);
+          }
+
+          let start = 0;
+          while (true) {
+            const nlIdx = text.indexOf("\n", start);
+            if (nlIdx === -1) {
+              const tail = text.slice(start);
+              if (buf.length + tail.length > maxLineBytes) {
+                acpLogger.error("ACP stdout line exceeded max buffer limit; discarding oversized buffer", {
+                  framework: this.framework,
+                  botId: this.ctx?.botId,
+                  maxLineBytes,
+                  observedLength: buf.length + tail.length,
+                });
+                this.ctx?.logError(
+                  `[acp:${this.framework}] stdout 单行超出上限 (${maxLineBytes})，已丢弃异常超长缓冲`,
+                );
+                buf = "";
+                discardingOversizedLine = true;
+              } else {
+                buf += tail;
+              }
+              break;
+            }
+
+            const segment = text.slice(start, nlIdx);
+            start = nlIdx + 1;
+            if (buf.length + segment.length > maxLineBytes) {
+              acpLogger.error("ACP stdout line exceeded max buffer limit; discarding oversized buffer", {
+                framework: this.framework,
+                botId: this.ctx?.botId,
+                maxLineBytes,
+                observedLength: buf.length + segment.length,
+              });
+              this.ctx?.logError(
+                `[acp:${this.framework}] stdout 单行超出上限 (${maxLineBytes})，已丢弃异常超长缓冲`,
+              );
+              buf = "";
+            } else {
+              const line = buf ? buf + segment : segment;
+              buf = "";
+              this.handleIncomingLine(line);
+            }
           }
         }
-        if (buf.trim()) this.handleIncomingLine(buf);
+        const trailing = decoder.decode();
+        if (!discardingOversizedLine) {
+          const remaining = buf + trailing;
+          if (remaining.trim()) this.handleIncomingLine(remaining);
+        }
       } catch (err) {
         this.ctx?.logError(`[acp:${this.framework}] stdout 读取异常: ${String(err)}`);
       }
@@ -982,10 +1056,16 @@ export class AcpAdapter implements BotAgentAdapter {
 
   private pumpStderr(proc: Subprocess<"pipe", "pipe", "pipe">): void {
     const decoder = new TextDecoder();
+    const throttleMs = this.spec.stderrTouchThrottleMs ?? STDERR_TOUCH_THROTTLE_MS;
+    let lastTouchAt = 0;
     (async () => {
       try {
         for await (const chunk of proc.stderr) {
-          this.touchPendingPrompts();
+          const now = Date.now();
+          if (now - lastTouchAt >= throttleMs) {
+            lastTouchAt = now;
+            this.touchPendingPrompts();
+          }
           const text = decoder.decode(chunk, { stream: true }).trim();
           if (text) this.ctx?.log(`[acp:${this.framework}:stderr] ${text.slice(0, 300)}`);
         }
@@ -999,6 +1079,9 @@ export class AcpAdapter implements BotAgentAdapter {
     proc.exited.then((code) => {
       if (this.proc === proc) {
         this.proc = null;
+        this.loadedSessions.clear();
+        this.contextUsage = undefined;
+        this.compactionUsageIsStale = false;
         if (this.status === "running" || this.status === "starting") {
           this.status = "stopped";
           this.lastError = code !== 0 ? `process exited with code ${code}` : undefined;

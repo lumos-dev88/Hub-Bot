@@ -688,6 +688,7 @@ interface BotSlot {
   queuePausedReason: BotQueuePauseReason | null;
   steerPending: boolean;
   drainingQueue: boolean;
+  contextOpInFlight: boolean;
   lastError?: string;
   lastMemorySessionId?: string;
   lastMemoryFingerprint?: string;
@@ -1018,6 +1019,7 @@ export class BotRuntimeManager {
         queuePausedReason: null,
         steerPending: false,
         drainingQueue: false,
+        contextOpInFlight: false,
       };
       this.slots.set(botId, slot);
     }
@@ -1366,6 +1368,7 @@ export class BotRuntimeManager {
     this.scout.onBotStopped(botId);
     this.abortMailboxWaitersForBot(botId);
     this.cancelPendingTaskRetriesForBot(botId);
+    this.streamCoalescer.flushBot(botId);
     this.streamCoalescer.disposeBot(botId);
 
     const slot = this.slots.get(botId);
@@ -1374,6 +1377,7 @@ export class BotRuntimeManager {
       slot.queuePausedReason = null;
       slot.steerPending = false;
       slot.drainingQueue = false;
+      slot.contextOpInFlight = false;
       slot.lastMemorySessionId = undefined;
       slot.lastMemoryFingerprint = undefined;
       slot.contextUsage = undefined;
@@ -1407,6 +1411,7 @@ export class BotRuntimeManager {
       this.abortMailboxWaitersForBot(botId);
     }
     this.clearAllPendingTaskRetries();
+    this.streamCoalescer.flushAll();
     this.streamCoalescer.disposeAll();
     this.timers.stop();
     this.scout.stop();
@@ -2494,6 +2499,7 @@ export class BotRuntimeManager {
     if (this.shuttingDown || this.pendingMailboxWakes.has(botId)) return;
     this.pendingMailboxWakes.add(botId);
 
+    let pendingCleared = false;
     const task = (async () => {
       try {
         // Yield a microtask + wait for any currently running turn on `botId` to finish so incoming
@@ -2502,6 +2508,7 @@ export class BotRuntimeManager {
         const slot = this.getOrCreateSlot(botId);
         await slot.queue.catch(() => {});
         this.pendingMailboxWakes.delete(botId);
+        pendingCleared = true;
 
         if (this.shuttingDown || this.isHubLockedFn()) return;
         const bot = this.store.getBot(botId);
@@ -2608,7 +2615,9 @@ export class BotRuntimeManager {
       } catch (err) {
         this.logErr(`Bot ${botId} 异步邮箱自动唤醒执行失败: ${String(err)}`, { botId });
       } finally {
-        this.pendingMailboxWakes.delete(botId);
+        if (!pendingCleared) {
+          this.pendingMailboxWakes.delete(botId);
+        }
         // Only schedule follow-up wakeup for non-passive unread mails (passive mails piggyback on normal turns)
         if (!this.shuttingDown && !this.isHubLockedFn() && this.store.countUnreadWakeupMailbox(botId) > 0) {
           const bot = this.store.getBot(botId);
@@ -3589,7 +3598,10 @@ export class BotRuntimeManager {
         quietHoursConfig: this.quietHours.getConfig(),
         now,
         isLocked: () => this.isHubLockedFn(),
-        isBusy: () => (this.slots.get(botId)?.activeTurns ?? 0) > 0,
+        isBusy: () => {
+          const s = this.slots.get(botId);
+          return Boolean(s && (s.activeTurns > 0 || s.contextOpInFlight));
+        },
       });
     } finally {
       this.activeSleepBots.delete(botId);
@@ -3609,7 +3621,8 @@ export class BotRuntimeManager {
     const todayLocalDate = formatMemoryLocalDate(now, qh.timezoneOffsetMinutes);
     for (const bot of this.store.listBots()) {
       if (!bot.enabled) continue;
-      if ((this.slots.get(bot.id)?.activeTurns ?? 0) > 0) continue;
+      const candidateSlot = this.slots.get(bot.id);
+      if (candidateSlot && (candidateSlot.activeTurns > 0 || candidateSlot.contextOpInFlight)) continue;
       if (this.activeSleepBots.has(bot.id)) continue;
       const state = this.memory.readState(bot.id);
       if (state.lastSleepDate === todayLocalDate) continue;
@@ -3651,94 +3664,128 @@ export class BotRuntimeManager {
     }
 
     const slot = this.getOrCreateSlot(botId);
-    if (!opts?.fromSlashCommand && slot.activeTurns > 0) {
+    if (slot.contextOpInFlight) {
+      throw AppError.conflict("CONFLICT", "当前 Bot 正在执行上下文重置或压缩，请等待完成后重试");
+    }
+    if (!opts?.fromSlashCommand && (slot.activeTurns > 0 || slot.drainingQueue)) {
       throw AppError.conflict("CONFLICT", "当前 Bot 正在执行回合，请先等待当前回合完成或停止后再新开上下文");
     }
 
-    const mode: BotHandoffMode = opts?.mode === "clean" ? "clean" : "handoff";
-    const allMessages = this.store.listMessages(botId, 1000);
-    const openTasks = this.store
-      .listSwarmTasks({ workspaceId: bot.workspaceId })
-      .filter((t) => t.status !== "completed" && (t.assigneeBotId === botId || t.creatorBotId === botId));
-    const focusedDirs = this.store.getSelectedDirs(botId);
-
-    const handoff = await this.handoffs.createHandoff({
-      botId,
-      workspaceId: bot.workspaceId,
-      mode,
-      note: opts?.note,
-      focusedDirs,
-      allMessages,
-      openTasks,
-      scout: this.scout,
-    });
-
-    // Link with HUB-11 bionic memory journal (never block reset on journal error)
-    if (mode === "handoff") {
+    slot.contextOpInFlight = true;
+    const executeReset = async (): Promise<{
+      handoff?: BotHandoffRecord;
+      message: BotMessageRecord;
+      bot: BotRuntimeView;
+    }> => {
       try {
-        this.memory.appendJournal(botId, `[会话交接 ${handoff.id}] ${handoff.summary}`, "bot");
-      } catch (err) {
-        this.logInfo(`会话交接联动写入记忆日记失败（已忽略）: ${String(err)}`, {
-          module: "bot-handoff",
+        const mode: BotHandoffMode = opts?.mode === "clean" ? "clean" : "handoff";
+        const allMessages = this.store.listMessages(botId, 1000);
+        const openTasks = this.store
+          .listSwarmTasks({ workspaceId: bot.workspaceId })
+          .filter((t) => t.status !== "completed" && (t.assigneeBotId === botId || t.creatorBotId === botId));
+        const focusedDirs = this.store.getSelectedDirs(botId);
+
+        const handoff = await this.handoffs.createHandoff({
           botId,
+          workspaceId: bot.workspaceId,
+          mode,
+          note: opts?.note,
+          focusedDirs,
+          allMessages,
+          openTasks,
+          scout: this.scout,
         });
-      }
-    }
 
-    // Clear persisted session handle & reset active adapter session
-    this.store.clearSessionId(botId);
-    if (slot.adapter?.resetSession) {
-      try {
-        await slot.adapter.resetSession();
-        const freshSid = slot.adapter.health().sessionId;
-        if (freshSid) {
-          const baseCwd =
-            focusedDirs[0] ||
-            bot.frameworkConfig.workingDir ||
-            this.store.getActiveProject(bot.id).workingDir ||
-            "";
-          this.store.saveSessionId(bot.id, freshSid, baseCwd);
+        // Link with HUB-11 bionic memory journal (never block reset on journal error)
+        if (mode === "handoff") {
+          try {
+            this.memory.appendJournal(botId, `[会话交接 ${handoff.id}] ${handoff.summary}`, "bot");
+          } catch (err) {
+            this.logInfo(`会话交接联动写入记忆日记失败（已忽略）: ${String(err)}`, {
+              module: "bot-handoff",
+              botId,
+            });
+          }
         }
-      } catch (err) {
-        this.logErr(`重置 Bot ${botId} 底层会话失败: ${String(err)}`, { botId });
+
+        // Clear persisted session handle & reset active adapter session
+        this.store.clearSessionId(botId);
+        if (slot.adapter?.resetSession) {
+          try {
+            await slot.adapter.resetSession();
+            const freshSid = slot.adapter.health().sessionId;
+            if (freshSid) {
+              const baseCwd =
+                focusedDirs[0] ||
+                bot.frameworkConfig.workingDir ||
+                this.store.getActiveProject(bot.id).workingDir ||
+                "";
+              this.store.saveSessionId(bot.id, freshSid, baseCwd);
+            }
+          } catch (err) {
+            this.logErr(`重置 Bot ${botId} 底层会话失败: ${String(err)}`, { botId });
+          }
+        }
+
+        // Always wipe memory fingerprint & context usage so next turn re-injects full <bot_memory>
+        slot.lastMemoryFingerprint = undefined;
+        slot.lastMemorySessionId = undefined;
+        slot.contextUsage = undefined;
+
+        const { markdown: _md, ...handoffSummary } = handoff;
+        const message = this.store.appendMessage(botId, {
+          role: "bot",
+          channel: "dashboard",
+          sender: bot.name,
+          text: handoff.markdown,
+          eventKind: "notice",
+          wakeSource: "handoff",
+          meta: mode === "clean" ? "handoff:clean" : "handoff",
+          sourceMeta: {
+            subject: handoff.summary,
+            handoffId: handoff.id,
+            handoffMode: handoff.mode,
+            generatorMode: handoff.generatorMode,
+          },
+        });
+
+        this.emitBotEvent(botId, { type: "context_usage", botId, usage: null });
+        this.emitBotEvent(botId, {
+          type: "context_reset",
+          botId,
+          message,
+          ...(mode === "handoff" ? { handoff: handoffSummary } : {}),
+        });
+
+        return {
+          ...(mode === "handoff" ? { handoff } : {}),
+          message,
+          bot: this.getBotView(botId)!,
+        };
+      } finally {
+        slot.contextOpInFlight = false;
+        if (
+          slot.activeTurns === 0 &&
+          !slot.drainingQueue &&
+          slot.queuedMessages.length > 0 &&
+          !slot.queuePausedReason &&
+          !this.shuttingDown
+        ) {
+          this.scheduleQueueDrain(botId);
+        }
       }
+    };
+
+    if (opts?.fromSlashCommand) {
+      return await executeReset();
     }
 
-    // Always wipe memory fingerprint & context usage so next turn re-injects full <bot_memory>
-    slot.lastMemoryFingerprint = undefined;
-    slot.lastMemorySessionId = undefined;
-    slot.contextUsage = undefined;
-
-    const { markdown: _md, ...handoffSummary } = handoff;
-    const message = this.store.appendMessage(botId, {
-      role: "bot",
-      channel: "dashboard",
-      sender: bot.name,
-      text: handoff.markdown,
-      eventKind: "notice",
-      wakeSource: "handoff",
-      meta: mode === "clean" ? "handoff:clean" : "handoff",
-      sourceMeta: {
-        subject: handoff.summary,
-        handoffId: handoff.id,
-        handoffMode: handoff.mode,
-        generatorMode: handoff.generatorMode,
-      },
-    });
-
-    this.emitBotEvent(botId, { type: "context_usage", botId, usage: null });
-    this.emitBotEvent(botId, {
-      type: "context_reset",
-      botId,
-      message,
-      ...(mode === "handoff" ? { handoff: handoffSummary } : {}),
-    });
-
-    return {
-      ...(mode === "handoff" ? { handoff } : {}),
-      message,
-      bot: this.getBotView(botId)!,
-    };
+    const next = slot.queue.then(executeReset, executeReset);
+    slot.queue = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    return await next;
   }
 
   async compactBotContext(
@@ -3754,72 +3801,107 @@ export class BotRuntimeManager {
     }
 
     const slot = this.getOrCreateSlot(botId);
-    if (!opts?.fromSlashCommand && slot.activeTurns > 0) {
+    if (slot.contextOpInFlight) {
+      throw AppError.conflict("CONFLICT", "当前 Bot 正在执行上下文重置或压缩，请等待完成后重试");
+    }
+    if (!opts?.fromSlashCommand && (slot.activeTurns > 0 || slot.drainingQueue)) {
       throw AppError.conflict("CONFLICT", "当前 Bot 正在执行回合，请等待完成后再执行上下文压缩");
     }
 
-    if (!slot.adapter) {
-      slot.adapter = this.createAdapter(bot);
-    }
-    if (!slot.adapter || !slot.adapter.compactSession) {
-      return {
-        compacted: false,
-        reply: "当前底层框架暂不支持原地 /compact，请直接使用 /new 生成规范交接文档并新开上下文。",
-        unsupportedReason: "unsupported_framework",
-        bot: this.getBotView(botId)!,
-      };
-    }
+    slot.contextOpInFlight = true;
+    const executeCompact = async (): Promise<{
+      compacted: boolean;
+      reply: string;
+      unsupportedReason?: string;
+      bot: BotRuntimeView;
+    }> => {
+      try {
+        if (!slot.adapter) {
+          slot.adapter = this.createAdapter(bot);
+        }
+        if (!slot.adapter || !slot.adapter.compactSession) {
+          return {
+            compacted: false,
+            reply: "当前底层框架暂不支持原地 /compact，请直接使用 /new 生成规范交接文档并新开上下文。",
+            unsupportedReason: "unsupported_framework",
+            bot: this.getBotView(botId)!,
+          };
+        }
 
-    if (!slot.adapter.health().ok) {
-      await this.startBot(botId);
-    }
-    if (!slot.adapter.health().ok) {
-      throw new AppError(502, "ADAPTER_ERROR", `Bot「${bot.name}」底层适配器未就绪，无法执行压缩`);
-    }
+        if (!slot.adapter.health().ok) {
+          await this.startBot(botId);
+        }
+        if (!slot.adapter.health().ok) {
+          throw new AppError(502, "ADAPTER_ERROR", `Bot「${bot.name}」底层适配器未就绪，无法执行压缩`);
+        }
 
-    const res = await slot.adapter.compactSession(opts?.instructions, (ev) => {
-      if (ev.type === "context_compacted") {
+        const res = await slot.adapter.compactSession(opts?.instructions, (ev) => {
+          if (ev.type === "context_compacted") {
+            slot.lastMemoryFingerprint = undefined;
+            slot.lastMemorySessionId = undefined;
+            slot.contextUsage = undefined;
+            this.emitBotEvent(botId, { type: "context_usage", botId, usage: null });
+          }
+        });
+
+        if (!res.ok) {
+          return {
+            compacted: false,
+            reply:
+              res.unsupportedReason ||
+              res.reply ||
+              "当前底层框架未暴露 /compact 能力，请使用 /new 生成规范交接文档并新开上下文。",
+            unsupportedReason: res.unsupportedReason || "unsupported_command",
+            bot: this.getBotView(botId)!,
+          };
+        }
+
         slot.lastMemoryFingerprint = undefined;
         slot.lastMemorySessionId = undefined;
         slot.contextUsage = undefined;
         this.emitBotEvent(botId, { type: "context_usage", botId, usage: null });
-      }
-    });
 
-    if (!res.ok) {
-      return {
-        compacted: false,
-        reply:
-          res.unsupportedReason ||
-          res.reply ||
-          "当前底层框架未暴露 /compact 能力，请使用 /new 生成规范交接文档并新开上下文。",
-        unsupportedReason: res.unsupportedReason || "unsupported_command",
-        bot: this.getBotView(botId)!,
-      };
+        const reply = res.reply || "底层会话已完成上下文压缩，下一轮将自动重新注入长期记忆。";
+        const compactNotice = this.store.appendMessage(botId, {
+          role: "bot",
+          channel: "dashboard",
+          sender: bot.name,
+          text: reply,
+          eventKind: "notice",
+          meta: "compact",
+          sourceMeta: { subject: "底层会话上下文已压缩" },
+        });
+        this.emitBotEvent(botId, { type: "turn_end", botId, botMessage: compactNotice });
+
+        return {
+          compacted: true,
+          reply,
+          bot: this.getBotView(botId)!,
+        };
+      } finally {
+        slot.contextOpInFlight = false;
+        if (
+          slot.activeTurns === 0 &&
+          !slot.drainingQueue &&
+          slot.queuedMessages.length > 0 &&
+          !slot.queuePausedReason &&
+          !this.shuttingDown
+        ) {
+          this.scheduleQueueDrain(botId);
+        }
+      }
+    };
+
+    if (opts?.fromSlashCommand) {
+      return await executeCompact();
     }
 
-    slot.lastMemoryFingerprint = undefined;
-    slot.lastMemorySessionId = undefined;
-    slot.contextUsage = undefined;
-    this.emitBotEvent(botId, { type: "context_usage", botId, usage: null });
-
-    const reply = res.reply || "底层会话已完成上下文压缩，下一轮将自动重新注入长期记忆。";
-    const compactNotice = this.store.appendMessage(botId, {
-      role: "bot",
-      channel: "dashboard",
-      sender: bot.name,
-      text: reply,
-      eventKind: "notice",
-      meta: "compact",
-      sourceMeta: { subject: "底层会话上下文已压缩" },
-    });
-    this.emitBotEvent(botId, { type: "turn_end", botId, botMessage: compactNotice });
-
-    return {
-      compacted: true,
-      reply,
-      bot: this.getBotView(botId)!,
-    };
+    const next = slot.queue.then(executeCompact, executeCompact);
+    slot.queue = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    return await next;
   }
 
   // ── Per-Bot Chat Image Media (Save / Resolve / Cross-Bot Isolation) ──────
@@ -3894,7 +3976,7 @@ export class BotRuntimeManager {
     }
 
     const slot = this.getOrCreateSlot(botId);
-    const isBusy = slot.activeTurns > 0 || slot.drainingQueue;
+    const isBusy = slot.activeTurns > 0 || slot.drainingQueue || slot.contextOpInFlight;
 
     if (!isBusy && slot.queuedMessages.length === 0 && !slot.queuePausedReason) {
       const dispatchOpts =
@@ -3993,7 +4075,12 @@ export class BotRuntimeManager {
     if (!slot) return { items: [], pausedReason: null };
     slot.queuePausedReason = null;
     this.emitQueueUpdated(botId);
-    if (slot.activeTurns === 0 && !slot.drainingQueue && slot.queuedMessages.length > 0) {
+    if (
+      slot.activeTurns === 0 &&
+      !slot.drainingQueue &&
+      !slot.contextOpInFlight &&
+      slot.queuedMessages.length > 0
+    ) {
       this.scheduleQueueDrain(botId);
     }
     return this.getBotQueueState(botId);
@@ -4016,7 +4103,7 @@ export class BotRuntimeManager {
     slot.queuePausedReason = null;
     this.emitQueueUpdated(botId);
 
-    if (slot.activeTurns > 0 || slot.drainingQueue) {
+    if (slot.activeTurns > 0 || slot.drainingQueue || slot.contextOpInFlight) {
       slot.steerPending = true;
       await this.interruptBot(botId).catch(() => {});
     } else {
@@ -4028,7 +4115,7 @@ export class BotRuntimeManager {
   private scheduleQueueDrain(botId: string): void {
     const slot = this.slots.get(botId);
     if (!slot || this.shuttingDown) return;
-    if (slot.activeTurns > 0 || slot.drainingQueue) return;
+    if (slot.activeTurns > 0 || slot.drainingQueue || slot.contextOpInFlight) return;
     if (slot.queuePausedReason || slot.queuedMessages.length === 0) return;
 
     const bot = this.store.getBot(botId);
@@ -4052,19 +4139,32 @@ export class BotRuntimeManager {
               ...(next.images?.length ? { images: next.images } : {}),
             }
           : undefined;
-      void this.dispatchPrompt(
-        botId,
-        next.text,
-        next.channel,
-        next.sender,
-        undefined,
-        undefined,
-        dispatchOpts,
-      )
-        .catch(() => {})
-        .finally(() => {
-          slot.drainingQueue = false;
-        });
+      try {
+        void this.dispatchPrompt(
+          botId,
+          next.text,
+          next.channel,
+          next.sender,
+          undefined,
+          undefined,
+          dispatchOpts,
+        )
+          .catch(() => {})
+          .finally(() => {
+            slot.drainingQueue = false;
+            if (
+              slot.activeTurns === 0 &&
+              !slot.contextOpInFlight &&
+              slot.queuedMessages.length > 0 &&
+              !slot.queuePausedReason &&
+              !this.shuttingDown
+            ) {
+              this.scheduleQueueDrain(botId);
+            }
+          });
+      } catch {
+        slot.drainingQueue = false;
+      }
     });
   }
 
@@ -4266,243 +4366,253 @@ export class BotRuntimeManager {
         .join("\n\n");
       const callChain = options?.callChain ?? [botId];
 
-      let currentReleaseLeases = readOnlyScope
-        ? () => {}
-        : await this.acquireDirectoryWriteLeases(botId, editableDirs, callChain);
-
-      const turnStartedAt = this.nowFn().getTime();
-      slot.drainingQueue = false;
-      slot.activeTurns++;
-      const turnId = `m-${Date.now().toString(36)}-${crypto.randomBytes(3).toString("hex")}`;
+      let currentReleaseLeases: () => void = () => {};
+      let turnActivated = false;
+      let turn: ActiveChannelTurn | null = null;
       let turnVerdict: BotTurnVerdict = "completed";
-      const turn: ActiveChannelTurn = {
-        channel,
-        botMessageId: turnId,
-        sink: channelReplySink,
-        toolReplied: false,
-        ...(isInternal ? { internal: true } : {}),
-        ...(statusLabel ? { statusLabel } : {}),
-        callChain,
-        mailHopCount: options?.mailHopCount ?? 0,
-        startedAt: turnStartedAt,
-        lastActivityAt: turnStartedAt,
-        trackedTaskIds: new Set(options?.trackedTaskIds ?? []),
-        sentMailRecipients: new Set(),
-        sentMailTaskIds: new Set(),
-        delegatedParentTaskIds: new Set(),
-        streamText: "",
-        reasoningText: "",
-        tools: [],
-        pendingTools: new Map(),
-        blocks: [],
-        ...(!readOnlyScope && editableDirs.length > 0
-          ? {
-              heldWriteDirs: editableDirs,
-              yieldWriteLeases: () => {
-                currentReleaseLeases();
-                currentReleaseLeases = () => {};
-              },
-              reacquireWriteLeases: async () => {
-                if (this.shuttingDown || turn.stopping || turn.interruptedByUser) return;
-                currentReleaseLeases = await this.acquireDirectoryWriteLeases(botId, editableDirs, callChain);
-              },
-            }
-          : {}),
-      };
-      slot.activeTurn = turn;
-      if (channel === "wechat" || channel === "dingtalk" || channel === "feishu") {
-        slot.lastExternalChannel = channel;
-      }
-      const effectiveEventKind: BotMessageEventKind | undefined =
-        options?.eventKind ?? (!isPeerBotChannel ? "user" : undefined);
-      const threadTaskId = options?.threadTaskId?.trim() || undefined;
-      if (isInternal) {
-        this.emitBotEvent(botId, {
-          type: "turn_start",
-          botId,
-          channel,
-          turnId,
-          startedAt: turnStartedAt,
-          internal: true,
-          ...(statusLabel ? { statusLabel } : {}),
-        });
-      } else {
-        const storedText = options?.displayText !== undefined ? options.displayText : text;
-        const userMessage = this.store.appendMessage(botId, {
-          role: "user",
-          channel,
-          sender,
-          text: storedText,
-          ...(publicImages.length > 0 ? { images: publicImages } : {}),
-          ...(effectiveEventKind ? { eventKind: effectiveEventKind } : {}),
-          ...(options?.wakeSource ? { wakeSource: options.wakeSource } : {}),
-          ...(threadTaskId ? { threadTaskId } : {}),
-          ...(options?.sourceMeta ? { sourceMeta: options.sourceMeta } : {}),
-          ...(options?.context ? { context: options.context } : {}),
-          ...(editableDirs.length > 0 ? { scopedDirs: editableDirs } : {}),
-          ...(options?.collab ? { collab: options.collab } : {}),
-          meta: channel,
-        });
-        this.emitBotEvent(botId, {
-          type: "turn_start",
-          botId,
-          channel,
-          turnId,
-          startedAt: turnStartedAt,
-          userMessage,
-        });
-      }
 
-      let compactedDuringTurn = false;
-      const handleEvent = (ev: NormalizedAgentEvent): void => {
-        const eventNow = this.nowFn().getTime();
-        if (ev.type === "context_compacted") {
-          compactedDuringTurn = true;
-          slot.lastMemoryFingerprint = undefined;
-          slot.lastMemorySessionId = undefined;
-          slot.contextUsage = undefined;
-          this.emitBotEvent(botId, { type: "context_usage", botId, usage: null });
-          this.logInfo(`检测到上下文压缩边界，已清零记忆指纹防止压缩失忆`, {
+      try {
+        currentReleaseLeases = readOnlyScope
+          ? () => {}
+          : await this.acquireDirectoryWriteLeases(botId, editableDirs, callChain);
+
+        const turnStartedAt = this.nowFn().getTime();
+        slot.drainingQueue = false;
+        slot.activeTurns++;
+        turnActivated = true;
+        const turnId = `m-${Date.now().toString(36)}-${crypto.randomBytes(3).toString("hex")}`;
+        const activeTurn: ActiveChannelTurn = {
+          channel,
+          botMessageId: turnId,
+          sink: channelReplySink,
+          toolReplied: false,
+          ...(isInternal ? { internal: true } : {}),
+          ...(statusLabel ? { statusLabel } : {}),
+          callChain,
+          mailHopCount: options?.mailHopCount ?? 0,
+          startedAt: turnStartedAt,
+          lastActivityAt: turnStartedAt,
+          trackedTaskIds: new Set(options?.trackedTaskIds ?? []),
+          sentMailRecipients: new Set(),
+          sentMailTaskIds: new Set(),
+          delegatedParentTaskIds: new Set(),
+          streamText: "",
+          reasoningText: "",
+          tools: [],
+          pendingTools: new Map(),
+          blocks: [],
+          ...(!readOnlyScope && editableDirs.length > 0
+            ? {
+                heldWriteDirs: editableDirs,
+                yieldWriteLeases: () => {
+                  currentReleaseLeases();
+                  currentReleaseLeases = () => {};
+                },
+                reacquireWriteLeases: async () => {
+                  if (this.shuttingDown || activeTurn.stopping || activeTurn.interruptedByUser) return;
+                  currentReleaseLeases = await this.acquireDirectoryWriteLeases(botId, editableDirs, callChain);
+                },
+              }
+            : {}),
+        };
+        turn = activeTurn;
+        slot.activeTurn = activeTurn;
+        if (channel === "wechat" || channel === "dingtalk" || channel === "feishu") {
+          slot.lastExternalChannel = channel;
+        }
+        const effectiveEventKind: BotMessageEventKind | undefined =
+          options?.eventKind ?? (!isPeerBotChannel ? "user" : undefined);
+        const threadTaskId = options?.threadTaskId?.trim() || undefined;
+        if (isInternal) {
+          this.emitBotEvent(botId, {
+            type: "turn_start",
             botId,
-            source: ev.source,
-            ...(ev.summary ? { summary: ev.summary } : {}),
+            channel,
+            turnId,
+            startedAt: turnStartedAt,
+            internal: true,
+            ...(statusLabel ? { statusLabel } : {}),
           });
-        } else if (ev.type === "context_usage") {
-          const percentage =
-            ev.windowTokens && ev.windowTokens > 0
-              ? Math.min(100, Math.max(0, Math.round((ev.usedTokens / ev.windowTokens) * 100)))
-              : undefined;
-          const usage: BotContextUsage = {
-            usedTokens: ev.usedTokens,
-            ...(ev.windowTokens ? { windowTokens: ev.windowTokens } : {}),
-            ...(percentage !== undefined ? { percentage } : {}),
-            updatedAt: this.nowFn().toISOString(),
-          };
-          slot.contextUsage = usage;
-          this.emitBotEvent(botId, { type: "context_usage", botId, usage });
-        } else if (ev.type === "delta" && ev.text) {
-          turn.lastActivityAt = eventNow;
-          turn.streamText += ev.text;
-          appendTextBlock(turn.blocks, ev.text, eventNow);
-          this.emitBotEvent(botId, { type: "delta", botId, text: ev.text });
-        } else if (ev.type === "reasoning_delta" && ev.text) {
-          turn.lastActivityAt = eventNow;
-          turn.reasoningText += ev.text;
-          appendReasoningBlock(turn.blocks, ev.text, eventNow);
-          this.emitBotEvent(botId, { type: "reasoning_delta", botId, text: ev.text });
-        } else if (ev.type === "tool_start") {
-          turn.lastActivityAt = eventNow;
-          turn.pendingTools.set(ev.toolId, {
-            toolId: ev.toolId,
-            name: ev.name,
-            startedAt: Date.now(),
+        } else {
+          const storedText = options?.displayText !== undefined ? options.displayText : text;
+          const userMessage = this.store.appendMessage(botId, {
+            role: "user",
+            channel,
+            sender,
+            text: storedText,
+            ...(publicImages.length > 0 ? { images: publicImages } : {}),
+            ...(effectiveEventKind ? { eventKind: effectiveEventKind } : {}),
+            ...(options?.wakeSource ? { wakeSource: options.wakeSource } : {}),
+            ...(threadTaskId ? { threadTaskId } : {}),
+            ...(options?.sourceMeta ? { sourceMeta: options.sourceMeta } : {}),
+            ...(options?.context ? { context: options.context } : {}),
+            ...(editableDirs.length > 0 ? { scopedDirs: editableDirs } : {}),
+            ...(options?.collab ? { collab: options.collab } : {}),
+            meta: channel,
           });
-          upsertToolBlock(
-            turn.blocks,
-            { toolId: ev.toolId, name: ev.name, status: "running" },
-            eventNow,
-          );
-          this.emitBotEvent(botId, { type: "tool_start", botId, toolId: ev.toolId, name: ev.name });
-        } else if (ev.type === "tool_end") {
-          turn.lastActivityAt = eventNow;
-          const pending = turn.pendingTools.get(ev.toolId);
-          turn.pendingTools.delete(ev.toolId);
-          const durationMs = ev.durationMs ?? (pending ? Math.max(0, Date.now() - pending.startedAt) : undefined);
-          const toolName = pending?.name ?? ev.toolId;
-          turn.tools.push({
-            toolId: ev.toolId,
-            name: toolName,
-            status: ev.ok ? "done" : "error",
-            ...(pending?.summary ? { summary: pending.summary } : {}),
-            ...(durationMs !== undefined ? { durationMs } : {}),
+          this.emitBotEvent(botId, {
+            type: "turn_start",
+            botId,
+            channel,
+            turnId,
+            startedAt: turnStartedAt,
+            userMessage,
           });
-          upsertToolBlock(
-            turn.blocks,
-            {
+        }
+
+        let compactedDuringTurn = false;
+        const handleEvent = (ev: NormalizedAgentEvent): void => {
+          const eventNow = this.nowFn().getTime();
+          if (ev.type === "context_compacted") {
+            compactedDuringTurn = true;
+            slot.lastMemoryFingerprint = undefined;
+            slot.lastMemorySessionId = undefined;
+            slot.contextUsage = undefined;
+            this.emitBotEvent(botId, { type: "context_usage", botId, usage: null });
+            this.logInfo(`检测到上下文压缩边界，已清零记忆指纹防止压缩失忆`, {
+              botId,
+              source: ev.source,
+              ...(ev.summary ? { summary: ev.summary } : {}),
+            });
+          } else if (ev.type === "context_usage") {
+            const percentage =
+              ev.windowTokens && ev.windowTokens > 0
+                ? Math.min(100, Math.max(0, Math.round((ev.usedTokens / ev.windowTokens) * 100)))
+                : undefined;
+            const usage: BotContextUsage = {
+              usedTokens: ev.usedTokens,
+              ...(ev.windowTokens ? { windowTokens: ev.windowTokens } : {}),
+              ...(percentage !== undefined ? { percentage } : {}),
+              updatedAt: this.nowFn().toISOString(),
+            };
+            slot.contextUsage = usage;
+            this.emitBotEvent(botId, { type: "context_usage", botId, usage });
+          } else if (ev.type === "delta" && ev.text) {
+            activeTurn.lastActivityAt = eventNow;
+            activeTurn.streamText += ev.text;
+            appendTextBlock(activeTurn.blocks, ev.text, eventNow);
+            this.emitBotEvent(botId, { type: "delta", botId, text: ev.text });
+          } else if (ev.type === "reasoning_delta" && ev.text) {
+            activeTurn.lastActivityAt = eventNow;
+            activeTurn.reasoningText += ev.text;
+            appendReasoningBlock(activeTurn.blocks, ev.text, eventNow);
+            this.emitBotEvent(botId, { type: "reasoning_delta", botId, text: ev.text });
+          } else if (ev.type === "tool_start") {
+            activeTurn.lastActivityAt = eventNow;
+            activeTurn.pendingTools.set(ev.toolId, {
+              toolId: ev.toolId,
+              name: ev.name,
+              startedAt: Date.now(),
+            });
+            upsertToolBlock(
+              activeTurn.blocks,
+              { toolId: ev.toolId, name: ev.name, status: "running" },
+              eventNow,
+            );
+            this.emitBotEvent(botId, { type: "tool_start", botId, toolId: ev.toolId, name: ev.name });
+          } else if (ev.type === "tool_end") {
+            activeTurn.lastActivityAt = eventNow;
+            const pending = activeTurn.pendingTools.get(ev.toolId);
+            activeTurn.pendingTools.delete(ev.toolId);
+            const durationMs = ev.durationMs ?? (pending ? Math.max(0, Date.now() - pending.startedAt) : undefined);
+            const toolName = pending?.name ?? ev.toolId;
+            activeTurn.tools.push({
               toolId: ev.toolId,
               name: toolName,
               status: ev.ok ? "done" : "error",
               ...(pending?.summary ? { summary: pending.summary } : {}),
               ...(durationMs !== undefined ? { durationMs } : {}),
-            },
-            eventNow,
-          );
-          this.emitBotEvent(botId, {
-            type: "tool_end",
-            botId,
-            toolId: ev.toolId,
-            name: toolName,
-            ok: ev.ok,
-            ...(pending?.summary ? { summary: pending.summary } : {}),
-            ...(durationMs !== undefined ? { durationMs } : {}),
-          });
-        }
-        onEvent?.(ev);
-      };
+            });
+            upsertToolBlock(
+              activeTurn.blocks,
+              {
+                toolId: ev.toolId,
+                name: toolName,
+                status: ev.ok ? "done" : "error",
+                ...(pending?.summary ? { summary: pending.summary } : {}),
+                ...(durationMs !== undefined ? { durationMs } : {}),
+              },
+              eventNow,
+            );
+            this.emitBotEvent(botId, {
+              type: "tool_end",
+              botId,
+              toolId: ev.toolId,
+              name: toolName,
+              ok: ev.ok,
+              ...(pending?.summary ? { summary: pending.summary } : {}),
+              ...(durationMs !== undefined ? { durationMs } : {}),
+            });
+          }
+          onEvent?.(ev);
+        };
 
-      const flushPendingTools = (fallbackStatus: "done" | "error"): void => {
-        const flushNow = this.nowFn().getTime();
-        for (const pending of turn.pendingTools.values()) {
-          const durationMs = Math.max(0, Date.now() - pending.startedAt);
-          turn.tools.push({
-            toolId: pending.toolId,
-            name: pending.name,
-            status: fallbackStatus,
-            ...(pending.summary ? { summary: pending.summary } : {}),
-            durationMs,
-          });
-          upsertToolBlock(
-            turn.blocks,
-            {
+        const flushPendingTools = (fallbackStatus: "done" | "error"): void => {
+          const flushNow = this.nowFn().getTime();
+          for (const pending of activeTurn.pendingTools.values()) {
+            const durationMs = Math.max(0, Date.now() - pending.startedAt);
+            activeTurn.tools.push({
               toolId: pending.toolId,
               name: pending.name,
               status: fallbackStatus,
               ...(pending.summary ? { summary: pending.summary } : {}),
               durationMs,
-            },
-            flushNow,
-          );
-        }
-        turn.pendingTools.clear();
-      };
+            });
+            upsertToolBlock(
+              activeTurn.blocks,
+              {
+                toolId: pending.toolId,
+                name: pending.name,
+                status: fallbackStatus,
+                ...(pending.summary ? { summary: pending.summary } : {}),
+                durationMs,
+              },
+              flushNow,
+            );
+          }
+          activeTurn.pendingTools.clear();
+        };
 
-      try {
-        if (!slot.adapter) {
-          slot.adapter = this.createAdapter(bot);
-        }
-        if (!slot.adapter) {
-          throw new AppError(502, "ADAPTER_ERROR", `框架 ${bot.framework} 的运行时适配器尚未配置可执行命令`);
-        }
-        const savedSession = this.store.getSavedSession(bot.id);
-        const primaryWorkingDir =
-          savedSession.baseCwd ||
-          editableDirs[0] ||
-          bot.frameworkConfig.workingDir ||
-          this.store.getActiveProject(bot.id).workingDir ||
-          "";
-        if (!slot.adapter.health().ok) {
-          await slot.adapter.start({
-            botId: bot.id,
-            workingDir: primaryWorkingDir,
-            config: bot.frameworkConfig,
-            resumeSessionId: savedSession.sessionId,
-            mcpServers: buildBotMcpServers(bot.id, this.store.hubDir),
-            log: (m) => this.logInfo(m, { module: "adapter", botId: bot.id, framework: bot.framework }),
-            logError: (m) => this.logErr(m, { module: "adapter", botId: bot.id, framework: bot.framework }),
+        try {
+          if (!slot.adapter) {
+            slot.adapter = this.createAdapter(bot);
+          }
+          if (!slot.adapter) {
+            throw new AppError(502, "ADAPTER_ERROR", `框架 ${bot.framework} 的运行时适配器尚未配置可执行命令`);
+          }
+          const savedSession = this.store.getSavedSession(bot.id);
+          const primaryWorkingDir =
+            savedSession.baseCwd ||
+            editableDirs[0] ||
+            bot.frameworkConfig.workingDir ||
+            this.store.getActiveProject(bot.id).workingDir ||
+            "";
+          if (!slot.adapter.health().ok) {
+            await slot.adapter.start({
+              botId: bot.id,
+              workingDir: primaryWorkingDir,
+              config: bot.frameworkConfig,
+              resumeSessionId: savedSession.sessionId,
+              mcpServers: buildBotMcpServers(bot.id, this.store.hubDir),
+              log: (m) => this.logInfo(m, { module: "adapter", botId: bot.id, framework: bot.framework }),
+              logError: (m) => this.logErr(m, { module: "adapter", botId: bot.id, framework: bot.framework }),
+            });
+            const sid = slot.adapter.health().sessionId;
+            if (sid) this.store.saveSessionId(bot.id, sid, primaryWorkingDir);
+          }
+          if (activeTurn.stopping || activeTurn.interruptedByUser || this.shuttingDown) {
+            throw new Error("对话轮次在启动阶段已被用户中断");
+          }
+          this.logInfo(`开始处理对话轮次`, {
+            botId,
+            channel,
+            turnId,
+            sender,
+            internal: isInternal,
+            scopeCount: editableDirs.length,
+            readOnlyScope,
           });
-          const sid = slot.adapter.health().sessionId;
-          if (sid) this.store.saveSessionId(bot.id, sid, primaryWorkingDir);
-        }
-        this.logInfo(`开始处理对话轮次`, {
-          botId,
-          channel,
-          turnId,
-          sender,
-          internal: isInternal,
-          scopeCount: editableDirs.length,
-          readOnlyScope,
-        });
-        const res = await slot.adapter.sendPrompt(
+          const res = await slot.adapter.sendPrompt(
           {
             text: promptText,
             channel,
@@ -4743,11 +4853,24 @@ export class BotRuntimeManager {
           delegatedParentTaskIds: new Set(turn.delegatedParentTaskIds),
         });
         throw err;
+        }
+      } catch (preOrTurnErr) {
+        if (turnVerdict === "completed") {
+          turnVerdict = turn?.interruptedByUser ? "interrupted" : "failed";
+        }
+        throw preOrTurnErr;
       } finally {
-        currentReleaseLeases();
-        if (slot.activeTurn === turn) slot.activeTurn = null;
-        slot.activeTurns = Math.max(0, slot.activeTurns - 1);
-        if (slot.activeTurns === 0 && slot.queuedMessages.length > 0 && !this.shuttingDown) {
+        slot.drainingQueue = false;
+        try {
+          currentReleaseLeases();
+        } catch {
+          // best-effort lease release
+        }
+        if (turn && slot.activeTurn === turn) slot.activeTurn = null;
+        if (turnActivated) {
+          slot.activeTurns = Math.max(0, slot.activeTurns - 1);
+        }
+        if (slot.activeTurns === 0 && !slot.contextOpInFlight && slot.queuedMessages.length > 0 && !this.shuttingDown) {
           if (turnVerdict === "completed" || slot.steerPending) {
             this.scheduleQueueDrain(botId);
           } else {

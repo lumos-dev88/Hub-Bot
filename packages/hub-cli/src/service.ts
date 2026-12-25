@@ -29,6 +29,9 @@ export const LAUNCHD_LABEL = "com.hub-bot";
 export const LEGACY_LAUNCHD_LABEL = "com.forge-hub";
 export const SYSTEMD_UNIT_NAME = "hub-bot.service";
 export const LEGACY_SYSTEMD_UNIT_NAME = "forge-hub.service";
+export const DEFAULT_LOG_MAX_BYTES = 20 * 1024 * 1024; // 20 MiB
+export const DEFAULT_LOG_MAX_ARCHIVES = 3;
+export const HUB_LOG_FILES = ["hub.log", "hub-stderr.log"] as const;
 
 const CURRENT_DIR = path.dirname(fileURLToPath(import.meta.url));
 export const DEFAULT_MONOREPO_ROOT = path.resolve(CURRENT_DIR, "..", "..", "..");
@@ -160,6 +163,8 @@ export function renderSystemdUserUnit(opts: ServiceUnitRenderOptions): string {
   return `[Unit]
 Description=Hub-Bot Multi-Bot Agent Runtime
 After=network.target
+StartLimitIntervalSec=120
+StartLimitBurst=5
 
 [Service]
 Type=simple
@@ -213,6 +218,8 @@ function copyFilteredTree(
 export interface StagePackageOptions {
   repoRoot?: string;
   hubDir: string;
+  /** Optional rename implementation override for deterministic swap/rollback tests. */
+  renameSyncImpl?: typeof fs.renameSync;
 }
 
 export interface StagedPackagePaths {
@@ -223,14 +230,101 @@ export interface StagedPackagePaths {
   webDistCopied: boolean;
 }
 
+export interface RotateLogOptions {
+  maxBytes?: number;
+  maxArchives?: number;
+}
+
+export interface RotateLogResult {
+  filePath: string;
+  rotated: boolean;
+  sizeBytes: number;
+  archivePath?: string;
+}
+
+/**
+ * Checks whether a log file reaches/exceeds `maxBytes` (default 20MB).
+ * When exceeded, atomically rotates archives (.<n-1> -> .<n>, file -> .1),
+ * prunes archives beyond `maxArchives` (default 3), and creates a fresh 0600 log file.
+ */
+export function rotateLogFileIfNeeded(
+  filePath: string,
+  opts: RotateLogOptions = {},
+): RotateLogResult {
+  const maxBytes = opts.maxBytes ?? DEFAULT_LOG_MAX_BYTES;
+  const maxArchives = Math.max(1, Math.floor(opts.maxArchives ?? DEFAULT_LOG_MAX_ARCHIVES));
+
+  let stat: fs.Stats;
+  try {
+    stat = fs.lstatSync(filePath);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
+      return { filePath, rotated: false, sizeBytes: 0 };
+    }
+    throw err;
+  }
+
+  if (!stat.isFile() || maxBytes <= 0 || stat.size < maxBytes) {
+    return { filePath, rotated: false, sizeBytes: stat.size };
+  }
+
+  const oldestArchive = `${filePath}.${maxArchives}`;
+  if (fs.existsSync(oldestArchive)) {
+    fs.rmSync(oldestArchive, { force: true });
+  }
+  for (let i = maxArchives - 1; i >= 1; i--) {
+    const src = `${filePath}.${i}`;
+    const dst = `${filePath}.${i + 1}`;
+    if (fs.existsSync(src)) {
+      fs.renameSync(src, dst);
+    }
+  }
+
+  const firstArchive = `${filePath}.1`;
+  fs.renameSync(filePath, firstArchive);
+  fs.writeFileSync(filePath, "", { encoding: "utf-8", mode: 0o600 });
+  try {
+    fs.chmodSync(filePath, 0o600);
+  } catch {
+    // ignore on non-POSIX
+  }
+
+  return {
+    filePath,
+    rotated: true,
+    sizeBytes: stat.size,
+    archivePath: firstArchive,
+  };
+}
+
+/**
+ * Rotates `<hubDir>/hub.log` and `<hubDir>/hub-stderr.log` if either exceeds `maxBytes`.
+ */
+export function rotateHubLogsIfNeeded(
+  hubDir: string,
+  opts: RotateLogOptions = {},
+): RotateLogResult[] {
+  const resolved = path.resolve(hubDir);
+  return HUB_LOG_FILES.map((name) => rotateLogFileIfNeeded(path.join(resolved, name), opts));
+}
+
+const PRESERVED_NODE_MODULES_RELS = [
+  "node_modules",
+  path.join("packages", "hub-server", "node_modules"),
+  path.join("packages", "hub-cli", "node_modules"),
+  path.join("packages", "hub-web", "node_modules"),
+] as const;
+
 /**
  * Copies `packages/hub-server`, `packages/hub-web/dist`, and `packages/hub-cli`
- * into `<hubDir>/package/` while keeping `<hubDir>` user state untouched.
+ * into `<hubDir>/package/` via an isolated staging directory and atomic swap,
+ * automatically rolling back to the previous package on any copy/validation/swap failure.
  */
 export function stageThreePackageRuntime(opts: StagePackageOptions): StagedPackagePaths {
   const repoRoot = path.resolve(opts.repoRoot ?? DEFAULT_MONOREPO_ROOT);
   const hubDir = path.resolve(opts.hubDir);
   const packageRoot = path.join(hubDir, "package");
+  const renameSyncFn = opts.renameSyncImpl ?? fs.renameSync;
 
   fs.mkdirSync(hubDir, { recursive: true, mode: 0o700 });
   try {
@@ -247,58 +341,135 @@ export function stageThreePackageRuntime(opts: StagePackageOptions): StagedPacka
     // ignore
   }
 
-  if (repoRoot !== packageRoot) {
-    fs.mkdirSync(packageRoot, { recursive: true, mode: 0o700 });
-
-    const rootPkg = path.join(repoRoot, "package.json");
-    if (fs.existsSync(rootPkg)) {
-      fs.copyFileSync(rootPkg, path.join(packageRoot, "package.json"));
-    }
-    for (const lockName of ["bun.lock", "bun.lockb"]) {
-      const lockSrc = path.join(repoRoot, lockName);
-      if (fs.existsSync(lockSrc)) {
-        fs.copyFileSync(lockSrc, path.join(packageRoot, lockName));
-      }
-    }
-
-    // Replace source trees cleanly while preserving installed runtime node_modules
-    fs.rmSync(path.join(packageRoot, "packages", "hub-server", "src"), {
-      recursive: true,
-      force: true,
-    });
-    copyFilteredTree(
-      path.join(repoRoot, "packages", "hub-server"),
-      path.join(packageRoot, "packages", "hub-server"),
-      { exts: [".ts", ".json", ".lock"] },
-    );
-
-    fs.rmSync(path.join(packageRoot, "packages", "hub-cli", "src"), {
-      recursive: true,
-      force: true,
-    });
-    copyFilteredTree(
-      path.join(repoRoot, "packages", "hub-cli"),
-      path.join(packageRoot, "packages", "hub-cli"),
-      { exts: [".ts", ".json", ".lock"] },
-    );
-
-    const webPkgSrc = path.join(repoRoot, "packages", "hub-web", "package.json");
-    const webDstRoot = path.join(packageRoot, "packages", "hub-web");
-    fs.mkdirSync(webDstRoot, { recursive: true, mode: 0o700 });
-    if (fs.existsSync(webPkgSrc)) {
-      fs.copyFileSync(webPkgSrc, path.join(webDstRoot, "package.json"));
-    }
-  }
-
   const webDistSrc = path.join(repoRoot, "packages", "hub-web", "dist");
   const webDistDst = path.join(packageRoot, "packages", "hub-web", "dist");
   let webDistCopied = false;
-  if (fs.existsSync(webDistSrc)) {
-    if (repoRoot !== packageRoot) {
-      fs.rmSync(webDistDst, { recursive: true, force: true });
-      copyFilteredTree(webDistSrc, webDistDst, { skipDirs: new Set([".git"]) });
+
+  if (repoRoot === packageRoot) {
+    webDistCopied = fs.existsSync(webDistSrc);
+  } else {
+    const stamp = Date.now();
+    const rand = Math.random().toString(36).slice(2, 8);
+    const stagingDir = `${packageRoot}.staging.${stamp}.${rand}`;
+    const prevDir = `${packageRoot}.prev.${stamp}.${rand}`;
+
+    let movedPrev = false;
+    let movedNew = false;
+    const transferredNodeModules: Array<{ from: string; to: string }> = [];
+
+    try {
+      fs.mkdirSync(stagingDir, { recursive: true, mode: 0o700 });
+
+      const rootPkg = path.join(repoRoot, "package.json");
+      if (fs.existsSync(rootPkg)) {
+        fs.copyFileSync(rootPkg, path.join(stagingDir, "package.json"));
+      }
+      for (const lockName of ["bun.lock", "bun.lockb"]) {
+        const lockSrc = path.join(repoRoot, lockName);
+        if (fs.existsSync(lockSrc)) {
+          fs.copyFileSync(lockSrc, path.join(stagingDir, lockName));
+        }
+      }
+
+      copyFilteredTree(
+        path.join(repoRoot, "packages", "hub-server"),
+        path.join(stagingDir, "packages", "hub-server"),
+        { exts: [".ts", ".json", ".lock"] },
+      );
+
+      copyFilteredTree(
+        path.join(repoRoot, "packages", "hub-cli"),
+        path.join(stagingDir, "packages", "hub-cli"),
+        { exts: [".ts", ".json", ".lock"] },
+      );
+
+      const webPkgSrc = path.join(repoRoot, "packages", "hub-web", "package.json");
+      const webStagingRoot = path.join(stagingDir, "packages", "hub-web");
+      fs.mkdirSync(webStagingRoot, { recursive: true, mode: 0o700 });
+      if (fs.existsSync(webPkgSrc)) {
+        fs.copyFileSync(webPkgSrc, path.join(webStagingRoot, "package.json"));
+      }
+
+      if (fs.existsSync(webDistSrc)) {
+        copyFilteredTree(webDistSrc, path.join(webStagingRoot, "dist"), {
+          skipDirs: new Set([".git"]),
+        });
+        webDistCopied = true;
+      }
+
+      // Validate staging completeness before touching live package directory
+      const stagedServerEntry = path.join(stagingDir, "packages", "hub-server", "src", "index.ts");
+      const stagedCliEntry = path.join(stagingDir, "packages", "hub-cli", "src", "index.ts");
+      if (!fs.existsSync(stagedServerEntry)) {
+        throw new Error(`staging 校验失败：缺少服务端入口 ${stagedServerEntry}`);
+      }
+      if (!fs.existsSync(stagedCliEntry)) {
+        throw new Error(`staging 校验失败：缺少 CLI 入口 ${stagedCliEntry}`);
+      }
+
+      try {
+        fs.chmodSync(stagedCliEntry, 0o755);
+      } catch {
+        // ignore
+      }
+
+      // Atomic swap: move existing package -> .prev, move staging -> package, preserve node_modules
+      if (fs.existsSync(packageRoot)) {
+        renameSyncFn(packageRoot, prevDir);
+        movedPrev = true;
+      }
+
+      renameSyncFn(stagingDir, packageRoot);
+      movedNew = true;
+
+      if (movedPrev) {
+        for (const nmRel of PRESERVED_NODE_MODULES_RELS) {
+          const srcNm = path.join(prevDir, nmRel);
+          const dstNm = path.join(packageRoot, nmRel);
+          if (fs.existsSync(srcNm) && !fs.existsSync(dstNm)) {
+            fs.mkdirSync(path.dirname(dstNm), { recursive: true, mode: 0o700 });
+            renameSyncFn(srcNm, dstNm);
+            transferredNodeModules.push({ from: srcNm, to: dstNm });
+          }
+        }
+      }
+
+      if (movedPrev) {
+        fs.rmSync(prevDir, { recursive: true, force: true });
+      }
+    } catch (err) {
+      // Roll back in reverse order so live packageRoot remains intact
+      for (const { from, to } of transferredNodeModules.reverse()) {
+        try {
+          if (fs.existsSync(to) && !fs.existsSync(from)) {
+            fs.mkdirSync(path.dirname(from), { recursive: true, mode: 0o700 });
+            fs.renameSync(to, from);
+          }
+        } catch {
+          // best-effort rollback
+        }
+      }
+      if (movedNew) {
+        try {
+          fs.rmSync(packageRoot, { recursive: true, force: true });
+        } catch {
+          // ignore
+        }
+      }
+      if (movedPrev && fs.existsSync(prevDir)) {
+        try {
+          fs.renameSync(prevDir, packageRoot);
+        } catch {
+          // best-effort restore
+        }
+      }
+      try {
+        fs.rmSync(stagingDir, { recursive: true, force: true });
+      } catch {
+        // ignore
+      }
+      throw err;
     }
-    webDistCopied = true;
   }
 
   const cliEntry = path.join(packageRoot, "packages", "hub-cli", "src", "index.ts");
@@ -430,6 +601,9 @@ export function installHubService(opts: ServiceCommandOptions = {}): InstallServ
   // 1. Stage 3 packages into <hubDir>/package
   const staged = stageThreePackageRuntime({ repoRoot, hubDir });
   log(`✓ 运行时包已同步至 ${staged.packageRoot}`);
+
+  // 1b. Rotate oversized hub.log / hub-stderr.log before service startup
+  rotateHubLogsIfNeeded(hubDir);
 
   // 2. Ensure API token exists with 0600
   const apiTokenFile = path.join(hubDir, "api-token");
@@ -594,6 +768,8 @@ export function syncHubService(opts: ServiceCommandOptions = {}): StagedPackageP
   log(`🔄 Hub-Bot sync (${repoRoot} -> ${hubDir})`);
   const staged = stageThreePackageRuntime({ repoRoot, hubDir });
   log(`✓ 运行时代码与前端静态产物已同步至 ${staged.packageRoot}`);
+
+  rotateHubLogsIfNeeded(hubDir);
 
   if (installDepsAndBuildWeb && hasMissingServerDependencies(staged.packageRoot)) {
     log("⏳ 检测到新增运行时依赖，自动执行 bun install --production...");

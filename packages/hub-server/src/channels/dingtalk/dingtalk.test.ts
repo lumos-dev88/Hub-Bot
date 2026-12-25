@@ -902,4 +902,120 @@ describe("BotDingTalkRunner (Stream Mode)", () => {
     runner.stop();
     expect(runner.status.connected).toBe(false);
   });
+
+  it("7) preserves exponential backoff on short-lived disconnects and resets backoff only after stableConnectionResetMs", async () => {
+    const openTimestamps: number[] = [];
+    const sockets: MockStreamWebSocket[] = [];
+    let fakeNow = 1_700_000_000_000;
+
+    const fetchMock = (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === `${DINGTALK_API_BASE}/v1.0/gateway/connections/open`) {
+        openTimestamps.push(Date.now());
+        return Response.json({
+          endpoint: "wss://stream.dingtalk.test/connect",
+          ticket: `tk_${openTimestamps.length}`,
+        });
+      }
+      return new Response("not found", { status: 404 });
+    }) as unknown as typeof fetch;
+
+    const runner = new BotDingTalkRunner({
+      botId: "bot-backoff",
+      credentials: creds,
+      mediaDir,
+      fetchImpl: fetchMock,
+      createWebSocket: (url) => {
+        const ws = new MockStreamWebSocket(url);
+        sockets.push(ws);
+        return ws;
+      },
+      onInboundMessage: async () => {},
+      now: () => fakeNow,
+      reconnectBaseDelayMs: 30,
+      reconnectMaxDelayMs: 240,
+      stableConnectionResetMs: 15_000,
+    });
+    activeRunners.push(runner);
+
+    runner.start();
+
+    // Attempt 1 -> short-lived (alive 1_000ms < 15_000ms) -> backoff stays at 30ms, then doubles to 60ms
+    await waitFor(() => sockets.length === 1 && runner.status.connected);
+    fakeNow += 1_000;
+    sockets[0]!.close(1006, "flap-1");
+
+    // Attempt 2 -> short-lived (alive 1_000ms < 15_000ms) -> sleeps 60ms, then doubles to 120ms
+    await waitFor(() => sockets.length === 2 && runner.status.connected);
+    const gap1to2 = openTimestamps[1]! - openTimestamps[0]!;
+    fakeNow += 1_000;
+    sockets[1]!.close(1006, "flap-2");
+
+    // Attempt 3 -> short-lived (alive 1_000ms < 15_000ms) -> sleeps 120ms, then doubles to 240ms
+    await waitFor(() => sockets.length === 3 && runner.status.connected);
+    const gap2to3 = openTimestamps[2]! - openTimestamps[1]!;
+    expect(gap2to3).toBeGreaterThanOrEqual(45);
+    expect(gap2to3).toBeGreaterThan(gap1to2);
+
+    // Attempt 3 stays stably alive for 20_000ms (>= 15_000ms) -> resets backoff back to 30ms!
+    fakeNow += 20_000;
+    sockets[2]!.close(1000, "stable-rotation");
+
+    await waitFor(() => sockets.length === 4 && runner.status.connected);
+    const gap3to4 = openTimestamps[3]! - openTimestamps[2]!;
+    // Must be reset back to ~30ms (far less than 120ms that exponential growth would have waited)
+    expect(gap3to4).toBeLessThan(95);
+
+    runner.stop();
+  });
+
+  it("8) stop() aborts in-flight gateway ticket fetch via AbortSignal and never opens a stale WebSocket", async () => {
+    let observedSignal: AbortSignal | undefined;
+    let wsCreatedCount = 0;
+
+    const fetchMock = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+      observedSignal = init?.signal ?? undefined;
+      return await new Promise<Response>((_resolve, reject) => {
+        if (observedSignal?.aborted) {
+          const err = new Error("aborted");
+          err.name = "AbortError";
+          reject(err);
+          return;
+        }
+        observedSignal?.addEventListener(
+          "abort",
+          () => {
+            const err = new Error("aborted");
+            err.name = "AbortError";
+            reject(err);
+          },
+          { once: true },
+        );
+      });
+    }) as unknown as typeof fetch;
+
+    const runner = new BotDingTalkRunner({
+      botId: "bot-stop-abort",
+      credentials: creds,
+      mediaDir,
+      fetchImpl: fetchMock,
+      createWebSocket: (url) => {
+        wsCreatedCount += 1;
+        return new MockStreamWebSocket(url);
+      },
+      onInboundMessage: async () => {},
+      reconnectBaseDelayMs: 5_000,
+    });
+    activeRunners.push(runner);
+
+    runner.start();
+    await waitFor(() => observedSignal !== undefined);
+    expect(observedSignal!.aborted).toBe(false);
+
+    runner.stop();
+    expect(observedSignal!.aborted).toBe(true);
+    await new Promise((r) => setTimeout(r, 30));
+    expect(wsCreatedCount).toBe(0);
+    expect(runner.status.connected).toBe(false);
+  });
 });

@@ -733,4 +733,118 @@ describe("BotFeishuRunner (per-Bot isolated SDK WebSocket runner)", () => {
 
     expect(inbound).toHaveLength(0);
   });
+
+  test("6) non-allowlisted messages do not consume dedup slots", async () => {
+    const harness = createMockFeishuHarness();
+    let allowlist = ["ou_owner"];
+    const inbound: string[] = [];
+
+    const runner = new BotFeishuRunner({
+      botId: "bot-acl-dedup",
+      getCredentials: () => makeCreds("cli_acl_dedup"),
+      getAllowlist: () => allowlist,
+      mediaDir: path.join(tmpRoot, "bot-acl-dedup", "media"),
+      onInboundMessage: async (_sender, text) => {
+        inbound.push(text);
+      },
+      log: () => {},
+      logError: () => {},
+      sdkFactory: () => harness.bundle,
+    });
+
+    await runner.start();
+
+    // 1. Legitimate message enters dedup cache
+    const legitEvent = makeFeishuEvent({
+      messageId: "om_legit_keep",
+      senderOpenId: "ou_owner",
+      chatId: "oc_owner",
+      content: { text: "legit-once" },
+    });
+    await harness.emitRaw(legitEvent);
+    expect(inbound).toEqual(["legit-once"]);
+
+    // 2. Flood FEISHU_DEDUP_CAPACITY + 50 spam messages from non-allowlisted sender
+    for (let i = 0; i < FEISHU_DEDUP_CAPACITY + 50; i++) {
+      await harness.emitRaw(
+        makeFeishuEvent({
+          messageId: `om_spam_${i}`,
+          senderOpenId: "ou_spammer",
+          chatId: "oc_spam",
+          content: { text: `spam-${i}` },
+        }),
+      );
+    }
+
+    // 3. Replaying legitEvent must STILL be deduplicated (spam did not evict it!)
+    await harness.emitRaw(legitEvent);
+    expect(inbound).toEqual(["legit-once"]);
+
+    // 4. Previously blocked messageId was NOT stored in dedup cache; once allowlisted it passes
+    allowlist = ["ou_owner", "ou_spammer"];
+    await harness.emitRaw(
+      makeFeishuEvent({
+        messageId: "om_spam_0",
+        senderOpenId: "ou_spammer",
+        chatId: "oc_spam",
+        content: { text: "now-allowed" },
+      }),
+    );
+    expect(inbound).toEqual(["legit-once", "now-allowed"]);
+
+    await runner.stop();
+  });
+
+  test("7) stop() aborts sendImMessageWithRetry backoff without ghost retry and clears dedup cache", async () => {
+    const harness = createMockFeishuHarness();
+    const inbound: string[] = [];
+
+    const runner = new BotFeishuRunner({
+      botId: "bot-retry-stop",
+      getCredentials: () => makeCreds("cli_retry_stop"),
+      getAllowlist: () => [],
+      mediaDir: path.join(tmpRoot, "bot-retry-stop", "media"),
+      sendRetryDelayMs: 5_000,
+      onInboundMessage: async (_sender, text) => {
+        inbound.push(text);
+      },
+      log: () => {},
+      logError: () => {},
+      sdkFactory: () => harness.bundle,
+    });
+
+    await runner.start();
+
+    // Seed dedup cache with a message before stop()
+    const replayEv = makeFeishuEvent({
+      messageId: "om_before_stop",
+      senderOpenId: "ou_u1",
+      chatId: "oc_c1",
+      content: { text: "first-run" },
+    });
+    await harness.emitRaw(replayEv);
+    expect(inbound).toEqual(["first-run"]);
+
+    // Trigger transient network failure -> enters 5s retry sleep
+    harness.failNextSendWith(new Error("read ECONNRESET"));
+    const startedAt = Date.now();
+    const sendPromise = runner.sendText("must-not-ghost-retry", "ou_u1");
+
+    // Yield one macrotask so initial create() fails and enters sleepWithAbort
+    await new Promise((r) => setTimeout(r, 15));
+    await runner.stop();
+
+    await expect(sendPromise).rejects.toThrow("飞书通道已停止，取消重试发送");
+    const elapsed = Date.now() - startedAt;
+    expect(elapsed).toBeLessThan(1_000);
+    // Zero ghost messages delivered after stop()
+    expect(harness.sentMessages).toHaveLength(0);
+
+    // Restarting must see a cleared dedup cache (om_before_stop is accepted again)
+    await runner.start();
+    await harness.emitRaw(replayEv);
+    expect(inbound).toEqual(["first-run", "first-run"]);
+
+    await runner.stop();
+  });
 });

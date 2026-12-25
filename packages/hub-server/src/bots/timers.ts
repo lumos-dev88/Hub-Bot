@@ -15,8 +15,8 @@
  */
 
 import crypto from "node:crypto";
-import fs from "node:fs";
 import path from "node:path";
+import { readJsonSafeWithQuarantine, writeJsonAtomicSafe } from "../core/atomic-store.js";
 import { isLocked } from "../core/config.js";
 import { AppError } from "../core/http.js";
 import { createLogger } from "../core/logger.js";
@@ -34,6 +34,7 @@ import type {
 
 export const DEFAULT_TIMER_TICK_INTERVAL_MS = 15_000;
 export const DEFAULT_TIMER_EXPIRY_WINDOW_MS = 12 * 60 * 60 * 1000;
+export const DEFAULT_MAINTENANCE_TIMEOUT_MS = 15_000;
 const DAY_MS = 24 * 60 * 60 * 1000;
 
 const VALID_SCOPES = new Set<TimerScope>(["personal", "workspace"]);
@@ -49,31 +50,6 @@ const VALID_STATUSES = new Set<TimerStatus>([
 ]);
 
 const timersLogger = createLogger({ module: "timers" });
-
-function ensureDir(dir: string, mode = 0o700): void {
-  fs.mkdirSync(dir, { recursive: true, mode });
-}
-
-function writeJsonAtomic(filePath: string, data: unknown, mode = 0o600): void {
-  ensureDir(path.dirname(filePath), 0o700);
-  const tmp = `${filePath}.tmp.${process.pid}.${Date.now()}.${crypto.randomBytes(3).toString("hex")}`;
-  fs.writeFileSync(tmp, JSON.stringify(data, null, 2), { encoding: "utf-8", mode });
-  try {
-    fs.chmodSync(tmp, mode);
-  } catch {
-    // best-effort on non-POSIX
-  }
-  fs.renameSync(tmp, filePath);
-}
-
-function readJsonSafe<T>(filePath: string, fallback: T): T {
-  try {
-    if (!fs.existsSync(filePath)) return fallback;
-    return JSON.parse(fs.readFileSync(filePath, "utf-8")) as T;
-  } catch {
-    return fallback;
-  }
-}
 
 export interface TimerCallerContext {
   botId: string;
@@ -137,6 +113,7 @@ export interface TimerSchedulerOptions {
   hubDir: string;
   tickIntervalMs?: number;
   expiryWindowMs?: number;
+  maintenanceTimeoutMs?: number;
   now?: () => Date;
   isLocked?: () => boolean;
   getQuietHours?: () => QuietHoursConfig;
@@ -201,6 +178,7 @@ export class TimerScheduler {
   readonly timersFile: string;
   private readonly tickIntervalMs: number;
   private readonly expiryWindowMs: number;
+  private readonly maintenanceTimeoutMs: number;
   private readonly nowFn: () => Date;
   private readonly isLockedFn: () => boolean;
   private readonly getQuietHoursFn?: () => QuietHoursConfig;
@@ -216,12 +194,14 @@ export class TimerScheduler {
 
   private intervalHandle: ReturnType<typeof setInterval> | null = null;
   private tickInFlight = false;
+  private maintenanceInFlight = false;
 
   constructor(opts: TimerSchedulerOptions) {
     this.hubDir = opts.hubDir;
     this.timersFile = path.join(this.hubDir, "state", "timers.json");
     this.tickIntervalMs = Math.max(50, opts.tickIntervalMs ?? DEFAULT_TIMER_TICK_INTERVAL_MS);
     this.expiryWindowMs = Math.max(1_000, opts.expiryWindowMs ?? DEFAULT_TIMER_EXPIRY_WINDOW_MS);
+    this.maintenanceTimeoutMs = Math.max(10, opts.maintenanceTimeoutMs ?? DEFAULT_MAINTENANCE_TIMEOUT_MS);
     this.nowFn = opts.now ?? (() => new Date());
     this.isLockedFn = opts.isLocked ?? isLocked;
     this.getQuietHoursFn = opts.getQuietHours;
@@ -241,7 +221,10 @@ export class TimerScheduler {
   // ── Persistence Helpers ───────────────────────────────────────────────────
 
   private loadAll(): ScheduledTimerRecord[] {
-    const raw = readJsonSafe<unknown>(this.timersFile, []);
+    const raw = readJsonSafeWithQuarantine<unknown>(this.timersFile, [], {
+      validate: Array.isArray,
+      logger: timersLogger,
+    });
     if (!Array.isArray(raw)) return [];
     const out: ScheduledTimerRecord[] = [];
     for (const item of raw) {
@@ -283,7 +266,7 @@ export class TimerScheduler {
   }
 
   private saveAll(records: ScheduledTimerRecord[]): void {
-    writeJsonAtomic(this.timersFile, records, 0o600);
+    writeJsonAtomicSafe(this.timersFile, records, { fileMode: 0o600, logger: timersLogger });
   }
 
   private recoverInterruptedFiring(): void {
@@ -783,13 +766,7 @@ export class TimerScheduler {
     };
 
     try {
-      if (this.onTickMaintenanceFn) {
-        try {
-          await this.onTickMaintenanceFn();
-        } catch (err) {
-          timersLogger.error("定时调度器周期维护任务执行异常", { err });
-        }
-      }
+      await this.runTickMaintenanceSafely();
 
       const now = this.nowFn();
       const nowMs = now.getTime();
@@ -945,6 +922,58 @@ export class TimerScheduler {
       return report;
     } finally {
       this.tickInFlight = false;
+    }
+  }
+
+  private async runTickMaintenanceSafely(): Promise<void> {
+    if (!this.onTickMaintenanceFn) return;
+    if (this.maintenanceInFlight) {
+      timersLogger.warn("上一轮周期维护任务尚未结束，本轮跳过重复执行以保障定时触发", {
+        maintenanceTimeoutMs: this.maintenanceTimeoutMs,
+      });
+      return;
+    }
+
+    this.maintenanceInFlight = true;
+    let timedOut = false;
+    let timeoutHandle: ReturnType<typeof setTimeout> | null = null;
+
+    const maintenancePromise = Promise.resolve()
+      .then(() => this.onTickMaintenanceFn!())
+      .catch((err) => {
+        if (timedOut) {
+          timersLogger.error("定时调度器周期维护任务超时后发生异常", { err });
+        } else {
+          throw err;
+        }
+      })
+      .finally(() => {
+        this.maintenanceInFlight = false;
+      });
+
+    const timeoutPromise = new Promise<never>((_, reject) => {
+      timeoutHandle = setTimeout(() => {
+        timedOut = true;
+        reject(new Error(`onTickMaintenance timed out after ${this.maintenanceTimeoutMs}ms`));
+      }, this.maintenanceTimeoutMs);
+      timeoutHandle.unref?.();
+    });
+
+    try {
+      await Promise.race([maintenancePromise, timeoutPromise]);
+    } catch (err) {
+      if (timedOut) {
+        timersLogger.warn("定时调度器周期维护任务执行超时，已隔离并继续执行定时触发", {
+          maintenanceTimeoutMs: this.maintenanceTimeoutMs,
+          err,
+        });
+      } else {
+        timersLogger.error("定时调度器周期维护任务执行异常", { err });
+      }
+    } finally {
+      if (timeoutHandle !== null) {
+        clearTimeout(timeoutHandle);
+      }
     }
   }
 

@@ -16,6 +16,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { readJsonSafeWithQuarantine, writeJsonAtomicSafe } from "../core/atomic-store.js";
 import { AppError } from "../core/http.js";
 import { createLogger } from "../core/logger.js";
 import type {
@@ -95,31 +96,6 @@ const DEFAULT_STATUS_OPTIONS: readonly ProjectStatusOption[] = [
 ];
 
 const tablesLogger = createLogger({ module: "tables" });
-
-function ensureDir(dir: string, mode = 0o700): void {
-  fs.mkdirSync(dir, { recursive: true, mode });
-}
-
-function writeJsonAtomic(filePath: string, data: unknown, mode = 0o600): void {
-  ensureDir(path.dirname(filePath), 0o700);
-  const tmp = `${filePath}.tmp.${process.pid}.${Date.now()}.${crypto.randomBytes(3).toString("hex")}`;
-  fs.writeFileSync(tmp, JSON.stringify(data, null, 2), { encoding: "utf-8", mode });
-  try {
-    fs.chmodSync(tmp, mode);
-  } catch {
-    // best-effort on non-POSIX
-  }
-  fs.renameSync(tmp, filePath);
-}
-
-function readJsonSafe<T>(filePath: string, fallback: T): T {
-  try {
-    if (!fs.existsSync(filePath)) return fallback;
-    return JSON.parse(fs.readFileSync(filePath, "utf-8")) as T;
-  } catch {
-    return fallback;
-  }
-}
 
 function cloneTableSchema(schema: ProjectTableSchema): ProjectTableSchema {
   return {
@@ -440,7 +416,16 @@ export class ProjectTableStore {
 
   private loadWorkspaceData(workspaceId: string): WorkspaceTablesFileData {
     const filePath = this.tablesFilePath(workspaceId);
-    const raw = readJsonSafe<unknown>(filePath, null);
+    const raw = readJsonSafeWithQuarantine<unknown>(filePath, null, {
+      validate: (v) =>
+        v !== null &&
+        typeof v === "object" &&
+        !Array.isArray(v) &&
+        (v as { tables?: unknown }).tables !== null &&
+        typeof (v as { tables?: unknown }).tables === "object" &&
+        !Array.isArray((v as { tables?: unknown }).tables),
+      logger: tablesLogger,
+    });
     if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
       return { tables: {} };
     }
@@ -462,7 +447,7 @@ export class ProjectTableStore {
   }
 
   private saveWorkspaceData(workspaceId: string, data: WorkspaceTablesFileData): void {
-    writeJsonAtomic(this.tablesFilePath(workspaceId), data, 0o600);
+    writeJsonAtomicSafe(this.tablesFilePath(workspaceId), data, { fileMode: 0o600, logger: tablesLogger });
   }
 
   private validateStatusOptions(rawOptions: ProjectStatusOption[]): ProjectStatusOption[] {

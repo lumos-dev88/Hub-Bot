@@ -37,6 +37,7 @@ import type {
 const DEDUP_CAPACITY = 300;
 const DEFAULT_RECONNECT_BASE_MS = 2_000;
 const DEFAULT_RECONNECT_MAX_MS = 30_000;
+const DEFAULT_STABLE_CONNECTION_RESET_MS = 15_000;
 const WS_OPEN_STATE = 1;
 
 function decodeWsData(raw: unknown): string {
@@ -187,6 +188,7 @@ export class BotDingTalkRunner implements BotChannelRunner {
   private readonly createWebSocket: (url: string) => MinimalWebSocket;
   private readonly reconnectBaseDelayMs: number;
   private readonly reconnectMaxDelayMs: number;
+  private readonly stableConnectionResetMs: number;
   private readonly sendRetryDelayMs: number;
   private readonly now: () => number;
 
@@ -195,6 +197,8 @@ export class BotDingTalkRunner implements BotChannelRunner {
   private wsConnected = false;
   private loopRunning = false;
   private stopped = true;
+  private generation = 0;
+  private connectAbortController: AbortController | null = null;
   private lastError: string | undefined;
   private lastContext: DingTalkConversationContext | null = null;
   private readonly seenMsgIds = new Set<string>();
@@ -210,6 +214,8 @@ export class BotDingTalkRunner implements BotChannelRunner {
     this.createWebSocket = options.createWebSocket ?? ((url) => new WebSocket(url));
     this.reconnectBaseDelayMs = options.reconnectBaseDelayMs ?? DEFAULT_RECONNECT_BASE_MS;
     this.reconnectMaxDelayMs = options.reconnectMaxDelayMs ?? DEFAULT_RECONNECT_MAX_MS;
+    this.stableConnectionResetMs =
+      options.stableConnectionResetMs ?? DEFAULT_STABLE_CONNECTION_RESET_MS;
     this.sendRetryDelayMs = options.sendRetryDelayMs ?? SEND_RETRY_DELAY_MS;
     this.now = options.now ?? Date.now;
   }
@@ -239,15 +245,29 @@ export class BotDingTalkRunner implements BotChannelRunner {
       return;
     }
 
+    if (this.connectAbortController) {
+      this.connectAbortController.abort();
+      this.connectAbortController = null;
+    }
+
+    const gen = ++this.generation;
+    const ac = new AbortController();
+    this.connectAbortController = ac;
     this.stopped = false;
     this.lastError = undefined;
     this.loopRunning = true;
-    void this.connectionLoop();
+    void this.connectionLoop(gen, ac);
   }
 
   stop(): void {
     this.stopped = true;
+    this.generation++;
     this.wsConnected = false;
+    if (this.connectAbortController) {
+      const ac = this.connectAbortController;
+      this.connectAbortController = null;
+      ac.abort();
+    }
     if (this.wakeSleep) {
       const wake = this.wakeSleep;
       this.wakeSleep = null;
@@ -439,26 +459,29 @@ export class BotDingTalkRunner implements BotChannelRunner {
     return false;
   }
 
-  private async connectionLoop(): Promise<void> {
+  private isCurrentGeneration(gen: number, signal: AbortSignal): boolean {
+    return !this.stopped && gen === this.generation && !signal.aborted;
+  }
+
+  private async connectionLoop(gen: number, ac: AbortController): Promise<void> {
     let backoffMs = this.reconnectBaseDelayMs;
     this.log(`[bot:${this.botId}:dingtalk] 启动钉钉 Stream 长连接`);
 
-    while (!this.stopped) {
-      let openedDuringAttempt = false;
+    while (this.isCurrentGeneration(gen, ac.signal)) {
       try {
         const client = this.ensureClient();
-        const ticket = await client.openStreamConnection();
-        if (this.stopped) break;
+        const ticket = await client.openStreamConnection(ac.signal);
+        if (!this.isCurrentGeneration(gen, ac.signal)) break;
 
         const wsUrl = buildStreamWebSocketUrl(ticket);
-        openedDuringAttempt = await this.runWebSocketSession(wsUrl, client);
-        if (this.stopped) break;
+        const session = await this.runWebSocketSession(wsUrl, client, gen, ac.signal);
+        if (!this.isCurrentGeneration(gen, ac.signal)) break;
 
-        if (openedDuringAttempt) {
+        if (session.opened && session.aliveMs >= this.stableConnectionResetMs) {
           backoffMs = this.reconnectBaseDelayMs;
         }
       } catch (err) {
-        if (this.stopped) break;
+        if (!this.isCurrentGeneration(gen, ac.signal)) break;
         this.wsConnected = false;
         this.lastError = err instanceof Error ? err.message : String(err);
         this.logError(
@@ -466,40 +489,91 @@ export class BotDingTalkRunner implements BotChannelRunner {
         );
       }
 
-      if (this.stopped) break;
-      await this.sleep(backoffMs);
+      if (!this.isCurrentGeneration(gen, ac.signal)) break;
+      await this.sleep(backoffMs, ac.signal);
       backoffMs = Math.min(backoffMs * 2, this.reconnectMaxDelayMs);
     }
 
-    this.wsConnected = false;
-    this.loopRunning = false;
+    if (gen === this.generation) {
+      this.wsConnected = false;
+      this.loopRunning = false;
+      if (this.connectAbortController === ac) {
+        this.connectAbortController = null;
+      }
+    }
     this.log(`[bot:${this.botId}:dingtalk] 钉钉 Stream 长连接已停止`);
   }
 
-  private runWebSocketSession(wsUrl: string, client: DingTalkApiClient): Promise<boolean> {
-    return new Promise<boolean>((resolve, reject) => {
+  private runWebSocketSession(
+    wsUrl: string,
+    client: DingTalkApiClient,
+    gen: number,
+    signal: AbortSignal,
+  ): Promise<{ opened: boolean; aliveMs: number }> {
+    if (!this.isCurrentGeneration(gen, signal)) {
+      return Promise.resolve({ opened: false, aliveMs: 0 });
+    }
+
+    return new Promise<{ opened: boolean; aliveMs: number }>((resolve, reject) => {
       let settled = false;
       let opened = false;
+      let openedAt: number | null = null;
       const ws = this.createWebSocket(wsUrl);
+
+      if (!this.isCurrentGeneration(gen, signal)) {
+        try {
+          ws.close(1000, "runner_stopped");
+        } catch {
+          /* ignore close errors */
+        }
+        resolve({ opened: false, aliveMs: 0 });
+        return;
+      }
+
       this.activeWs = ws;
+
+      const onAbort = () => {
+        try {
+          ws.close(1000, "runner_stopped");
+        } catch {
+          /* ignore close errors */
+        }
+        finish();
+      };
 
       const finish = (err?: unknown) => {
         if (settled) return;
         settled = true;
+        signal.removeEventListener("abort", onAbort);
         if (this.activeWs === ws) {
           this.activeWs = null;
         }
-        this.wsConnected = false;
-        if (err !== undefined && !opened) {
+        if (gen === this.generation) {
+          this.wsConnected = false;
+        }
+        const aliveMs = opened && openedAt !== null ? Math.max(0, this.now() - openedAt) : 0;
+        if (err !== undefined && !opened && !signal.aborted) {
           reject(err instanceof Error ? err : new Error(String(err)));
         } else {
-          resolve(opened);
+          resolve({ opened, aliveMs });
         }
       };
 
+      signal.addEventListener("abort", onAbort, { once: true });
+
       const markOpen = () => {
-        if (opened || this.stopped) return;
+        if (!this.isCurrentGeneration(gen, signal)) {
+          try {
+            ws.close(1000, "runner_stopped");
+          } catch {
+            /* ignore close errors */
+          }
+          finish();
+          return;
+        }
+        if (opened) return;
         opened = true;
+        openedAt = this.now();
         this.wsConnected = true;
         this.lastError = undefined;
         this.log(`[bot:${this.botId}:dingtalk] Stream WebSocket 已连接`);
@@ -510,7 +584,7 @@ export class BotDingTalkRunner implements BotChannelRunner {
       });
 
       ws.addEventListener("message", (event) => {
-        if (this.stopped) return;
+        if (!this.isCurrentGeneration(gen, signal)) return;
         const rawText = decodeWsData(event.data);
         this.handleStreamFrameRaw(ws, rawText, client, () => {
           // Server requested graceful disconnect -> close active socket & resolve loop for re-ticket
@@ -530,14 +604,16 @@ export class BotDingTalkRunner implements BotChannelRunner {
             : typeof (event as { message?: unknown })?.message === "string"
               ? (event as { message: string }).message
               : "WebSocket error";
-        this.lastError = errMsg;
+        if (gen === this.generation) {
+          this.lastError = errMsg;
+        }
         if (!opened) {
           finish(new Error(errMsg));
         }
       });
 
       ws.addEventListener("close", (event) => {
-        if (!this.stopped) {
+        if (this.isCurrentGeneration(gen, signal)) {
           this.log(
             `[bot:${this.botId}:dingtalk] Stream WebSocket 已断开 (code=${event?.code ?? 0})`,
           );
@@ -729,20 +805,20 @@ export class BotDingTalkRunner implements BotChannelRunner {
     await client.sendProactiveMarkdown(target, replyText, "回复");
   }
 
-  private sleep(ms: number): Promise<void> {
-    if (ms <= 0 || this.stopped) return Promise.resolve();
+  private sleep(ms: number, signal?: AbortSignal): Promise<void> {
+    if (ms <= 0 || this.stopped || signal?.aborted) return Promise.resolve();
     return new Promise<void>((resolve) => {
-      const timer = setTimeout(() => {
-        if (this.wakeSleep === wake) {
+      const done = () => {
+        clearTimeout(timer);
+        signal?.removeEventListener("abort", done);
+        if (this.wakeSleep === done) {
           this.wakeSleep = null;
         }
         resolve();
-      }, ms);
-      const wake = () => {
-        clearTimeout(timer);
-        resolve();
       };
-      this.wakeSleep = wake;
+      const timer = setTimeout(done, ms);
+      this.wakeSleep = done;
+      signal?.addEventListener("abort", done, { once: true });
     });
   }
 }

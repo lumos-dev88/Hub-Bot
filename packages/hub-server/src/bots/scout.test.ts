@@ -1,10 +1,11 @@
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, spyOn } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { AppError } from "../core/http.js";
 import { ScoutConfigStore, type ScoutProviderConfig } from "./scout-config.js";
 import {
+  DEFAULT_MAX_BUSY_MS,
   ScoutBatchTracker,
   ScoutGateRegistry,
   ScoutLeasePool,
@@ -21,6 +22,7 @@ import {
   resolveScoutPath,
   type ScoutFetchLike,
 } from "./scout-runner.js";
+import { ScoutService } from "./scout.js";
 
 const tempDirs: string[] = [];
 
@@ -671,5 +673,401 @@ describe("ScoutRunner & Sandbox — realpath symlink defense, 4 read tools, prom
     });
     expect(probeOk.ok).toBe(true);
     expect(probeOk.modelIds).toEqual(["deepseek-v4"]);
+  });
+});
+
+describe("P0-3 — Response body timeout race, retry time budget, zombie busy eviction, workspace timer cleanup & stop()", () => {
+  const testProvider: ScoutProviderConfig = {
+    name: "home",
+    baseUrl: "http://127.0.0.1:9999/v1",
+    apiKey: "sk-test-secret-key",
+    defaultModel: "deepseek-v4",
+    models: [{ id: "deepseek-v4" }],
+    localOnly: true,
+  };
+
+  it("aborts hung 200 OK body streams within timeout, cancels body, and releases gate + lease for subsequent ScoutService tasks", async () => {
+    const hubDir = makeTempDir("hub-scout-p03-hub-");
+    const repoDir = makeTempDir("hub-scout-p03-repo-");
+    fs.writeFileSync(path.join(repoDir, "a.ts"), "export const a = 1;\n");
+
+    let fetchCalls = 0;
+    let bodyCancelCalled = false;
+
+    const mockFetch: ScoutFetchLike = async () => {
+      fetchCalls++;
+      if (fetchCalls === 1) {
+        // 200 OK headers immediately, but body never resolves (simulating stalled stream / mock Response)
+        const hungResponse = {
+          ok: true,
+          status: 200,
+          body: {
+            cancel: async () => {
+              bodyCancelCalled = true;
+            },
+          },
+          json: () => new Promise<never>(() => {}),
+          text: () => new Promise<never>(() => {}),
+        } as unknown as Response;
+        return hungResponse;
+      }
+      return Response.json({
+        choices: [{ message: { role: "assistant", content: "recovered-ok" } }],
+        usage: { prompt_tokens: 100, completion_tokens: 20 },
+      });
+    };
+
+    const service = new ScoutService({
+      hubDir,
+      scoutReposDir: makeTempDir("hub-scout-p03-repos-"),
+      fetchImpl: mockFetch,
+      retryBaseDelayMs: 10,
+      requestTimeoutMs: 150,
+      disableRg: true,
+      isLocked: () => false,
+    });
+
+    try {
+      service.saveConfig({
+        enabled: true,
+        maxConcurrency: 1,
+        maxSessions: 1,
+        providers: [testProvider],
+      });
+
+      const started = Date.now();
+      const failedBatch = await service.runScout({
+        callerBotId: "bot-1",
+        workspaceId: "ws-a",
+        allowedRoots: [repoDir],
+        task: "check hung body",
+        keepAlive: true,
+        waitMs: 5_000,
+      });
+      const elapsed = Date.now() - started;
+
+      expect(elapsed).toBeLessThan(600);
+      expect(fetchCalls).toBe(1);
+      expect(bodyCancelCalled).toBe(true);
+      expect(failedBatch.status).toBe("completed");
+      expect(failedBatch.items[0]!.status).toBe("error");
+      expect(failedBatch.items[0]!.error).toContain("超时");
+
+      // Both semaphore slot and newly created warm lease MUST be released
+      expect(service.gates.stats().global).toEqual({ max: 1, running: 0, queued: 0, free: 1 });
+      expect(service.leases.listLeases()).toHaveLength(0);
+
+      // Subsequent task immediately acquires the single gate slot & lease slot and succeeds
+      const okBatch = await service.runScout({
+        callerBotId: "bot-1",
+        workspaceId: "ws-a",
+        allowedRoots: [repoDir],
+        task: "next task after hung body",
+        keepAlive: true,
+        waitMs: 5_000,
+      });
+      expect(okBatch.status).toBe("completed");
+      expect(okBatch.items[0]!.status).toBe("ok");
+      expect(okBatch.items[0]!.summary).toBe("recovered-ok");
+      expect(service.gates.stats().global.free).toBe(1);
+      expect(service.leases.listLeases()).toHaveLength(1);
+      expect(service.leases.listLeases()[0]!.state).toBe("held_idle");
+    } finally {
+      service.stop();
+    }
+  });
+
+  it("probeProvider returns unreachable quickly when upstream sends 200 OK or 502 headers then hangs on body", async () => {
+    let cancelCount = 0;
+    const makeHungResponse = (status: number): Response =>
+      ({
+        ok: status >= 200 && status < 300,
+        status,
+        body: {
+          cancel: async () => {
+            cancelCount++;
+          },
+        },
+        json: () => new Promise<never>(() => {}),
+        text: () => new Promise<never>(() => {}),
+      }) as unknown as Response;
+
+    const t1 = Date.now();
+    const res200 = await probeProvider(testProvider, 120, async () => makeHungResponse(200));
+    expect(Date.now() - t1).toBeLessThan(500);
+    expect(res200.ok).toBe(false);
+    expect(res200.error).toContain("超时");
+
+    const t2 = Date.now();
+    const res502 = await probeProvider(testProvider, 120, async () => makeHungResponse(502));
+    expect(Date.now() - t2).toBeLessThan(500);
+    expect(res502.ok).toBe(false);
+    expect(res502.error).toContain("超时");
+    expect(cancelCount).toBe(2);
+
+    // Also test a real ReadableStream that never closes on 200 OK
+    const t3 = Date.now();
+    const resStream = await probeProvider(testProvider, 120, async () => {
+      const stream = new ReadableStream({
+        start() {
+          // intentionally never enqueues or closes
+        },
+      });
+      return new Response(stream, { status: 200, headers: { "Content-Type": "application/json" } });
+    });
+    expect(Date.now() - t3).toBeLessThan(500);
+    expect(resStream.ok).toBe(false);
+    expect(resStream.error).toContain("超时");
+  });
+
+  it("bounds total retry time budget and does NOT multiply timeout errors by 3x", async () => {
+    const repoDir = makeTempDir("hub-scout-p03-budget-");
+    fs.writeFileSync(path.join(repoDir, "x.ts"), "export const x = 1;\n");
+
+    // Case 1: Pure timeout on first attempt -> 1 attempt only, NOT retried 3x
+    let hungAttempts = 0;
+    const runnerHung = new ScoutRunner({
+      retryBaseDelayMs: 10,
+      fetchImpl: async (_url, init) => {
+        hungAttempts++;
+        return await new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () => reject(init.signal?.reason ?? new Error("aborted")), {
+            once: true,
+          });
+        });
+      },
+    });
+
+    const startHung = Date.now();
+    let hungErr: unknown;
+    try {
+      await runnerHung.runTask({
+        prompt: "timeout once",
+        provider: testProvider,
+        modelId: "deepseek-v4",
+        laneId: "lane-t1",
+        allowedRoots: [repoDir],
+        requestTimeoutMs: 120,
+      });
+    } catch (err) {
+      hungErr = err;
+    }
+    const elapsedHung = Date.now() - startHung;
+    expect(hungAttempts).toBe(1);
+    expect(elapsedHung).toBeLessThan(350);
+    expect(hungErr).toBeInstanceOf(AppError);
+    expect((hungErr as AppError).status).toBe(504);
+    expect((hungErr as AppError).message).toContain("超时");
+
+    // Case 2: Attempt 1 returns 503 after 60ms, attempt 2 hangs -> shrunk to remaining budget (~120ms), total ~180ms (never 3x)
+    let mixedAttempts = 0;
+    const runnerMixed = new ScoutRunner({
+      retryBaseDelayMs: 15,
+      fetchImpl: async (_url, init) => {
+        mixedAttempts++;
+        if (mixedAttempts === 1) {
+          await new Promise((r) => setTimeout(r, 60));
+          return new Response("transient 503", { status: 503 });
+        }
+        return await new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () => reject(init.signal?.reason ?? new Error("aborted")), {
+            once: true,
+          });
+        });
+      },
+    });
+
+    const startMixed = Date.now();
+    let mixedErr: unknown;
+    try {
+      await runnerMixed.runTask({
+        prompt: "503 then hang",
+        provider: testProvider,
+        modelId: "deepseek-v4",
+        laneId: "lane-t2",
+        allowedRoots: [repoDir],
+        requestTimeoutMs: 180,
+      });
+    } catch (err) {
+      mixedErr = err;
+    }
+    const elapsedMixed = Date.now() - startMixed;
+    expect(mixedAttempts).toBe(2);
+    expect(elapsedMixed).toBeLessThan(400);
+    expect(mixedErr).toBeInstanceOf(AppError);
+    expect((mixedErr as AppError).status).toBe(504);
+    expect((mixedErr as AppError).message).toContain("超时");
+  });
+
+  it("evicts zombie busy leases exceeding maxBusyMs during sweepExpired and frees pool slots consistently", () => {
+    expect(DEFAULT_MAX_BUSY_MS).toBe(10 * 60 * 1000);
+
+    const workDir = makeTempDir("hub-scout-p03-busy-");
+    let nowMs = 5_000_000;
+    const pool = new ScoutLeasePool({
+      maxSessions: 1,
+      defaultIdleTtlMs: 60_000,
+      maxBusyMs: 500,
+      sweeperIntervalMs: 0,
+      now: () => nowMs,
+    });
+
+    try {
+      const zombie = pool.createLease({
+        ownerBotId: "bot-z",
+        workspaceId: "ws-z",
+        workingDir: workDir,
+        provider: "home",
+        model: "m1",
+        warnTokens: 100,
+        maxTokens: 200,
+      });
+      expect(zombie.busySince).toBe(5_000_000);
+
+      // Before maxBusyMs: NOT evicted and pool remains full (409 CONFLICT)
+      nowMs += 400;
+      expect(pool.sweepExpired()).toBe(0);
+      expect(() =>
+        pool.createLease({
+          ownerBotId: "bot-new",
+          workspaceId: "ws-z",
+          workingDir: workDir,
+          provider: "home",
+          model: "m1",
+          warnTokens: 100,
+          maxTokens: 200,
+        }),
+      ).toThrow(AppError);
+
+      // At/after maxBusyMs: zombie busy lease is forcefully evicted and recorded with reason "busy_timeout"
+      nowMs += 100;
+      expect(pool.sweepExpired()).toBe(1);
+      expect(pool.listLeases()).toHaveLength(0);
+      expect(pool.getEvictionInfo(zombie.leaseId)?.reason).toBe("busy_timeout");
+
+      // Attempting to renew the evicted zombie lease yields 409 LEASE_EVICTED
+      let evictedErr: unknown;
+      try {
+        pool.acquireExistingLease({
+          leaseId: zombie.leaseId,
+          callerBotId: "bot-z",
+          workspaceId: "ws-z",
+          workingDir: workDir,
+          provider: "home",
+          model: "m1",
+        });
+      } catch (err) {
+        evictedErr = err;
+      }
+      expect(evictedErr).toBeInstanceOf(AppError);
+      expect((evictedErr as AppError).status).toBe(409);
+      expect((evictedErr as AppError).code).toBe("LEASE_EVICTED");
+
+      // Pool slot is freed: new lease succeeds and reuses lane-1
+      const fresh = pool.createLease({
+        ownerBotId: "bot-new",
+        workspaceId: "ws-z",
+        workingDir: workDir,
+        provider: "home",
+        model: "m1",
+        warnTokens: 100,
+        maxTokens: 200,
+      });
+      expect(fresh.laneId).toBe("lane-1");
+      expect(fresh.busySince).toBe(nowMs);
+
+      // Late markIdle on evicted zombie lease safely no-ops without corrupting fresh lease
+      expect(pool.markIdle(zombie.leaseId, { lastPrompt: 99 })).toBeNull();
+      expect(pool.listLeases()).toHaveLength(1);
+      expect(pool.listLeases()[0]!.leaseId).toBe(fresh.leaseId);
+
+      // Normal markIdle clears busySince; subsequent acquireExistingLease resets busySince
+      nowMs += 50;
+      const idleFresh = pool.markIdle(fresh.leaseId, { lastPrompt: 10 });
+      expect(idleFresh?.busySince).toBeUndefined();
+      nowMs += 300;
+      const reacquired = pool.acquireExistingLease({
+        leaseId: fresh.leaseId,
+        callerBotId: "bot-new",
+        workspaceId: "ws-z",
+        workingDir: workDir,
+        provider: "home",
+        model: "m1",
+      });
+      expect(reacquired.busySince).toBe(nowMs);
+      // 450ms later (< 500ms since re-acquire) still alive
+      nowMs += 450;
+      expect(pool.sweepExpired()).toBe(0);
+      // 50ms later (>= 500ms since re-acquire) evicted
+      nowMs += 50;
+      expect(pool.sweepExpired()).toBe(1);
+      expect(pool.getEvictionInfo(fresh.leaseId)?.reason).toBe("busy_timeout");
+    } finally {
+      pool.stop();
+    }
+  });
+
+  it("cancelByWorkspace clears coalesceTimers and suppresses delayed wake callback while preserving other workspaces", async () => {
+    const callbacks: Array<{ botId: string; batchIds: string[] }> = [];
+    const tracker = new ScoutBatchTracker({
+      coalesceWindowMs: 60,
+      onBatchesReady: (botId, batches: ScoutBatchSnapshot[]) => {
+        callbacks.push({ botId, batchIds: batches.map((b) => b.batchId) });
+      },
+    });
+
+    const clearTimeoutSpy = spyOn(globalThis, "clearTimeout");
+    try {
+      // bot-1 has only a ws-del batch in the coalesce window -> timer MUST be cleared
+      const bDelOnly = tracker.createBatch({ ownerBotId: "bot-1", workspaceId: "ws-del", total: 1 });
+      await tracker.waitBatch(bDelOnly.batchId, 0);
+      tracker.recordItemResult(bDelOnly.batchId, 0, { status: "ok", summary: "del-1" });
+
+      // bot-2 has one batch in ws-del and one in ws-keep -> ws-del cancelled, ws-keep still delivered
+      const bMixedDel = tracker.createBatch({ ownerBotId: "bot-2", workspaceId: "ws-del", total: 1 });
+      const bMixedKeep = tracker.createBatch({ ownerBotId: "bot-2", workspaceId: "ws-keep", total: 1 });
+      await tracker.waitBatch(bMixedDel.batchId, 0);
+      await tracker.waitBatch(bMixedKeep.batchId, 0);
+      tracker.recordItemResult(bMixedDel.batchId, 0, { status: "ok", summary: "del-2" });
+      tracker.recordItemResult(bMixedKeep.batchId, 0, { status: "ok", summary: "keep-2" });
+
+      const callsBefore = clearTimeoutSpy.mock.calls.length;
+      tracker.cancelByWorkspace("ws-del");
+      // bot-1's coalesce timer was explicitly cleared via clearTimeout
+      expect(clearTimeoutSpy.mock.calls.length).toBeGreaterThan(callsBefore);
+
+      await new Promise((r) => setTimeout(r, 120));
+      expect(callbacks.some((c) => c.botId === "bot-1")).toBe(false);
+      expect(callbacks).toEqual([{ botId: "bot-2", batchIds: [bMixedKeep.batchId] }]);
+    } finally {
+      clearTimeoutSpy.mockRestore();
+      tracker.stop();
+    }
+  });
+
+  it("stop() immediately resolves pending waitBatch promises and marks running batches cancelled", async () => {
+    const tracker = new ScoutBatchTracker({ coalesceWindowMs: 50 });
+
+    const b1 = tracker.createBatch({ ownerBotId: "bot-stop-1", workspaceId: "ws-a", total: 2 });
+    const b2 = tracker.createBatch({ ownerBotId: "bot-stop-2", workspaceId: "ws-b", total: 1 });
+
+    const started = Date.now();
+    const wait1 = tracker.waitBatch(b1.batchId, 30_000);
+    const wait2 = tracker.waitBatch(b2.batchId, 30_000);
+
+    setTimeout(() => {
+      tracker.stop();
+    }, 25);
+
+    const [snap1, snap2] = await Promise.all([wait1, wait2]);
+    const elapsed = Date.now() - started;
+
+    expect(elapsed).toBeLessThan(500);
+    expect(b1.controller.signal.aborted).toBe(true);
+    expect(b2.controller.signal.aborted).toBe(true);
+    expect(snap1.status).toBe("cancelled");
+    expect(snap1.items.every((item) => item.status === "cancelled")).toBe(true);
+    expect(snap2.status).toBe("cancelled");
+    expect(snap2.items[0]!.status).toBe("cancelled");
   });
 });

@@ -203,10 +203,13 @@ export type ScoutLeaseState = "busy" | "held_idle";
 export type ScoutEvictionReason =
   | "lru"
   | "ttl"
+  | "busy_timeout"
   | "released"
   | "over_budget"
   | "bot_stopped"
   | "workspace_deleted";
+
+export const DEFAULT_MAX_BUSY_MS = 10 * 60 * 1000;
 
 export interface ScoutToolCallMessage {
   id: string;
@@ -242,6 +245,7 @@ export interface ScoutLeaseEntry {
   idleTtlMs: number;
   createdAt: number;
   lastUsedAt: number;
+  busySince?: number;
   taskCount: number;
 }
 
@@ -261,12 +265,14 @@ export interface ScoutLeaseSummary {
   idleTtlMs: number;
   createdAt: number;
   lastUsedAt: number;
+  busySince?: number;
   taskCount: number;
 }
 
 export interface ScoutLeasePoolOptions {
   maxSessions?: number;
   defaultIdleTtlMs?: number;
+  maxBusyMs?: number;
   sweeperIntervalMs?: number;
   maxEvictedHistory?: number;
   now?: () => number;
@@ -284,6 +290,7 @@ function canonicalizeDir(dir: string): string {
 export class ScoutLeasePool {
   private maxSessions: number;
   private defaultIdleTtlMs: number;
+  private maxBusyMs: number;
   private readonly maxEvictedHistory: number;
   private readonly nowFn: () => number;
   private readonly leases = new Map<string, ScoutLeaseEntry>();
@@ -293,6 +300,7 @@ export class ScoutLeasePool {
   constructor(opts: ScoutLeasePoolOptions = {}) {
     this.maxSessions = Math.max(1, Math.floor(opts.maxSessions ?? 8));
     this.defaultIdleTtlMs = Math.max(1_000, Math.floor(opts.defaultIdleTtlMs ?? 180_000));
+    this.maxBusyMs = Math.max(1, Math.floor(opts.maxBusyMs ?? DEFAULT_MAX_BUSY_MS));
     this.maxEvictedHistory = Math.max(16, Math.floor(opts.maxEvictedHistory ?? 200));
     this.nowFn = opts.now ?? (() => Date.now());
 
@@ -302,12 +310,15 @@ export class ScoutLeasePool {
     }
   }
 
-  configure(opts: { maxSessions?: number; defaultIdleTtlMs?: number }): void {
+  configure(opts: { maxSessions?: number; defaultIdleTtlMs?: number; maxBusyMs?: number }): void {
     if (opts.maxSessions !== undefined) {
       this.maxSessions = Math.max(1, Math.floor(opts.maxSessions));
     }
     if (opts.defaultIdleTtlMs !== undefined) {
       this.defaultIdleTtlMs = Math.max(1_000, Math.floor(opts.defaultIdleTtlMs));
+    }
+    if (opts.maxBusyMs !== undefined) {
+      this.maxBusyMs = Math.max(1, Math.floor(opts.maxBusyMs));
     }
   }
 
@@ -350,18 +361,37 @@ export class ScoutLeasePool {
 
   sweepExpired(): number {
     const now = this.nowFn();
-    let evicted = 0;
+    let idleEvicted = 0;
+    let busyEvicted = 0;
     for (const [leaseId, entry] of [...this.leases.entries()]) {
       if (entry.state === "held_idle" && now - entry.lastUsedAt >= entry.idleTtlMs) {
         this.leases.delete(leaseId);
         this.recordEviction(leaseId, "ttl");
-        evicted++;
+        idleEvicted++;
+      } else if (
+        entry.state === "busy" &&
+        now - (entry.busySince ?? entry.lastUsedAt) >= this.maxBusyMs
+      ) {
+        const busyDurationMs = now - (entry.busySince ?? entry.lastUsedAt);
+        this.leases.delete(leaseId);
+        this.recordEviction(leaseId, "busy_timeout");
+        busyEvicted++;
+        scoutLogger.warn("检测到超长 busy 僵尸快筛租约，已强制兜底回收", {
+          leaseId,
+          laneId: entry.laneId,
+          ownerBotId: entry.ownerBotId,
+          workspaceId: entry.workspaceId,
+          provider: entry.provider,
+          model: entry.model,
+          busyDurationMs,
+          maxBusyMs: this.maxBusyMs,
+        });
       }
     }
-    if (evicted > 0) {
-      scoutLogger.debug("已按 Idle TTL 回收闲置快筛租约", { evicted });
+    if (idleEvicted > 0) {
+      scoutLogger.debug("已按 Idle TTL 回收闲置快筛租约", { evicted: idleEvicted });
     }
-    return evicted;
+    return idleEvicted + busyEvicted;
   }
 
   createLease(params: {
@@ -420,6 +450,7 @@ export class ScoutLeasePool {
       idleTtlMs: params.idleTtlMs ?? this.defaultIdleTtlMs,
       createdAt: now,
       lastUsedAt: now,
+      busySince: now,
       taskCount: 0,
     };
     this.leases.set(entry.leaseId, entry);
@@ -483,8 +514,10 @@ export class ScoutLeasePool {
       );
     }
 
+    const now = this.nowFn();
     entry.state = "busy";
-    entry.lastUsedAt = this.nowFn();
+    entry.busySince = now;
+    entry.lastUsedAt = now;
     return entry;
   }
 
@@ -508,6 +541,7 @@ export class ScoutLeasePool {
       entry.taskCount++;
     }
     entry.state = "held_idle";
+    entry.busySince = undefined;
     entry.lastUsedAt = this.nowFn();
     return entry;
   }
@@ -590,6 +624,7 @@ export class ScoutLeasePool {
         idleTtlMs: entry.idleTtlMs,
         createdAt: entry.createdAt,
         lastUsedAt: entry.lastUsedAt,
+        ...(entry.busySince !== undefined ? { busySince: entry.busySince } : {}),
         taskCount: entry.taskCount,
       });
     }
@@ -839,6 +874,20 @@ export class ScoutBatchTracker {
     return cloneSnapshot(batch);
   }
 
+  private removePendingWake(ownerBotId: string, batchId: string): void {
+    const pending = this.pendingWakeByBot.get(ownerBotId);
+    if (!pending) return;
+    pending.delete(batchId);
+    if (pending.size === 0) {
+      this.pendingWakeByBot.delete(ownerBotId);
+      const timer = this.coalesceTimers.get(ownerBotId);
+      if (timer) {
+        clearTimeout(timer);
+        this.coalesceTimers.delete(ownerBotId);
+      }
+    }
+  }
+
   cancelBatch(batchId: string, callerBotId?: string, workspaceId?: string): ScoutBatchSnapshot {
     const batch = this.batches.get(batchId.trim());
     if (!batch) {
@@ -867,17 +916,21 @@ export class ScoutBatchTracker {
       batch.delivered = true;
     }
 
-    // Suppress any pending coalesced wake for this batch
-    this.pendingWakeByBot.get(batch.ownerBotId)?.delete(batch.batchId);
+    // Suppress any pending coalesced wake for this batch and clear idle timer
+    this.removePendingWake(batch.ownerBotId, batch.batchId);
     return cloneSnapshot(batch);
   }
 
   cancelByBot(botId: string): number {
     let count = 0;
     for (const batch of this.batches.values()) {
-      if (batch.ownerBotId === botId && batch.status === "running") {
+      if (batch.ownerBotId !== botId) continue;
+      if (batch.status === "running") {
         this.cancelBatch(batch.batchId);
         count++;
+      } else if (!batch.delivered) {
+        batch.status = "cancelled";
+        batch.delivered = true;
       }
     }
     const timer = this.coalesceTimers.get(botId);
@@ -891,8 +944,10 @@ export class ScoutBatchTracker {
 
   cancelByWorkspace(workspaceId: string): number {
     let count = 0;
+    const affectedBots = new Set<string>();
     for (const batch of this.batches.values()) {
       if (batch.workspaceId !== workspaceId) continue;
+      affectedBots.add(batch.ownerBotId);
       if (batch.status === "running") {
         this.cancelBatch(batch.batchId);
         count++;
@@ -900,7 +955,20 @@ export class ScoutBatchTracker {
         // Suppress any completed batch still sitting in the 300ms coalesce window
         batch.status = "cancelled";
         batch.delivered = true;
-        this.pendingWakeByBot.get(batch.ownerBotId)?.delete(batch.batchId);
+        this.removePendingWake(batch.ownerBotId, batch.batchId);
+      } else {
+        this.removePendingWake(batch.ownerBotId, batch.batchId);
+      }
+    }
+    for (const botId of affectedBots) {
+      const pending = this.pendingWakeByBot.get(botId);
+      if (!pending || pending.size === 0) {
+        this.pendingWakeByBot.delete(botId);
+        const timer = this.coalesceTimers.get(botId);
+        if (timer) {
+          clearTimeout(timer);
+          this.coalesceTimers.delete(botId);
+        }
       }
     }
     return count;
@@ -938,9 +1006,21 @@ export class ScoutBatchTracker {
     }
     this.coalesceTimers.clear();
     this.pendingWakeByBot.clear();
+    const now = this.nowFn();
     for (const batch of this.batches.values()) {
       if (batch.status === "running") {
+        batch.status = "cancelled";
+        batch.finishedAt = now;
+        batch.delivered = true;
+        for (const item of batch.items) {
+          if (item.status === "pending") {
+            item.status = "cancelled";
+          }
+        }
         batch.controller.abort();
+        batch.resolveAllDone();
+      } else if (!batch.delivered) {
+        batch.delivered = true;
       }
     }
   }

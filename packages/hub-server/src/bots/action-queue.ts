@@ -14,6 +14,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { readJsonSafeWithQuarantine, writeJsonAtomicSafe } from "../core/atomic-store.js";
 import { isLocked } from "../core/config.js";
 import { AppError } from "../core/http.js";
 import { createLogger } from "../core/logger.js";
@@ -35,31 +36,6 @@ const VALID_REPLY_CHANNELS = new Set<ActionItemReplyChannel>(["desktop", "wechat
 const MAX_QUICK_REPLIES = 8;
 
 const actionsLogger = createLogger({ module: "actions" });
-
-function ensureDir(dir: string, mode = 0o700): void {
-  fs.mkdirSync(dir, { recursive: true, mode });
-}
-
-function writeJsonAtomic(filePath: string, data: unknown, mode = 0o600): void {
-  ensureDir(path.dirname(filePath), 0o700);
-  const tmp = `${filePath}.tmp.${process.pid}.${Date.now()}.${crypto.randomBytes(3).toString("hex")}`;
-  fs.writeFileSync(tmp, JSON.stringify(data, null, 2), { encoding: "utf-8", mode });
-  try {
-    fs.chmodSync(tmp, mode);
-  } catch {
-    // best-effort on non-POSIX
-  }
-  fs.renameSync(tmp, filePath);
-}
-
-function readJsonSafe<T>(filePath: string, fallback: T): T {
-  try {
-    if (!fs.existsSync(filePath)) return fallback;
-    return JSON.parse(fs.readFileSync(filePath, "utf-8")) as T;
-  } catch {
-    return fallback;
-  }
-}
 
 export interface PushActionItemInput {
   workspaceId: string;
@@ -229,7 +205,10 @@ export class ActionQueueStore {
 
   private loadWorkspaceItems(workspaceId: string): ActionItemRecord[] {
     const file = this.actionsFile(workspaceId);
-    const raw = readJsonSafe<unknown>(file, []);
+    const raw = readJsonSafeWithQuarantine<unknown>(file, [], {
+      validate: Array.isArray,
+      logger: actionsLogger,
+    });
     if (!Array.isArray(raw)) return [];
     const out: ActionItemRecord[] = [];
     for (const entry of raw) {
@@ -294,7 +273,7 @@ export class ActionQueueStore {
   }
 
   private saveWorkspaceItems(workspaceId: string, items: ActionItemRecord[]): void {
-    writeJsonAtomic(this.actionsFile(workspaceId), items, 0o600);
+    writeJsonAtomicSafe(this.actionsFile(workspaceId), items, { fileMode: 0o600, logger: actionsLogger });
   }
 
   private locateAction(

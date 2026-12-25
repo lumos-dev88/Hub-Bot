@@ -9,7 +9,9 @@ import { BotRuntimeManager } from "./manager.js";
 import { BotStore } from "./store.js";
 import {
   consumePendingPostRestartHook,
+  pollHealth,
   requestHubRestart,
+  runWatchdog,
   type LastRestartRecord,
 } from "./hub-restart.js";
 import type { BotAgentAdapter, BotStreamEvent } from "./types.js";
@@ -506,5 +508,190 @@ describe("restart_hub MCP tool & watchdog", () => {
 
     expect(consumePendingPostRestartHook(hubDir, 120_000)).toBeNull();
     expect(fs.existsSync(path.join(hubDir, ".pending-post-restart.json"))).toBe(false);
+  });
+
+  it("enforces atomic wx lock exclusivity for active live PID and reclaims confirmed dead PID locks", () => {
+    const hubDir = makeTempDir("forge-restart-lock-wx-");
+    const lockPath = path.join(hubDir, "restart.lock.json");
+
+    // 1. Live process holding inProgress lock -> must reject concurrent restart
+    fs.writeFileSync(
+      lockPath,
+      JSON.stringify({
+        inProgress: true,
+        jobId: "rst-live-1",
+        pid: process.pid,
+        reason: "active restart",
+        startedAt: Date.now(),
+      }),
+      { mode: 0o600 },
+    );
+
+    const rejected = requestHubRestart({
+      confirm: true,
+      reason: "concurrent attempt",
+      hubDir,
+      useLaunchd: false,
+      enableWechatFallbackScript: false,
+      spawnImpl: (() => ({ unref() {} })) as unknown as typeof spawn,
+    });
+    expect(rejected.accepted).toBe(false);
+    expect(rejected.message).toContain("已有重启任务正在进行中");
+
+    // 2. Dead PID lock -> atomically reclaimed and new restart accepted
+    fs.writeFileSync(
+      lockPath,
+      JSON.stringify({
+        inProgress: true,
+        jobId: "rst-dead-1",
+        pid: 999999999,
+        reason: "crashed watchdog",
+        startedAt: Date.now() - 120_000,
+      }),
+      { mode: 0o600 },
+    );
+
+    let spawnCalls = 0;
+    const accepted = requestHubRestart({
+      confirm: true,
+      reason: "reclaim dead lock",
+      hubDir,
+      useLaunchd: false,
+      enableWechatFallbackScript: false,
+      spawnImpl: (() => {
+        spawnCalls += 1;
+        return { unref() {} };
+      }) as unknown as typeof spawn,
+    });
+    expect(accepted.accepted).toBe(true);
+    expect(spawnCalls).toBe(1);
+
+    // 3. Immediate second concurrent call after acceptance must be rejected by the new wx lock
+    const rejectedSecond = requestHubRestart({
+      confirm: true,
+      reason: "second concurrent attempt",
+      hubDir,
+      useLaunchd: false,
+      enableWechatFallbackScript: false,
+      spawnImpl: (() => {
+        spawnCalls += 1;
+        return { unref() {} };
+      }) as unknown as typeof spawn,
+    });
+    expect(rejectedSecond.accepted).toBe(false);
+    expect(spawnCalls).toBe(1);
+  });
+
+  it("fails closed when restart.lock.json is corrupted", () => {
+    const hubDir = makeTempDir("forge-restart-corrupt-lock-");
+    const lockPath = path.join(hubDir, "restart.lock.json");
+    fs.writeFileSync(lockPath, "{not-valid-json", { mode: 0o600 });
+
+    let spawned = false;
+    const res = requestHubRestart({
+      confirm: true,
+      reason: "attempt with corrupt lock",
+      hubDir,
+      useLaunchd: false,
+      enableWechatFallbackScript: false,
+      spawnImpl: (() => {
+        spawned = true;
+        return { unref() {} };
+      }) as unknown as typeof spawn,
+    });
+
+    expect(res.accepted).toBe(false);
+    expect(res.message).toContain("已损坏");
+    expect(spawned).toBe(false);
+    // Corrupt file must remain untouched for operator inspection
+    expect(fs.readFileSync(lockPath, "utf-8")).toBe("{not-valid-json");
+  });
+
+  it("cleans up lock, job file, and pending hook when watchdog spawn throws", () => {
+    const hubDir = makeTempDir("forge-restart-spawn-fail-");
+
+    const res = requestHubRestart({
+      confirm: true,
+      reason: "spawn failure cleanup",
+      botId: "bot-spawn-fail",
+      hubDir,
+      useLaunchd: false,
+      enableWechatFallbackScript: false,
+      spawnImpl: (() => {
+        throw new Error("EACCES simulated spawn error");
+      }) as unknown as typeof spawn,
+    });
+
+    expect(res.accepted).toBe(false);
+    expect(res.message).toContain("EACCES simulated spawn error");
+    expect(fs.existsSync(path.join(hubDir, "restart.lock.json"))).toBe(false);
+    expect(fs.existsSync(path.join(hubDir, ".pending-post-restart.json"))).toBe(false);
+    const leftoverJobs = fs.readdirSync(hubDir).filter((f) => f.startsWith(".restart-job-"));
+    expect(leftoverJobs).toEqual([]);
+  });
+
+  it("pollHealth strictly requires HTTP 2xx AND JSON body.ok === true", async () => {
+    const cases: Array<{ label: string; res: () => Response; expected: boolean }> = [
+      { label: "body.ok === false", res: () => Response.json({ ok: false }, { status: 200 }), expected: false },
+      { label: "missing ok field", res: () => Response.json({ status: "healthy" }, { status: 200 }), expected: false },
+      { label: "non-boolean ok string", res: () => Response.json({ ok: "true" }, { status: 200 }), expected: false },
+      { label: "non-JSON HTML body", res: () => new Response("<html>200 OK</html>", { status: 200 }), expected: false },
+      { label: "valid ok: true", res: () => Response.json({ ok: true }, { status: 200 }), expected: true },
+    ];
+
+    for (const tc of cases) {
+      const ok = await pollHealth(
+        "http://127.0.0.1:9999/health",
+        tc.expected ? 500 : 120,
+        (async () => tc.res()) as unknown as typeof fetch,
+      );
+      expect(ok).toBe(tc.expected);
+    }
+  });
+
+  it("runWatchdog preserves original startedAt in last-restart.json and restart.lock.json and writes last-restart.json before releasing lock", async () => {
+    const hubDir = makeTempDir("forge-restart-startedat-");
+    const port = await getFreePort();
+    writeMockHubScript(path.join(hubDir, "hub.ts"), "v-startedat");
+
+    const fixedStartedAtMs = Date.now() - 5_000;
+    const expectedStartedAtIso = new Date(fixedStartedAtMs).toISOString();
+
+    const record = await runWatchdog({
+      jobId: "rst-startedat-1",
+      reason: "verify startedAt preservation",
+      hubDir,
+      port,
+      healthUrl: `http://127.0.0.1:${port}/health`,
+      targetPid: 999999999,
+      delayMs: 20,
+      stopTimeoutMs: 200,
+      healthTimeoutMs: 5_000,
+      sync: false,
+      backupDir: path.join(hubDir, ".restart-backup"),
+      useLaunchd: false,
+      bunPath: process.execPath,
+      enableWechatFallbackScript: false,
+      startedAtMs: fixedStartedAtMs,
+    });
+
+    if (record.newPid) spawnedPids.add(record.newPid);
+
+    expect(record.status).toBe("restarted");
+    expect(record.startedAt).toBe(expectedStartedAtIso);
+
+    const savedLastRestart = JSON.parse(
+      fs.readFileSync(path.join(hubDir, "last-restart.json"), "utf-8"),
+    ) as LastRestartRecord;
+    expect(savedLastRestart.startedAt).toBe(expectedStartedAtIso);
+    expect(savedLastRestart.jobId).toBe("rst-startedat-1");
+
+    const savedLock = JSON.parse(
+      fs.readFileSync(path.join(hubDir, "restart.lock.json"), "utf-8"),
+    ) as { inProgress: boolean; startedAt: number; completedAt?: number };
+    expect(savedLock.inProgress).toBe(false);
+    expect(savedLock.startedAt).toBe(fixedStartedAtMs);
+    expect(typeof savedLock.completedAt).toBe("number");
+    expect(savedLock.completedAt!).toBeGreaterThan(fixedStartedAtMs);
   });
 });

@@ -23,8 +23,14 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import {
+  readJsonSafeWithQuarantine,
+  writeJsonAtomicSafe,
+  writeTextAtomicSafe,
+} from "../core/atomic-store.js";
 import { resolveBotsRootDir, resolveHubDir } from "../core/env.js";
 import { AppError } from "../core/http.js";
+import { createLogger } from "../core/logger.js";
 import {
   DEFAULT_WORKSPACE_ID,
   type BotBlackboardEntry,
@@ -69,31 +75,18 @@ export function sha256Hex(value: string): string {
   return crypto.createHash("sha256").update(value, "utf-8").digest("hex");
 }
 
+const storeLogger = createLogger({ module: "bot-store" });
+
+function isJsonObject(v: unknown): boolean {
+  return v !== null && typeof v === "object" && !Array.isArray(v);
+}
+
 function ensureDir(dir: string, mode = 0o700): void {
   fs.mkdirSync(dir, { recursive: true, mode });
 }
 
 function writeJsonAtomic(filePath: string, data: unknown, mode?: number): void {
-  ensureDir(path.dirname(filePath), 0o700);
-  const tmp = `${filePath}.tmp.${process.pid}.${Date.now()}`;
-  fs.writeFileSync(tmp, JSON.stringify(data, null, 2), { encoding: "utf-8", mode: mode ?? 0o600 });
-  if (mode !== undefined) {
-    try {
-      fs.chmodSync(tmp, mode);
-    } catch {
-      // best-effort on non-POSIX
-    }
-  }
-  fs.renameSync(tmp, filePath);
-}
-
-function readJsonSafe<T>(filePath: string, fallback: T): T {
-  try {
-    if (!fs.existsSync(filePath)) return fallback;
-    return JSON.parse(fs.readFileSync(filePath, "utf-8")) as T;
-  } catch {
-    return fallback;
-  }
+  writeJsonAtomicSafe(filePath, data, { fileMode: mode ?? 0o600, logger: storeLogger });
 }
 
 export function detectLanIpv4(): string {
@@ -178,7 +171,10 @@ export class BotStore {
   }
 
   listWorkspaces(): WorkspaceRecord[] {
-    const raw = readJsonSafe<unknown>(this.workspacesFile(), null);
+    const raw = readJsonSafeWithQuarantine<unknown>(this.workspacesFile(), null, {
+      validate: Array.isArray,
+      logger: storeLogger,
+    });
     if (Array.isArray(raw) && raw.length > 0) {
       return (raw as WorkspaceRecord[]).map((w) => ({
         id: String(w.id || DEFAULT_WORKSPACE_ID).trim(),
@@ -373,7 +369,10 @@ export class BotStore {
   }
 
   listBots(workspaceId?: string): BotRecord[] {
-    const raw = readJsonSafe<unknown>(this.botsFile(), []);
+    const raw = readJsonSafeWithQuarantine<unknown>(this.botsFile(), [], {
+      validate: Array.isArray,
+      logger: storeLogger,
+    });
     if (!Array.isArray(raw)) return [];
     const fallbackWsId = this.defaultWorkspaceId();
     const normalized = (raw as BotRecord[]).map((b) => this.normalizeBotRecord(b, fallbackWsId));
@@ -549,11 +548,11 @@ export class BotStore {
   getProjectsState(botId: string): BotWorkspaceState {
     const bot = this.getBot(botId);
     const file = this.projectsFile(botId);
-    const raw = readJsonSafe<{
+    const raw = readJsonSafeWithQuarantine<{
       activeProjectId?: string;
       selectedProjectIds?: string[];
       projects?: BotProjectRecord[];
-    } | null>(file, null);
+    } | null>(file, null, { validate: isJsonObject, logger: storeLogger });
     if (raw && Array.isArray(raw.projects) && raw.projects.length > 0) {
       const validIds = new Set(raw.projects.map((p) => p.id));
       const fallbackActive =
@@ -762,7 +761,11 @@ export class BotStore {
   }
 
   getSavedSession(botId: string): { sessionId?: string; baseCwd?: string } {
-    const data = readJsonSafe<{ sessionId?: string; baseCwd?: string }>(this.sessionFile(botId), {});
+    const data = readJsonSafeWithQuarantine<{ sessionId?: string; baseCwd?: string }>(
+      this.sessionFile(botId),
+      {},
+      { validate: isJsonObject, logger: storeLogger },
+    );
     if (typeof data.sessionId === "string" && data.sessionId) {
       return {
         sessionId: data.sessionId,
@@ -771,10 +774,10 @@ export class BotStore {
     }
 
     // Legacy fallback: promote existing project-level sessionId once so existing Bots keep continuity
-    const rawProjects = readJsonSafe<{
+    const rawProjects = readJsonSafeWithQuarantine<{
       activeProjectId?: string;
       projects?: BotProjectRecord[];
-    } | null>(this.projectsFile(botId), null);
+    } | null>(this.projectsFile(botId), null, { validate: isJsonObject, logger: storeLogger });
     if (rawProjects && Array.isArray(rawProjects.projects)) {
       const activeHit = rawProjects.projects.find(
         (p) => p.id === rawProjects.activeProjectId && typeof p.sessionId === "string" && p.sessionId,
@@ -794,7 +797,11 @@ export class BotStore {
   }
 
   saveSessionId(botId: string, sessionId: string, baseCwd?: string): void {
-    const prev = readJsonSafe<{ sessionId?: string; baseCwd?: string }>(this.sessionFile(botId), {});
+    const prev = readJsonSafeWithQuarantine<{ sessionId?: string; baseCwd?: string }>(
+      this.sessionFile(botId),
+      {},
+      { validate: isJsonObject, logger: storeLogger },
+    );
     const resolvedBaseCwd = baseCwd?.trim() || prev.baseCwd;
     writeJsonAtomic(
       this.sessionFile(botId),
@@ -815,11 +822,11 @@ export class BotStore {
     }
     const projFile = this.projectsFile(botId);
     if (fs.existsSync(projFile)) {
-      const rawProjects = readJsonSafe<{
+      const rawProjects = readJsonSafeWithQuarantine<{
         activeProjectId?: string;
         selectedProjectIds?: string[];
         projects?: BotProjectRecord[];
-      } | null>(projFile, null);
+      } | null>(projFile, null, { validate: isJsonObject, logger: storeLogger });
       if (rawProjects && Array.isArray(rawProjects.projects) && rawProjects.projects.some((p) => p.sessionId)) {
         const cleaned = {
           ...rawProjects,
@@ -911,16 +918,8 @@ export class BotStore {
       })
       .map((item) => item.rec);
 
-    ensureDir(path.dirname(mainFile), 0o700);
-    const tmp = `${mainFile}.tmp.${process.pid}.${Date.now()}`;
     const body = sorted.length > 0 ? `${sorted.map((r) => JSON.stringify(r)).join("\n")}\n` : "";
-    fs.writeFileSync(tmp, body, { encoding: "utf-8", mode: 0o600 });
-    try {
-      fs.chmodSync(tmp, 0o600);
-    } catch {
-      // best-effort
-    }
-    fs.renameSync(tmp, mainFile);
+    writeTextAtomicSafe(mainFile, body, { fileMode: 0o600, logger: storeLogger });
 
     for (const file of legacyFiles) {
       try {
@@ -980,7 +979,10 @@ export class BotStore {
   }
 
   listBlackboardEntries(workspaceId?: string): BotBlackboardEntry[] {
-    const raw = readJsonSafe<unknown>(this.blackboardFile(), []);
+    const raw = readJsonSafeWithQuarantine<unknown>(this.blackboardFile(), [], {
+      validate: Array.isArray,
+      logger: storeLogger,
+    });
     if (!Array.isArray(raw)) return [];
     const fallbackWsId = this.defaultWorkspaceId();
     const botWsMap = new Map(this.listBots().map((b) => [b.id, b.workspaceId]));
@@ -1081,16 +1083,8 @@ export class BotStore {
 
   private writeMailboxLinesAtomic(botId: string, messages: BotMailboxMessage[]): void {
     const file = this.mailboxFile(botId);
-    ensureDir(path.dirname(file), 0o700);
-    const tmp = `${file}.tmp.${process.pid}.${Date.now()}`;
     const body = messages.length > 0 ? `${messages.map((m) => JSON.stringify(m)).join("\n")}\n` : "";
-    fs.writeFileSync(tmp, body, { encoding: "utf-8", mode: 0o600 });
-    try {
-      fs.chmodSync(tmp, 0o600);
-    } catch {
-      // best-effort
-    }
-    fs.renameSync(tmp, file);
+    writeTextAtomicSafe(file, body, { fileMode: 0o600, logger: storeLogger });
   }
 
   appendMailboxMessage(input: {
@@ -1219,7 +1213,10 @@ export class BotStore {
     creatorBotId?: string;
     status?: SwarmTaskStatus;
   }): SwarmTaskRecord[] {
-    const raw = readJsonSafe<unknown>(this.swarmTasksFile(), []);
+    const raw = readJsonSafeWithQuarantine<unknown>(this.swarmTasksFile(), [], {
+      validate: Array.isArray,
+      logger: storeLogger,
+    });
     const list = Array.isArray(raw) ? (raw as SwarmTaskRecord[]) : [];
     const fallbackWsId = this.defaultWorkspaceId();
     const botWsMap = new Map(this.listBots().map((b) => [b.id, b.workspaceId]));
@@ -1458,7 +1455,11 @@ export class BotStore {
 
   getChannelAllowlist(botId: string, channel: Exclude<BotChannelType, "devtailor">): string[] {
     const file = path.join(this.channelDir(botId, channel), "allowlist.json");
-    const data = readJsonSafe<{ allowed?: Array<{ id?: string } | string> }>(file, { allowed: [] });
+    const data = readJsonSafeWithQuarantine<{ allowed?: Array<{ id?: string } | string> }>(
+      file,
+      { allowed: [] },
+      { validate: isJsonObject, logger: storeLogger },
+    );
     const out: string[] = [];
     for (const item of data.allowed ?? []) {
       const id = typeof item === "string" ? item.trim() : item?.id?.trim();
@@ -1487,7 +1488,11 @@ export class BotStore {
     const trimmed = userId.trim();
     if (!trimmed) return;
     const file = path.join(this.channelDir(botId, channel), "allowlist.json");
-    const data = readJsonSafe<{ allowed: Array<{ id: string; nickname: string }> }>(file, { allowed: [] });
+    const data = readJsonSafeWithQuarantine<{ allowed: Array<{ id: string; nickname: string }> }>(
+      file,
+      { allowed: [] },
+      { validate: isJsonObject, logger: storeLogger },
+    );
     if (!Array.isArray(data.allowed)) data.allowed = [];
     if (!data.allowed.some((e) => e.id === trimmed)) {
       data.allowed.push({ id: trimmed, nickname });
@@ -1499,7 +1504,10 @@ export class BotStore {
 
   getWechatAccount(botId: string): WechatBotAccount | null {
     const file = path.join(this.channelDir(botId, "wechat"), "account.json");
-    const acc = readJsonSafe<WechatBotAccount | null>(file, null);
+    const acc = readJsonSafeWithQuarantine<WechatBotAccount | null>(file, null, {
+      validate: isJsonObject,
+      logger: storeLogger,
+    });
     return acc && acc.token && acc.baseUrl ? acc : null;
   }
 
@@ -1521,7 +1529,10 @@ export class BotStore {
 
   getWechatSyncBuf(botId: string): string {
     const file = path.join(this.channelDir(botId, "wechat"), "sync-buf.json");
-    const data = readJsonSafe<{ buf?: string }>(file, {});
+    const data = readJsonSafeWithQuarantine<{ buf?: string }>(file, {}, {
+      validate: isJsonObject,
+      logger: storeLogger,
+    });
     return typeof data.buf === "string" ? data.buf : "";
   }
 
@@ -1534,7 +1545,10 @@ export class BotStore {
 
   getDingTalkCredentials(botId: string): DingTalkBotCredentials | null {
     const file = path.join(this.channelDir(botId, "dingtalk"), "credentials.json");
-    const creds = readJsonSafe<Partial<DingTalkBotCredentials> | null>(file, null);
+    const creds = readJsonSafeWithQuarantine<Partial<DingTalkBotCredentials> | null>(file, null, {
+      validate: isJsonObject,
+      logger: storeLogger,
+    });
     if (!creds?.clientId?.trim() || !creds?.clientSecret?.trim()) return null;
     return {
       clientId: creds.clientId.trim(),
@@ -1568,7 +1582,10 @@ export class BotStore {
 
   getFeishuCredentials(botId: string): FeishuBotCredentials | null {
     const file = path.join(this.channelDir(botId, "feishu"), "credentials.json");
-    const creds = readJsonSafe<Partial<FeishuBotCredentials> | null>(file, null);
+    const creds = readJsonSafeWithQuarantine<Partial<FeishuBotCredentials> | null>(file, null, {
+      validate: isJsonObject,
+      logger: storeLogger,
+    });
     if (!creds?.appId?.trim() || !creds?.appSecret?.trim()) return null;
     return {
       appId: creds.appId.trim(),
@@ -1697,7 +1714,10 @@ export class BotStore {
   }
 
   private listDevTailorTokensRaw(botId: string): DevTailorTokenRecord[] {
-    const raw = readJsonSafe<unknown>(this.devTailorTokensFile(botId), []);
+    const raw = readJsonSafeWithQuarantine<unknown>(this.devTailorTokensFile(botId), [], {
+      validate: Array.isArray,
+      logger: storeLogger,
+    });
     return Array.isArray(raw) ? (raw as DevTailorTokenRecord[]) : [];
   }
 

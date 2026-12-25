@@ -10,9 +10,8 @@
  *   - Deterministic timezone offset math (`timezoneOffsetMinutes`, default `480` = UTC+8)
  */
 
-import crypto from "node:crypto";
-import fs from "node:fs";
 import path from "node:path";
+import { readJsonSafeWithQuarantine, writeJsonAtomicSafe } from "../core/atomic-store.js";
 import { AppError } from "../core/http.js";
 import { createLogger } from "../core/logger.js";
 import type { QuietHoursConfig } from "./types.js";
@@ -28,31 +27,6 @@ export const DEFAULT_QUIET_HOURS_CONFIG: Readonly<QuietHoursConfig> = {
 };
 
 const quietHoursLogger = createLogger({ module: "quiet-hours" });
-
-function ensureDir(dir: string, mode = 0o700): void {
-  fs.mkdirSync(dir, { recursive: true, mode });
-}
-
-function writeJsonAtomic(filePath: string, data: unknown, mode = 0o600): void {
-  ensureDir(path.dirname(filePath), 0o700);
-  const tmp = `${filePath}.tmp.${process.pid}.${Date.now()}.${crypto.randomBytes(3).toString("hex")}`;
-  fs.writeFileSync(tmp, JSON.stringify(data, null, 2), { encoding: "utf-8", mode });
-  try {
-    fs.chmodSync(tmp, mode);
-  } catch {
-    // best-effort on non-POSIX
-  }
-  fs.renameSync(tmp, filePath);
-}
-
-function readJsonSafe<T>(filePath: string, fallback: T): T {
-  try {
-    if (!fs.existsSync(filePath)) return fallback;
-    return JSON.parse(fs.readFileSync(filePath, "utf-8")) as T;
-  } catch {
-    return fallback;
-  }
-}
 
 function isValidHour(v: unknown): v is number {
   return typeof v === "number" && Number.isInteger(v) && v >= 0 && v <= 23;
@@ -115,7 +89,10 @@ export class QuietHoursStore {
   }
 
   getConfig(): QuietHoursConfig {
-    const raw = readJsonSafe<Partial<QuietHoursConfig> | null>(this.configFile, null);
+    const raw = readJsonSafeWithQuarantine<Partial<QuietHoursConfig> | null>(this.configFile, null, {
+      validate: (v) => v !== null && typeof v === "object" && !Array.isArray(v),
+      logger: quietHoursLogger,
+    });
     if (!raw || typeof raw !== "object") {
       return { ...DEFAULT_QUIET_HOURS_CONFIG };
     }
@@ -151,7 +128,7 @@ export class QuietHoursStore {
       endHour: input.endHour,
       timezoneOffsetMinutes: tz,
     };
-    writeJsonAtomic(this.configFile, next, 0o600);
+    writeJsonAtomicSafe(this.configFile, next, { fileMode: 0o600, logger: quietHoursLogger });
     quietHoursLogger.info("已更新夜间免打扰配置", {
       enabled: next.enabled,
       startHour: next.startHour,

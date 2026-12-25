@@ -9,6 +9,16 @@ import type { Subprocess } from "bun";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { createLogger } from "../core/logger.js";
+import {
+  appendBoundedBuffer,
+  awaitWithBoundedTimeout,
+  DEFAULT_MAX_BUFFER_BYTES,
+  DEFAULT_SIGKILL_GRACE_MS,
+  DEFAULT_SIGTERM_GRACE_MS,
+  DETACHED_PROCESS_GROUP,
+  terminateProcessTree,
+} from "../core/managed-subprocess.js";
 import { resolveWorkingDir, sealChildEnv, verifyExecutable } from "./acp-adapter.js";
 import type {
   AdapterHealth,
@@ -19,6 +29,20 @@ import type {
   PromptInput,
   PromptResult,
 } from "../bots/types.js";
+
+const claudeLogger = createLogger({ module: "claude-adapter" });
+const DEFAULT_CLAUDE_PROMPT_TIMEOUT_MS = 4 * 60 * 60 * 1000;
+const DEFAULT_CLAUDE_POST_EXIT_DRAIN_MS = 1_500;
+const DEFAULT_CLAUDE_MAX_LINE_BYTES = 8 * 1024 * 1024;
+
+export interface ClaudeAdapterOptions {
+  promptTimeoutMs?: number;
+  postExitDrainMs?: number;
+  stopGraceMs?: number;
+  killGraceMs?: number;
+  maxLineBytes?: number;
+  maxStderrBytes?: number;
+}
 
 interface ClaudeLineCallbacks {
   onDelta: (text: string) => void;
@@ -99,11 +123,24 @@ export class ClaudeAdapter implements BotAgentAdapter {
   private knownContextWindowTokens: number | undefined;
   private lastError: string | undefined;
   private activeProc: Subprocess<"ignore", "pipe", "pipe"> | null = null;
+  private inFlightPrompt = false;
   private readonly command: string;
+  private readonly promptTimeoutMs: number;
+  private readonly postExitDrainMs: number;
+  private readonly stopGraceMs: number;
+  private readonly killGraceMs: number;
+  private readonly maxLineBytes: number;
+  private readonly maxStderrBytes: number;
   private resolvedCommand: string | undefined;
 
-  constructor(commandOverride?: string) {
+  constructor(commandOverride?: string, options: ClaudeAdapterOptions = {}) {
     this.command = commandOverride || "claude";
+    this.promptTimeoutMs = options.promptTimeoutMs ?? DEFAULT_CLAUDE_PROMPT_TIMEOUT_MS;
+    this.postExitDrainMs = options.postExitDrainMs ?? DEFAULT_CLAUDE_POST_EXIT_DRAIN_MS;
+    this.stopGraceMs = options.stopGraceMs ?? DEFAULT_SIGTERM_GRACE_MS;
+    this.killGraceMs = options.killGraceMs ?? DEFAULT_SIGKILL_GRACE_MS;
+    this.maxLineBytes = options.maxLineBytes ?? DEFAULT_CLAUDE_MAX_LINE_BYTES;
+    this.maxStderrBytes = options.maxStderrBytes ?? DEFAULT_MAX_BUFFER_BYTES;
   }
 
   health(): AdapterHealth {
@@ -167,6 +204,10 @@ export class ClaudeAdapter implements BotAgentAdapter {
     if (!this.ctx || this.status !== "running") {
       throw new Error(`ClaudeAdapter not running (status=${this.status})`);
     }
+    if (this.inFlightPrompt) {
+      throw new Error("ClaudeAdapter already has an in-flight prompt; concurrent sendPrompt is not allowed");
+    }
+    this.inFlightPrompt = true;
 
     const cwd = resolveWorkingDir(
       input.primaryWorkingDir || this.ctx.workingDir || this.ctx.config.workingDir,
@@ -180,6 +221,7 @@ export class ClaudeAdapter implements BotAgentAdapter {
     ].filter((dir) => dir && dir !== cwd);
     let mcpTmpDir: string | null = null;
     let proc: Subprocess<"ignore", "pipe", "pipe"> | null = null;
+    let cancelReaders: (() => Promise<void>) | null = null;
 
     try {
       let mcpConfigPath: string | null = null;
@@ -245,12 +287,16 @@ export class ClaudeAdapter implements BotAgentAdapter {
         stdin: "ignore",
         stdout: "pipe",
         stderr: "pipe",
+        detached: DETACHED_PROCESS_GROUP,
       });
       this.activeProc = proc;
 
       let finalText = "";
       let streamedText = "";
-      let stderrText = "";
+      let stderrRaw = "";
+      let stderrBytes = 0;
+      let stderrTruncated = false;
+      let readersCancelled = false;
       const startedTools = new Set<string>();
       const openTools = new Set<string>();
 
@@ -291,31 +337,159 @@ export class ClaudeAdapter implements BotAgentAdapter {
         },
       };
 
-      const stderrDone = new Response(proc.stderr)
-        .text()
-        .then((t) => {
-          stderrText = t.trim();
-        })
-        .catch(() => {});
+      const stdoutReader = proc.stdout.getReader();
+      const stderrReader = proc.stderr.getReader();
+      cancelReaders = async () => {
+        if (readersCancelled) return;
+        readersCancelled = true;
+        await Promise.allSettled([
+          awaitWithBoundedTimeout(stdoutReader.cancel().catch(() => {}), 500, undefined),
+          awaitWithBoundedTimeout(stderrReader.cancel().catch(() => {}), 500, undefined),
+        ]);
+      };
 
-      const decoder = new TextDecoder();
+      const stderrDecoder = new TextDecoder();
+      const stderrDone = (async () => {
+        try {
+          while (true) {
+            const { value, done } = await stderrReader.read();
+            if (done) break;
+            const text = stderrDecoder.decode(value, { stream: true });
+            const next = appendBoundedBuffer(stderrRaw, text, this.maxStderrBytes, stderrBytes);
+            stderrRaw = next.text;
+            stderrBytes = next.bytes;
+            if (next.truncated && !stderrTruncated) {
+              stderrTruncated = true;
+              claudeLogger.warn("Claude stderr exceeded maxBuffer; truncating further output", {
+                botId: this.ctx?.botId,
+                maxStderrBytes: this.maxStderrBytes,
+              });
+            }
+          }
+          const trailing = stderrDecoder.decode();
+          if (trailing) {
+            const next = appendBoundedBuffer(stderrRaw, trailing, this.maxStderrBytes, stderrBytes);
+            stderrRaw = next.text;
+            stderrBytes = next.bytes;
+          }
+        } catch {
+          // Stream closed or reader cancelled
+        }
+      })();
+
+      const stdoutDecoder = new TextDecoder();
       let buf = "";
+      let discardingOversizedLine = false;
       const turnUsageState: ClaudeTurnUsageState = {};
 
-      for await (const chunk of proc.stdout) {
-        buf += decoder.decode(chunk, { stream: true });
-        const lines = buf.split("\n");
-        buf = lines.pop() ?? "";
-        for (const line of lines) {
-          this.parseLine(line, callbacks, turnUsageState);
+      const stdoutDone = (async () => {
+        try {
+          while (true) {
+            const { value, done } = await stdoutReader.read();
+            if (done) break;
+            let text = stdoutDecoder.decode(value, { stream: true });
+            if (discardingOversizedLine) {
+              const nlIdx = text.indexOf("\n");
+              if (nlIdx === -1) continue;
+              discardingOversizedLine = false;
+              text = text.slice(nlIdx + 1);
+            }
+            let start = 0;
+            while (true) {
+              const nlIdx = text.indexOf("\n", start);
+              if (nlIdx === -1) {
+                const tail = text.slice(start);
+                if (buf.length + tail.length > this.maxLineBytes) {
+                  claudeLogger.error("Claude stdout line exceeded max buffer limit; discarding oversized buffer", {
+                    botId: this.ctx?.botId,
+                    maxLineBytes: this.maxLineBytes,
+                    observedLength: buf.length + tail.length,
+                  });
+                  buf = "";
+                  discardingOversizedLine = true;
+                } else {
+                  buf += tail;
+                }
+                break;
+              }
+              const segment = text.slice(start, nlIdx);
+              start = nlIdx + 1;
+              if (buf.length + segment.length > this.maxLineBytes) {
+                claudeLogger.error("Claude stdout line exceeded max buffer limit; discarding oversized buffer", {
+                  botId: this.ctx?.botId,
+                  maxLineBytes: this.maxLineBytes,
+                  observedLength: buf.length + segment.length,
+                });
+                buf = "";
+              } else {
+                const line = buf ? buf + segment : segment;
+                buf = "";
+                this.parseLine(line, callbacks, turnUsageState);
+              }
+            }
+          }
+          const trailing = stdoutDecoder.decode();
+          if (!discardingOversizedLine) {
+            const remaining = buf + trailing;
+            if (remaining.trim()) {
+              this.parseLine(remaining, callbacks, turnUsageState);
+            }
+          }
+        } catch (err) {
+          if (!readersCancelled) {
+            claudeLogger.warn("Claude stdout reader exited with error", {
+              botId: this.ctx?.botId,
+              error: String(err),
+            });
+          }
         }
-      }
-      if (buf.trim()) {
-        this.parseLine(buf, callbacks, turnUsageState);
+      })();
+
+      let timedOut = false;
+      let code = -1;
+      const exitPromise = proc.exited.then((c) => {
+        code = c;
+        return true;
+      });
+
+      if (this.promptTimeoutMs > 0) {
+        const exitedInTime = await awaitWithBoundedTimeout(exitPromise, this.promptTimeoutMs, false);
+        if (!exitedInTime) {
+          timedOut = true;
+          await terminateProcessTree(proc, {
+            graceMs: this.stopGraceMs,
+            killGraceMs: this.killGraceMs,
+            label: "claude",
+          });
+        }
+      } else {
+        await exitPromise;
       }
 
-      const code = await proc.exited;
-      await stderrDone;
+      const drainMs = timedOut ? Math.min(this.postExitDrainMs, 250) : this.postExitDrainMs;
+      const streamsConverged = await awaitWithBoundedTimeout(
+        Promise.all([stdoutDone, stderrDone]).then(() => true),
+        drainMs,
+        false,
+      );
+      if (!streamsConverged) {
+        claudeLogger.warn("Claude stdio streams remained open after process exit; cancelling readers", {
+          botId: this.ctx?.botId,
+          pid: proc.pid,
+          drainMs,
+        });
+        await cancelReaders();
+        await awaitWithBoundedTimeout(Promise.allSettled([stdoutDone, stderrDone]), 500, undefined);
+      }
+
+      if (timedOut) {
+        const msg = `claude prompt timed out after ${this.promptTimeoutMs}ms`;
+        this.lastError = msg;
+        onEvent?.({ type: "error", code: "CLAUDE_TIMEOUT", message: msg });
+        throw new Error(msg);
+      }
+
+      const stderrText = stderrRaw.trim();
       if (code !== 0) {
         const msg = stderrText || `claude exited with code ${code}`;
         this.lastError = msg;
@@ -333,9 +507,13 @@ export class ClaudeAdapter implements BotAgentAdapter {
       onEvent?.({ type: "done", finalText: resolvedText, sessionId: this.sessionId });
       return { finalText: resolvedText, sessionId: this.sessionId, stopReason: "end_turn" };
     } finally {
+      if (cancelReaders) {
+        await cancelReaders().catch(() => {});
+      }
       if (proc && this.activeProc === proc) {
         this.activeProc = null;
       }
+      this.inFlightPrompt = false;
       if (mcpTmpDir) {
         fs.rmSync(mcpTmpDir, { recursive: true, force: true });
       }
@@ -483,19 +661,20 @@ export class ClaudeAdapter implements BotAgentAdapter {
   }
 
   async interrupt(): Promise<void> {
-    if (!this.activeProc) return;
-    try {
-      this.activeProc.kill("SIGTERM");
-    } catch {
-      // ignore
-    }
+    const proc = this.activeProc;
+    if (!proc) return;
+    await terminateProcessTree(proc, {
+      graceMs: this.stopGraceMs,
+      killGraceMs: this.killGraceMs,
+      label: "claude",
+    });
   }
 
   async stop(): Promise<void> {
-    await this.interrupt();
-    this.activeProc = null;
+    this.status = "stopped";
     this.contextUsage = undefined;
     this.knownContextWindowTokens = undefined;
-    this.status = "stopped";
+    await this.interrupt();
+    this.activeProc = null;
   }
 }

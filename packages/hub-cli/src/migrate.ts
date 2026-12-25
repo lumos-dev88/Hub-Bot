@@ -65,6 +65,10 @@ function isSensitiveFile(relPath: string, forceSensitive: boolean): boolean {
   return SENSITIVE_FILE_NAMES.has(base) || base.endsWith(".json") || base.endsWith(".jsonl");
 }
 
+export function resolveMigratedFileMode(relPath: string, forceSensitive: boolean): number {
+  return isSensitiveFile(relPath, forceSensitive) ? 0o600 : 0o644;
+}
+
 function ensureSecureDir(dirPath: string, dryRun: boolean, createdSet: Set<string>, rootDir: string): void {
   const rel = path.relative(rootDir, dirPath) || ".";
   if (!fs.existsSync(dirPath)) {
@@ -160,7 +164,7 @@ export function migrateLegacyHubDir(opts: MigrateOptions = {}): MigrateResult {
           result.skippedExisting.push(relPath);
           continue;
         }
-        const fileMode = isSensitiveFile(relPath, sensitiveTree) ? 0o600 : 0o600;
+        const fileMode = resolveMigratedFileMode(relPath, sensitiveTree);
         if (!dryRun) {
           ensureSecureDir(path.dirname(dstPath), false, createdDirsSet, toDir);
           copyFileAtomicSecure(srcPath, dstPath, fileMode);
@@ -200,7 +204,7 @@ export function migrateLegacyHubDir(opts: MigrateOptions = {}): MigrateResult {
         result.skippedExisting.push(asset.relPath);
         continue;
       }
-      const mode = isSensitiveFile(asset.relPath, asset.sensitive) ? 0o600 : 0o600;
+      const mode = resolveMigratedFileMode(asset.relPath, asset.sensitive);
       if (!dryRun) {
         ensureSecureDir(path.dirname(dstAsset), false, createdDirsSet, toDir);
         copyFileAtomicSecure(srcAsset, dstAsset, mode);

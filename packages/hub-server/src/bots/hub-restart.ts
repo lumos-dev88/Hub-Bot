@@ -93,6 +93,7 @@ export interface HubRestartRequest {
   startEnv?: Record<string, string>;
   notifyWechat?: RestartWechatTarget | null;
   enableWechatFallbackScript?: boolean;
+  spawnImpl?: typeof spawn;
 }
 
 export interface HubRestartResponse {
@@ -122,6 +123,7 @@ interface WatchdogJobSpec {
   notifyWechat?: RestartWechatTarget | null;
   enableWechatFallbackScript: boolean;
   hasResumeHook?: boolean;
+  startedAtMs?: number;
 }
 
 export interface PendingPostRestartHook {
@@ -467,14 +469,18 @@ async function stopPidGracefully(pid: number, timeoutMs: number): Promise<void> 
   await waitForPidExit(pid, 2_000);
 }
 
-async function pollHealth(healthUrl: string, timeoutMs: number): Promise<boolean> {
+export async function pollHealth(
+  healthUrl: string,
+  timeoutMs: number,
+  fetchImpl: typeof fetch = fetch,
+): Promise<boolean> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     try {
-      const res = await fetch(healthUrl, { signal: AbortSignal.timeout(1_500) });
+      const res = await fetchImpl(healthUrl, { signal: AbortSignal.timeout(1_500) });
       if (res.ok) {
-        const body = (await res.json().catch(() => null)) as { ok?: boolean } | null;
-        if (!body || body.ok !== false) return true;
+        const body = (await res.json().catch(() => null)) as { ok?: unknown } | null;
+        if (body !== null && body.ok === true) return true;
       }
     } catch {
       // not up yet
@@ -595,15 +601,144 @@ async function notifyRestartOutcome(job: WatchdogJobSpec, record: LastRestartRec
   }
 }
 
+function parseLockFileStrict(raw: string): RestartLockState | null {
+  try {
+    const parsed = JSON.parse(raw) as Partial<RestartLockState> | null;
+    if (
+      !parsed ||
+      typeof parsed !== "object" ||
+      typeof parsed.inProgress !== "boolean" ||
+      typeof parsed.jobId !== "string" ||
+      typeof parsed.startedAt !== "number" ||
+      !Number.isFinite(parsed.startedAt)
+    ) {
+      return null;
+    }
+    return parsed as RestartLockState;
+  } catch {
+    return null;
+  }
+}
+
+function acquireRestartLock(
+  lockPath: string,
+  nextState: RestartLockState,
+  cooldownMs: number,
+  now: number,
+): { ok: true } | { ok: false; message: string } {
+  const payload = JSON.stringify(nextState, null, 2);
+  const maxAttempts = 4;
+
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    try {
+      fs.writeFileSync(lockPath, payload, { encoding: "utf-8", flag: "wx", mode: 0o600 });
+      return { ok: true };
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code !== "EEXIST") {
+        throw err;
+      }
+    }
+
+    let raw: string;
+    try {
+      raw = fs.readFileSync(lockPath, "utf-8");
+    } catch (readErr) {
+      if ((readErr as NodeJS.ErrnoException)?.code === "ENOENT") {
+        continue;
+      }
+      return {
+        ok: false,
+        message: `拒绝重启：无法读取锁文件 restart.lock.json（${String(readErr)}），请人工检查。`,
+      };
+    }
+
+    const existing = parseLockFileStrict(raw);
+    if (!existing) {
+      return {
+        ok: false,
+        message: `拒绝重启：锁文件 restart.lock.json 已损坏（fail-closed），请人工检查并确认无重启进程后清理 ${lockPath}。`,
+      };
+    }
+
+    if (existing.inProgress) {
+      const hasPid =
+        typeof existing.pid === "number" && Number.isInteger(existing.pid) && existing.pid > 0;
+      const pidAlive = hasPid ? isPidAlive(existing.pid!) : false;
+      const isStale = now - existing.startedAt >= STALE_LOCK_MS;
+
+      if (pidAlive) {
+        return {
+          ok: false,
+          message: `已有重启任务正在进行中（job=${existing.jobId}, pid=${existing.pid}），请勿重复触发。`,
+        };
+      }
+      if (!hasPid && !isStale) {
+        return {
+          ok: false,
+          message: `已有重启任务正在进行中（job=${existing.jobId}），请勿重复触发。`,
+        };
+      }
+    } else if (
+      typeof existing.completedAt === "number" &&
+      now - existing.completedAt < cooldownMs
+    ) {
+      const waitSec = Math.ceil((cooldownMs - (now - existing.completedAt)) / 1000);
+      return {
+        ok: false,
+        message: `重启冷却中，请 ${waitSec} 秒后再试。`,
+      };
+    }
+
+    const reclaimPath = `${lockPath}.reclaim.${process.pid}.${now}.${Math.random().toString(36).slice(2, 6)}`;
+    try {
+      fs.renameSync(lockPath, reclaimPath);
+    } catch (renameErr) {
+      if ((renameErr as NodeJS.ErrnoException)?.code === "ENOENT") {
+        continue;
+      }
+      return {
+        ok: false,
+        message: `拒绝重启：接管过期锁文件失败（${String(renameErr)}），请稍后重试。`,
+      };
+    }
+    try {
+      fs.unlinkSync(reclaimPath);
+    } catch {
+      // ignore cleanup error
+    }
+  }
+
+  return {
+    ok: false,
+    message: "已有并发重启请求正在竞争锁，请稍后重试。",
+  };
+}
+
+function releaseOwnedLock(lockPath: string, jobId: string): void {
+  try {
+    const raw = fs.readFileSync(lockPath, "utf-8");
+    const parsed = parseLockFileStrict(raw);
+    if (parsed && parsed.jobId === jobId) {
+      fs.unlinkSync(lockPath);
+    }
+  } catch {
+    // ignore if already removed
+  }
+}
+
 export async function runWatchdog(job: WatchdogJobSpec): Promise<LastRestartRecord> {
-  const startedAt = new Date().toISOString();
+  const startedAtMs =
+    typeof job.startedAtMs === "number" && Number.isFinite(job.startedAtMs)
+      ? job.startedAtMs
+      : Date.now();
+  const startedAt = new Date(startedAtMs).toISOString();
   const lockPath = lockFilePath(job.hubDir);
   writeJsonAtomic(lockPath, {
     inProgress: true,
     jobId: job.jobId,
     pid: process.pid,
     reason: job.reason,
-    startedAt: Date.now(),
+    startedAt: startedAtMs,
   } satisfies RestartLockState);
 
   let record: LastRestartRecord;
@@ -671,17 +806,22 @@ export async function runWatchdog(job: WatchdogJobSpec): Promise<LastRestartReco
       finishedAt: new Date().toISOString(),
     };
   } finally {
-    writeJsonAtomic(lockPath, {
-      inProgress: false,
-      jobId: job.jobId,
-      pid: process.pid,
-      reason: job.reason,
-      startedAt: Date.now(),
-      completedAt: Date.now(),
-    } satisfies RestartLockState);
+    try {
+      if (record!) {
+        writeJsonAtomic(lastRestartFilePath(job.hubDir), record!);
+      }
+    } finally {
+      writeJsonAtomic(lockPath, {
+        inProgress: false,
+        jobId: job.jobId,
+        pid: process.pid,
+        reason: job.reason,
+        startedAt: startedAtMs,
+        completedAt: Date.now(),
+      } satisfies RestartLockState);
+    }
   }
 
-  writeJsonAtomic(lastRestartFilePath(job.hubDir), record);
   await notifyRestartOutcome(job, record);
   return record;
 }
@@ -711,23 +851,8 @@ export function requestHubRestart(req: HubRestartRequest): HubRestartResponse {
   }
   fs.mkdirSync(hubDir, { recursive: true });
   const cooldownMs = req.cooldownMs ?? DEFAULT_COOLDOWN_MS;
-  const existingLock = readJsonSafe<RestartLockState>(lockFilePath(hubDir));
+  const lockPath = lockFilePath(hubDir);
   const now = Date.now();
-  if (existingLock) {
-    if (existingLock.inProgress && now - existingLock.startedAt < STALE_LOCK_MS) {
-      return {
-        accepted: false,
-        message: `已有重启任务正在进行中（job=${existingLock.jobId}），请勿重复触发。`,
-      };
-    }
-    if (!existingLock.inProgress && existingLock.completedAt && now - existingLock.completedAt < cooldownMs) {
-      const waitSec = Math.ceil((cooldownMs - (now - existingLock.completedAt)) / 1000);
-      return {
-        accepted: false,
-        message: `重启冷却中，请 ${waitSec} 秒后再试。`,
-      };
-    }
-  }
 
   const sync = Boolean(req.sync);
   let resolvedSourceDir: string | undefined;
@@ -753,6 +878,25 @@ export function requestHubRestart(req: HubRestartRequest): HubRestartResponse {
   const healthUrl = req.healthUrl || `http://127.0.0.1:${port}/health`;
   const jobId = `rst-${now.toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
   const backupDir = path.join(hubDir, ".restart-backup");
+
+  const lockResult = acquireRestartLock(
+    lockPath,
+    {
+      inProgress: true,
+      jobId,
+      pid: process.pid,
+      reason,
+      startedAt: now,
+    },
+    cooldownMs,
+    now,
+  );
+  if (!lockResult.ok) {
+    return {
+      accepted: false,
+      message: lockResult.message,
+    };
+  }
 
   const autoResume = req.autoResume !== false;
   const rawResumePrompt = typeof req.resumePrompt === "string" ? req.resumePrompt.trim() : "";
@@ -782,43 +926,61 @@ export function requestHubRestart(req: HubRestartRequest): HubRestartResponse {
     notifyWechat: req.notifyWechat ?? null,
     enableWechatFallbackScript: req.enableWechatFallbackScript ?? true,
     hasResumeHook,
+    startedAtMs: now,
   };
 
-  if (hasResumeHook && req.botId) {
-    writeJsonAtomic(
-      pendingPostRestartHookPath(hubDir),
-      {
-        jobId,
-        botId: req.botId,
-        channel: req.originChannel || "dashboard",
-        resumePrompt,
-        reason,
-        createdAt: now,
-        notifyWechat: req.notifyWechat ?? null,
-      } satisfies PendingPostRestartHook,
-      0o600,
-    );
-  }
-
-  // Mark lock before returning to prevent rapid double calls
-  writeJsonAtomic(lockFilePath(hubDir), {
-    inProgress: true,
-    jobId,
-    reason,
-    startedAt: now,
-  } satisfies RestartLockState);
-
   const jobFile = path.join(hubDir, `.restart-job-${jobId}.json`);
-  writeJsonAtomic(jobFile, job, 0o600);
+  const hookPath = pendingPostRestartHookPath(hubDir);
+  let wroteHook = false;
 
-  const selfPath = path.resolve(import.meta.filename);
-  const child = spawn(process.execPath, [selfPath, "--watchdog", jobFile], {
-    cwd: hubDir,
-    env: { ...process.env, FORGE_HUB_DIR: hubDir },
-    detached: true,
-    stdio: "ignore",
-  });
-  child.unref();
+  try {
+    if (hasResumeHook && req.botId) {
+      writeJsonAtomic(
+        hookPath,
+        {
+          jobId,
+          botId: req.botId,
+          channel: req.originChannel || "dashboard",
+          resumePrompt,
+          reason,
+          createdAt: now,
+          notifyWechat: req.notifyWechat ?? null,
+        } satisfies PendingPostRestartHook,
+        0o600,
+      );
+      wroteHook = true;
+    }
+
+    writeJsonAtomic(jobFile, job, 0o600);
+
+    const selfPath = path.resolve(import.meta.filename);
+    const spawnFn = req.spawnImpl ?? spawn;
+    const child = spawnFn(process.execPath, [selfPath, "--watchdog", jobFile], {
+      cwd: hubDir,
+      env: { ...process.env, FORGE_HUB_DIR: hubDir },
+      detached: true,
+      stdio: "ignore",
+    });
+    child.unref();
+  } catch (err) {
+    try {
+      fs.rmSync(jobFile, { force: true });
+    } catch {
+      // ignore cleanup error
+    }
+    if (wroteHook) {
+      try {
+        fs.rmSync(hookPath, { force: true });
+      } catch {
+        // ignore cleanup error
+      }
+    }
+    releaseOwnedLock(lockPath, jobId);
+    return {
+      accepted: false,
+      message: `启动重启 watchdog 进程失败: ${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
 
   return {
     accepted: true,
