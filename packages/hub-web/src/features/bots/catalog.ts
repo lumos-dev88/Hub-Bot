@@ -8,6 +8,89 @@ export type MailboxMessageKind = "assign" | "report" | "ask" | "notice" | "propo
 
 export type DirectChatPolicy = "report_first" | "direct_execute";
 
+export type SupportedImageMimeType =
+  | "image/png"
+  | "image/jpeg"
+  | "image/webp"
+  | "image/gif";
+
+export const SUPPORTED_IMAGE_MIME_TYPES: readonly SupportedImageMimeType[] = [
+  "image/png",
+  "image/jpeg",
+  "image/webp",
+  "image/gif",
+] as const;
+
+export const MAX_CHAT_IMAGE_BYTES = 8 * 1024 * 1024;
+export const MAX_IMAGES_PER_MESSAGE = 4;
+
+export interface BotMessageImage {
+  id: string;
+  fileName: string;
+  mimeType: SupportedImageMimeType;
+  sizeBytes: number;
+  name?: string;
+  url: string;
+}
+
+export interface BotMessageImageInputRef {
+  fileName: string;
+  name?: string;
+}
+
+export type ChatImageValidationResult =
+  | { ok: true; mimeType: SupportedImageMimeType }
+  | { ok: false; error: string };
+
+const EXT_TO_IMAGE_MIME: Record<string, SupportedImageMimeType> = {
+  png: "image/png",
+  jpg: "image/jpeg",
+  jpeg: "image/jpeg",
+  webp: "image/webp",
+  gif: "image/gif",
+};
+
+export function validateChatImageFile(
+  file: { type?: string; size: number; name?: string },
+  currentCount = 0,
+): ChatImageValidationResult {
+  if (currentCount >= MAX_IMAGES_PER_MESSAGE) {
+    return { ok: false, error: `单条消息最多附带 ${MAX_IMAGES_PER_MESSAGE} 张图片` };
+  }
+  const declaredMime = (file.type ?? "").trim().toLowerCase();
+  const ext = (file.name ?? "").trim().split(".").pop()?.toLowerCase() ?? "";
+  if (declaredMime === "image/svg+xml" || (!declaredMime && ext === "svg")) {
+    return { ok: false, error: "不支持 SVG 图片，仅支持 PNG、JPEG、WebP 或 GIF" };
+  }
+  const resolvedMime = declaredMime || EXT_TO_IMAGE_MIME[ext] || "";
+  if (!(SUPPORTED_IMAGE_MIME_TYPES as readonly string[]).includes(resolvedMime)) {
+    return { ok: false, error: "仅支持 PNG、JPEG、WebP 或 GIF 格式图片" };
+  }
+  if (!Number.isFinite(file.size) || file.size <= 0) {
+    return { ok: false, error: "图片文件为空，无法上传" };
+  }
+  if (file.size > MAX_CHAT_IMAGE_BYTES) {
+    return {
+      ok: false,
+      error: `单张图片不能超过 ${Math.round(MAX_CHAT_IMAGE_BYTES / (1024 * 1024))} MB`,
+    };
+  }
+  return { ok: true, mimeType: resolvedMime as SupportedImageMimeType };
+}
+
+export function toBotMessageImageRefs(
+  images?: ReadonlyArray<BotMessageImage | BotMessageImageInputRef>,
+): BotMessageImageInputRef[] {
+  if (!images || images.length === 0) return [];
+  const refs: BotMessageImageInputRef[] = [];
+  for (const img of images) {
+    const fileName = img.fileName?.trim();
+    if (!fileName) continue;
+    refs.push(img.name ? { fileName, name: img.name } : { fileName });
+  }
+  return refs;
+}
+
 export type SwarmTaskStatus = "pending" | "in_progress" | "review" | "completed" | "blocked";
 
 export const DEFAULT_WORKSPACE_ID = "ws-default";
@@ -291,6 +374,7 @@ export interface BotQueuedMessage {
   sender: string;
   deliveryMode: "queue" | "steer";
   directPolicy?: DirectChatPolicy;
+  images?: BotMessageImage[];
   queuedAt: string;
 }
 
@@ -318,6 +402,7 @@ export interface BotMessage {
   id: string;
   role: "user" | "bot";
   text: string;
+  images?: BotMessageImage[];
   context?: BotMessageContext;
   reasoning?: string;
   time: string;

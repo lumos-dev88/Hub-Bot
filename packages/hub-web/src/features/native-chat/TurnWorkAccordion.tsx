@@ -36,7 +36,7 @@ function StepItem({ step }: { step: TurnWorkStep }) {
           type="button"
           aria-expanded={expandable ? open : undefined}
           onClick={() => expandable && setOpen((v) => !v)}
-          className={`group/step flex w-full items-center gap-2 py-[3px] text-left text-[13px] leading-[1.45] text-[#6E6E73] transition-colors ${
+          className={`group/step flex w-full min-w-0 items-center gap-2 overflow-hidden py-[3px] text-left text-[13px] leading-[1.45] text-[#6E6E73] transition-colors ${
             expandable ? "cursor-pointer hover:text-[#1D1D1F]" : "cursor-default"
           }`}
         >
@@ -81,7 +81,7 @@ function StepItem({ step }: { step: TurnWorkStep }) {
           type="button"
           aria-expanded={isLong ? open : undefined}
           onClick={() => isLong && setOpen((v) => !v)}
-          className={`group/step flex w-full items-center gap-2 py-[3px] text-left text-[13px] leading-[1.45] text-[#6E6E73] transition-colors ${
+          className={`group/step flex w-full min-w-0 items-center gap-2 overflow-hidden py-[3px] text-left text-[13px] leading-[1.45] text-[#6E6E73] transition-colors ${
             isLong ? "cursor-pointer hover:text-[#1D1D1F]" : "cursor-default"
           }`}
         >
@@ -105,16 +105,19 @@ function StepItem({ step }: { step: TurnWorkStep }) {
     );
   }
 
-  const hasDetail = Boolean(step.summary && step.summary.trim().length > 0);
+  const singleLineName = toSingleLinePreview(step.name, 200);
+  const isLongName = step.name.length > 64 || step.name.includes("\n");
+  const hasSummary = Boolean(step.summary && step.summary.trim().length > 0);
+  const hasDetail = hasSummary || isLongName;
   const singleLineSummary = step.summary ? toSingleLinePreview(step.summary) : "";
 
   return (
-    <div>
+    <div className="min-w-0">
       <button
         type="button"
         aria-expanded={hasDetail ? open : undefined}
         onClick={() => hasDetail && setOpen((v) => !v)}
-        className={`group/step flex w-full items-center gap-2 py-[3px] text-left text-[13px] leading-[1.45] text-[#6E6E73] transition-colors ${
+        className={`group/step flex w-full min-w-0 items-center gap-2 overflow-hidden py-[3px] text-left text-[13px] leading-[1.45] text-[#6E6E73] transition-colors ${
           hasDetail ? "cursor-pointer hover:text-[#1D1D1F]" : "cursor-default"
         }`}
       >
@@ -131,13 +134,16 @@ function StepItem({ step }: { step: TurnWorkStep }) {
         </span>
 
         <span
-          className={`shrink-0 ${
+          title={isLongName ? step.name : undefined}
+          className={`min-w-0 truncate ${
+            singleLineSummary ? "max-w-[55%] shrink" : "flex-1"
+          } ${
             step.status === "error"
               ? "text-[#D70015]"
               : "text-[#424245] group-hover/step:text-[#1D1D1F]"
           }`}
         >
-          {step.name}
+          {singleLineName}
         </span>
 
         {singleLineSummary && (
@@ -156,9 +162,18 @@ function StepItem({ step }: { step: TurnWorkStep }) {
         )}
       </button>
 
-      {open && step.summary && (
-        <div className="ml-6 mt-1.5 mb-1.5 max-h-60 overflow-y-auto whitespace-pre-wrap break-words rounded-[10px] bg-[#F5F5F7] px-3.5 py-2.5 font-mono text-[12px] leading-[1.6] text-[#424245]">
-          {step.summary}
+      {open && hasDetail && (
+        <div className="ml-6 mt-1.5 mb-1.5 max-h-60 overflow-y-auto whitespace-pre-wrap break-all rounded-[10px] bg-[#F5F5F7] px-3.5 py-2.5 font-mono text-[12px] leading-[1.6] text-[#424245]">
+          {isLongName && hasSummary ? (
+            <>
+              <div className="text-[#1D1D1F]">{step.name}</div>
+              <div className="mt-2 border-t border-[#E8E8ED] pt-2">{step.summary}</div>
+            </>
+          ) : hasSummary ? (
+            step.summary
+          ) : (
+            step.name
+          )}
         </div>
       )}
     </div>
@@ -316,7 +331,7 @@ export function LiveTurnWorkBar({
           disabled={!canExpand}
           aria-expanded={canExpand ? expanded : undefined}
           onClick={() => canExpand && setExpanded((v) => !v)}
-          className={`group/live-bar inline-flex min-w-0 items-center gap-2 text-left transition-colors ${
+          className={`group/live-bar inline-flex max-w-full min-w-0 items-center gap-2 text-left transition-colors ${
             canExpand
               ? "cursor-pointer text-[#424245] hover:text-[#1D1D1F]"
               : "cursor-default text-[#424245]"

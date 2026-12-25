@@ -131,6 +131,11 @@ export class CodexAdapter implements BotAgentAdapter {
     if (this.sessionId) {
       args.push("resume", this.sessionId, "--all");
     }
+    // Place `-i <filePath>` before `--json` so clap's variadic `-i <FILE>...` in `codex exec`
+    // is terminated by `--json` and never swallows the trailing positional prompt.
+    for (const img of input.images ?? []) {
+      args.push("-i", img.filePath);
+    }
     args.push("--json", "--skip-git-repo-check");
     if (this.ctx.config.model?.trim()) {
       args.push("--model", this.ctx.config.model.trim());

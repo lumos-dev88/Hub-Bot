@@ -29,10 +29,17 @@ import {
 } from "../core/schema.js";
 import { queryRecentLogs } from "../core/logger.js";
 import { parseLogLevelParam } from "./health.js";
+import {
+  MAX_CHAT_IMAGE_BYTES,
+  MAX_IMAGES_PER_MESSAGE,
+  parseImageDataUrl,
+  stripImageFilePaths,
+} from "../bots/bot-media.js";
 import { getBotManager, type BotRuntimeManager } from "../bots/manager.js";
 import type {
   BotChannelType,
   BotDraftInput,
+  BotMessageImageInputRef,
   DirectChatPolicy,
   SwarmTaskStatus,
   WsBotSocketData,
@@ -201,20 +208,54 @@ const CollaborateBodySchema = z.object({
   acceptance: optString("acceptance"),
 });
 
-const ChatTextBodySchema = z.object({
-  text: requiredTrimmedString("消息内容"),
-  directPolicy: nullishToUndefined(DirectChatPolicySchema),
+const BotMessageImageInputRefSchema = z.object({
+  fileName: requiredTrimmedString("images[].fileName"),
+  name: optString("images[].name"),
 });
 
-const EnqueueMessageBodySchema = z.object({
-  text: requiredTrimmedString("消息内容"),
-  deliveryMode: nullishToUndefined(
-    z.enum(["queue", "steer"] as const, {
-      error: "不支持的投递模式（仅支持 queue 或 steer）",
-    }),
-  ),
-  directPolicy: nullishToUndefined(DirectChatPolicySchema),
+const OptionalImagesArraySchema = nullishToUndefined(
+  z
+    .array(BotMessageImageInputRefSchema, { error: "字段 images 必须是图片引用数组" })
+    .max(MAX_IMAGES_PER_MESSAGE, `单条消息最多附带 ${MAX_IMAGES_PER_MESSAGE} 张图片`),
+);
+
+const UploadBotMediaJsonBodySchema = z.object({
+  dataUrl: requiredTrimmedString("dataUrl"),
+  name: optString("name"),
 });
+
+const ChatTextBodySchema = z
+  .object({
+    text: z
+      .string({ error: "消息内容必须是字符串" })
+      .nullish()
+      .transform((v) => (v ?? "").trim()),
+    directPolicy: nullishToUndefined(DirectChatPolicySchema),
+    images: OptionalImagesArraySchema,
+  })
+  .refine((data) => data.text.length > 0 || (data.images?.length ?? 0) > 0, {
+    message: "消息内容不能为空",
+    path: ["text"],
+  });
+
+const EnqueueMessageBodySchema = z
+  .object({
+    text: z
+      .string({ error: "消息内容必须是字符串" })
+      .nullish()
+      .transform((v) => (v ?? "").trim()),
+    deliveryMode: nullishToUndefined(
+      z.enum(["queue", "steer"] as const, {
+        error: "不支持的投递模式（仅支持 queue 或 steer）",
+      }),
+    ),
+    directPolicy: nullishToUndefined(DirectChatPolicySchema),
+    images: OptionalImagesArraySchema,
+  })
+  .refine((data) => data.text.length > 0 || (data.images?.length ?? 0) > 0, {
+    message: "消息内容不能为空",
+    path: ["text"],
+  });
 
 const EscalateBodySchema = z
   .object({
@@ -650,6 +691,82 @@ export async function handleBotRoutes(
       return apiOk(requestId, result, { status: 201 });
     }
 
+    // Per-Bot Chat Media routes: POST /bots/:botId/media & GET /bots/:botId/media/:fileName
+    if (segments[2] === "media") {
+      if (!manager.store.getBot(botId)) {
+        throw AppError.notFound("BOT_NOT_FOUND", `Bot 不存在: ${botId}`);
+      }
+      if (req.method === "POST" && segments.length === 3) {
+        const contentType = (req.headers.get("content-type") ?? "").toLowerCase();
+        let bytes: Uint8Array;
+        let originalName: string | undefined;
+        let declaredMime: string | undefined;
+
+        if (contentType.includes("multipart/form-data")) {
+          let formData: FormData;
+          try {
+            formData = await req.formData();
+          } catch {
+            throw AppError.badRequest("multipart/form-data 表单解析失败", "VALIDATION_ERROR", {
+              field: "file",
+            });
+          }
+          const rawFile = formData.get("file");
+          if (!(rawFile instanceof Blob)) {
+            throw AppError.badRequest("缺少上传图片字段 file", "VALIDATION_ERROR", { field: "file" });
+          }
+          if (rawFile.size <= 0) {
+            throw AppError.badRequest("图片内容不能为空", "VALIDATION_ERROR", { field: "file" });
+          }
+          if (rawFile.size > MAX_CHAT_IMAGE_BYTES) {
+            throw AppError.badRequest("图片大小超过上限 8MB", "VALIDATION_ERROR", { field: "file" });
+          }
+          bytes = new Uint8Array(await rawFile.arrayBuffer());
+          originalName = rawFile instanceof File ? rawFile.name : undefined;
+          declaredMime = rawFile.type || undefined;
+        } else if (contentType.includes("application/json") || contentType === "") {
+          const body = await parseBodyWithSchema(req, UploadBotMediaJsonBodySchema);
+          const parsedDataUrl = parseImageDataUrl(body.dataUrl);
+          bytes = parsedDataUrl.bytes;
+          declaredMime = parsedDataUrl.declaredMime;
+          originalName = body.name;
+        } else {
+          throw AppError.badRequest(
+            "不支持的媒体上传 Content-Type（仅支持 multipart/form-data 或 application/json）",
+            "VALIDATION_ERROR",
+          );
+        }
+
+        const image = await manager.saveBotMedia(botId, {
+          bytes,
+          originalName,
+          declaredMime,
+        });
+        return apiOk(requestId, { image }, { status: 201 });
+      }
+
+      if (req.method === "GET" && segments.length === 4 && segments[3]) {
+        let decodedFileName: string;
+        try {
+          decodedFileName = decodeURIComponent(segments[3]);
+        } catch {
+          throw AppError.badRequest("非法的图片文件名编码", "VALIDATION_ERROR", { field: "fileName" });
+        }
+        const resolved = await manager.resolveBotMedia(botId, decodedFileName);
+        return new Response(Bun.file(resolved.filePath), {
+          status: 200,
+          headers: {
+            "Content-Type": resolved.mimeType,
+            "Content-Length": String(resolved.sizeBytes),
+            "Cache-Control": "private, max-age=86400",
+            "X-Content-Type-Options": "nosniff",
+            "Content-Security-Policy": "default-src 'none'",
+            "X-Request-Id": requestId,
+          },
+        });
+      }
+    }
+
     // Per-Bot Follow-up Message Queue routes: /bots/:botId/queue...
     if (segments[2] === "queue") {
       if (!manager.getBotView(botId)) {
@@ -660,12 +777,17 @@ export async function handleBotRoutes(
       }
       if (req.method === "POST" && segments.length === 3) {
         const body = await parseBodyWithSchema(req, EnqueueMessageBodySchema);
+        const resolvedImages = body.images?.length
+          ? await manager.resolveBotMessageImages(botId, body.images)
+          : undefined;
+        const publicImages = resolvedImages ? stripImageFilePaths(resolvedImages) : undefined;
         const result = manager.enqueueDashboardMessage(
           botId,
           body.text,
           body.deliveryMode ?? "queue",
           "dashboard-user",
           body.directPolicy,
+          publicImages,
         );
         return apiOk(requestId, { ...result, ...manager.getBotQueueState(botId) }, { status: 201 });
       }
@@ -685,10 +807,13 @@ export async function handleBotRoutes(
 
     // POST /bots/:botId/chat/stream (SSE streaming for Web console)
     if (req.method === "POST" && segments.length === 4 && segments[2] === "chat" && segments[3] === "stream") {
-      const { text, directPolicy } = await parseBodyWithSchema(req, ChatTextBodySchema);
+      const { text, directPolicy, images } = await parseBodyWithSchema(req, ChatTextBodySchema);
       if (!manager.getBotView(botId)) {
         throw AppError.notFound("BOT_NOT_FOUND", `Bot 不存在: ${botId}`);
       }
+      const resolvedImages = images?.length
+        ? await manager.resolveBotMessageImages(botId, images)
+        : undefined;
 
       const encoder = new TextEncoder();
       const stream = new ReadableStream<Uint8Array>({
@@ -713,6 +838,13 @@ export async function handleBotRoutes(
           };
 
           send({ type: "start", botId, requestId });
+          const dispatchOpts =
+            directPolicy || resolvedImages
+              ? {
+                  ...(directPolicy ? { directPolicy } : {}),
+                  ...(resolvedImages ? { images: resolvedImages } : {}),
+                }
+              : undefined;
           void manager
             .dispatchPrompt(
               botId,
@@ -723,7 +855,7 @@ export async function handleBotRoutes(
                 send(ev as unknown as Record<string, unknown>);
               },
               undefined,
-              directPolicy ? { directPolicy } : undefined,
+              dispatchOpts,
             )
             .then(() => {
               close();
@@ -748,7 +880,17 @@ export async function handleBotRoutes(
 
     // POST /bots/:botId/test-message
     if (req.method === "POST" && segments.length === 3 && segments[2] === "test-message") {
-      const { text, directPolicy } = await parseBodyWithSchema(req, ChatTextBodySchema);
+      const { text, directPolicy, images } = await parseBodyWithSchema(req, ChatTextBodySchema);
+      const resolvedImages = images?.length
+        ? await manager.resolveBotMessageImages(botId, images)
+        : undefined;
+      const dispatchOpts =
+        directPolicy || resolvedImages
+          ? {
+              ...(directPolicy ? { directPolicy } : {}),
+              ...(resolvedImages ? { images: resolvedImages } : {}),
+            }
+          : undefined;
       let res;
       try {
         res = await manager.dispatchPrompt(
@@ -758,7 +900,7 @@ export async function handleBotRoutes(
           "dashboard-user",
           undefined,
           undefined,
-          directPolicy ? { directPolicy } : undefined,
+          dispatchOpts,
         );
       } catch (err) {
         if (err instanceof AppError) throw err;
@@ -902,6 +1044,7 @@ export function handleBotWsMessage(
     text?: string;
     deliveryMode?: "queue" | "steer";
     directPolicy?: DirectChatPolicy;
+    images?: unknown;
     queueId?: string;
   };
   try {
@@ -911,6 +1054,7 @@ export function handleBotWsMessage(
       text?: string;
       deliveryMode?: "queue" | "steer";
       directPolicy?: DirectChatPolicy;
+      images?: unknown;
       queueId?: string;
     };
   } catch {
@@ -959,8 +1103,22 @@ export function handleBotWsMessage(
     return;
   }
   if (parsed.type === "send") {
-    const text = (parsed.text ?? "").trim();
-    if (!text) {
+    const text = typeof parsed.text === "string" ? parsed.text.trim() : "";
+    let imageRefs: BotMessageImageInputRef[] = [];
+    if (parsed.images !== undefined && parsed.images !== null) {
+      const check = OptionalImagesArraySchema.safeParse(parsed.images);
+      if (!check.success) {
+        sendWsJson(ws, {
+          type: "error",
+          botId,
+          code: "VALIDATION_ERROR",
+          message: check.error.issues[0]?.message || "图片参数格式不合法",
+        });
+        return;
+      }
+      imageRefs = check.data ?? [];
+    }
+    if (!text && imageRefs.length === 0) {
       sendWsJson(ws, { type: "error", botId, code: "EMPTY_MESSAGE", message: "消息内容不能为空" });
       return;
     }
@@ -969,12 +1127,26 @@ export function handleBotWsMessage(
       parsed.directPolicy === "direct_execute" || parsed.directPolicy === "report_first"
         ? parsed.directPolicy
         : undefined;
-    try {
-      manager.enqueueDashboardMessage(botId, text, mode, "dashboard-user", directPolicy);
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      sendWsJson(ws, { type: "error", botId, code: "BOT_ERROR", message: msg });
+    if (imageRefs.length === 0) {
+      try {
+        manager.enqueueDashboardMessage(botId, text, mode, "dashboard-user", directPolicy);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        sendWsJson(ws, { type: "error", botId, code: "BOT_ERROR", message: msg });
+      }
+      return;
     }
+    void manager
+      .resolveBotMessageImages(botId, imageRefs)
+      .then((resolved) => {
+        const publicImages = stripImageFilePaths(resolved);
+        manager.enqueueDashboardMessage(botId, text, mode, "dashboard-user", directPolicy, publicImages);
+      })
+      .catch((err) => {
+        const code = err instanceof AppError ? err.code : "BOT_ERROR";
+        const msg = err instanceof Error ? err.message : String(err);
+        sendWsJson(ws, { type: "error", botId, code, message: msg });
+      });
   }
 }
 

@@ -36,6 +36,7 @@ import {
   type BotDraft,
   type BotMessage,
   type BotMessageBlock,
+  type BotMessageImage,
   type BotQueuedMessage,
   type BotQueuePauseReason,
   type DirectChatPolicy,
@@ -113,6 +114,7 @@ export interface BotsStore extends BotsDataSlice {
     text: string,
     deliveryMode?: "queue" | "steer",
     directPolicy?: DirectChatPolicy,
+    images?: BotMessageImage[],
   ) => void;
   interruptBot: (botId: string) => void;
   cancelQueuedMessage: (botId: string, queueId: string) => void;
@@ -196,6 +198,7 @@ export function mapServerMessage(m: ServerBotMessage): BotMessage {
     id: m.id,
     role: m.role,
     text: m.text,
+    ...(m.images && m.images.length > 0 ? { images: m.images } : {}),
     ...(m.context ? { context: m.context } : {}),
     ...(m.reasoning ? { reasoning: m.reasoning } : {}),
     time: new Date(m.ts).toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" }),
@@ -904,10 +907,11 @@ export const useBotsStore = create<BotsStore>((set, get) => ({
     get().upsertServerView(updated);
   },
 
-  sendMessage: (botId, text, deliveryMode, directPolicy) => {
+  sendMessage: (botId, text, deliveryMode, directPolicy, images) => {
+    const attachedImages = images && images.length > 0 ? images : undefined;
     if (
       activeWsRef?.botId === botId &&
-      activeWsRef.handle.send(text, deliveryMode, directPolicy)
+      activeWsRef.handle.send(text, deliveryMode, directPolicy, attachedImages)
     ) {
       return;
     }
@@ -918,7 +922,14 @@ export const useBotsStore = create<BotsStore>((set, get) => ({
         ...state.messagesByBot,
         [botId]: [
           ...(state.messagesByBot[botId] ?? []),
-          { id: `u-${Date.now()}`, role: "user", text, time: now, meta: "dashboard" },
+          {
+            id: `u-${Date.now()}`,
+            role: "user",
+            text,
+            ...(attachedImages ? { images: attachedImages } : {}),
+            time: now,
+            meta: "dashboard",
+          },
         ],
       },
       streamStateByBot: {
@@ -1014,6 +1025,7 @@ export const useBotsStore = create<BotsStore>((set, get) => ({
       },
       controller.signal,
       directPolicy,
+      attachedImages,
     )
       .catch(() => {
         // Server persists final/partial reply; refetch right below

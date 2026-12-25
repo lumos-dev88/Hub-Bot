@@ -179,8 +179,10 @@ interface BotRuntimeView {
 | `POST /api/bots/:botId/stop` | 无 | `200` → `{ bot: BotRuntimeView }` |
 | `POST /api/bots/:botId/interrupt` | 无 | `200` → `{ interrupted: boolean }` |
 | `POST /api/bots/:botId/escalate` | `{ messageId?, subject?, summary?, deliveryMode?: "wakeup" \| "passive" }`（`messageId` 与 `summary` 至少填一个；将非 L1 Bot 的直聊结论以 `kind="proposal"` 确定性转报至直属活跃上级，锁定时 `423 HUB_LOCKED`，L1 或无活跃上级返回 `400 VALIDATION_ERROR`） | `201` → `{ mail, delivered, waking, superiorBotId, superiorBotName, superiorTier, chain }` |
+| `POST /api/bots/:botId/media` | `multipart/form-data`（`file` 字段）或 `application/json`（`{ dataUrl, name? }`）；严格魔数校验 PNG/JPEG/WebP/GIF（禁 SVG，≤ 8MB），`0700/0600` 落盘至 `<HUB_DIR>/bots/:botId/media/` | `201` → `{ image: BotMessageImage }` |
+| `GET /api/bots/:botId/media/:fileName` | 统一鉴权（Cookie 或 Bearer），严格文件名正则与 `assertRealPathInsideDir` 防穿越，缺失返回 `404 MEDIA_NOT_FOUND` | `200` → 图片二进制流（`nosniff`、`CSP: default-src 'none'`、`private` 缓存） |
 | `GET /api/bots/:botId/queue` | 无 | `200` → `{ items: BotQueuedMessageRecord[], pausedReason: "interrupted" \| "failed" \| null }` |
-| `POST /api/bots/:botId/queue` | `{ text: string, deliveryMode?: "queue" \| "steer", directPolicy?: "report_first" \| "direct_execute" }`（运行中默认入队；`steer` 立即插队并中断当前轮；`directPolicy` 透传直聊同步策略） | `201` → `{ queued: boolean, item?, items, pausedReason }` |
+| `POST /api/bots/:botId/queue` | `{ text?: string, deliveryMode?: "queue" \| "steer", directPolicy?: "report_first" \| "direct_execute", images?: BotMessageImageInputRef[] }`（运行中默认入队；`steer` 立即插队并中断当前轮；`images` 最多 4 张，支持纯图消息） | `201` → `{ queued: boolean, item?, items, pausedReason }` |
 | `DELETE /api/bots/:botId/queue` | 无（清空待发队列） | `200` → `{ clearedCount: number, items: [], pausedReason: null }` |
 | `DELETE /api/bots/:botId/queue/:queueId` | 无（撤回单条排队消息） | `200` → `{ removed: boolean, items, pausedReason }` |
 | `POST /api/bots/:botId/queue/resume` | 无（恢复因中断/失败暂停的队列） | `200` → `{ items, pausedReason }` |
@@ -188,7 +190,7 @@ interface BotRuntimeView {
 | `POST /api/bots/:botId/collaborate` | `{ toBotId, goal, mode?: "consult" \| "delegate_edit", scopedDirs?, acceptance? }` | `200` → `{ collaboration: PeerBotCollabResult }` |
 | `GET /api/bots/:botId/messages` | Query: `?limit=200` | `200` → `{ messages: BotMessageRecord[] }`（单 Bot 统一连续时间线，含向后兼容 `blocks[]`、`turnMeta` 及 `eventKind`/`wakeSource`/`threadTaskId`/`sourceMeta` 来源分级元数据） |
 | `GET /api/bots/:botId/logs` | Query: `?level=&module=&limit=100` | `200` → `{ logs: LogRecord[] }` |
-| `POST /api/bots/:botId/test-message` | `{ text: string, directPolicy?: "report_first" \| "direct_execute" }` | `200` → `{ reply, sessionId?, stopReason? }` |
+| `POST /api/bots/:botId/test-message` | `{ text?: string, directPolicy?: "report_first" \| "direct_execute", images?: BotMessageImageInputRef[] }`（支持纯图消息，最多 4 张） | `200` → `{ reply, sessionId?, stopReason? }` |
 | `GET /api/bots/:botId/projects` | 无 | `200` → `{ activeProjectId, selectedProjectIds, selectedDirs, projects }` |
 | `POST /api/bots/:botId/projects` | `{ workingDir, name?, activate?, replaceSelection? }` | `201` → `{ bot: BotRuntimeView }` |
 | `PUT /api/bots/:botId/projects/selection` | `{ selectedProjectIds: string[] }`（支持 `[]` 只读纯对话与 `1..N` 多目录作用域） | `200` → `{ bot: BotRuntimeView }` |
@@ -241,7 +243,7 @@ interface BotRuntimeView {
 ## 4. SSE、WebSocket 与 Streamable HTTP MCP 协议
 
 1. **对话 SSE (`POST /api/bots/:botId/chat/stream`)**：
-   - Body `{ text, directPolicy?: "report_first" | "direct_execute" }`；前置校验失败返回 JSON `ApiErrorEnvelope`；成功建立流返回 `text/event-stream` + `X-Request-Id`。
+   - Body `{ text?, directPolicy?: "report_first" | "direct_execute", images?: BotMessageImageInputRef[] }`（支持纯图消息，最多 4 张）；前置校验失败返回 JSON `ApiErrorEnvelope`；成功建立流返回 `text/event-stream` + `X-Request-Id`。
    - `data: <JSON>\n\n` 事件帧：`start` → `reasoning_delta` / `delta` / `tool_start` / `tool_end` / `approval_request` → `done` / `error`。
 2. **全局实时事件流 SSE (`GET /api/events`)**：
    - 走统一鉴权（Bearer Token / Dashboard Cookie），支持可选 `?workspaceId=<id>` 按项目过滤（指定 `workspaceId` 时仅下发该项目事件以及 `scope === "personal"` 全局事件）。
@@ -250,7 +252,7 @@ interface BotRuntimeView {
 3. **Per-Bot WebSocket (`GET /ws?bot=:botId`)**：
    - 握手前校验鉴权与 `botId`（失败返回 401/400/404 `ApiErrorEnvelope`）。
    - 下行帧（内置 60ms 后端 delta 合批与单调递增 `seq`）：`connected`（含进行中回合 `activeTurn` 含 `turnId`/`startedAt`/`blocks`/`stopping` 与 `queuedMessages`/`queuePausedReason`/`seq` 恢复快照）、`turn_start`、`reasoning_delta`、`delta`、`tool_start`、`tool_update`、`tool_end`、`turn_stopping`、`turn_end`（`botMessage` 附带向后兼容有序 `blocks[]` 与 `turnMeta`）、`queue_updated`、`project_switched`、`mailbox_updated`、`error`、`pong`。
-   - 上行帧：`{ type: "ping" }`、`{ type: "send", text, deliveryMode?: "queue" | "steer", directPolicy?: "report_first" | "direct_execute" }`、`{ type: "interrupt" }`、`{ type: "queue_cancel", queueId }`、`{ type: "queue_clear" }`、`{ type: "queue_resume" }`、`{ type: "queue_send_now", queueId }`。
+   - 上行帧：`{ type: "ping" }`、`{ type: "send", text?, deliveryMode?: "queue" | "steer", directPolicy?: "report_first" | "direct_execute", images?: BotMessageImageInputRef[] }`、`{ type: "interrupt" }`、`{ type: "queue_cancel", queueId }`、`{ type: "queue_clear" }`、`{ type: "queue_resume" }`、`{ type: "queue_send_now", queueId }`。
 4. **Per-Bot Streamable HTTP MCP (`POST /mcp/bots/:botId`, 协议版本 `2025-03-26`)**：
    - 鉴权：`Authorization: Bearer <api-token>`。
    - JSON-RPC Notification（无 `id`）返回 `202 Accepted`；标准请求（`initialize` / `ping` / `tools/list` / `tools/call`）返回 `200 application/json`；`DELETE` 返回 `204`；`GET` 返回 `405`。

@@ -11,7 +11,9 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { resolveExtraPath } from "../core/env.js";
+import { MAX_CHAT_IMAGE_BYTES } from "../bots/bot-media.js";
 import type {
+  AcpPromptCapabilities,
   AdapterHealth,
   AdapterStartContext,
   AgentFrameworkId,
@@ -214,6 +216,7 @@ export class AcpAdapter implements BotAgentAdapter {
   private loadedSessions = new Set<string>();
   private currentModelId: string | undefined;
   private availableModels: BotModelOption[] | undefined;
+  private promptCapabilities: AcpPromptCapabilities | undefined;
   private lastError: string | undefined;
   private resolvedCommand: string | undefined;
   private nextRpcId = 1;
@@ -234,6 +237,7 @@ export class AcpAdapter implements BotAgentAdapter {
       lastError: this.lastError,
       ...(this.currentModelId ? { currentModelId: this.currentModelId } : {}),
       ...(this.availableModels?.length ? { availableModels: this.availableModels } : {}),
+      ...(this.promptCapabilities ? { promptCapabilities: { ...this.promptCapabilities } } : {}),
     };
   }
 
@@ -282,7 +286,8 @@ export class AcpAdapter implements BotAgentAdapter {
     this.watchExit(proc);
 
     try {
-      await this.rpcCall(
+      this.promptCapabilities = undefined;
+      const initRes = (await this.rpcCall(
         "initialize",
         {
           protocolVersion: 1,
@@ -290,7 +295,24 @@ export class AcpAdapter implements BotAgentAdapter {
           clientInfo: { name: "forge-hub", version: "0.2.0" },
         },
         RPC_INIT_TIMEOUT_MS,
-      );
+      )) as Record<string, unknown> | undefined;
+
+      const agentCaps = (initRes?.agentCapabilities ?? initRes?.agent_capabilities) as
+        | Record<string, unknown>
+        | undefined;
+      const rawPromptCaps = (agentCaps?.promptCapabilities ?? agentCaps?.prompt_capabilities) as
+        | Record<string, unknown>
+        | undefined;
+      if (rawPromptCaps && typeof rawPromptCaps === "object") {
+        const caps: AcpPromptCapabilities = {};
+        if (typeof rawPromptCaps.image === "boolean") caps.image = rawPromptCaps.image;
+        if (typeof rawPromptCaps.audio === "boolean") caps.audio = rawPromptCaps.audio;
+        const embedded = rawPromptCaps.embeddedContext ?? rawPromptCaps.embedded_context;
+        if (typeof embedded === "boolean") caps.embeddedContext = embedded;
+        if (Object.keys(caps).length > 0) {
+          this.promptCapabilities = caps;
+        }
+      }
 
       const mcpServers = ctx.mcpServers ?? [];
       type AcpSessionResp = {
@@ -386,6 +408,41 @@ export class AcpAdapter implements BotAgentAdapter {
     this.activePromptListener = onEvent ?? null;
 
     try {
+      type AcpPromptBlock =
+        | { type: "text"; text: string }
+        | { type: "image"; mimeType: string; data: string };
+      let promptBlocks: AcpPromptBlock[];
+
+      if (input.images && input.images.length > 0) {
+        if (this.promptCapabilities?.image === false) {
+          const fallbackLines = input.images.map(
+            (img) => `[附带图片（当前 ACP 服务端未声明图片能力）：${img.filePath}]`,
+          );
+          promptBlocks = [
+            {
+              type: "text",
+              text: [input.text, ...fallbackLines].filter(Boolean).join("\n"),
+            },
+          ];
+        } else {
+          promptBlocks = [{ type: "text", text: input.text }];
+          for (const img of input.images) {
+            const stat = await fs.promises.stat(img.filePath);
+            if (stat.size <= 0 || stat.size > MAX_CHAT_IMAGE_BYTES) {
+              throw new Error(`图片文件大小超出限制: ${img.fileName}`);
+            }
+            const buf = await fs.promises.readFile(img.filePath);
+            promptBlocks.push({
+              type: "image",
+              mimeType: img.mimeType,
+              data: buf.toString("base64"),
+            });
+          }
+        }
+      } else {
+        promptBlocks = [{ type: "text", text: input.text }];
+      }
+
       const idleTimeoutMs = this.spec.promptTimeoutMs ?? RPC_PROMPT_IDLE_TIMEOUT_MS;
       const maxTotalMs =
         this.spec.maxPromptDurationMs ?? Math.max(idleTimeoutMs * 10, RPC_PROMPT_MAX_TOTAL_MS);
@@ -393,7 +450,7 @@ export class AcpAdapter implements BotAgentAdapter {
         "session/prompt",
         {
           sessionId: this.sessionId,
-          prompt: [{ type: "text", text: input.text }],
+          prompt: promptBlocks,
         },
         idleTimeoutMs,
         { slidingIdle: true, maxTotalMs },

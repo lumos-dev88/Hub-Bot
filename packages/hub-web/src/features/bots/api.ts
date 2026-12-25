@@ -11,32 +11,35 @@ import {
   getDashboardBearerToken,
   unwrapApiResponse,
 } from "@/lib/auth-api";
-import type {
-  AgentFrameworkId,
-  BotBlackboardEntry,
-  BotChannelType,
-  BotCollabSummary,
-  BotFrameworkConfig,
-  BotMailboxMessage,
-  BotMessageBlock,
-  BotMessageContext,
-  BotMessageEventKind,
-  BotMessageSourceMeta,
-  BotMessageToolCall,
-  BotModelOption,
-  BotProject,
-  BotQueuedMessage,
-  BotQueuePauseReason,
-  BotRoleTier,
-  BotTurnMeta,
-  BotWakeSource,
-  DirectChatPolicy,
-  MailboxMessageKind,
-  SwarmTaskRecord,
-  SwarmTaskStatus,
-  WorkspaceDraft,
-  WorkspaceRecord,
-  WorkspaceSummary,
+import {
+  toBotMessageImageRefs,
+  type AgentFrameworkId,
+  type BotBlackboardEntry,
+  type BotChannelType,
+  type BotCollabSummary,
+  type BotFrameworkConfig,
+  type BotMailboxMessage,
+  type BotMessageBlock,
+  type BotMessageContext,
+  type BotMessageEventKind,
+  type BotMessageImage,
+  type BotMessageImageInputRef,
+  type BotMessageSourceMeta,
+  type BotMessageToolCall,
+  type BotModelOption,
+  type BotProject,
+  type BotQueuedMessage,
+  type BotQueuePauseReason,
+  type BotRoleTier,
+  type BotTurnMeta,
+  type BotWakeSource,
+  type DirectChatPolicy,
+  type MailboxMessageKind,
+  type SwarmTaskRecord,
+  type SwarmTaskStatus,
+  type WorkspaceDraft,
+  type WorkspaceRecord,
+  type WorkspaceSummary,
 } from "./catalog";
 
 export { HubApiClientError, unwrapApiResponse } from "@/lib/auth-api";
@@ -195,6 +198,7 @@ export interface ServerBotMessage {
   channel: string;
   sender: string;
   text: string;
+  images?: BotMessageImage[];
   context?: BotMessageContext;
   reasoning?: string;
   meta?: string;
@@ -568,13 +572,28 @@ export type BotStreamEvent =
   | { type: "done"; finalText: string; sessionId?: string }
   | { type: "error"; code?: string; message: string };
 
+export async function uploadBotImage(botId: string, file: File): Promise<BotMessageImage> {
+  const form = new FormData();
+  form.append("file", file);
+  const res = await fetch(apiUrl(`/bots/${encodeURIComponent(botId)}/media`), {
+    method: "POST",
+    credentials: credentialsMode(),
+    headers: authHeaders(),
+    body: form,
+  });
+  const data = await unwrapApiResponse<{ image: BotMessageImage }>(res);
+  return data.image;
+}
+
 export async function apiStreamBotMessage(
   botId: string,
   text: string,
   onEvent: (ev: BotStreamEvent) => void,
   signal?: AbortSignal,
   directPolicy?: DirectChatPolicy,
+  images?: ReadonlyArray<BotMessageImage | BotMessageImageInputRef>,
 ): Promise<void> {
+  const imageRefs = toBotMessageImageRefs(images);
   const res = await fetch(apiUrl(`/bots/${encodeURIComponent(botId)}/chat/stream`), {
     method: "POST",
     credentials: credentialsMode(),
@@ -582,6 +601,7 @@ export async function apiStreamBotMessage(
     body: JSON.stringify({
       text,
       ...(directPolicy ? { directPolicy } : {}),
+      ...(imageRefs.length > 0 ? { images: imageRefs } : {}),
     }),
     signal,
   });
@@ -714,6 +734,7 @@ export interface BotWsHandle {
     text: string,
     deliveryMode?: "queue" | "steer",
     directPolicy?: DirectChatPolicy,
+    images?: ReadonlyArray<BotMessageImage | BotMessageImageInputRef>,
   ) => boolean;
   interrupt: () => boolean;
   cancelQueue: (queueId: string) => boolean;
@@ -728,7 +749,9 @@ export async function enqueueBotMessage(
   text: string,
   deliveryMode?: "queue" | "steer",
   directPolicy?: DirectChatPolicy,
+  images?: ReadonlyArray<BotMessageImage | BotMessageImageInputRef>,
 ): Promise<BotQueueStateResponse> {
+  const imageRefs = toBotMessageImageRefs(images);
   return await botFetch<BotQueueStateResponse>(
     `/bots/${encodeURIComponent(botId)}/queue`,
     {
@@ -737,6 +760,7 @@ export async function enqueueBotMessage(
         text,
         ...(deliveryMode ? { deliveryMode } : {}),
         ...(directPolicy ? { directPolicy } : {}),
+        ...(imageRefs.length > 0 ? { images: imageRefs } : {}),
       }),
     },
   );
@@ -868,13 +892,16 @@ export function connectBotWs(botId: string, handlers: BotWsHandlers): BotWsHandl
 
   open();
   return {
-    send: (text, deliveryMode, directPolicy) =>
-      transmit({
+    send: (text, deliveryMode, directPolicy, images) => {
+      const imageRefs = toBotMessageImageRefs(images);
+      return transmit({
         type: "send",
         text,
         ...(deliveryMode ? { deliveryMode } : {}),
         ...(directPolicy ? { directPolicy } : {}),
-      }),
+        ...(imageRefs.length > 0 ? { images: imageRefs } : {}),
+      });
+    },
     interrupt: () => transmit({ type: "interrupt" }),
     cancelQueue: (queueId) => transmit({ type: "queue_cancel", queueId }),
     clearQueue: () => transmit({ type: "queue_clear" }),

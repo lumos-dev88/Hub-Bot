@@ -1,8 +1,20 @@
-import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import {
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ChangeEvent,
+  type ClipboardEvent,
+  type DragEvent,
+  type KeyboardEvent,
+} from "react";
+import {
+  AlertCircle,
   ArrowUp,
   ArrowUpRight,
   FolderGit2,
+  ImagePlus,
+  Loader2,
   Plus,
   Slash,
   Square,
@@ -10,7 +22,15 @@ import {
   X,
   Zap,
 } from "lucide-react";
-import type { BotConfig, BotProject, DirectChatPolicy } from "../bots/catalog";
+import { uploadBotImage } from "../bots/api";
+import {
+  MAX_IMAGES_PER_MESSAGE,
+  validateChatImageFile,
+  type BotConfig,
+  type BotMessageImage,
+  type BotProject,
+  type DirectChatPolicy,
+} from "../bots/catalog";
 
 interface SlashCommandOption {
   cmd: string;
@@ -40,11 +60,22 @@ export interface NativeComposerProps {
     text: string,
     deliveryMode?: "queue" | "steer",
     directPolicy?: DirectChatPolicy,
+    images?: BotMessageImage[],
   ) => void;
+  onUploadImage?: (file: File) => Promise<BotMessageImage>;
   onInterrupt: () => void;
   onToggleProject?: (projectId: string) => void;
   onClearProjects?: () => void;
   onOpenAddFolder?: () => void;
+}
+
+interface DraftImageItem {
+  localId: string;
+  name: string;
+  previewUrl: string;
+  status: "uploading" | "uploaded" | "error";
+  uploaded?: BotMessageImage;
+  error?: string;
 }
 
 interface AutocompleteState {
@@ -85,6 +116,7 @@ export function NativeComposer({
   selectedProjectIds,
   teammates = [],
   onSend,
+  onUploadImage,
   onInterrupt,
   onToggleProject,
   onClearProjects,
@@ -93,18 +125,246 @@ export function NativeComposer({
   const [draft, setDraft] = useState("");
   const [cursorPos, setCursorPos] = useState(0);
   const [menuIdx, setMenuIdx] = useState(0);
-  const policyScopeKey = `${botId ?? botName}::${superiorName ?? ""}`;
+  const [isDraggingFiles, setIsDraggingFiles] = useState(false);
+
+  const botScopeKey = botId ?? botName;
+  const policyScopeKey = `${botScopeKey}::${superiorName ?? ""}`;
   const [policyState, setPolicyState] = useState<{
     scopeKey: string;
     policy: DirectChatPolicy;
   }>({ scopeKey: policyScopeKey, policy: "report_first" });
+  const [imageDraftState, setImageDraftState] = useState<{
+    scopeKey: string;
+    items: DraftImageItem[];
+  }>({ scopeKey: botScopeKey, items: [] });
+  const [uploadErrorState, setUploadErrorState] = useState<{
+    scopeKey: string;
+    message: string | null;
+  }>({ scopeKey: botScopeKey, message: null });
+
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  const dragDepthRef = useRef(0);
+  const activeScopeKeyRef = useRef(botScopeKey);
+  const scopeUrlsRef = useRef<Map<string, Set<string>>>(new Map());
 
   const directPolicy: DirectChatPolicy =
     policyState.scopeKey === policyScopeKey ? policyState.policy : "report_first";
+  const draftImages = useMemo(
+    () => (imageDraftState.scopeKey === botScopeKey ? imageDraftState.items : []),
+    [imageDraftState, botScopeKey],
+  );
+  const uploadError =
+    uploadErrorState.scopeKey === botScopeKey ? uploadErrorState.message : null;
 
   const selectedSet = useMemo(() => new Set(selectedProjectIds), [selectedProjectIds]);
   const hasDraft = draft.trim().length > 0;
+  const uploadedImages = useMemo(
+    () =>
+      draftImages
+        .filter((item): item is DraftImageItem & { uploaded: BotMessageImage } =>
+          item.status === "uploaded" && Boolean(item.uploaded),
+        )
+        .map((item) => item.uploaded),
+    [draftImages],
+  );
+  const hasUploadingImages = useMemo(
+    () => draftImages.some((item) => item.status === "uploading"),
+    [draftImages],
+  );
+  const activeImageSlots = useMemo(
+    () => draftImages.filter((item) => item.status !== "error").length,
+    [draftImages],
+  );
+  const canUploadImage = Boolean((onUploadImage || botId) && !isDisabled);
+  const canSend = (hasDraft || uploadedImages.length > 0) && !hasUploadingImages && !isDisabled;
+
+  // Keep activeScopeKeyRef fresh and revoke object URLs when switching bots or unmounting
+  useEffect(() => {
+    activeScopeKeyRef.current = botScopeKey;
+    const urlsMap = scopeUrlsRef.current;
+    return () => {
+      const urls = urlsMap.get(botScopeKey);
+      if (urls) {
+        urls.forEach((u) => URL.revokeObjectURL(u));
+        urlsMap.delete(botScopeKey);
+      }
+    };
+  }, [botScopeKey]);
+
+  function trackPreviewUrl(scopeKey: string, previewUrl: string) {
+    let set = scopeUrlsRef.current.get(scopeKey);
+    if (!set) {
+      set = new Set<string>();
+      scopeUrlsRef.current.set(scopeKey, set);
+    }
+    set.add(previewUrl);
+  }
+
+  function revokePreviewUrl(scopeKey: string, previewUrl: string) {
+    URL.revokeObjectURL(previewUrl);
+    scopeUrlsRef.current.get(scopeKey)?.delete(previewUrl);
+  }
+
+  function removeDraftImage(localId: string) {
+    setImageDraftState((prev) => {
+      if (prev.scopeKey !== botScopeKey) return prev;
+      const target = prev.items.find((item) => item.localId === localId);
+      if (target) revokePreviewUrl(botScopeKey, target.previewUrl);
+      return {
+        scopeKey: botScopeKey,
+        items: prev.items.filter((item) => item.localId !== localId),
+      };
+    });
+  }
+
+  async function addImageFiles(files: File[]) {
+    if (!canUploadImage || files.length === 0) return;
+    const uploader =
+      onUploadImage ?? (botId ? (f: File) => uploadBotImage(botId, f) : null);
+    if (!uploader) return;
+
+    const scopeAtStart = botScopeKey;
+    let slotCount = activeImageSlots;
+    const accepted: Array<{ file: File; item: DraftImageItem }> = [];
+    let firstError: string | null = null;
+
+    for (const file of files) {
+      const check = validateChatImageFile(file, slotCount);
+      if (!check.ok) {
+        if (!firstError) firstError = check.error;
+        continue;
+      }
+      slotCount += 1;
+      const previewUrl = URL.createObjectURL(file);
+      trackPreviewUrl(scopeAtStart, previewUrl);
+      const localId = `img-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+      accepted.push({
+        file,
+        item: {
+          localId,
+          name: file.name || "图片",
+          previewUrl,
+          status: "uploading",
+        },
+      });
+    }
+
+    setUploadErrorState({ scopeKey: scopeAtStart, message: firstError });
+    if (accepted.length === 0) return;
+
+    setImageDraftState((prev) => ({
+      scopeKey: scopeAtStart,
+      items: [
+        ...(prev.scopeKey === scopeAtStart ? prev.items : []),
+        ...accepted.map((entry) => entry.item),
+      ],
+    }));
+
+    await Promise.all(
+      accepted.map(async ({ file, item }) => {
+        try {
+          const uploaded = await uploader(file);
+          if (activeScopeKeyRef.current !== scopeAtStart) return;
+          setImageDraftState((prev) => {
+            if (prev.scopeKey !== scopeAtStart) return prev;
+            if (!prev.items.some((cur) => cur.localId === item.localId)) return prev;
+            return {
+              scopeKey: scopeAtStart,
+              items: prev.items.map((cur) =>
+                cur.localId === item.localId
+                  ? { ...cur, status: "uploaded", uploaded, error: undefined }
+                  : cur,
+              ),
+            };
+          });
+        } catch (err) {
+          if (activeScopeKeyRef.current !== scopeAtStart) return;
+          const msg = err instanceof Error && err.message ? err.message : "图片上传失败";
+          setImageDraftState((prev) => {
+            if (prev.scopeKey !== scopeAtStart) return prev;
+            return {
+              scopeKey: scopeAtStart,
+              items: prev.items.map((cur) =>
+                cur.localId === item.localId
+                  ? { ...cur, status: "error", error: msg }
+                  : cur,
+              ),
+            };
+          });
+          setUploadErrorState({ scopeKey: scopeAtStart, message: msg });
+        }
+      }),
+    );
+  }
+
+  function handleFileInputChange(e: ChangeEvent<HTMLInputElement>) {
+    const files = Array.from(e.target.files ?? []);
+    e.target.value = "";
+    if (files.length > 0) {
+      void addImageFiles(files);
+    }
+  }
+
+  function handlePaste(e: ClipboardEvent<HTMLTextAreaElement>) {
+    if (!canUploadImage) return;
+    const files: File[] = [];
+    const items = e.clipboardData?.items;
+    if (items && items.length > 0) {
+      for (const item of Array.from(items)) {
+        if (item.kind === "file" && item.type.startsWith("image/")) {
+          const file = item.getAsFile();
+          if (file) files.push(file);
+        }
+      }
+    } else if (e.clipboardData?.files) {
+      for (const file of Array.from(e.clipboardData.files)) {
+        if (file.type.startsWith("image/")) files.push(file);
+      }
+    }
+    if (files.length === 0) return;
+    if (!e.clipboardData?.getData("text/plain")) {
+      e.preventDefault();
+    }
+    void addImageFiles(files);
+  }
+
+  function hasDraggedFiles(e: DragEvent<HTMLDivElement>): boolean {
+    const types = e.dataTransfer?.types;
+    return Boolean(types && Array.from(types).includes("Files"));
+  }
+
+  function handleDragEnter(e: DragEvent<HTMLDivElement>) {
+    if (!canUploadImage || !hasDraggedFiles(e)) return;
+    e.preventDefault();
+    dragDepthRef.current += 1;
+    setIsDraggingFiles(true);
+  }
+
+  function handleDragOver(e: DragEvent<HTMLDivElement>) {
+    if (!canUploadImage || !hasDraggedFiles(e)) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = "copy";
+  }
+
+  function handleDragLeave(e: DragEvent<HTMLDivElement>) {
+    if (!hasDraggedFiles(e)) return;
+    dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+    if (dragDepthRef.current === 0) {
+      setIsDraggingFiles(false);
+    }
+  }
+
+  function handleDrop(e: DragEvent<HTMLDivElement>) {
+    if (!canUploadImage) return;
+    e.preventDefault();
+    dragDepthRef.current = 0;
+    setIsDraggingFiles(false);
+    const files = Array.from(e.dataTransfer?.files ?? []);
+    if (files.length > 0) {
+      void addImageFiles(files);
+    }
+  }
 
   // Auto-resize textarea cleanly up to 200px
   useEffect(() => {
@@ -182,11 +442,21 @@ export function NativeComposer({
 
   function submit(mode?: "queue" | "steer") {
     const trimmed = draft.trim();
-    if (!trimmed || isDisabled) return;
-    onSend(trimmed, mode, superiorName ? directPolicy : undefined);
+    if (!canSend) return;
+    const readyImages = uploadedImages.length > 0 ? uploadedImages : undefined;
+    onSend(trimmed, mode, superiorName ? directPolicy : undefined, readyImages);
     setDraft("");
     setCursorPos(0);
     setMenuIdx(0);
+    if (draftImages.length > 0) {
+      for (const item of draftImages) {
+        revokePreviewUrl(botScopeKey, item.previewUrl);
+      }
+      setImageDraftState({ scopeKey: botScopeKey, items: [] });
+    }
+    if (uploadError) {
+      setUploadErrorState({ scopeKey: botScopeKey, message: null });
+    }
     if (directPolicy !== "report_first") {
       setPolicyState({ scopeKey: policyScopeKey, policy: "report_first" });
     }
@@ -269,12 +539,88 @@ export function NativeComposer({
 
       {/* Apple #F5F5F7 inset composer card (no shadow on white, crisp 2px Apple Blue focus ring) */}
       <div
-        className={`rounded-[18px] bg-[#F5F5F7] px-3.5 pt-3 pb-2.5 transition-shadow ${
-          isDisabled
-            ? "opacity-60"
-            : "focus-within:ring-2 focus-within:ring-[#0071E3]"
+        onDragEnter={handleDragEnter}
+        onDragOver={handleDragOver}
+        onDragLeave={handleDragLeave}
+        onDrop={handleDrop}
+        className={`rounded-[18px] border-2 px-3.5 pt-3 pb-2.5 transition-[border-color,background-color,box-shadow] ${
+          isDraggingFiles
+            ? "border-dashed border-[#0071E3] bg-[#EEF5FE]/40"
+            : isDisabled
+              ? "border-transparent bg-[#F5F5F7] opacity-60"
+              : "border-transparent bg-[#F5F5F7] focus-within:ring-2 focus-within:ring-[#0071E3]"
         }`}
       >
+        <input
+          ref={fileInputRef}
+          type="file"
+          accept="image/png,image/jpeg,image/webp,image/gif"
+          multiple
+          className="hidden"
+          onChange={handleFileInputChange}
+        />
+
+        {/* Uploaded / uploading image thumbnail strip (56×56 rounded-10px, max 4) */}
+        {(draftImages.length > 0 || uploadError) && (
+          <div className="mb-2.5 flex flex-col gap-1.5">
+            {draftImages.length > 0 && (
+              <div className="flex flex-wrap items-center gap-2">
+                {draftImages.map((item) => (
+                  <div
+                    key={item.localId}
+                    title={item.error ? `${item.name}：${item.error}` : item.name}
+                    className={`group/thumb relative size-14 shrink-0 overflow-hidden rounded-[10px] border bg-white ${
+                      item.status === "error"
+                        ? "border-[#D70015]"
+                        : "border-[#E8E8ED]"
+                    }`}
+                  >
+                    <img
+                      src={item.previewUrl}
+                      alt={item.name}
+                      className={`size-full object-cover ${
+                        item.status === "uploading" ? "opacity-55" : ""
+                      }`}
+                    />
+                    {item.status === "uploading" && (
+                      <div className="absolute inset-0 flex items-center justify-center bg-white/55">
+                        <Loader2 className="size-4 animate-spin text-[#0071E3]" />
+                      </div>
+                    )}
+                    {item.status === "error" && (
+                      <div className="absolute inset-0 flex items-center justify-center bg-[#FFF0F1]/80">
+                        <AlertCircle className="size-4 text-[#D70015]" />
+                      </div>
+                    )}
+                    <button
+                      type="button"
+                      aria-label={`移除图片 ${item.name}`}
+                      title="移除图片"
+                      onClick={() => removeDraftImage(item.localId)}
+                      className="absolute top-1 right-1 grid size-4 place-items-center rounded-full bg-[#1D1D1F]/75 text-white transition-colors hover:bg-[#1D1D1F]"
+                    >
+                      <X className="size-2.5" />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+            {uploadError && (
+              <div className="flex items-center justify-between gap-2 text-[11.5px] text-[#D70015]">
+                <span className="truncate">{uploadError}</span>
+                <button
+                  type="button"
+                  onClick={() => setUploadErrorState({ scopeKey: botScopeKey, message: null })}
+                  className="shrink-0 text-[#86868B] hover:text-[#1D1D1F]"
+                  aria-label="关闭错误提示"
+                >
+                  <X className="size-3" />
+                </button>
+              </div>
+            )}
+          </div>
+        )}
+
         <textarea
           ref={textareaRef}
           rows={1}
@@ -285,20 +631,35 @@ export function NativeComposer({
             setCursorPos(e.target.selectionStart ?? e.target.value.length);
             setMenuIdx(0);
           }}
+          onPaste={handlePaste}
           onClick={(e) => setCursorPos(e.currentTarget.selectionStart ?? 0)}
           onKeyUp={(e) => setCursorPos(e.currentTarget.selectionStart ?? 0)}
           onKeyDown={handleKeyDown}
           placeholder={
             isStreaming
-              ? `给 ${botName} 发送后续消息（Enter 排队 · ⌘Enter 立即插队）…`
-              : `向 ${botName} 提问或派发任务，输入 @ 引用目录/成员，/ 查看命令…`
+              ? `给 ${botName} 发送后续消息（Enter 排队 · ⌘Enter 立即插队 · 支持粘贴/拖拽图片）…`
+              : `向 ${botName} 提问或派发任务，输入 @ 引用目录/成员，/ 查看命令，或粘贴/拖拽图片…`
           }
           className="block max-h-[200px] w-full resize-none bg-transparent text-[14.5px] leading-[1.55] text-[#1D1D1F] placeholder:text-[#86868B] focus:outline-none"
         />
 
         <div className="mt-2 flex flex-wrap items-center justify-between gap-2">
-          {/* Left: focused directory pills */}
+          {/* Left: image upload trigger + focused directory pills */}
           <div className="flex min-w-0 flex-wrap items-center gap-1">
+            <button
+              type="button"
+              disabled={!canUploadImage || activeImageSlots >= MAX_IMAGES_PER_MESSAGE}
+              aria-label="添加图片"
+              title={
+                activeImageSlots >= MAX_IMAGES_PER_MESSAGE
+                  ? `单条消息最多附带 ${MAX_IMAGES_PER_MESSAGE} 张图片`
+                  : "添加图片（支持粘贴或拖拽，最多 4 张，单张 ≤ 8MB）"
+              }
+              onClick={() => fileInputRef.current?.click()}
+              className="inline-flex size-6 shrink-0 items-center justify-center rounded-full text-[#6E6E73] transition-colors hover:bg-black/[.06] hover:text-[#1D1D1F] disabled:opacity-40"
+            >
+              <ImagePlus className="size-3.5" />
+            </button>
             {projects.slice(0, 4).map((p) => {
               const checked = selectedSet.has(p.id);
               return (
@@ -385,24 +746,24 @@ export function NativeComposer({
               </span>
             )}
 
-            {isStreaming && hasDraft ? (
+            {isStreaming && (hasDraft || uploadedImages.length > 0) ? (
               <>
                 <button
                   type="button"
-                  disabled={isDisabled}
-                  title="停止当前回合，立即发送（⌘Enter）"
+                  disabled={!canSend}
+                  title={hasUploadingImages ? "图片上传中…" : "停止当前回合，立即发送（⌘Enter）"}
                   onClick={() => submit("steer")}
-                  className="inline-flex h-7 items-center gap-1 rounded-full bg-white px-2.5 text-[11.5px] font-medium text-[#0066CC] shadow-[var(--sh-card)] transition-colors hover:bg-[#EEF5FE]"
+                  className="inline-flex h-7 items-center gap-1 rounded-full bg-white px-2.5 text-[11.5px] font-medium text-[#0066CC] shadow-[var(--sh-card)] transition-colors hover:bg-[#EEF5FE] disabled:opacity-50"
                 >
                   <Zap className="size-3" />
                   <span>插队</span>
                 </button>
                 <button
                   type="button"
-                  disabled={isDisabled}
-                  title="加入待发队列（Enter），本轮结束后自动发送"
+                  disabled={!canSend}
+                  title={hasUploadingImages ? "图片上传中…" : "加入待发队列（Enter），本轮结束后自动发送"}
                   onClick={() => submit("queue")}
-                  className="inline-flex h-7 items-center gap-1 rounded-full bg-[#0071E3] px-3 text-[11.5px] font-medium text-white transition-colors hover:bg-[#0077ED]"
+                  className="inline-flex h-7 items-center gap-1 rounded-full bg-[#0071E3] px-3 text-[11.5px] font-medium text-white transition-colors hover:bg-[#0077ED] disabled:bg-[#D2D2D7]"
                 >
                   <span>排队</span>
                   <ArrowUp className="size-3" />
@@ -432,9 +793,9 @@ export function NativeComposer({
             ) : (
               <button
                 type="button"
-                disabled={!hasDraft || isDisabled}
+                disabled={!canSend}
                 aria-label="发送消息"
-                title="发送（Enter）"
+                title={hasUploadingImages ? "图片上传中…" : "发送（Enter）"}
                 onClick={() => submit("queue")}
                 className="grid size-8 place-items-center rounded-full bg-[#0071E3] text-white transition-colors hover:bg-[#0077ED] disabled:bg-[#D2D2D7] disabled:text-white/80"
               >

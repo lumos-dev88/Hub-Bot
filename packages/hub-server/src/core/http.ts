@@ -31,6 +31,7 @@ export type ApiErrorCode =
   | "TABLE_NOT_FOUND"
   | "TABLE_ROW_NOT_FOUND"
   | "BLACKBOARD_ENTRY_NOT_FOUND"
+  | "MEDIA_NOT_FOUND"
   | "TOKEN_NOT_FOUND"
   | "CHANNEL_NOT_SUPPORTED"
   | "ROUTE_NOT_FOUND"
@@ -98,6 +99,7 @@ export class AppError extends Error {
       | "TABLE_NOT_FOUND"
       | "TABLE_ROW_NOT_FOUND"
       | "BLACKBOARD_ENTRY_NOT_FOUND"
+      | "MEDIA_NOT_FOUND"
       | "TOKEN_NOT_FOUND"
       | "ROUTE_NOT_FOUND",
     message: string,

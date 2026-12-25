@@ -2,7 +2,13 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { ArrowDown } from "lucide-react";
 import { Skeleton } from "@/components/ui/skeleton";
-import type { BotConfig, BotMessage, BotProject, DirectChatPolicy } from "../bots/catalog";
+import type {
+  BotConfig,
+  BotMessage,
+  BotMessageImage,
+  BotProject,
+  DirectChatPolicy,
+} from "../bots/catalog";
 import { EMPTY_QUEUE, useBotsStore } from "../bots/useBotsStore";
 import { isNearBottom } from "./autoscroll";
 import { computeThreadContinuity, resolveMessageEvent } from "./messageClassification";
@@ -39,6 +45,7 @@ export interface NativeChatViewProps {
     text: string,
     deliveryMode?: "queue" | "steer",
     directPolicy?: DirectChatPolicy,
+    images?: BotMessageImage[],
   ) => void;
   onInterrupt: () => void;
   onToggleProject?: (projectId: string) => void;
@@ -103,7 +110,8 @@ export function NativeChatView({
       if (!msg) return 120;
       if (msg.role === "user") {
         const kind = resolveMessageEvent(msg).eventKind;
-        return kind === "user" ? 68 : 48;
+        if (kind !== "user") return 48;
+        return msg.images && msg.images.length > 0 ? 236 : 68;
       }
       const len = msg.text.length;
       return Math.min(480, Math.max(88, Math.ceil(len / 3.5)));
@@ -155,8 +163,12 @@ export function NativeChatView({
       const idx = messages.findIndex((m) => m.id === botMessageId);
       if (idx <= 0) return;
       for (let i = idx - 1; i >= 0; i--) {
-        if (messages[i]?.role === "user" && messages[i]?.text.trim()) {
-          onSend(messages[i]!.text.trim(), "queue");
+        const candidate = messages[i];
+        if (
+          candidate?.role === "user" &&
+          (candidate.text.trim() || (candidate.images && candidate.images.length > 0))
+        ) {
+          onSend(candidate.text.trim(), "queue", undefined, candidate.images);
           return;
         }
       }
@@ -165,10 +177,15 @@ export function NativeChatView({
   );
 
   const handleSendWithScroll = useCallback(
-    (text: string, deliveryMode?: "queue" | "steer", directPolicy?: DirectChatPolicy) => {
+    (
+      text: string,
+      deliveryMode?: "queue" | "steer",
+      directPolicy?: DirectChatPolicy,
+      images?: BotMessageImage[],
+    ) => {
       autoFollowRef.current = true;
       setShowJumpToLatest(false);
-      onSend(text, deliveryMode, directPolicy);
+      onSend(text, deliveryMode, directPolicy, images);
       requestAnimationFrame(() => scrollToBottom("smooth"));
     },
     [onSend, scrollToBottom],

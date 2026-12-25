@@ -909,6 +909,7 @@ export class BotStore {
       channel: entry.channel,
       sender: entry.sender,
       text: entry.text,
+      ...(entry.images && entry.images.length > 0 ? { images: entry.images } : {}),
       ...(entry.eventKind ? { eventKind: entry.eventKind } : {}),
       ...(entry.wakeSource ? { wakeSource: entry.wakeSource } : {}),
       ...(entry.threadTaskId ? { threadTaskId: entry.threadTaskId } : {}),

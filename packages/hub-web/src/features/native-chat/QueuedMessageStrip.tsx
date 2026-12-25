@@ -1,4 +1,4 @@
-import { AlertTriangle, CornerDownRight, Play, Trash2, X, Zap } from "lucide-react";
+import { AlertTriangle, CornerDownRight, Image as ImageIcon, Play, Trash2, X, Zap } from "lucide-react";
 import type { BotQueuedMessage, BotQueuePauseReason } from "../bots/catalog";
 
 export interface QueuedMessageStripProps {
@@ -72,37 +72,56 @@ export function QueuedMessageStrip({
       )}
 
       <div className="space-y-1">
-        {items.map((item, idx) => (
-          <div
-            key={item.id}
-            className="group/q flex items-center gap-2 rounded-[10px] bg-white px-2.5 py-1.5 shadow-[var(--sh-card)]"
-          >
-            <span className="shrink-0 font-mono text-[10.5px] tabular-nums text-[#86868B]">
-              #{idx + 1}
-            </span>
-            <span className="min-w-0 flex-1 truncate text-[12.5px] text-[#1D1D1F]">
-              {item.text}
-            </span>
-            <button
-              type="button"
-              title="停止当前回合，立即发送这条消息（Steer）"
-              onClick={() => onSendNow(item.id)}
-              className="inline-flex shrink-0 items-center gap-0.5 rounded-full bg-[#EEF5FE] px-2 py-0.5 text-[11px] font-medium text-[#0066CC] opacity-85 transition-all hover:bg-[#0071E3] hover:text-white group-hover/q:opacity-100"
+        {items.map((item, idx) => {
+          const imageCount = item.images?.length ?? 0;
+          const trimmedText = item.text.trim();
+          return (
+            <div
+              key={item.id}
+              className="group/q flex items-center gap-2 rounded-[10px] bg-white px-2.5 py-1.5 shadow-[var(--sh-card)]"
             >
-              <Zap className="size-2.5" />
-              <span>插队</span>
-            </button>
-            <button
-              type="button"
-              aria-label="撤回排队消息"
-              title="撤回"
-              onClick={() => onCancel(item.id)}
-              className="grid size-5 shrink-0 place-items-center rounded-full text-[#86868B] transition-colors hover:bg-black/[.06] hover:text-[#1D1D1F]"
-            >
-              <X className="size-3" />
-            </button>
-          </div>
-        ))}
+              <span className="shrink-0 font-mono text-[10.5px] tabular-nums text-[#86868B]">
+                #{idx + 1}
+              </span>
+              {imageCount > 0 && !trimmedText ? (
+                <span className="inline-flex min-w-0 flex-1 items-center gap-1 truncate text-[12.5px] tabular-nums text-[#424245]">
+                  <ImageIcon className="size-3.5 shrink-0 text-[#6E6E73]" />
+                  <span>[{imageCount} 张图片]</span>
+                </span>
+              ) : (
+                <>
+                  {imageCount > 0 && (
+                    <span className="inline-flex shrink-0 items-center gap-1 rounded bg-[#F5F5F7] px-1.5 py-0.5 text-[11px] tabular-nums text-[#6E6E73]">
+                      <ImageIcon className="size-3 shrink-0" />
+                      <span>[{imageCount} 张图片]</span>
+                    </span>
+                  )}
+                  <span className="min-w-0 flex-1 truncate text-[12.5px] text-[#1D1D1F]">
+                    {item.text}
+                  </span>
+                </>
+              )}
+              <button
+                type="button"
+                title="停止当前回合，立即发送这条消息（Steer）"
+                onClick={() => onSendNow(item.id)}
+                className="inline-flex shrink-0 items-center gap-0.5 rounded-full bg-[#EEF5FE] px-2 py-0.5 text-[11px] font-medium text-[#0066CC] opacity-85 transition-all hover:bg-[#0071E3] hover:text-white group-hover/q:opacity-100"
+              >
+                <Zap className="size-2.5" />
+                <span>插队</span>
+              </button>
+              <button
+                type="button"
+                aria-label="撤回排队消息"
+                title="撤回"
+                onClick={() => onCancel(item.id)}
+                className="grid size-5 shrink-0 place-items-center rounded-full text-[#86868B] transition-colors hover:bg-black/[.06] hover:text-[#1D1D1F]"
+              >
+                <X className="size-3" />
+              </button>
+            </div>
+          );
+        })}
       </div>
     </div>
   );

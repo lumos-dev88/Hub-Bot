@@ -2,12 +2,18 @@ import { afterEach, describe, expect, it } from "bun:test";
 import {
   enqueueBotMessage,
   escalateBotMessage,
+  uploadBotImage,
   type ServerBotMessage,
 } from "../bots/api";
 import {
+  MAX_CHAT_IMAGE_BYTES,
+  MAX_IMAGES_PER_MESSAGE,
   resolveEscalationSuperior,
+  toBotMessageImageRefs,
+  validateChatImageFile,
   type BotConfig,
   type BotMessage,
+  type BotMessageImage,
 } from "../bots/catalog";
 import { EMPTY_STREAM, mapServerMessage } from "../bots/useBotsStore";
 import {
@@ -593,5 +599,206 @@ describe("HUB-9 — resolveEscalationSuperior & queue/escalate API contracts", (
         deliveryMode: "wakeup",
       },
     });
+  });
+});
+
+describe("HUB-10 — multimodal image validation, upload FormData, slim refs & message mapping", () => {
+  const originalFetch = globalThis.fetch;
+
+  afterEach(() => {
+    globalThis.fetch = originalFetch;
+  });
+
+  it("validates chat image MIME allowlist, rejects svg, empty, oversized, and count overflow", () => {
+    expect(validateChatImageFile({ type: "image/png", size: 1024 })).toEqual({
+      ok: true,
+      mimeType: "image/png",
+    });
+    expect(validateChatImageFile({ type: "IMAGE/JPEG", size: 2048 })).toEqual({
+      ok: true,
+      mimeType: "image/jpeg",
+    });
+    expect(validateChatImageFile({ type: "image/webp", size: MAX_CHAT_IMAGE_BYTES })).toEqual({
+      ok: true,
+      mimeType: "image/webp",
+    });
+    expect(validateChatImageFile({ type: "image/gif", size: 512 }, MAX_IMAGES_PER_MESSAGE - 1)).toEqual({
+      ok: true,
+      mimeType: "image/gif",
+    });
+
+    // Reject SVG explicitly
+    const svgRes = validateChatImageFile({ type: "image/svg+xml", size: 256 });
+    expect(svgRes.ok).toBe(false);
+    if (!svgRes.ok) expect(svgRes.error).toContain("SVG");
+
+    // Reject unsupported MIME
+    const pdfRes = validateChatImageFile({ type: "application/pdf", size: 256 });
+    expect(pdfRes.ok).toBe(false);
+
+    // Reject empty file
+    const emptyRes = validateChatImageFile({ type: "image/png", size: 0 });
+    expect(emptyRes.ok).toBe(false);
+
+    // Reject > 8MB
+    const bigRes = validateChatImageFile({ type: "image/png", size: MAX_CHAT_IMAGE_BYTES + 1 });
+    expect(bigRes.ok).toBe(false);
+    if (!bigRes.ok) expect(bigRes.error).toContain("8 MB");
+
+    // Reject count >= 4
+    const countRes = validateChatImageFile(
+      { type: "image/png", size: 1024 },
+      MAX_IMAGES_PER_MESSAGE,
+    );
+    expect(countRes.ok).toBe(false);
+    if (!countRes.ok) expect(countRes.error).toContain("4");
+  });
+
+  it("uploads image via multipart FormData without JSON Content-Type and unwraps ApiEnvelope", async () => {
+    let capturedUrl = "";
+    let capturedMethod = "";
+    let capturedHeaders: HeadersInit | undefined;
+    let capturedBody: BodyInit | null | undefined;
+
+    const uploadedImage: BotMessageImage = {
+      id: "img-01",
+      fileName: "1735123456-ab12cd34.png",
+      mimeType: "image/png",
+      sizeBytes: 4,
+      name: "ui-bug.png",
+      url: "/api/bots/bot-fe/media/1735123456-ab12cd34.png",
+    };
+
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      capturedUrl =
+        typeof input === "string"
+          ? input
+          : input instanceof URL
+            ? input.toString()
+            : input.url;
+      capturedMethod = init?.method ?? "";
+      capturedHeaders = init?.headers;
+      capturedBody = init?.body;
+
+      return Response.json(
+        {
+          ok: true,
+          requestId: "req-upload-1",
+          data: { image: uploadedImage },
+        },
+        { status: 201 },
+      );
+    }) as typeof fetch;
+
+    const file = new File([new Uint8Array([0x89, 0x50, 0x4e, 0x47])], "ui-bug.png", {
+      type: "image/png",
+    });
+    const result = await uploadBotImage("bot-fe", file);
+
+    expect(result).toEqual(uploadedImage);
+    expect(capturedUrl).toBe("/api/bots/bot-fe/media");
+    expect(capturedMethod).toBe("POST");
+    expect(capturedBody instanceof FormData).toBe(true);
+    const formFile = (capturedBody as FormData).get("file");
+    expect(formFile instanceof File).toBe(true);
+    expect((formFile as File).name).toBe("ui-bug.png");
+
+    // Must NOT override multipart boundary with application/json
+    const headerRecord = (capturedHeaders ?? {}) as Record<string, string>;
+    expect(headerRecord["Content-Type"]).toBeUndefined();
+    expect(headerRecord["content-type"]).toBeUndefined();
+  });
+
+  it("strips extra image fields down to slim { fileName, name } refs in enqueueBotMessage", async () => {
+    const fullImages: BotMessageImage[] = [
+      {
+        id: "img-01",
+        fileName: "1735123456-ab12cd34.png",
+        mimeType: "image/png",
+        sizeBytes: 2048,
+        name: "screen.png",
+        url: "/api/bots/bot-fe/media/1735123456-ab12cd34.png",
+      },
+      {
+        id: "img-02",
+        fileName: "1735123457-ef56gh78.webp",
+        mimeType: "image/webp",
+        sizeBytes: 1024,
+        url: "/api/bots/bot-fe/media/1735123457-ef56gh78.webp",
+      },
+    ];
+
+    expect(toBotMessageImageRefs(fullImages)).toEqual([
+      { fileName: "1735123456-ab12cd34.png", name: "screen.png" },
+      { fileName: "1735123457-ef56gh78.webp" },
+    ]);
+
+    let sentBody: unknown;
+    globalThis.fetch = (async (_input: string | URL | Request, init?: RequestInit) => {
+      sentBody = typeof init?.body === "string" ? JSON.parse(init.body) : undefined;
+      return Response.json({
+        ok: true,
+        requestId: "req-q-img",
+        data: {
+          items: [
+            {
+              id: "q-img-1",
+              text: "",
+              channel: "dashboard",
+              sender: "owner",
+              deliveryMode: "queue",
+              images: fullImages,
+              queuedAt: "2026-12-25T15:00:00.000Z",
+            },
+          ],
+          pausedReason: null,
+        },
+      });
+    }) as typeof fetch;
+
+    const res = await enqueueBotMessage("bot-fe", "", "queue", undefined, fullImages);
+    expect(res.items[0]?.images).toEqual(fullImages);
+    expect(sentBody).toEqual({
+      text: "",
+      deliveryMode: "queue",
+      images: [
+        { fileName: "1735123456-ab12cd34.png", name: "screen.png" },
+        { fileName: "1735123457-ef56gh78.webp" },
+      ],
+    });
+  });
+
+  it("preserves images array cleanly in mapServerMessage", () => {
+    const imgs: BotMessageImage[] = [
+      {
+        id: "img-99",
+        fileName: "1735123999-aabbccdd.jpg",
+        mimeType: "image/jpeg",
+        sizeBytes: 4096,
+        name: "photo.jpg",
+        url: "/api/bots/bot-fe/media/1735123999-aabbccdd.jpg",
+      },
+    ];
+    const mapped = mapServerMessage({
+      id: "m-img-1",
+      ts: "2026-12-25T15:05:00.000Z",
+      role: "user",
+      channel: "dashboard",
+      sender: "owner",
+      text: "",
+      images: imgs,
+    });
+    expect(mapped.images).toEqual(imgs);
+
+    const mappedWithoutImages = mapServerMessage({
+      id: "m-text-1",
+      ts: "2026-12-25T15:06:00.000Z",
+      role: "user",
+      channel: "dashboard",
+      sender: "owner",
+      text: "纯文本",
+      images: [],
+    });
+    expect(mappedWithoutImages.images).toBeUndefined();
   });
 });

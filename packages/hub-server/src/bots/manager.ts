@@ -32,6 +32,15 @@ import { consumePendingPostRestartHook } from "./hub-restart.js";
 import { ActionQueueStore, type ActionReplyWakeResult } from "./action-queue.js";
 import { WorkspaceAnnouncementStore } from "./announcements.js";
 import {
+  MAX_IMAGES_PER_MESSAGE,
+  buildBotMediaUrl,
+  resolveBotMediaFile,
+  saveBotUploadedImage,
+  stripImageFilePaths,
+  type ResolvedBotMediaFile,
+  type SaveBotUploadedImageInput,
+} from "./bot-media.js";
+import {
   ProjectTableStore,
   type DefineTableSchemaInput,
   type ProjectTableGroup,
@@ -74,6 +83,8 @@ import type {
   BotMessageBlock,
   BotMessageContext,
   BotMessageEventKind,
+  BotMessageImage,
+  BotMessageImageInputRef,
   BotMessageSourceMeta,
   BotMessageToolCall,
   BotQueuedMessageRecord,
@@ -88,6 +99,7 @@ import type {
   DirectChatPolicy,
   EscalationChainNode,
   EscalationTargetView,
+  PromptImageInput,
   HubGlobalEvent,
   LinkedTasksRollup,
   MailboxDeliveryMode,
@@ -3303,23 +3315,88 @@ export class BotRuntimeManager {
     });
   }
 
+  // ── Per-Bot Chat Image Media (Save / Resolve / Cross-Bot Isolation) ──────
+
+  async saveBotMedia(botId: string, input: SaveBotUploadedImageInput): Promise<BotMessageImage> {
+    if (!this.store.getBot(botId)) {
+      throw AppError.notFound("BOT_NOT_FOUND", `Bot 不存在: ${botId}`);
+    }
+    return saveBotUploadedImage(this.store.mediaDir(botId), botId, input);
+  }
+
+  async resolveBotMedia(botId: string, fileName: string): Promise<ResolvedBotMediaFile> {
+    if (!this.store.getBot(botId)) {
+      throw AppError.notFound("BOT_NOT_FOUND", `Bot 不存在: ${botId}`);
+    }
+    return resolveBotMediaFile(this.store.mediaDir(botId), fileName);
+  }
+
+  async resolveBotMessageImages(
+    botId: string,
+    refs?: BotMessageImageInputRef[],
+  ): Promise<PromptImageInput[]> {
+    if (!refs || refs.length === 0) return [];
+    if (!this.store.getBot(botId)) {
+      throw AppError.notFound("BOT_NOT_FOUND", `Bot 不存在: ${botId}`);
+    }
+    if (refs.length > MAX_IMAGES_PER_MESSAGE) {
+      throw AppError.badRequest(`单条消息最多附带 ${MAX_IMAGES_PER_MESSAGE} 张图片`, "VALIDATION_ERROR", {
+        field: "images",
+      });
+    }
+    const mediaDir = this.store.mediaDir(botId);
+    const resolvedList: PromptImageInput[] = [];
+    for (const ref of refs) {
+      const fileName = typeof ref?.fileName === "string" ? ref.fileName.trim() : "";
+      const file = await resolveBotMediaFile(mediaDir, fileName);
+      const id = path.parse(fileName).name || fileName;
+      const cleanName = typeof ref.name === "string" && ref.name.trim() ? ref.name.trim().slice(0, 120) : undefined;
+      resolvedList.push({
+        id,
+        fileName,
+        mimeType: file.mimeType,
+        sizeBytes: file.sizeBytes,
+        ...(cleanName ? { name: cleanName } : {}),
+        url: buildBotMediaUrl(botId, fileName),
+        filePath: file.filePath,
+      });
+    }
+    return resolvedList;
+  }
+
   enqueueDashboardMessage(
     botId: string,
     text: string,
     deliveryMode: "queue" | "steer" = "queue",
     sender = "dashboard-user",
     directPolicy?: DirectChatPolicy,
+    images?: BotMessageImage[],
   ): { queued: boolean; item?: BotQueuedMessageRecord } {
     const bot = this.store.getBot(botId);
     if (!bot) throw AppError.notFound("BOT_NOT_FOUND", `Bot 不存在: ${botId}`);
     if (!bot.enabled) throw AppError.conflict("BOT_PAUSED", `Bot「${bot.name}」当前已暂停，请先启动`);
     const trimmed = text.trim();
-    if (!trimmed) throw AppError.badRequest("消息内容不能为空", "VALIDATION_ERROR", { field: "text" });
+    const validImages = images && images.length > 0 ? images : undefined;
+    if (validImages && validImages.length > MAX_IMAGES_PER_MESSAGE) {
+      throw AppError.badRequest(`单条消息最多附带 ${MAX_IMAGES_PER_MESSAGE} 张图片`, "VALIDATION_ERROR", {
+        field: "images",
+      });
+    }
+    if (!trimmed && !validImages) {
+      throw AppError.badRequest("消息内容不能为空", "VALIDATION_ERROR", { field: "text" });
+    }
 
     const slot = this.getOrCreateSlot(botId);
     const isBusy = slot.activeTurns > 0 || slot.drainingQueue;
 
     if (!isBusy && slot.queuedMessages.length === 0 && !slot.queuePausedReason) {
+      const dispatchOpts =
+        directPolicy || validImages
+          ? {
+              ...(directPolicy ? { directPolicy } : {}),
+              ...(validImages ? { images: validImages } : {}),
+            }
+          : undefined;
       void this.dispatchPrompt(
         botId,
         trimmed,
@@ -3327,7 +3404,7 @@ export class BotRuntimeManager {
         sender,
         undefined,
         undefined,
-        directPolicy ? { directPolicy } : undefined,
+        dispatchOpts,
       ).catch(() => {});
       return { queued: false };
     }
@@ -3339,6 +3416,7 @@ export class BotRuntimeManager {
       sender,
       deliveryMode,
       ...(directPolicy ? { directPolicy } : {}),
+      ...(validImages ? { images: validImages } : {}),
       queuedAt: this.nowFn().toISOString(),
     };
 
@@ -3460,6 +3538,13 @@ export class BotRuntimeManager {
         slot.drainingQueue = false;
         return;
       }
+      const dispatchOpts =
+        next.directPolicy || next.images?.length
+          ? {
+              ...(next.directPolicy ? { directPolicy: next.directPolicy } : {}),
+              ...(next.images?.length ? { images: next.images } : {}),
+            }
+          : undefined;
       void this.dispatchPrompt(
         botId,
         next.text,
@@ -3467,7 +3552,7 @@ export class BotRuntimeManager {
         next.sender,
         undefined,
         undefined,
-        next.directPolicy ? { directPolicy: next.directPolicy } : undefined,
+        dispatchOpts,
       )
         .catch(() => {})
         .finally(() => {
@@ -3501,6 +3586,7 @@ export class BotRuntimeManager {
       scopedDirsOverride?: string[];
       readOnlyScope?: boolean;
       directPolicy?: DirectChatPolicy;
+      images?: Array<BotMessageImage | BotMessageImageInputRef | PromptImageInput>;
       callChain?: string[];
       collab?: BotCollabSummary;
       mailHopCount?: number;
@@ -3523,16 +3609,25 @@ export class BotRuntimeManager {
       channel === "announcement";
     const isExternalChannel = channel !== "dashboard" && !isPeerBotChannel;
     const channelEvent = isInternal ? "post_restart_hook" : "message";
+    const hasImages = Boolean(options?.images && options.images.length > 0);
+    const adapterUserText = text.trim() === "" && hasImages ? "请查看附带的图片。" : text;
     const channelBody = isExternalChannel
       ? `【${channel} 通道协议（Channel）】当前消息来自外部通道 ${channel}，并已挂载 send_channel_reply 工具。\n` +
         `- 硬性要求：凡是收到 <channel source="${channel}"> 标签，本轮结束前必须调用一次 send_channel_reply(text) 发送简短的人话总结（突出结论、状态或下一步），长任务中途也可按需调用汇报进度。\n` +
         `- 格式红线：严禁把原始终端输出、大段日志、整段代码或长表格整段搬进外部通道，完整细节留在主输出即可。\n\n` +
-        `<channel source="${channel}" event="${channelEvent}">\n${text}\n</channel>`
-      : text;
+        `<channel source="${channel}" event="${channelEvent}">\n${adapterUserText}\n</channel>`
+      : adapterUserText;
 
     const slot = this.getOrCreateSlot(botId);
     const run = async (): Promise<PromptResult> => {
-      if (!isInternal && !isPeerBotChannel) {
+      const resolvedPromptImages =
+        options?.images && options.images.length > 0
+          ? await this.resolveBotMessageImages(botId, options.images)
+          : [];
+      const publicImages =
+        resolvedPromptImages.length > 0 ? stripImageFilePaths(resolvedPromptImages) : [];
+
+      if (!isInternal && !isPeerBotChannel && text.trim()) {
         const cmdResult = await this.tryHandleProjectSlashCommand(botId, text, channelReplySink);
         if (cmdResult) {
           onEvent?.({ type: "done", finalText: cmdResult.finalText });
@@ -3705,6 +3800,7 @@ export class BotRuntimeManager {
           channel,
           sender,
           text: storedText,
+          ...(publicImages.length > 0 ? { images: publicImages } : {}),
           ...(effectiveEventKind ? { eventKind: effectiveEventKind } : {}),
           ...(options?.wakeSource ? { wakeSource: options.wakeSource } : {}),
           ...(threadTaskId ? { threadTaskId } : {}),
@@ -3856,6 +3952,7 @@ export class BotRuntimeManager {
             primaryWorkingDir,
             editableDirs: adapterReadOnlyScope ? [] : editableDirs,
             readOnlyScope: adapterReadOnlyScope,
+            ...(resolvedPromptImages.length > 0 ? { images: resolvedPromptImages } : {}),
           },
           handleEvent,
         );
@@ -5364,6 +5461,7 @@ export class BotRuntimeManager {
         activeTurns: slot?.activeTurns ?? 0,
         ...(adapterHealth?.currentModelId ? { currentModelId: adapterHealth.currentModelId } : {}),
         ...(adapterHealth?.availableModels?.length ? { availableModels: adapterHealth.availableModels } : {}),
+        ...(adapterHealth?.promptCapabilities ? { promptCapabilities: adapterHealth.promptCapabilities } : {}),
         ...(lockedWriteDirs.length > 0 ? { lockedWriteDirs } : {}),
         unreadMailCount,
         ...(slot && slot.queuedMessages.length > 0 ? { queuedCount: slot.queuedMessages.length } : {}),

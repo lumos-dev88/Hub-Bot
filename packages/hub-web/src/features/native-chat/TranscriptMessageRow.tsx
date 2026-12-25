@@ -1,4 +1,5 @@
-import { memo, useMemo, useState, type ReactNode } from "react";
+import { memo, useEffect, useMemo, useState, type ReactNode } from "react";
+import { createPortal } from "react-dom";
 import {
   AlertTriangle,
   ArrowRightLeft,
@@ -13,11 +14,13 @@ import {
   Reply,
   RotateCcw,
   SearchCheck,
+  X,
 } from "lucide-react";
 import { useCopyToClipboard } from "@/hooks/use-copy-to-clipboard";
-import type { BotMessage, BotWakeSource } from "../bots/catalog";
+import type { BotMessage, BotMessageImage, BotWakeSource } from "../bots/catalog";
 import { useBotsStore } from "../bots/useBotsStore";
 import { partitionBotMessage } from "./autoscroll";
+import { BotMediaImage } from "./BotMediaImage";
 import { resolveMessageEvent } from "./messageClassification";
 import { StreamingMarkdown } from "./StreamingMarkdown";
 import { LiveTurnWorkBar, SettledTurnWorkBar } from "./TurnWorkAccordion";
@@ -47,7 +50,7 @@ function formatUserDisplayText(message: BotMessage): string {
       });
       parts.push(refLines.join("\n"));
     }
-    if (ctx.imageCount && ctx.imageCount > 0) {
+    if (ctx.imageCount && ctx.imageCount > 0 && !(message.images && message.images.length > 0)) {
       parts.push(`[附带 ${ctx.imageCount} 张图片]`);
     }
     if (ctx.pageUrl) {
@@ -165,6 +168,16 @@ export const TranscriptMessageRow = memo(function TranscriptMessageRow({
 }: TranscriptMessageRowProps) {
   const { isCopied, copyToClipboard } = useCopyToClipboard();
   const [expanded, setExpanded] = useState(false);
+  const [lightboxImage, setLightboxImage] = useState<BotMessageImage | null>(null);
+
+  useEffect(() => {
+    if (!lightboxImage) return;
+    const onKeyDown = (e: globalThis.KeyboardEvent) => {
+      if (e.key === "Escape") setLightboxImage(null);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [lightboxImage]);
 
   const timeLabel = useMemo(() => formatMessageTime(message), [message]);
   const resolvedEvent = useMemo(
@@ -278,9 +291,13 @@ export const TranscriptMessageRow = memo(function TranscriptMessageRow({
     );
   }
 
-  // ── Human User Right-Aligned Bubble (unchanged Apple #F5F5F7 capsule) ───
+  // ── Human User Right-Aligned Bubble (Apple #F5F5F7 capsule + multimodal images) ───
   if (message.role === "user") {
     const displayText = formatUserDisplayText(message);
+    const images = message.images ?? [];
+    const hasImages = images.length > 0;
+    const hasText = displayText.length > 0;
+
     return (
       <ThreadContinuityWrapper
         chainTaskId={chainTaskId}
@@ -293,21 +310,146 @@ export const TranscriptMessageRow = memo(function TranscriptMessageRow({
           data-message-id={message.id}
           className="group/user-row flex flex-col items-end pb-5"
         >
-          <div className="max-w-[82%] whitespace-pre-wrap break-words rounded-[18px] bg-[#F5F5F7] px-4 py-2.5 text-[14.5px] leading-[1.55] text-[#1D1D1F]">
-            {displayText}
-          </div>
-          <div className="mt-1 flex items-center gap-2 pr-1 text-[11px] text-[#86868B] opacity-0 transition-opacity duration-150 group-hover/user-row:opacity-100">
-            <button
-              type="button"
-              title="复制消息"
-              onClick={() => copyToClipboard(displayText)}
-              className="inline-flex items-center gap-1 rounded px-1 py-0.5 hover:bg-black/[.05] hover:text-[#1D1D1F]"
+          {hasImages && !hasText ? (
+            <div className="max-w-[82%]">
+              {images.length === 1 ? (
+                <button
+                  type="button"
+                  onClick={() => setLightboxImage(images[0]!)}
+                  aria-label={`预览图片 ${images[0]!.name ?? ""}`}
+                  className="group/img block overflow-hidden rounded-[12px] bg-[#F5F5F7] focus:outline-none focus-visible:ring-2 focus-visible:ring-[#0071E3]"
+                >
+                  <BotMediaImage
+                    url={images[0]!.url}
+                    alt={images[0]!.name ?? "用户图片"}
+                    className="block max-h-[220px] max-w-[260px] rounded-[12px] object-cover transition-transform duration-150 group-hover/img:scale-[1.01]"
+                  />
+                </button>
+              ) : (
+                <div className="grid max-w-[280px] grid-cols-2 gap-1.5">
+                  {images.map((img) => (
+                    <button
+                      key={img.id || img.fileName}
+                      type="button"
+                      onClick={() => setLightboxImage(img)}
+                      aria-label={`预览图片 ${img.name ?? ""}`}
+                      className="group/img block overflow-hidden rounded-[12px] bg-[#F5F5F7] focus:outline-none focus-visible:ring-2 focus-visible:ring-[#0071E3]"
+                    >
+                      <BotMediaImage
+                        url={img.url}
+                        alt={img.name ?? "用户图片"}
+                        className="block aspect-square w-full rounded-[12px] object-cover transition-transform duration-150 group-hover/img:scale-[1.02]"
+                      />
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+          ) : (
+            <div
+              className={`max-w-[82%] rounded-[18px] bg-[#F5F5F7] text-[14.5px] leading-[1.55] text-[#1D1D1F] ${
+                hasImages ? "p-2.5" : "px-4 py-2.5"
+              }`}
             >
-              {isCopied ? <Check className="size-3 text-[#1D7D38]" /> : <Copy className="size-3" />}
-            </button>
+              {hasImages && (
+                <div className="mb-2">
+                  {images.length === 1 ? (
+                    <button
+                      type="button"
+                      onClick={() => setLightboxImage(images[0]!)}
+                      aria-label={`预览图片 ${images[0]!.name ?? ""}`}
+                      className="group/img block overflow-hidden rounded-[12px] bg-white/60 focus:outline-none focus-visible:ring-2 focus-visible:ring-[#0071E3]"
+                    >
+                      <BotMediaImage
+                        url={images[0]!.url}
+                        alt={images[0]!.name ?? "用户图片"}
+                        className="block max-h-[220px] max-w-[260px] rounded-[12px] object-cover transition-transform duration-150 group-hover/img:scale-[1.01]"
+                      />
+                    </button>
+                  ) : (
+                    <div className="grid max-w-[280px] grid-cols-2 gap-1.5">
+                      {images.map((img) => (
+                        <button
+                          key={img.id || img.fileName}
+                          type="button"
+                          onClick={() => setLightboxImage(img)}
+                          aria-label={`预览图片 ${img.name ?? ""}`}
+                          className="group/img block overflow-hidden rounded-[12px] bg-white/60 focus:outline-none focus-visible:ring-2 focus-visible:ring-[#0071E3]"
+                        >
+                          <BotMediaImage
+                            url={img.url}
+                            alt={img.name ?? "用户图片"}
+                            className="block aspect-square w-full rounded-[12px] object-cover transition-transform duration-150 group-hover/img:scale-[1.02]"
+                          />
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+              {hasText && (
+                <div className={`whitespace-pre-wrap break-words ${hasImages ? "px-1.5 pb-0.5" : ""}`}>
+                  {displayText}
+                </div>
+              )}
+            </div>
+          )}
+
+          <div className="mt-1 flex items-center gap-2 pr-1 text-[11px] text-[#86868B] opacity-0 transition-opacity duration-150 group-hover/user-row:opacity-100">
+            {hasText && (
+              <button
+                type="button"
+                title="复制消息"
+                onClick={() => copyToClipboard(displayText)}
+                className="inline-flex items-center gap-1 rounded px-1 py-0.5 hover:bg-black/[.05] hover:text-[#1D1D1F]"
+              >
+                {isCopied ? <Check className="size-3 text-[#1D7D38]" /> : <Copy className="size-3" />}
+              </button>
+            )}
             {timeLabel && <span className="tabular-nums">{timeLabel}</span>}
           </div>
         </div>
+
+        {lightboxImage &&
+          typeof document !== "undefined" &&
+          createPortal(
+            <div
+              role="dialog"
+              aria-modal="true"
+              aria-label={lightboxImage.name ? `图片预览：${lightboxImage.name}` : "图片预览"}
+              onClick={() => setLightboxImage(null)}
+              className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-6 backdrop-blur-md"
+            >
+              <button
+                type="button"
+                aria-label="关闭图片预览"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setLightboxImage(null);
+                }}
+                className="fixed top-5 right-5 z-10 p-2 text-white/80 transition-colors hover:text-white focus:outline-none"
+              >
+                <X className="size-6 stroke-[1.75]" />
+              </button>
+              <div
+                onClick={(e) => e.stopPropagation()}
+                className="flex max-h-full max-w-full flex-col items-center"
+              >
+                <BotMediaImage
+                  url={lightboxImage.url}
+                  alt={lightboxImage.name ?? "图片预览"}
+                  loading="eager"
+                  className="max-h-[86vh] max-w-[90vw] rounded-[12px] object-contain"
+                />
+                {lightboxImage.name && (
+                  <span className="mt-3 max-w-[80vw] truncate text-[12px] text-white/80">
+                    {lightboxImage.name}
+                  </span>
+                )}
+              </div>
+            </div>,
+            document.body,
+          )}
       </ThreadContinuityWrapper>
     );
   }

@@ -516,6 +516,7 @@ export interface BotRuntimeView {
     activeTurns: number;
     currentModelId?: string;
     availableModels?: BotModelOption[];
+    promptCapabilities?: AcpPromptCapabilities;
     lockedWriteDirs?: string[];
     unreadMailCount?: number;
     queuedCount?: number;
@@ -560,6 +561,32 @@ export interface AdapterStartContext {
   logError: (msg: string) => void;
 }
 
+export type SupportedImageMimeType = "image/png" | "image/jpeg" | "image/webp" | "image/gif";
+
+export interface BotMessageImage {
+  id: string;
+  fileName: string;
+  mimeType: SupportedImageMimeType;
+  sizeBytes: number;
+  name?: string;
+  url: string;
+}
+
+export interface BotMessageImageInputRef {
+  fileName: string;
+  name?: string;
+}
+
+export interface PromptImageInput extends BotMessageImage {
+  filePath: string;
+}
+
+export interface AcpPromptCapabilities {
+  image?: boolean;
+  audio?: boolean;
+  embeddedContext?: boolean;
+}
+
 export interface AdapterHealth {
   ok: boolean;
   status: "running" | "stopped" | "starting" | "error";
@@ -567,6 +594,7 @@ export interface AdapterHealth {
   lastError?: string;
   currentModelId?: string;
   availableModels?: BotModelOption[];
+  promptCapabilities?: AcpPromptCapabilities;
 }
 
 export interface PromptInput {
@@ -576,6 +604,7 @@ export interface PromptInput {
   primaryWorkingDir?: string;
   editableDirs?: string[];
   readOnlyScope?: boolean;
+  images?: PromptImageInput[];
 }
 
 export interface PromptResult {
@@ -697,6 +726,7 @@ export interface BotQueuedMessageRecord {
   sender: string;
   deliveryMode: "queue" | "steer";
   directPolicy?: DirectChatPolicy;
+  images?: BotMessageImage[];
   queuedAt: string;
 }
 
@@ -727,6 +757,7 @@ export interface BotMessageRecord {
   channel: string;
   sender: string;
   text: string;
+  images?: BotMessageImage[];
   eventKind?: BotMessageEventKind;
   wakeSource?: BotWakeSource;
   threadTaskId?: string;

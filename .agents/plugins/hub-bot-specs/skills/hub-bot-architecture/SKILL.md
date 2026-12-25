@@ -40,8 +40,9 @@ description: >-
    - **`AcpAdapter`**：在 `session/new` / `session/load` 参数 `mcpServers` 中原生传入 HTTP MCP 描述符。
    - **`ClaudeAdapter`**：在 `os.tmpdir()` 下创建 `0700` 临时目录与 `0600` `mcp-config.json`，将 `--mcp-config <file>` 置于 `--output-format stream-json --verbose` **之前**（防止变长参数吞掉末尾 positional prompt），在 `finally` 中无条件删除临时目录；严禁修改用户 `~/.claude.json`。
    - **`CodexAdapter`**：在 trailing prompt 之前传入 `-c mcp_servers.<safeName>.url="..."` 与 `-c mcp_servers.<safeName>.bearer_token_env_var="HUB_BOT_MCP_TOKEN_<i>"`，将纯 Bearer Token 仅放入子进程私有 `env`（`sealChildEnv(extraEnv)`）；严禁将明文 Token 拼入命令行参数或修改 `~/.codex/config.toml`。
-4. **流式工具事件归一化**：
+4. **流式工具事件归一化与多模态图片输入（`HUB-10`）**：
    - 三种适配器均须将底层工具调用归一化为 `NormalizedAgentEvent` 的 `tool_start` / `tool_end(ok)` 事件流，支撑 Web 控制台实时工具卡片与 DevTailor 状态同步。
+   - **安全媒体与多模态透传**：聊天图片经 `bot-media.ts` 严格魔数校验（仅 PNG/JPEG/WebP/GIF，禁 SVG，≤ 8MB，单条 ≤ 4 张）后 `0700/0600` 落盘 `<HUB_DIR>/bots/<botId>/media/`，`messages.jsonl`、队列与 WS 帧**严禁存 Base64** 仅保存轻量 `BotMessageImage` 引用；`AcpAdapter` 在 `initialize` 解析 `agentCapabilities.promptCapabilities` 并在 `session/prompt` 组装官方 ACP `{ type: "image", mimeType, data }` 块（`image === false` 时降级路径提示），`CodexAdapter` 在 `exec` 与 `resume` 均传 `-i <filePath>`（置于 `--json` 之前避免 variadic 参数吞 prompt），`ClaudeAdapter` 将图片目录去重加入 `--add-dir` 并附路径提示由内置 `Read` 查看。
 
 ## 3. 动态 Streamable HTTP MCP 工具组 (`/mcp/bots/:botId`)
 

@@ -22,6 +22,7 @@ import {
   resolveEscalationSuperior,
   type BotChannelType,
   type BotConfig,
+  type BotMessageImage,
   type BotRoleTier,
   type DirectChatPolicy,
   type WorkspaceDraft,
@@ -192,9 +193,14 @@ export function BotsWorkbench({
   const activeBotId = bot?.id ?? null;
 
   const handleSendToBot = useCallback(
-    (text: string, mode?: "queue" | "steer", directPolicy?: DirectChatPolicy) => {
+    (
+      text: string,
+      mode?: "queue" | "steer",
+      directPolicy?: DirectChatPolicy,
+      images?: BotMessageImage[],
+    ) => {
       if (!activeBotId) return;
-      sendMessage(activeBotId, text, mode, directPolicy);
+      sendMessage(activeBotId, text, mode, directPolicy, images);
     },
     [activeBotId, sendMessage],
   );

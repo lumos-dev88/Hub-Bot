@@ -95,9 +95,13 @@ export class ClaudeAdapter implements BotAgentAdapter {
     const cwd = resolveWorkingDir(
       input.primaryWorkingDir || this.ctx.workingDir || this.ctx.config.workingDir,
     );
-    const additionalDirs = [...new Set((input.editableDirs ?? []).map((d) => resolveWorkingDir(d)))].filter(
-      (dir) => dir && dir !== cwd,
-    );
+    const imageDirs = (input.images ?? []).map((img) => resolveWorkingDir(path.dirname(img.filePath)));
+    const additionalDirs = [
+      ...new Set([
+        ...(input.editableDirs ?? []).map((d) => resolveWorkingDir(d)),
+        ...imageDirs,
+      ]),
+    ].filter((dir) => dir && dir !== cwd);
     let mcpTmpDir: string | null = null;
     let proc: Subprocess<"ignore", "pipe", "pipe"> | null = null;
 
@@ -151,7 +155,13 @@ export class ClaudeAdapter implements BotAgentAdapter {
       if (this.ctx.config.skipPermissions) {
         args.push("--dangerously-skip-permissions");
       }
-      args.push(input.text);
+      const promptText =
+        input.images && input.images.length > 0
+          ? `${input.text}\n\n[用户附带了 ${input.images.length} 张图片，请使用 Read 工具查看：\n${input.images
+              .map((img) => `- ${img.filePath}`)
+              .join("\n")}\n]`
+          : input.text;
+      args.push(promptText);
 
       proc = Bun.spawn([this.resolvedCommand || this.command, ...args], {
         cwd,
