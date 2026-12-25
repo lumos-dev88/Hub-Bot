@@ -67,10 +67,12 @@ export interface ApiErrorEnvelope {
 | `POST /api/dashboard-logout` | 免预先 | 无 | `200` → `{ authenticated: false }` + 清除 Cookie |
 | `POST /api/lock` | 必需 | 无 | `200` → `{ locked: true }` |
 | `POST /api/unlock` | 必需 | 无 | `200` → `{ locked: false }` |
-| `GET /api/workspaces` | 必需 | 无 | `200` → `{ workspaces: WorkspaceSummary[] }` |
+| `GET /api/workspaces` | 必需 | 无 | `200` → `{ workspaces: WorkspaceSummary[] }`（含 `unreadActionCount`、`openTodoCount`、`scheduledTimerCount`） |
 | `POST /api/workspaces` | 必需 | `{ name: string, description?: string, rootDir?: string }` | `201` → `{ workspace: WorkspaceRecord }` |
 | `PATCH /api/workspaces/:workspaceId` | 必需 | `{ name?: string, description?: string, rootDir?: string }` | `200` → `{ workspace: WorkspaceRecord }` |
-| `DELETE /api/workspaces/:workspaceId` | 必需 | 无（非空或最后一个项目返回 `409 CONFLICT`） | `200` → `{ deleted: true, workspaceId }` |
+| `DELETE /api/workspaces/:workspaceId` | 必需 | 无（非空或最后一个项目返回 `409 CONFLICT`；成功后级联清理该项目 `actions.json`、`todos/ws-<id>.json` 与 `scope=workspace` 定时任务，严禁触碰 `personal` 数据） | `200` → `{ deleted: true, workspaceId }` |
+| `GET /api/settings/quiet-hours` | 必需 | 无 | `200` → `{ quietHours: { enabled, startHour, endHour, timezoneOffsetMinutes } }` |
+| `PUT /api/settings/quiet-hours` | 必需 | `{ enabled: boolean, startHour: 0..23, endHour: 0..23, timezoneOffsetMinutes?: -720..840 }` | `200` → `{ quietHours: QuietHoursConfig }` |
 
 ### 3.2 `BotRuntimeView` 脱敏视图结构
 
@@ -181,8 +183,8 @@ interface BotRuntimeView {
 | 方法与路径 | 请求参数 / Body | 状态码与 Response `data` |
 | :--- | :--- | :--- |
 | `GET /api/timers` | Query: `?workspaceId=&scope=personal\|workspace&status=scheduled\|firing\|completed\|cancelled\|expired\|failed` | `200` → `{ timers: ScheduledTimerRecord[] }` |
-| `POST /api/timers` | `{ title, message?, kind?: "notify_user" \| "wake_bot", scope?: "personal" \| "workspace", workspaceId?, targetBotId?, fireAt? \| delayMinutes?, repeatRule?: "none" \| "daily" \| "weekdays" \| "weekly", linkedTodoId? }`（`fireAt` ISO 时间与正数 `delayMinutes` 二选一） | `201` → `{ timer: ScheduledTimerRecord }` |
-| `PATCH /api/timers/:timerId` | `{ title?, message?, fireAt? \| delayMinutes?, repeatRule?, status?, targetBotId?, linkedTodoId? }`（不存在返回 `404 TIMER_NOT_FOUND`） | `200` → `{ timer: ScheduledTimerRecord }` |
+| `POST /api/timers` | `{ title, message?, kind?: "notify_user" \| "wake_bot", scope?: "personal" \| "workspace", workspaceId?, targetBotId?, fireAt? \| delayMinutes?, repeatRule?: "none" \| "daily" \| "weekdays" \| "weekly", urgent?: boolean, linkedTodoId? }`（`fireAt` ISO 时间与正数 `delayMinutes` 二选一；夜间免打扰窗口内非 `urgent` 的 `notify_user` 自动顺延至 `endHour:00`） | `201` → `{ timer: ScheduledTimerRecord }` |
+| `PATCH /api/timers/:timerId` | `{ title?, message?, fireAt? \| delayMinutes?, repeatRule?, status?, urgent?, targetBotId?, linkedTodoId? }`（不存在返回 `404 TIMER_NOT_FOUND`） | `200` → `{ timer: ScheduledTimerRecord }` |
 | `DELETE /api/timers/:timerId` | 无（不存在返回 `404 TIMER_NOT_FOUND`） | `200` → `{ deleted: true, timerId }` |
 
 ### 3.5 L0「待我处理」Action Queue (`/api/actions`)
@@ -191,7 +193,7 @@ interface BotRuntimeView {
 
 | 方法与路径 | 请求参数 / Body | 状态码与 Response `data` |
 | :--- | :--- | :--- |
-| `GET /api/actions` | Query: `?workspaceId=&category=decision\|review\|notice&status=unread\|read\|archived\|all&starred=true\|false&q=&limit=50&offset=0`（省略 `status` 默认隐藏 `archived`） | `200` → `{ workspaceId, items: ActionItemRecord[], total, counts: { all, unread, decision, review, notice, archived, starred } }` |
+| `GET /api/actions` | Query: `?workspaceId=&category=decision\|review\|notice&status=unread\|read\|archived\|snoozed\|all&includeSnoozed=true\|false&starred=true\|false&q=&limit=50&offset=0`（省略 `status` 默认隐藏 `archived` 与未到期 `snoozed`；查询前自动将到期 `snoozedUntil <= now` 条目浮起标为 `unread`） | `200` → `{ workspaceId, items: ActionItemRecord[], total, counts: { all, unread, decision, review, notice, archived, starred, snoozed } }` |
 | `GET /api/actions/:actionId` | Query: `?workspaceId=`（不存在返回 `404 ACTION_NOT_FOUND`） | `200` → `{ item: ActionItemRecord }` |
 | `PATCH /api/actions/:actionId` | `{ status?: "unread" \| "read" \| "archived", starred?: boolean, snoozedUntil?: string \| null }` | `200` → `{ item: ActionItemRecord }` |
 | `POST /api/actions/:actionId/reply` | `{ text, archive?: boolean, channel?: "desktop" \| "wechat" \| "bot" }`（锁定时返回 `423 HUB_LOCKED`；默认 `archive=true` 并异步唤醒 `fromBotId`，Bot 暂停/不存在时保留回复并返回 `wakeDispatched: false`） | `200` → `{ item, reply, wakeDispatched, wakeSkippedReason? }` |
@@ -210,13 +212,17 @@ interface BotRuntimeView {
 
 ## 4. SSE、WebSocket 与 Streamable HTTP MCP 协议
 
-1. **SSE (`POST /api/bots/:botId/chat/stream`)**：
+1. **对话 SSE (`POST /api/bots/:botId/chat/stream`)**：
    - Body `{ text }`；前置校验失败返回 JSON `ApiErrorEnvelope`；成功建立流返回 `text/event-stream` + `X-Request-Id`。
    - `data: <JSON>\n\n` 事件帧：`start` → `reasoning_delta` / `delta` / `tool_start` / `tool_end` / `approval_request` → `done` / `error`。
-2. **Per-Bot WebSocket (`GET /ws?bot=:botId`)**：
+2. **全局实时事件流 SSE (`GET /api/events`)**：
+   - 走统一鉴权（Bearer Token / Dashboard Cookie），支持可选 `?workspaceId=<id>` 按项目过滤（指定 `workspaceId` 时仅下发该项目事件以及 `scope === "personal"` 全局事件）。
+   - 返回 `text/event-stream; charset=utf-8` + `Cache-Control: no-cache` + `X-Request-Id`；建连即推送首帧 `connected`，内置心跳注释 `: ping\n\n`（25s），断连自动清理订阅与定时器。
+   - 事件帧 `HubGlobalEvent`：`connected`、`action_updated`（`pushed | updated | replied | deleted | snooze_resurfaced`）、`todo_updated`（`created | updated | deleted`）、`timer_updated`（`created | updated | fired | cancelled | deleted | deferred`）、`workspace_updated`（`created | updated | deleted`）。
+3. **Per-Bot WebSocket (`GET /ws?bot=:botId`)**：
    - 握手前校验鉴权与 `botId`（失败返回 401/400/404 `ApiErrorEnvelope`）。
    - 下行帧：`connected`（含进行中回合 `activeTurn` 恢复快照）、`turn_start`、`reasoning_delta`、`delta`、`tool_start`、`tool_update`、`tool_end`、`turn_end`、`project_switched`、`error`、`pong`。
    - 上行帧：`{ type: "ping" }`、`{ type: "send", text }`、`{ type: "interrupt" }`。
-3. **Per-Bot Streamable HTTP MCP (`POST /mcp/bots/:botId`, 协议版本 `2025-03-26`)**：
+4. **Per-Bot Streamable HTTP MCP (`POST /mcp/bots/:botId`, 协议版本 `2025-03-26`)**：
    - 鉴权：`Authorization: Bearer <api-token>`。
    - JSON-RPC Notification（无 `id`）返回 `202 Accepted`；标准请求（`initialize` / `ping` / `tools/list` / `tools/call`）返回 `200 application/json`；`DELETE` 返回 `204`；`GET` 返回 `405`。

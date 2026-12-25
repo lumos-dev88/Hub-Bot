@@ -56,6 +56,9 @@ export interface CliWorkspaceSummary {
   botCount: number;
   runningBotCount: number;
   unreadMailCount: number;
+  unreadActionCount?: number;
+  openTodoCount?: number;
+  scheduledTimerCount?: number;
 }
 
 export interface CliBotView {
@@ -98,6 +101,9 @@ export type ApiErrorCode =
   | "BOT_NOT_FOUND"
   | "PROJECT_NOT_FOUND"
   | "TASK_NOT_FOUND"
+  | "TIMER_NOT_FOUND"
+  | "ACTION_NOT_FOUND"
+  | "TODO_NOT_FOUND"
   | "BLACKBOARD_ENTRY_NOT_FOUND"
   | "TOKEN_NOT_FOUND"
   | "CHANNEL_NOT_SUPPORTED"
@@ -409,7 +415,7 @@ export type FetchLike = (
 export async function fetchWithTimeout(
   url: string,
   opts: {
-    method?: "GET" | "POST";
+    method?: "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
     token?: string;
     body?: unknown;
     timeoutMs?: number;
@@ -467,6 +473,7 @@ export interface HubProbeReport {
         reason: string;
       };
   botsResult: BotsParseResult | { kind: "skipped"; reason: string };
+  workspaces?: CliWorkspaceSummary[];
   localChecks?: LocalDoctorCheck[];
 }
 
@@ -661,12 +668,31 @@ export async function probeHubStatus(opts: {
     };
   }
 
+  // Silently probe GET /api/workspaces for per-workspace action/todo/timer summary counts.
+  // Older servers or stripped mocks without /api/workspaces degrade gracefully without error.
+  let workspaces: CliWorkspaceSummary[] | undefined =
+    botsResult.kind === "ok" && botsResult.workspaces ? botsResult.workspaces : undefined;
+  try {
+    const wsRes = await fetchWithTimeout(`${baseUrl}/api/workspaces`, {
+      token,
+      timeoutMs: opts.timeoutMs ?? 2500,
+      fetchImpl: opts.fetchImpl,
+    });
+    const parsedWs = parseApiEnvelope<{ workspaces?: unknown }>(wsRes.status, wsRes.body);
+    if (parsedWs.kind === "ok" && parsedWs.data && Array.isArray(parsedWs.data.workspaces)) {
+      workspaces = parsedWs.data.workspaces as CliWorkspaceSummary[];
+    }
+  } catch {
+    // best-effort silent fallback
+  }
+
   return {
     baseUrl,
     dirInfo,
     hasApiToken: Boolean(token),
     health,
     botsResult,
+    ...(workspaces ? { workspaces } : {}),
     localChecks,
   };
 }
@@ -783,9 +809,11 @@ export function formatHubProbeReport(
   }
 
   lines.push("");
+  const reportWorkspaces =
+    report.workspaces ?? (report.botsResult.kind === "ok" ? (report.botsResult.workspaces ?? []) : []);
   if (report.botsResult.kind === "ok") {
     const bots = report.botsResult.bots;
-    const workspaces = report.botsResult.workspaces ?? [];
+    const workspaces = reportWorkspaces;
     const wsNameMap = new Map(workspaces.map((w) => [w.workspace.id, w.workspace.name]));
     const showWsTag = workspaces.length > 1;
     lines.push(
@@ -830,6 +858,29 @@ export function formatHubProbeReport(
     lines.push(`Bot 列表:  ✗ 获取失败 (${report.botsResult.reason})`);
   } else {
     lines.push(`Bot 列表:  - 未探测 (${report.botsResult.reason})`);
+  }
+
+  if (report.health.online && reportWorkspaces.length > 0) {
+    lines.push("");
+    lines.push(`项目汇总 (${reportWorkspaces.length}):`);
+    for (const item of reportWorkspaces) {
+      const wsName = item.workspace?.name || item.workspace?.id || "未命名项目";
+      const wsId = item.workspace?.id || "";
+      const metrics: string[] = [
+        `Bot:${item.runningBotCount}/${item.botCount}`,
+        `未读邮件:${item.unreadMailCount}`,
+      ];
+      if (typeof item.unreadActionCount === "number") {
+        metrics.push(`待处理:${item.unreadActionCount}`);
+      }
+      if (typeof item.openTodoCount === "number") {
+        metrics.push(`待办:${item.openTodoCount}`);
+      }
+      if (typeof item.scheduledTimerCount === "number") {
+        metrics.push(`定时:${item.scheduledTimerCount}`);
+      }
+      lines.push(`  • ${wsName}${wsId ? ` (${wsId})` : ""} — ${metrics.join(" · ")}`);
+    }
   }
 
   return lines.join("\n");

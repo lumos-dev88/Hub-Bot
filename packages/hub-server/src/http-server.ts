@@ -13,6 +13,8 @@ import { handleWorkspaceRoutes } from "./routes/workspaces.js";
 import { handleTimerRoutes } from "./routes/timers.js";
 import { handleActionRoutes } from "./routes/actions.js";
 import { handleTodoRoutes } from "./routes/todos.js";
+import { handleEventRoutes } from "./routes/events.js";
+import { handleSettingsRoutes } from "./routes/settings.js";
 import { getBotManager, type BotRuntimeManager } from "./bots/manager.js";
 import { handleBotMcpRequest } from "./mcp/mcp-endpoint.js";
 import {
@@ -161,6 +163,12 @@ export function startHttpServer(
 
         const todoRes = await handleTodoRoutes(req, routePath, manager, requestId);
         if (todoRes) return finish(todoRes);
+
+        const settingsRes = await handleSettingsRoutes(req, routePath, manager, requestId);
+        if (settingsRes) return finish(settingsRes);
+
+        const eventsRes = handleEventRoutes(req, routePath, manager, requestId);
+        if (eventsRes) return finish(eventsRes);
 
         const botRes = await handleBotRoutes(req, routePath, manager, requestId);
         if (botRes) return finish(botRes);

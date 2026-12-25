@@ -20,9 +20,11 @@ import path from "node:path";
 import { isLocked } from "../core/config.js";
 import { AppError } from "../core/http.js";
 import { createLogger } from "../core/logger.js";
+import { computeQuietHoursEndIso, isInQuietHours } from "./quiet-hours.js";
 import type {
   BotRecord,
   BotRoleTier,
+  QuietHoursConfig,
   ScheduledTimerRecord,
   TimerKind,
   TimerRepeatRule,
@@ -91,6 +93,7 @@ export interface CreateTimerInput {
   fireAt?: string;
   delayMinutes?: number;
   repeatRule?: TimerRepeatRule;
+  urgent?: boolean;
   linkedTodoId?: string;
 }
 
@@ -101,6 +104,7 @@ export interface UpdateTimerInput {
   delayMinutes?: number;
   repeatRule?: TimerRepeatRule;
   status?: TimerStatus;
+  urgent?: boolean;
   targetBotId?: string;
   targetBot?: string;
   linkedTodoId?: string | null;
@@ -118,7 +122,15 @@ export interface TimerTickReport {
   fired: number;
   expired: number;
   advanced: number;
+  deferred: number;
   failed: number;
+}
+
+export interface TimerEventPayload {
+  scope: TimerScope;
+  workspaceId?: string;
+  timerId?: string;
+  reason: "created" | "updated" | "fired" | "cancelled" | "deleted" | "deferred";
 }
 
 export interface TimerSchedulerOptions {
@@ -127,6 +139,9 @@ export interface TimerSchedulerOptions {
   expiryWindowMs?: number;
   now?: () => Date;
   isLocked?: () => boolean;
+  getQuietHours?: () => QuietHoursConfig;
+  onTickMaintenance?: () => Promise<void> | void;
+  onEvent?: (ev: TimerEventPayload) => void;
   sendWechatText?: (botId: string, text: string) => Promise<void>;
   wakeBot?: (timer: ScheduledTimerRecord) => Promise<void>;
   resolveBotInWorkspace?: (idOrName: string, workspaceId: string) => BotRecord | null;
@@ -188,6 +203,9 @@ export class TimerScheduler {
   private readonly expiryWindowMs: number;
   private readonly nowFn: () => Date;
   private readonly isLockedFn: () => boolean;
+  private readonly getQuietHoursFn?: () => QuietHoursConfig;
+  private readonly onTickMaintenanceFn?: () => Promise<void> | void;
+  private readonly onEventFn?: (ev: TimerEventPayload) => void;
   private readonly sendWechatTextFn?: (botId: string, text: string) => Promise<void>;
   private readonly wakeBotFn?: (timer: ScheduledTimerRecord) => Promise<void>;
   private readonly resolveBotInWorkspaceFn?: (idOrName: string, workspaceId: string) => BotRecord | null;
@@ -206,6 +224,9 @@ export class TimerScheduler {
     this.expiryWindowMs = Math.max(1_000, opts.expiryWindowMs ?? DEFAULT_TIMER_EXPIRY_WINDOW_MS);
     this.nowFn = opts.now ?? (() => new Date());
     this.isLockedFn = opts.isLocked ?? isLocked;
+    this.getQuietHoursFn = opts.getQuietHours;
+    this.onTickMaintenanceFn = opts.onTickMaintenance;
+    this.onEventFn = opts.onEvent;
     this.sendWechatTextFn = opts.sendWechatText;
     this.wakeBotFn = opts.wakeBot;
     this.resolveBotInWorkspaceFn = opts.resolveBotInWorkspace;
@@ -250,6 +271,7 @@ export class TimerScheduler {
         fireAt: new Date(Date.parse(fireAt)).toISOString(),
         repeatRule,
         status,
+        ...(r.urgent === true ? { urgent: true } : {}),
         ...(typeof r.lastFiredAt === "string" && r.lastFiredAt.trim() ? { lastFiredAt: r.lastFiredAt.trim() } : {}),
         ...(typeof r.lastError === "string" && r.lastError.trim() ? { lastError: r.lastError.trim() } : {}),
         ...(typeof r.linkedTodoId === "string" && r.linkedTodoId.trim() ? { linkedTodoId: r.linkedTodoId.trim() } : {}),
@@ -535,6 +557,7 @@ export class TimerScheduler {
       fireAt: fireAtIso,
       repeatRule,
       status: "scheduled",
+      ...(input.urgent === true ? { urgent: true } : {}),
       ...(input.linkedTodoId?.trim() ? { linkedTodoId: input.linkedTodoId.trim() } : {}),
       createdAt: nowIso,
       updatedAt: nowIso,
@@ -552,6 +575,13 @@ export class TimerScheduler {
       targetBotId: record.targetBotId,
       fireAt: record.fireAt,
       repeatRule: record.repeatRule,
+      ...(record.urgent ? { urgent: true } : {}),
+    });
+    this.onEventFn?.({
+      scope: record.scope,
+      ...(record.workspaceId ? { workspaceId: record.workspaceId } : {}),
+      timerId: record.id,
+      reason: "created",
     });
     return record;
   }
@@ -629,6 +659,14 @@ export class TimerScheduler {
       }
     }
 
+    if (patch.urgent !== undefined) {
+      if (patch.urgent) {
+        next.urgent = true;
+      } else {
+        delete next.urgent;
+      }
+    }
+
     if (patch.linkedTodoId !== undefined) {
       if (patch.linkedTodoId === null || !patch.linkedTodoId.trim()) {
         delete next.linkedTodoId;
@@ -640,6 +678,12 @@ export class TimerScheduler {
     next.updatedAt = this.nowFn().toISOString();
     records[idx] = next;
     this.saveAll(records);
+    this.onEventFn?.({
+      scope: next.scope,
+      ...(next.workspaceId ? { workspaceId: next.workspaceId } : {}),
+      timerId: next.id,
+      reason: patch.status === "cancelled" ? "cancelled" : "updated",
+    });
     return next;
   }
 
@@ -659,11 +703,45 @@ export class TimerScheduler {
     if (idx === -1) {
       throw AppError.notFound("TIMER_NOT_FOUND", `定时任务不存在: ${timerId}`);
     }
-    this.assertCanAccessRecord(records[idx]!, caller);
+    const removed = records[idx]!;
+    this.assertCanAccessRecord(removed, caller);
     records.splice(idx, 1);
     this.saveAll(records);
     timersLogger.info("已删除定时任务", { timerId: timerId.trim() });
+    this.onEventFn?.({
+      scope: removed.scope,
+      ...(removed.workspaceId ? { workspaceId: removed.workspaceId } : {}),
+      timerId: removed.id,
+      reason: "deleted",
+    });
     return true;
+  }
+
+  /**
+   * Removes ONLY `scope === "workspace"` timers belonging to `workspaceId`.
+   * NEVER touches any `scope === "personal"` timer.
+   */
+  purgeWorkspace(workspaceId: string): number {
+    const targetWs = workspaceId.trim();
+    if (!targetWs) return 0;
+    const records = this.loadAll();
+    const remaining: ScheduledTimerRecord[] = [];
+    let removedCount = 0;
+    for (const r of records) {
+      if (r.scope === "workspace" && r.workspaceId === targetWs) {
+        removedCount++;
+        continue;
+      }
+      remaining.push(r);
+    }
+    if (removedCount > 0) {
+      this.saveAll(remaining);
+      timersLogger.info("已级联清理项目定时任务（保留所有 personal 任务）", {
+        workspaceId: targetWs,
+        removedCount,
+      });
+    }
+    return removedCount;
   }
 
   // ── Single-Flight Tick Execution ──────────────────────────────────────────
@@ -676,6 +754,7 @@ export class TimerScheduler {
         fired: 0,
         expired: 0,
         advanced: 0,
+        deferred: 0,
         failed: 0,
       };
     }
@@ -687,6 +766,7 @@ export class TimerScheduler {
         fired: 0,
         expired: 0,
         advanced: 0,
+        deferred: 0,
         failed: 0,
       };
     }
@@ -698,16 +778,28 @@ export class TimerScheduler {
       fired: 0,
       expired: 0,
       advanced: 0,
+      deferred: 0,
       failed: 0,
     };
 
     try {
+      if (this.onTickMaintenanceFn) {
+        try {
+          await this.onTickMaintenanceFn();
+        } catch (err) {
+          timersLogger.error("定时调度器周期维护任务执行异常", { err });
+        }
+      }
+
       const now = this.nowFn();
       const nowMs = now.getTime();
       const nowIso = now.toISOString();
+      const quietHours = this.getQuietHoursFn?.();
+      const inQuietWindow = quietHours ? isInQuietHours(quietHours, now) : false;
 
       const snapshot = this.loadAll();
       const dueIds: string[] = [];
+      const deferredEvents: TimerEventPayload[] = [];
       let mutated = false;
 
       for (const timer of snapshot) {
@@ -744,11 +836,34 @@ export class TimerScheduler {
           continue;
         }
 
+        // Quiet Hours deferral for non-urgent `notify_user` reminders (`wake_bot` and `urgent: true` bypass)
+        if (inQuietWindow && quietHours && timer.kind === "notify_user" && !timer.urgent) {
+          const deferredFireAt = computeQuietHoursEndIso(quietHours, now);
+          timer.fireAt = deferredFireAt;
+          timer.updatedAt = nowIso;
+          report.deferred++;
+          mutated = true;
+          deferredEvents.push({
+            scope: timer.scope,
+            ...(timer.workspaceId ? { workspaceId: timer.workspaceId } : {}),
+            timerId: timer.id,
+            reason: "deferred",
+          });
+          timersLogger.info("夜间免打扰生效，非紧急微信提醒已顺延至免打扰结束", {
+            timerId: timer.id,
+            deferredFireAt,
+          });
+          continue;
+        }
+
         dueIds.push(timer.id);
       }
 
       if (mutated) {
         this.saveAll(snapshot);
+      }
+      for (const ev of deferredEvents) {
+        this.onEventFn?.(ev);
       }
 
       for (const id of dueIds) {
@@ -817,6 +932,14 @@ export class TimerScheduler {
         }
 
         this.saveAll(afterList);
+        if (!errMsg) {
+          this.onEventFn?.({
+            scope: latest.scope,
+            ...(latest.workspaceId ? { workspaceId: latest.workspaceId } : {}),
+            timerId: latest.id,
+            reason: "fired",
+          });
+        }
       }
 
       return report;

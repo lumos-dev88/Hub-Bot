@@ -76,7 +76,8 @@ export interface PushActionItemInput {
 export interface ListActionItemsFilter {
   workspaceId?: string;
   category?: ActionItemCategory;
-  status?: ActionItemStatus | "all";
+  status?: ActionItemStatus | "snoozed" | "all";
+  includeSnoozed?: boolean;
   starred?: boolean;
   q?: string;
   limit?: number;
@@ -117,6 +118,12 @@ export interface ReplyActionItemResult {
   wakeSkippedReason?: string;
 }
 
+export interface ActionEventPayload {
+  workspaceId: string;
+  actionId?: string;
+  reason: "pushed" | "updated" | "replied" | "deleted" | "snooze_resurfaced";
+}
+
 export interface ActionQueueStoreOptions {
   hubDir: string;
   now?: () => Date;
@@ -125,6 +132,7 @@ export interface ActionQueueStoreOptions {
   listWorkspaceIds?: () => string[];
   getDefaultWorkspaceId?: () => string;
   onReplyWakeBot?: (item: ActionItemRecord, reply: ActionItemReply) => ActionReplyWakeResult;
+  onEvent?: (ev: ActionEventPayload) => void;
 }
 
 export class ActionQueueStore {
@@ -135,6 +143,7 @@ export class ActionQueueStore {
   private readonly listWorkspaceIdsFn?: () => string[];
   private readonly getDefaultWorkspaceIdFn?: () => string;
   private readonly onReplyWakeBotFn?: (item: ActionItemRecord, reply: ActionItemReply) => ActionReplyWakeResult;
+  private readonly onEventFn?: (ev: ActionEventPayload) => void;
 
   constructor(opts: ActionQueueStoreOptions) {
     this.hubDir = opts.hubDir;
@@ -144,6 +153,7 @@ export class ActionQueueStore {
     this.listWorkspaceIdsFn = opts.listWorkspaceIds;
     this.getDefaultWorkspaceIdFn = opts.getDefaultWorkspaceId;
     this.onReplyWakeBotFn = opts.onReplyWakeBot;
+    this.onEventFn = opts.onEvent;
   }
 
   // ── Path & Validation Helpers ─────────────────────────────────────────────
@@ -311,7 +321,68 @@ export class ActionQueueStore {
 
   // ── CRUD & Workflow Operations ────────────────────────────────────────────
 
-  computeCounts(items: ActionItemRecord[]): ActionQueueCounts {
+  private isActivelySnoozed(item: ActionItemRecord, nowMs: number): boolean {
+    if (item.status === "archived" || !item.snoozedUntil) return false;
+    const ms = Date.parse(item.snoozedUntil);
+    return Number.isFinite(ms) && ms > nowMs;
+  }
+
+  /**
+   * Scans the specified workspace (or all workspaces if omitted) for non-archived items
+   * whose `snoozedUntil <= now`, clears `snoozedUntil`, resets them to `unread`, persists
+   * atomically, and emits `snooze_resurfaced` events.
+   */
+  resurfaceDueSnoozed(workspaceId?: string): ActionItemRecord[] {
+    const now = this.nowFn();
+    const nowMs = now.getTime();
+    const nowIso = now.toISOString();
+    const targets = workspaceId?.trim() ? [this.resolveWorkspaceId(workspaceId)] : this.discoverWorkspaceIds();
+    const resurfaced: ActionItemRecord[] = [];
+
+    for (const wsId of targets) {
+      const items = this.loadWorkspaceItems(wsId);
+      let mutated = false;
+      const wsResurfaced: ActionItemRecord[] = [];
+
+      for (let i = 0; i < items.length; i++) {
+        const cur = items[i]!;
+        if (cur.status === "archived" || !cur.snoozedUntil) continue;
+        const snoozeMs = Date.parse(cur.snoozedUntil);
+        if (!Number.isFinite(snoozeMs) || snoozeMs > nowMs) continue;
+
+        const next: ActionItemRecord = {
+          ...cur,
+          status: "unread",
+          updatedAt: nowIso,
+        };
+        delete next.snoozedUntil;
+        delete next.readAt;
+        items[i] = next;
+        mutated = true;
+        wsResurfaced.push(next);
+        resurfaced.push(next);
+      }
+
+      if (mutated) {
+        this.saveWorkspaceItems(wsId, items);
+        for (const item of wsResurfaced) {
+          actionsLogger.info("稍后处理的待办已到期自动浮起", {
+            actionId: item.id,
+            workspaceId: wsId,
+          });
+          this.onEventFn?.({
+            workspaceId: wsId,
+            actionId: item.id,
+            reason: "snooze_resurfaced",
+          });
+        }
+      }
+    }
+
+    return resurfaced;
+  }
+
+  computeCounts(items: ActionItemRecord[], nowMs: number = this.nowFn().getTime()): ActionQueueCounts {
     const counts: ActionQueueCounts = {
       all: 0,
       unread: 0,
@@ -320,10 +391,15 @@ export class ActionQueueStore {
       notice: 0,
       archived: 0,
       starred: 0,
+      snoozed: 0,
     };
     for (const item of items) {
       if (item.status === "archived") {
         counts.archived++;
+        continue;
+      }
+      if (this.isActivelySnoozed(item, nowMs)) {
+        counts.snoozed++;
         continue;
       }
       counts.all++;
@@ -386,19 +462,38 @@ export class ActionQueueStore {
       fromBotId: record.fromBotId,
       taskId: record.taskId,
     });
+    this.onEventFn?.({
+      workspaceId,
+      actionId: record.id,
+      reason: "pushed",
+    });
     return record;
   }
 
   listActions(filter?: ListActionItemsFilter): ListActionItemsResult {
     const workspaceId = this.resolveWorkspaceId(filter?.workspaceId);
+    this.resurfaceDueSnoozed(workspaceId);
+    const nowMs = this.nowFn().getTime();
     const allItems = this.loadWorkspaceItems(workspaceId);
-    const counts = this.computeCounts(allItems);
+    const counts = this.computeCounts(allItems, nowMs);
 
     let filtered = allItems;
     if (!filter?.status) {
-      filtered = filtered.filter((item) => item.status !== "archived");
+      filtered = filtered.filter(
+        (item) =>
+          item.status !== "archived" &&
+          (filter?.includeSnoozed === true || !this.isActivelySnoozed(item, nowMs)),
+      );
+    } else if (filter.status === "snoozed") {
+      filtered = filtered.filter((item) => this.isActivelySnoozed(item, nowMs));
     } else if (filter.status !== "all") {
-      filtered = filtered.filter((item) => item.status === filter.status);
+      filtered = filtered.filter(
+        (item) =>
+          item.status === filter.status &&
+          (filter.status === "archived" ||
+            filter.includeSnoozed === true ||
+            !this.isActivelySnoozed(item, nowMs)),
+      );
     }
 
     if (filter?.category) {
@@ -434,7 +529,11 @@ export class ActionQueueStore {
 
   listActiveWorkspaceActions(workspaceId?: string): ActionItemRecord[] {
     const wsId = this.resolveWorkspaceId(workspaceId);
-    return this.loadWorkspaceItems(wsId).filter((item) => item.status !== "archived");
+    this.resurfaceDueSnoozed(wsId);
+    const nowMs = this.nowFn().getTime();
+    return this.loadWorkspaceItems(wsId).filter(
+      (item) => item.status !== "archived" && !this.isActivelySnoozed(item, nowMs),
+    );
   }
 
   getAction(actionId: string, workspaceId?: string, strictWorkspace = false): ActionItemRecord {
@@ -498,6 +597,11 @@ export class ActionQueueStore {
     next.updatedAt = nowIso;
     hit.items[hit.index] = next;
     this.saveWorkspaceItems(hit.workspaceId, hit.items);
+    this.onEventFn?.({
+      workspaceId: hit.workspaceId,
+      actionId: next.id,
+      reason: "updated",
+    });
     return next;
   }
 
@@ -566,6 +670,11 @@ export class ActionQueueStore {
       wakeDispatched: wakeResult.wakeDispatched,
       ...(wakeResult.wakeSkippedReason ? { wakeSkippedReason: wakeResult.wakeSkippedReason } : {}),
     });
+    this.onEventFn?.({
+      workspaceId: hit.workspaceId,
+      actionId: next.id,
+      reason: "replied",
+    });
 
     return {
       item: next,
@@ -586,6 +695,41 @@ export class ActionQueueStore {
       actionId: actionId.trim(),
       workspaceId: hit.workspaceId,
     });
+    this.onEventFn?.({
+      workspaceId: hit.workspaceId,
+      actionId: actionId.trim(),
+      reason: "deleted",
+    });
     return true;
+  }
+
+  /**
+   * Removes persisted action queue storage for a deleted workspace.
+   */
+  purgeWorkspace(workspaceId: string): boolean {
+    const file = this.actionsFile(workspaceId);
+    let removed = false;
+    try {
+      if (fs.existsSync(file)) {
+        fs.unlinkSync(file);
+        removed = true;
+      }
+      const wsDir = path.dirname(file);
+      if (fs.existsSync(wsDir)) {
+        const entries = fs.readdirSync(wsDir);
+        if (entries.length === 0) {
+          fs.rmdirSync(wsDir);
+        }
+      }
+    } catch (err) {
+      actionsLogger.warn("清理已删除项目的 Action Queue 文件时出现异常", {
+        workspaceId,
+        err,
+      });
+    }
+    if (removed) {
+      actionsLogger.info("已级联清理项目的 Action Queue 文件", { workspaceId });
+    }
+    return removed;
   }
 }

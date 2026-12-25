@@ -40,6 +40,7 @@ import {
 } from "../core/schema.js";
 import { sendTtsAsMp3File, uploadAndSendMedia } from "../channels/wechat/media.js";
 import { RESTART_HUB_TOOL, type HubRestartRequest, type HubRestartResponse } from "../bots/hub-restart.js";
+import { isInQuietHours } from "../bots/quiet-hours.js";
 import type { BotRuntimeManager, BrowserToolsProvider } from "../bots/manager.js";
 import type { BotChannelType, BotRoleTier } from "../bots/types.js";
 
@@ -282,6 +283,7 @@ const SCHEDULE_REMINDER_ZOD = defineZodMcpTool({
       .optional()
       .describe("可选：目标 Bot ID 或精确名称（wake_bot 时必填；notify_user 时省略则默认当前 Bot）"),
     repeatRule: TimerRepeatRuleSchema.optional().describe("重复周期：none（默认）| daily | weekdays | weekly"),
+    urgent: z.boolean().optional().describe("可选：紧急破窗标记，为 true 时夜间免打扰期间仍立即发送微信提醒（默认 false）"),
   }),
 });
 
@@ -314,6 +316,7 @@ const PUSH_ACTION_ITEM_ZOD = defineZodMcpTool({
     taskId: z.string().optional().describe("可选：关联的蜂群任务 ID"),
     quickReplies: z.array(z.string()).optional().describe("可选：建议给用户的快捷回复按钮文案列表（最多 8 项）"),
     notifyWechat: z.boolean().optional().describe("可选：是否同步通过同项目已绑定微信主动推送一条简洁摘要（默认 false）"),
+    urgent: z.boolean().optional().describe("可选：紧急破窗标记，为 true 时即使处于夜间免打扰窗口也立即推送微信（默认 false）"),
   }),
 });
 
@@ -323,9 +326,10 @@ const LIST_ACTION_ITEMS_ZOD = defineZodMcpTool({
   schema: z.object({
     category: ActionItemCategorySchema.optional().describe("可选：按分类过滤（decision / review / notice）"),
     status: z
-      .enum(["unread", "read", "archived", "all"] as const)
+      .enum(["unread", "read", "archived", "snoozed", "all"] as const)
       .optional()
-      .describe("可选：按状态过滤；省略时默认不含 archived"),
+      .describe("可选：按状态过滤；省略时默认不含 archived 与活跃 snoozed"),
+    includeSnoozed: z.boolean().optional().describe("可选：是否包含尚未到期的 snoozed 事项（默认 false）"),
     starred: z.boolean().optional().describe("可选：按星标过滤"),
     q: z.string().optional().describe("可选：关键词搜索"),
     limit: z.number().finite().optional().describe("返回条数，默认 50，最大 200"),
@@ -1067,6 +1071,7 @@ const HUB_SCHEDULE_GROUP: BotToolGroup = {
             scope: parsed.data.scope ?? "workspace",
             targetBot: parsed.data.targetBot,
             repeatRule: parsed.data.repeatRule ?? "none",
+            urgent: parsed.data.urgent,
             creatorBotId: ctx.botId,
           },
           caller,
@@ -1156,21 +1161,27 @@ const HUB_INBOX_GROUP: BotToolGroup = {
         });
 
         let wechatNotified = false;
+        let wechatDeferredQuietHours = false;
         let wechatError: string | undefined;
 
         if (parsed.data.notifyWechat) {
-          const wxBot = ctx.manager.findWorkspaceWechatBot(workspaceId, ctx.botId);
-          if (!wxBot) {
-            wechatError = "当前项目内未找到已绑定可用微信的 Bot";
+          const quietCfg = ctx.manager.quietHours.getConfig();
+          if (!parsed.data.urgent && isInQuietHours(quietCfg, ctx.manager.now())) {
+            wechatDeferredQuietHours = true;
           } else {
-            const catLabel =
-              item.category === "decision" ? "待拍板" : item.category === "review" ? "待审阅" : "知会";
-            const summary = `📬 [${catLabel}] ${item.subject}\n来自：${item.fromBotName}\n${item.body.slice(0, 200)}`;
-            try {
-              await ctx.manager.sendProactiveWechatText(wxBot.id, summary);
-              wechatNotified = true;
-            } catch (err) {
-              wechatError = err instanceof Error ? err.message : String(err);
+            const wxBot = ctx.manager.findWorkspaceWechatBot(workspaceId, ctx.botId);
+            if (!wxBot) {
+              wechatError = "当前项目内未找到已绑定可用微信的 Bot";
+            } else {
+              const catLabel =
+                item.category === "decision" ? "待拍板" : item.category === "review" ? "待审阅" : "知会";
+              const summary = `📬 [${catLabel}] ${item.subject}\n来自：${item.fromBotName}\n${item.body.slice(0, 200)}`;
+              try {
+                await ctx.manager.sendProactiveWechatText(wxBot.id, summary);
+                wechatNotified = true;
+              } catch (err) {
+                wechatError = err instanceof Error ? err.message : String(err);
+              }
             }
           }
         }
@@ -1184,7 +1195,11 @@ const HUB_INBOX_GROUP: BotToolGroup = {
                   pushed: true,
                   item,
                   ...(parsed.data.notifyWechat
-                    ? { wechatNotified, ...(wechatError ? { wechatError } : {}) }
+                    ? {
+                        wechatNotified,
+                        ...(wechatDeferredQuietHours ? { wechatDeferredQuietHours: true } : {}),
+                        ...(wechatError ? { wechatError } : {}),
+                      }
                     : {}),
                 },
                 null,
@@ -1206,6 +1221,7 @@ const HUB_INBOX_GROUP: BotToolGroup = {
         workspaceId,
         category: parsed.data.category,
         status: parsed.data.status,
+        includeSnoozed: parsed.data.includeSnoozed,
         starred: parsed.data.starred,
         q: parsed.data.q,
         limit: parsed.data.limit,

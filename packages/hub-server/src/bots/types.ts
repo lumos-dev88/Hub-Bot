@@ -32,6 +32,9 @@ export interface WorkspaceSummary {
   botCount: number;
   runningBotCount: number;
   unreadMailCount: number;
+  unreadActionCount: number;
+  openTodoCount: number;
+  scheduledTimerCount: number;
 }
 
 /**
@@ -84,6 +87,7 @@ export interface ScheduledTimerRecord {
   fireAt: string;
   repeatRule: TimerRepeatRule;
   status: TimerStatus;
+  urgent?: boolean;
   lastFiredAt?: string;
   lastError?: string;
   linkedTodoId?: string;
@@ -136,6 +140,7 @@ export interface ActionQueueCounts {
   notice: number;
   archived: number;
   starred: number;
+  snoozed: number;
 }
 
 export type TodoScope = "personal" | "workspace";
@@ -187,6 +192,45 @@ export interface QuadrantAggregatedItem {
   action?: ActionItemRecord;
   task?: SwarmTaskRecord;
 }
+
+export interface QuietHoursConfig {
+  enabled: boolean;
+  startHour: number;
+  endHour: number;
+  timezoneOffsetMinutes: number;
+}
+
+export type HubGlobalEvent =
+  | { type: "connected"; ts: string; workspaceId?: string }
+  | {
+      type: "action_updated";
+      ts: string;
+      workspaceId: string;
+      actionId?: string;
+      reason: "pushed" | "updated" | "replied" | "deleted" | "snooze_resurfaced";
+    }
+  | {
+      type: "todo_updated";
+      ts: string;
+      scope: TodoScope;
+      workspaceId?: string;
+      todoId?: string;
+      reason: "created" | "updated" | "deleted";
+    }
+  | {
+      type: "timer_updated";
+      ts: string;
+      scope: TimerScope;
+      workspaceId?: string;
+      timerId?: string;
+      reason: "created" | "updated" | "fired" | "cancelled" | "deleted" | "deferred";
+    }
+  | {
+      type: "workspace_updated";
+      ts: string;
+      workspaceId: string;
+      reason: "created" | "updated" | "deleted";
+    };
 
 export interface SwarmTaskRecord {
   id: string;

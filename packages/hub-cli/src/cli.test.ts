@@ -934,3 +934,431 @@ describe("CLI argument routing, lock/unlock, and structured logs command", () =>
     expect(errLines.at(-1)).toContain("无效的 --limit 参数");
   });
 });
+
+describe("workspace CLI subcommands (actions / todos / reminders / quiet-hours) & status workspace summaries", () => {
+  test("parses flags for actions, todos, reminders, and quiet-hours accurately", () => {
+    expect(
+      parseCliArgs(["actions", "--workspace", "ws-1", "--category=decision", "--status", "snoozed", "--json"]),
+    ).toMatchObject({
+      command: "actions",
+      workspace: "ws-1",
+      category: "decision",
+      status: "snoozed",
+      json: true,
+    });
+
+    expect(
+      parseCliArgs(["todos", "--view=quadrant", "--scope", "personal", "--workspace=ws-1"]),
+    ).toMatchObject({
+      command: "todos",
+      view: "quadrant",
+      scope: "personal",
+      workspace: "ws-1",
+    });
+
+    expect(
+      parseCliArgs(["reminders", "--scope=workspace", "--status=scheduled", "--json"]),
+    ).toMatchObject({
+      command: "reminders",
+      scope: "workspace",
+      status: "scheduled",
+      json: true,
+    });
+
+    expect(
+      parseCliArgs(["quiet-hours", "--enable", "--start", "22", "--end=7"]),
+    ).toMatchObject({
+      command: "quiet-hours",
+      enable: true,
+      disable: false,
+      start: "22",
+      end: "7",
+    });
+
+    expect(parseCliArgs(["quiet-hours", "--start", "-1"])).toMatchObject({
+      command: "quiet-hours",
+      start: "-1",
+      unknownFlags: [],
+    });
+  });
+
+  test("hub-bot actions, todos (my-day / quadrant / all), reminders, and quiet-hours (GET & merge PUT) unwrap ApiEnvelope and format errors", async () => {
+    const fakeHubDir = path.join(sandboxRoot, "hub-ws-cli");
+    fs.mkdirSync(fakeHubDir, { recursive: true, mode: 0o700 });
+    fs.writeFileSync(path.join(fakeHubDir, "api-token"), "ws-cli-tok", { mode: 0o600 });
+
+    const seenRequests: Array<{ method: string; url: string; body?: unknown }> = [];
+    let quietConfig = { enabled: false, startHour: 23, endHour: 8, timezoneOffsetMinutes: 480 };
+
+    const mockFetch: FetchLike = async (input, init) => {
+      const url = String(input);
+      const method = init?.method ?? "GET";
+      const headers = (init?.headers ?? {}) as Record<string, string>;
+      expect(headers.Authorization).toBe("Bearer ws-cli-tok");
+      const body = typeof init?.body === "string" ? JSON.parse(init.body) : undefined;
+      seenRequests.push({ method, url, body });
+
+      if (url.includes("/api/actions")) {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            data: {
+              workspaceId: "ws-default",
+              total: 1,
+              counts: { all: 2, unread: 1, decision: 1, review: 1, notice: 0, archived: 0, starred: 1, snoozed: 1 },
+              items: [
+                {
+                  id: "act-1",
+                  workspaceId: "ws-default",
+                  category: "decision",
+                  status: "unread",
+                  starred: true,
+                  fromBotId: "bot-1",
+                  fromBotName: "架构师",
+                  subject: "确认发版窗口",
+                  body: "今晚 22:00 是否发布？",
+                  replies: [],
+                  createdAt: "2026-12-25T10:00:00.000Z",
+                  updatedAt: "2026-12-25T10:05:00.000Z",
+                },
+              ],
+            },
+            requestId: "req_act_cli",
+          }),
+          { status: 200 },
+        );
+      }
+
+      if (url.includes("/api/todos")) {
+        if (url.includes("view=my-day")) {
+          return new Response(
+            JSON.stringify({
+              ok: true,
+              data: {
+                view: "my-day",
+                date: "2026-12-25",
+                scope: "all",
+                open: [
+                  {
+                    id: "todo-1",
+                    scope: "personal",
+                    title: "买咖啡豆",
+                    status: "open",
+                    myDayDate: "2026-12-25",
+                    starred: true,
+                    repeatRule: "none",
+                    urgent: false,
+                    important: true,
+                  },
+                ],
+                completed: [
+                  {
+                    id: "todo-2",
+                    scope: "workspace",
+                    workspaceId: "ws-default",
+                    title: "晨会同步",
+                    status: "done",
+                    myDayDate: "2026-12-25",
+                    starred: false,
+                    repeatRule: "none",
+                    urgent: false,
+                    important: false,
+                  },
+                ],
+                suggestions: [
+                  {
+                    id: "todo-3",
+                    scope: "personal",
+                    title: "昨日未完阅读",
+                    status: "open",
+                    myDayDate: "2026-12-24",
+                    starred: false,
+                    repeatRule: "none",
+                    urgent: false,
+                    important: false,
+                  },
+                ],
+                counts: { open: 1, completed: 1, suggestions: 1 },
+              },
+              requestId: "req_todo_myday",
+            }),
+            { status: 200 },
+          );
+        }
+        if (url.includes("view=quadrant")) {
+          return new Response(
+            JSON.stringify({
+              ok: true,
+              data: {
+                view: "quadrant",
+                scope: "all",
+                q1_do_now: [
+                  { quadrant: "q1_do_now", itemType: "action", id: "act-1", title: "确认发版窗口", scope: "workspace", workspaceId: "ws-default" },
+                ],
+                q2_schedule: [
+                  { quadrant: "q2_schedule", itemType: "todo", id: "todo-1", title: "买咖啡豆", scope: "personal" },
+                ],
+                q3_delegated: [
+                  { quadrant: "q3_delegated", itemType: "task", id: "task-9", title: "补齐 CLI 命令", scope: "workspace", workspaceId: "ws-default" },
+                ],
+                q4_later: [],
+                counts: { q1_do_now: 1, q2_schedule: 1, q3_delegated: 1, q4_later: 0, total: 3 },
+              },
+              requestId: "req_todo_quad",
+            }),
+            { status: 200 },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            data: { view: "all", todos: [] },
+            requestId: "req_todo_all",
+          }),
+          { status: 200 },
+        );
+      }
+
+      if (url.includes("/api/timers")) {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            data: {
+              timers: [
+                {
+                  id: "tmr-1",
+                  scope: "personal",
+                  kind: "notify_user",
+                  title: "生产值班告警",
+                  message: "立即检查",
+                  fireAt: "2026-12-25T23:30:00.000Z",
+                  repeatRule: "daily",
+                  status: "scheduled",
+                  urgent: true,
+                },
+              ],
+            },
+            requestId: "req_tmr_cli",
+          }),
+          { status: 200 },
+        );
+      }
+
+      if (url.endsWith("/api/settings/quiet-hours")) {
+        if (method === "PUT") {
+          quietConfig = body;
+        }
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            data: { quietHours: quietConfig },
+            requestId: "req_qh_cli",
+          }),
+          { status: 200 },
+        );
+      }
+
+      return new Response(
+        JSON.stringify({
+          ok: false,
+          error: { code: "ROUTE_NOT_FOUND", message: "未找到路由" },
+          requestId: "req_404",
+        }),
+        { status: 404 },
+      );
+    };
+
+    const outLines: string[] = [];
+    const errLines: string[] = [];
+    const deps = {
+      env: { HUB_BOT_DIR: fakeHubDir, HUB_BOT_URL: "http://127.0.0.1:9900" },
+      fetchImpl: mockFetch,
+      stdout: (m: string) => outLines.push(m),
+      stderr: (m: string) => errLines.push(m),
+    };
+
+    // 1. actions readable & --json
+    expect(await runCli(["actions", "--workspace", "ws-default", "--category", "decision"], deps)).toBe(0);
+    expect(seenRequests.at(-1)?.url).toBe("http://127.0.0.1:9900/api/actions?workspaceId=ws-default&category=decision");
+    expect(outLines.at(-1)).toContain("待拍板:1");
+    expect(outLines.at(-1)).toContain("稍后:1");
+    expect(outLines.at(-1)).toContain("确认发版窗口");
+
+    expect(await runCli(["actions", "--json"], deps)).toBe(0);
+    expect(JSON.parse(outLines.at(-1)!).counts.unread).toBe(1);
+
+    // 2. todos my-day & quadrant & --json
+    expect(await runCli(["todos", "--view", "my-day", "--scope", "all"], deps)).toBe(0);
+    expect(outLines.at(-1)).toContain("今日待办 (1)");
+    expect(outLines.at(-1)).toContain("昨日未完成建议 (1)");
+    expect(outLines.at(-1)).toContain("买咖啡豆");
+
+    expect(await runCli(["todos", "--view", "quadrant"], deps)).toBe(0);
+    expect(outLines.at(-1)).toContain("Q1 重要且紧急 (1)");
+    expect(outLines.at(-1)).toContain("Q3 已委派给 AI (1)");
+    expect(outLines.at(-1)).toContain("补齐 CLI 命令");
+
+    expect(await runCli(["todos", "--view", "quadrant", "--json"], deps)).toBe(0);
+    expect(JSON.parse(outLines.at(-1)!).counts.total).toBe(3);
+
+    // 3. reminders readable & --json (including --workspace pass-through)
+    expect(await runCli(["reminders", "--workspace", "ws-default", "--scope", "personal", "--status", "scheduled"], deps)).toBe(0);
+    expect(seenRequests.at(-1)?.url).toBe("http://127.0.0.1:9900/api/timers?workspaceId=ws-default&scope=personal&status=scheduled");
+    expect(outLines.at(-1)).toContain("生产值班告警");
+    expect(outLines.at(-1)).toContain("🚨紧急");
+    expect(outLines.at(-1)).toContain("daily");
+
+    expect(await runCli(["reminders", "--json"], deps)).toBe(0);
+    expect(JSON.parse(outLines.at(-1)!).timers).toHaveLength(1);
+
+    // 4. quiet-hours GET (no mutation) -> then merge PUT (--enable --start 22 --end 7)
+    expect(await runCli(["quiet-hours"], deps)).toBe(0);
+    expect(seenRequests.at(-1)?.method).toBe("GET");
+    expect(outLines.at(-1)).toContain("已关闭");
+    expect(outLines.at(-1)).toContain("23:00 ~ 08:00");
+
+    expect(await runCli(["quiet-hours", "--enable", "--start", "22", "--end", "7"], deps)).toBe(0);
+    expect(seenRequests.at(-1)?.method).toBe("PUT");
+    expect(seenRequests.at(-1)?.body).toEqual({
+      enabled: true,
+      startHour: 22,
+      endHour: 7,
+      timezoneOffsetMinutes: 480,
+    });
+    expect(outLines.at(-1)).toContain("已更新");
+    expect(outLines.at(-1)).toContain("22:00 ~ 07:00");
+
+    expect(await runCli(["quiet-hours", "--disable", "--json"], deps)).toBe(0);
+    expect(JSON.parse(outLines.at(-1)!).quietHours.enabled).toBe(false);
+
+    // 5. Validation errors & standard [error.code] message (requestId=...) formatting
+    expect(await runCli(["quiet-hours", "--start", "24"], deps)).toBe(1);
+    expect(errLines.at(-1)).toContain("无效的 --start 参数");
+    expect(await runCli(["quiet-hours", "--end", "-1"], deps)).toBe(1);
+    expect(errLines.at(-1)).toContain("无效的 --end 参数");
+    expect(await runCli(["quiet-hours", "--enable", "--disable"], deps)).toBe(1);
+    expect(errLines.at(-1)).toContain("不能同时指定 --enable 与 --disable");
+    expect(await runCli(["actions", "--category", "bad"], deps)).toBe(1);
+    expect(errLines.at(-1)).toContain("无效的 --category 参数");
+    expect(await runCli(["todos", "--view", "bad"], deps)).toBe(1);
+    expect(errLines.at(-1)).toContain("无效的 --view 参数");
+    expect(await runCli(["reminders", "--status", "bad"], deps)).toBe(1);
+    expect(errLines.at(-1)).toContain("无效的 --status 参数");
+
+    const apiErrCode = await runCli(["actions"], {
+      ...deps,
+      fetchImpl: async () =>
+        new Response(
+          JSON.stringify({
+            ok: false,
+            error: { code: "WORKSPACE_NOT_FOUND", message: "顶层项目不存在: ws-nope" },
+            requestId: "req_ws_404",
+          }),
+          { status: 404 },
+        ),
+    });
+    expect(apiErrCode).toBe(1);
+    expect(errLines.at(-1)).toContain("[WORKSPACE_NOT_FOUND] 顶层项目不存在: ws-nope (requestId=req_ws_404)");
+  });
+
+  test("hub-bot status renders workspace action/todo/timer summaries and remains backward compatible with older servers", async () => {
+    const fakeHubDir = path.join(sandboxRoot, "hub-status-ws");
+    fs.mkdirSync(fakeHubDir, { recursive: true, mode: 0o700 });
+    fs.writeFileSync(path.join(fakeHubDir, "api-token"), "status-tok", { mode: 0o600 });
+
+    // 1. New server returning extended WorkspaceSummary counts
+    const newServerReport = await probeHubStatus({
+      dirOverride: fakeHubDir,
+      urlOverride: "http://127.0.0.1:9900",
+      fetchImpl: async (input) => {
+        const url = String(input);
+        if (url.endsWith("/health")) {
+          return new Response(
+            JSON.stringify({ ok: true, data: { name: "hub-bot", version: "0.4.0", uptime: 99, locked: false }, requestId: "req_1" }),
+            { status: 200 },
+          );
+        }
+        if (url.endsWith("/api/bots")) {
+          return new Response(
+            JSON.stringify({ ok: true, data: { bots: [] }, requestId: "req_2" }),
+            { status: 200 },
+          );
+        }
+        if (url.endsWith("/api/workspaces")) {
+          return new Response(
+            JSON.stringify({
+              ok: true,
+              data: {
+                workspaces: [
+                  {
+                    workspace: { id: "ws-default", name: "默认项目" },
+                    botCount: 3,
+                    runningBotCount: 2,
+                    unreadMailCount: 1,
+                    unreadActionCount: 4,
+                    openTodoCount: 5,
+                    scheduledTimerCount: 2,
+                  },
+                ],
+              },
+              requestId: "req_3",
+            }),
+            { status: 200 },
+          );
+        }
+        return new Response("{}", { status: 404 });
+      },
+    });
+    const newFormatted = formatHubProbeReport(newServerReport, "status");
+    expect(newFormatted).toContain("项目汇总 (1):");
+    expect(newFormatted).toContain("默认项目 (ws-default)");
+    expect(newFormatted).toContain("待处理:4");
+    expect(newFormatted).toContain("待办:5");
+    expect(newFormatted).toContain("定时:2");
+
+    // 2. Older server omitting the 3 new WorkspaceSummary fields -> degrades cleanly without undefined/NaN
+    const legacyServerReport = await probeHubStatus({
+      dirOverride: fakeHubDir,
+      urlOverride: "http://127.0.0.1:9900",
+      fetchImpl: async (input) => {
+        const url = String(input);
+        if (url.endsWith("/health")) {
+          return new Response(
+            JSON.stringify({ ok: true, data: { name: "hub-bot", version: "0.3.0", uptime: 50, locked: false }, requestId: "req_1" }),
+            { status: 200 },
+          );
+        }
+        if (url.endsWith("/api/bots")) {
+          return new Response(
+            JSON.stringify({ ok: true, data: { bots: [] }, requestId: "req_2" }),
+            { status: 200 },
+          );
+        }
+        if (url.endsWith("/api/workspaces")) {
+          return new Response(
+            JSON.stringify({
+              ok: true,
+              data: {
+                workspaces: [
+                  {
+                    workspace: { id: "ws-default", name: "旧版项目" },
+                    botCount: 1,
+                    runningBotCount: 1,
+                    unreadMailCount: 0,
+                  },
+                ],
+              },
+              requestId: "req_3",
+            }),
+            { status: 200 },
+          );
+        }
+        return new Response("{}", { status: 404 });
+      },
+    });
+    const legacyFormatted = formatHubProbeReport(legacyServerReport, "status");
+    expect(legacyFormatted).toContain("旧版项目 (ws-default) — Bot:1/1 · 未读邮件:0");
+    expect(legacyFormatted).not.toContain("undefined");
+    expect(legacyFormatted).not.toContain("NaN");
+  });
+});

@@ -45,6 +45,7 @@ const CreateTimerBodySchema = z
         .positive("字段 delayMinutes 必须是正数"),
     ),
     repeatRule: nullishToUndefined(TimerRepeatRuleSchema),
+    urgent: nullishToUndefined(z.boolean({ error: "字段 urgent 必须是布尔值" })),
     linkedTodoId: nullishToUndefined(z.string({ error: "字段 linkedTodoId 必须是字符串" })),
   })
   .superRefine((data, ctx) => {
@@ -88,6 +89,7 @@ const UpdateTimerBodySchema = z
     ),
     repeatRule: nullishToUndefined(TimerRepeatRuleSchema),
     status: nullishToUndefined(TimerStatusSchema),
+    urgent: nullishToUndefined(z.boolean({ error: "字段 urgent 必须是布尔值" })),
     targetBotId: nullishToUndefined(z.string({ error: "字段 targetBotId 必须是字符串" })),
     targetBot: nullishToUndefined(z.string({ error: "字段 targetBot 必须是字符串" })),
     linkedTodoId: z.string({ error: "字段 linkedTodoId 必须是字符串" }).nullable().optional(),

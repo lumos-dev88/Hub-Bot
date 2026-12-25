@@ -157,6 +157,13 @@ export interface QuadrantTodosView {
   };
 }
 
+export interface TodoEventPayload {
+  scope: TodoScope;
+  workspaceId?: string;
+  todoId?: string;
+  reason: "created" | "updated" | "deleted";
+}
+
 export interface TodoStoreOptions {
   hubDir: string;
   now?: () => Date;
@@ -170,6 +177,7 @@ export interface TodoStoreOptions {
     caller: TodoCallerContext,
   ) => ScheduledTimerRecord;
   cancelLinkedTimer?: (timerId: string) => void;
+  onEvent?: (ev: TodoEventPayload) => void;
 }
 
 export class TodoStore {
@@ -186,6 +194,7 @@ export class TodoStore {
     caller: TodoCallerContext,
   ) => ScheduledTimerRecord;
   private readonly cancelLinkedTimerFn?: (timerId: string) => void;
+  private readonly onEventFn?: (ev: TodoEventPayload) => void;
 
   constructor(opts: TodoStoreOptions) {
     this.hubDir = opts.hubDir;
@@ -198,6 +207,7 @@ export class TodoStore {
     this.getWorkspaceTasksFn = opts.getWorkspaceTasks;
     this.createLinkedTimerFn = opts.createLinkedTimer;
     this.cancelLinkedTimerFn = opts.cancelLinkedTimer;
+    this.onEventFn = opts.onEvent;
   }
 
   // ── Physical Split-File Paths ─────────────────────────────────────────────
@@ -574,6 +584,12 @@ export class TodoStore {
       ...(record.workspaceId ? { workspaceId: record.workspaceId } : {}),
       ...(record.timerId ? { timerId: record.timerId } : {}),
     });
+    this.onEventFn?.({
+      scope: record.scope,
+      ...(record.workspaceId ? { workspaceId: record.workspaceId } : {}),
+      todoId: record.id,
+      reason: "created",
+    });
     return record;
   }
 
@@ -900,6 +916,12 @@ export class TodoStore {
         // best-effort: linked timer may already have fired or been deleted
       }
     }
+    this.onEventFn?.({
+      scope: hit.scope,
+      ...(hit.workspaceId ? { workspaceId: hit.workspaceId } : {}),
+      todoId: next.id,
+      reason: "updated",
+    });
     return next;
   }
 
@@ -927,6 +949,30 @@ export class TodoStore {
       scope: hit.scope,
       ...(hit.workspaceId ? { workspaceId: hit.workspaceId } : {}),
     });
+    this.onEventFn?.({
+      scope: hit.scope,
+      ...(hit.workspaceId ? { workspaceId: hit.workspaceId } : {}),
+      todoId: todoId.trim(),
+      reason: "deleted",
+    });
     return true;
+  }
+
+  /**
+   * Removes ONLY the workspace-scoped todo file (`ws-<workspaceId>.json`).
+   * NEVER touches `personal.json`.
+   */
+  purgeWorkspace(workspaceId: string): boolean {
+    const file = this.workspaceFile(workspaceId);
+    try {
+      if (fs.existsSync(file)) {
+        fs.unlinkSync(file);
+        todosLogger.info("已级联清理项目的待办文件（保留 personal.json）", { workspaceId });
+        return true;
+      }
+    } catch (err) {
+      todosLogger.warn("清理已删除项目的待办文件时出现异常", { workspaceId, err });
+    }
+    return false;
   }
 }

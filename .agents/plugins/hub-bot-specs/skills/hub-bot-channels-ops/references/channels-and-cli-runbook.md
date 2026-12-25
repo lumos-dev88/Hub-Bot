@@ -34,9 +34,13 @@
 
 | 命令 | 用途 |
 | :--- | :--- |
-| `hub-bot status` | 查看 Hub 在线/锁定状态、数据目录（含 `~/.forge-hub` 兼容回退提示）及各 Bot 运行态与最近错误 |
+| `hub-bot status` | 查看 Hub 在线/锁定状态、数据目录（含 `~/.forge-hub` 兼容回退提示）、各 Bot 运行态及各项目待处理/待办/定时汇总 |
 | `hub-bot doctor` | 全量体检：Bun 环境、`0700`/`0600` 权限、系统守护服务、连通性及渠道健康度 |
 | `hub-bot bots` | 表格打印全部 Bot（ID、名称、框架、运行态、已绑定渠道、当前项目目录） |
+| `hub-bot actions [--workspace] [--category] [--status] [--json]` | 调用 `GET /api/actions` 查看 L0「待我处理」Action Queue 分类计数与条目 |
+| `hub-bot todos [--view my-day\|quadrant\|all] [--scope] [--workspace] [--json]` | 调用 `GET /api/todos` 查看「我的一天」/ 自动四象限 / 全量本地轻清单 |
+| `hub-bot reminders [--workspace] [--scope] [--status] [--json]` | 调用 `GET /api/timers` 查看持久化定时提醒与定时唤醒任务列表 |
+| `hub-bot quiet-hours [--enable\|--disable] [--start 0..23] [--end 0..23] [--json]` | 查看或合并更新夜间免打扰（Quiet Hours）配置（`GET/PUT /api/settings/quiet-hours`） |
 | `hub-bot logs [--bot] [--level] [--module] [--limit] [--json]` | 在线调用 `GET /api/logs` 或离线回退过滤本地 `hub.log` JSONL |
 | `hub-bot lock` / `hub-bot unlock` | 开启或解除全局紧急锁定 |
 | `hub-bot migrate [--dry-run]` | 非破坏性将 `~/.forge-hub` 有效资产复制至 `~/.hub-bot` |

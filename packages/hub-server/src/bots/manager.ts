@@ -30,6 +30,7 @@ import { BotFeishuRunner } from "../channels/feishu/index.js";
 import { consumePendingPostRestartHook } from "./hub-restart.js";
 import { ActionQueueStore, type ActionReplyWakeResult } from "./action-queue.js";
 import { BotStore, type ActivePairCode } from "./store.js";
+import { QuietHoursStore } from "./quiet-hours.js";
 import { TimerScheduler, type TimerSchedulerOptions } from "./timers.js";
 import { TodoStore } from "./todos.js";
 import type {
@@ -52,6 +53,7 @@ import type {
   BotRoleTier,
   BotRuntimeView,
   BotStreamEvent,
+  HubGlobalEvent,
   MailboxMessageKind,
   NormalizedAgentEvent,
   PromptResult,
@@ -267,11 +269,14 @@ export function defaultAdapterFactory(bot: BotRecord): BotAgentAdapter | null {
 export class BotRuntimeManager {
   readonly store: BotStore;
   readonly wechatQr: WechatQrManager;
+  readonly quietHours: QuietHoursStore;
   readonly timers: TimerScheduler;
   readonly actions: ActionQueueStore;
   readonly todos: TodoStore;
   private readonly slots = new Map<string, BotSlot>();
   private readonly eventListeners = new Map<string, Set<(ev: BotStreamEvent) => void>>();
+  private readonly globalEventListeners = new Set<(ev: HubGlobalEvent) => void>();
+  private readonly nowFn: () => Date;
   private readonly executedPostRestartJobs = new Set<string>();
   private readonly activeDirLeases: ActiveDirectoryLease[] = [];
   private readonly dirLeaseWaiters: Array<() => void> = [];
@@ -316,10 +321,27 @@ export class BotRuntimeManager {
     this.baseLogger = createLogger({ module: "bots" });
     this.customLog = opts?.log;
     this.customLogError = opts?.logError;
+    this.nowFn = opts?.timerOptions?.now ?? (() => new Date());
+    this.quietHours = new QuietHoursStore(this.store.hubDir);
     this.timers = new TimerScheduler({
       hubDir: this.store.hubDir,
       ...(opts?.timerOptions ?? {}),
+      now: () => this.nowFn(),
       isLocked: () => this.isHubLockedFn(),
+      getQuietHours: () => this.quietHours.getConfig(),
+      onTickMaintenance: () => {
+        this.actions.resurfaceDueSnoozed();
+      },
+      onEvent: (ev) => {
+        this.emitGlobalEvent({
+          type: "timer_updated",
+          ts: this.nowFn().toISOString(),
+          scope: ev.scope,
+          ...(ev.workspaceId ? { workspaceId: ev.workspaceId } : {}),
+          ...(ev.timerId ? { timerId: ev.timerId } : {}),
+          reason: ev.reason,
+        });
+      },
       sendWechatText: async (botId, text) => {
         await this.sendProactiveWechatText(botId, text);
       },
@@ -341,16 +363,25 @@ export class BotRuntimeManager {
     });
     this.actions = new ActionQueueStore({
       hubDir: this.store.hubDir,
-      ...(opts?.timerOptions?.now ? { now: opts.timerOptions.now } : {}),
+      now: () => this.nowFn(),
       isLocked: () => this.isHubLockedFn(),
       hasWorkspace: (workspaceId) => Boolean(this.store.getWorkspace(workspaceId)),
       listWorkspaceIds: () => this.store.listWorkspaces().map((w) => w.id),
       getDefaultWorkspaceId: () => this.store.defaultWorkspaceId(),
       onReplyWakeBot: (item, reply) => this.scheduleActionReplyWake(item, reply),
+      onEvent: (ev) => {
+        this.emitGlobalEvent({
+          type: "action_updated",
+          ts: this.nowFn().toISOString(),
+          workspaceId: ev.workspaceId,
+          ...(ev.actionId ? { actionId: ev.actionId } : {}),
+          reason: ev.reason,
+        });
+      },
     });
     this.todos = new TodoStore({
       hubDir: this.store.hubDir,
-      ...(opts?.timerOptions?.now ? { now: opts.timerOptions.now } : {}),
+      now: () => this.nowFn(),
       hasWorkspace: (workspaceId) => Boolean(this.store.getWorkspace(workspaceId)),
       listWorkspaceIds: () => this.store.listWorkspaces().map((w) => w.id),
       getDefaultWorkspaceId: () => this.store.defaultWorkspaceId(),
@@ -374,7 +405,42 @@ export class BotRuntimeManager {
       cancelLinkedTimer: (timerId) => {
         this.timers.cancelTimer(timerId);
       },
+      onEvent: (ev) => {
+        this.emitGlobalEvent({
+          type: "todo_updated",
+          ts: this.nowFn().toISOString(),
+          scope: ev.scope,
+          ...(ev.workspaceId ? { workspaceId: ev.workspaceId } : {}),
+          ...(ev.todoId ? { todoId: ev.todoId } : {}),
+          reason: ev.reason,
+        });
+      },
     });
+  }
+
+  now(): Date {
+    return this.nowFn();
+  }
+
+  subscribeGlobalEvents(listener: (ev: HubGlobalEvent) => void): () => void {
+    this.globalEventListeners.add(listener);
+    return () => {
+      this.globalEventListeners.delete(listener);
+    };
+  }
+
+  emitGlobalEvent(ev: HubGlobalEvent): void {
+    for (const listener of [...this.globalEventListeners]) {
+      try {
+        listener(ev);
+      } catch (err) {
+        this.logErr(`全局事件监听器异常: ${String(err)}`, { module: "events" });
+      }
+    }
+  }
+
+  getGlobalEventSubscriberCount(): number {
+    return this.globalEventListeners.size;
   }
 
   private logInfo(msg: string, ctx?: LogContext): void {
@@ -786,25 +852,65 @@ export class BotRuntimeManager {
     const allViews = this.listBotViews();
     return this.store.listWorkspaces().map((workspace) => {
       const wsViews = allViews.filter((v) => v.bot.workspaceId === workspace.id);
+      const unreadActionCount = this.actions.listActions({ workspaceId: workspace.id }).counts.unread;
+      const openTodoCount = this.todos.listTodos({
+        scope: "workspace",
+        workspaceId: workspace.id,
+        status: "open",
+      }).length;
+      const scheduledTimerCount = this.timers.listTimers({
+        scope: "workspace",
+        workspaceId: workspace.id,
+        status: "scheduled",
+      }).length;
       return {
         workspace,
         botCount: wsViews.length,
         runningBotCount: wsViews.filter((v) => v.runtime.status === "running").length,
         unreadMailCount: wsViews.reduce((acc, v) => acc + (v.runtime.unreadMailCount ?? 0), 0),
+        unreadActionCount,
+        openTodoCount,
+        scheduledTimerCount,
       };
     });
   }
 
   createWorkspace(input: WorkspaceDraftInput): WorkspaceRecord {
-    return this.store.createWorkspace(input);
+    const workspace = this.store.createWorkspace(input);
+    this.emitGlobalEvent({
+      type: "workspace_updated",
+      ts: this.nowFn().toISOString(),
+      workspaceId: workspace.id,
+      reason: "created",
+    });
+    return workspace;
   }
 
   updateWorkspace(workspaceId: string, patch: Partial<WorkspaceDraftInput>): WorkspaceRecord {
-    return this.store.updateWorkspace(workspaceId, patch);
+    const workspace = this.store.updateWorkspace(workspaceId, patch);
+    this.emitGlobalEvent({
+      type: "workspace_updated",
+      ts: this.nowFn().toISOString(),
+      workspaceId: workspace.id,
+      reason: "updated",
+    });
+    return workspace;
   }
 
   deleteWorkspace(workspaceId: string): boolean {
-    return this.store.deleteWorkspace(workspaceId);
+    const deleted = this.store.deleteWorkspace(workspaceId);
+    if (!deleted) return false;
+    // Cascade purge ONLY workspace-scoped artifacts; personal.json & personal timers are NEVER touched.
+    this.actions.purgeWorkspace(workspaceId);
+    this.todos.purgeWorkspace(workspaceId);
+    this.timers.purgeWorkspace(workspaceId);
+    this.emitGlobalEvent({
+      type: "workspace_updated",
+      ts: this.nowFn().toISOString(),
+      workspaceId: workspaceId.trim(),
+      reason: "deleted",
+    });
+    return true;
   }
 
   private resolveBotInWorkspaceOrThrow(idOrName: string, workspaceId: string, label = "Agent Bot"): BotRecord {

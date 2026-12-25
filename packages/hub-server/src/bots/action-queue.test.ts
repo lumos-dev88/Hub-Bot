@@ -136,6 +136,7 @@ describe("L0 Action Queue — workspace isolation, counts, reply & auto-wake, MC
         notice: 0,
         archived: 1,
         starred: 1,
+        snoozed: 0,
       });
 
       // status="all" includes archived; status="archived" returns only archived
@@ -431,6 +432,107 @@ describe("L0 Action Queue — workspace isolation, counts, reply & auto-wake, MC
       expect(notFoundRes!.status).toBe(404);
       expect(((await notFoundRes!.json()) as { error: { code: string } }).error.code).toBe("ACTION_NOT_FOUND");
     } finally {
+      await manager.stopAll();
+    }
+  });
+
+  it("hides active snoozed actions by default, tracks counts.snoozed, and auto-resurfaces due snoozes via listActions and TimerScheduler.tick()", async () => {
+    const dir = makeTempDir("hub-actions-snooze-");
+    const store = new BotStore(dir);
+    const ws = store.resolveWorkspaceOrThrow();
+    let currentTime = new Date("2026-12-25T10:00:00.000Z");
+
+    const manager = new BotRuntimeManager({
+      store,
+      isHubLocked: () => false,
+      timerOptions: { now: () => currentTime },
+      log: () => {},
+      logError: () => {},
+    });
+
+    const events: Array<{ type: string; reason?: string; actionId?: string }> = [];
+    const unsub = manager.subscribeGlobalEvents((ev) => {
+      if (ev.type === "action_updated") {
+        events.push({ type: ev.type, reason: ev.reason, actionId: ev.actionId });
+      }
+    });
+
+    try {
+      const a1 = manager.actions.pushAction({
+        workspaceId: ws.id,
+        category: "decision",
+        fromBotId: "bot-l1",
+        fromBotName: "总控",
+        fromTier: "leader",
+        subject: "稍后拍板的方案",
+        body: "两小时后再看",
+      });
+      const a2 = manager.actions.pushAction({
+        workspaceId: ws.id,
+        category: "review",
+        fromBotId: "bot-l3",
+        fromBotName: "后端",
+        fromTier: "worker",
+        subject: "当前活跃审阅",
+        body: "立即可见",
+      });
+
+      // Mark a1 read + snoozed until 12:00Z
+      manager.actions.updateAction(
+        a1.id,
+        { status: "read", snoozedUntil: "2026-12-25T12:00:00.000Z" },
+        { workspaceId: ws.id },
+      );
+
+      // Default list hides active snoozed item; counts.snoozed === 1
+      const defaultRes = await handleActionRoutes(
+        new Request(`http://127.0.0.1/api/actions?workspaceId=${ws.id}`, { method: "GET" }),
+        "/actions",
+        manager,
+        "req_snooze_default",
+      );
+      expect(defaultRes!.status).toBe(200);
+      const defaultData = (await defaultRes!.json()) as {
+        data: { items: ActionItemRecord[]; counts: ActionQueueCounts };
+      };
+      expect(defaultData.data.items.map((i) => i.id)).toEqual([a2.id]);
+      expect(defaultData.data.counts).toMatchObject({ all: 1, unread: 1, snoozed: 1 });
+
+      // status=snoozed returns ONLY active snoozed items
+      const snoozedOnlyRes = await handleActionRoutes(
+        new Request(`http://127.0.0.1/api/actions?workspaceId=${ws.id}&status=snoozed`, { method: "GET" }),
+        "/actions",
+        manager,
+        "req_snooze_only",
+      );
+      const snoozedOnly = (await snoozedOnlyRes!.json()) as { data: { items: ActionItemRecord[] } };
+      expect(snoozedOnly.data.items.map((i) => i.id)).toEqual([a1.id]);
+
+      // includeSnoozed=true includes active snoozed items alongside active ones
+      const includeRes = await handleActionRoutes(
+        new Request(`http://127.0.0.1/api/actions?workspaceId=${ws.id}&includeSnoozed=true`, { method: "GET" }),
+        "/actions",
+        manager,
+        "req_snooze_inc",
+      );
+      const includeData = (await includeRes!.json()) as { data: { items: ActionItemRecord[] } };
+      expect(includeData.data.items.map((i) => i.id).sort()).toEqual([a1.id, a2.id].sort());
+
+      // Advance clock past snoozedUntil (12:01Z) and run TimerScheduler.tick() -> auto resurfaces as unread!
+      currentTime = new Date("2026-12-25T12:01:00.000Z");
+      await manager.timers.tick();
+
+      const resurfaced = manager.actions.getAction(a1.id, ws.id);
+      expect(resurfaced.status).toBe("unread");
+      expect(resurfaced.snoozedUntil).toBeUndefined();
+      expect(resurfaced.readAt).toBeUndefined();
+      expect(resurfaced.updatedAt).toBe("2026-12-25T12:01:00.000Z");
+      expect(events.some((e) => e.actionId === a1.id && e.reason === "snooze_resurfaced")).toBe(true);
+
+      const afterRes = manager.actions.listActions({ workspaceId: ws.id });
+      expect(afterRes.counts).toMatchObject({ all: 2, unread: 2, snoozed: 0 });
+    } finally {
+      unsub();
       await manager.stopAll();
     }
   });

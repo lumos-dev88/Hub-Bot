@@ -3,9 +3,13 @@
  * Hub-Bot CLI (`hub-bot`) — Entry Point & Subcommand Router
  *
  * Commands:
- *   hub-bot status                   查看 Hub 运行状态、锁定态、数据目录及 Bot 摘要
+ *   hub-bot status                   查看 Hub 运行状态、锁定态、数据目录及 Bot/项目汇总
  *   hub-bot doctor                   完整诊断环境依赖、目录权限、Hub 连通性与 Bot 渠道状态
  *   hub-bot bots                     表格列出所有已配置 Bot（ID/名称/框架/活跃项目/运行态/渠道）
+ *   hub-bot actions [filters]        查看 L0「待我处理」Action Queue 摘要与条目
+ *   hub-bot todos [filters]          查看本地轻清单（支持 my-day / quadrant / all 视图）
+ *   hub-bot reminders [filters]      查看持久化定时提醒与定时唤醒任务列表
+ *   hub-bot quiet-hours [options]    查看或更新夜间免打扰（Quiet Hours）配置
  *   hub-bot logs [filters]           查询结构化日志（优先在线 GET /api/logs，离线回退本地 hub.log）
  *   hub-bot lock                     紧急锁定 Hub（拦截出站与外部转发）
  *   hub-bot unlock                   解除 Hub 锁定
@@ -31,11 +35,38 @@ import {
   uninstallHubService,
   type ServiceCommandOptions,
 } from "./service.js";
+import {
+  formatActionsReport,
+  formatQuietHoursReport,
+  formatRemindersReport,
+  formatTodosReport,
+  isValidActionCategory,
+  isValidActionStatus,
+  isValidReminderScope,
+  isValidReminderStatus,
+  isValidTodoScope,
+  isValidTodoView,
+  parseHourFlag,
+  queryHubActions,
+  queryHubReminders,
+  queryHubTodos,
+  queryOrUpdateQuietHours,
+  type CliActionCategory,
+  type CliActionStatusFilter,
+  type CliReminderScopeFilter,
+  type CliReminderStatusFilter,
+  type CliTodoScopeFilter,
+  type CliTodoView,
+} from "./workspace-cli.js";
 
 export type CliCommandName =
   | "status"
   | "doctor"
   | "bots"
+  | "actions"
+  | "todos"
+  | "reminders"
+  | "quiet-hours"
   | "logs"
   | "lock"
   | "unlock"
@@ -56,6 +87,15 @@ export interface ParsedCliArgs {
   level?: string;
   module?: string;
   limit?: string;
+  workspace?: string;
+  category?: string;
+  status?: string;
+  view?: string;
+  scope?: string;
+  start?: string;
+  end?: string;
+  enable: boolean;
+  disable: boolean;
   dryRun: boolean;
   overwrite: boolean;
   noService: boolean;
@@ -68,6 +108,10 @@ const VALID_COMMANDS = new Set<string>([
   "status",
   "doctor",
   "bots",
+  "actions",
+  "todos",
+  "reminders",
+  "quiet-hours",
   "logs",
   "lock",
   "unlock",
@@ -82,6 +126,8 @@ const VALID_COMMANDS = new Set<string>([
 export function parseCliArgs(argv: string[]): ParsedCliArgs {
   const result: ParsedCliArgs = {
     command: "help",
+    enable: false,
+    disable: false,
     dryRun: false,
     overwrite: false,
     noService: false,
@@ -114,6 +160,80 @@ export function parseCliArgs(argv: string[]): ParsedCliArgs {
     }
     if (arg === "--json") {
       result.json = true;
+      continue;
+    }
+    if (arg === "--enable") {
+      result.enable = true;
+      continue;
+    }
+    if (arg === "--disable") {
+      result.disable = true;
+      continue;
+    }
+    if (arg === "--workspace" && argv[i + 1] && !argv[i + 1].startsWith("-")) {
+      result.workspace = argv[++i];
+      continue;
+    }
+    if (arg.startsWith("--workspace=")) {
+      result.workspace = arg.slice("--workspace=".length);
+      continue;
+    }
+    if (arg === "--category" && argv[i + 1] && !argv[i + 1].startsWith("-")) {
+      result.category = argv[++i];
+      continue;
+    }
+    if (arg.startsWith("--category=")) {
+      result.category = arg.slice("--category=".length);
+      continue;
+    }
+    if (arg === "--status" && argv[i + 1] && !argv[i + 1].startsWith("-")) {
+      result.status = argv[++i];
+      continue;
+    }
+    if (arg.startsWith("--status=")) {
+      result.status = arg.slice("--status=".length);
+      continue;
+    }
+    if (arg === "--view" && argv[i + 1] && !argv[i + 1].startsWith("-")) {
+      result.view = argv[++i];
+      continue;
+    }
+    if (arg.startsWith("--view=")) {
+      result.view = arg.slice("--view=".length);
+      continue;
+    }
+    if (arg === "--scope" && argv[i + 1] && !argv[i + 1].startsWith("-")) {
+      result.scope = argv[++i];
+      continue;
+    }
+    if (arg.startsWith("--scope=")) {
+      result.scope = arg.slice("--scope=".length);
+      continue;
+    }
+    if (arg === "--start") {
+      const next = argv[i + 1];
+      if (next !== undefined && (!next.startsWith("-") || /^-\d+$/.test(next))) {
+        result.start = argv[++i];
+      } else {
+        result.start = "";
+      }
+      continue;
+    }
+    if (arg.startsWith("--start=")) {
+      result.start = arg.slice("--start=".length);
+      continue;
+    }
+    if (arg === "--end") {
+      const next = argv[i + 1];
+      if (next !== undefined && (!next.startsWith("-") || /^-\d+$/.test(next))) {
+        result.end = argv[++i];
+      } else {
+        result.end = "";
+      }
+      continue;
+    }
+    if (arg.startsWith("--end=")) {
+      result.end = arg.slice("--end=".length);
       continue;
     }
     if (arg === "--dir" && argv[i + 1] && !argv[i + 1].startsWith("-")) {
@@ -205,9 +325,13 @@ export function renderHelpText(): string {
   hub-bot <command> [options]
 
 核心运维命令:
-  status                 探测 Hub 运行状态、锁定状态、数据目录及已配置 Bot 概览
+  status                 探测 Hub 运行状态、锁定状态、数据目录、Bot 及项目汇总
   doctor                 完整诊断本地环境、文件权限、Hub 连通性及各 Bot 渠道状态
   bots                   表格打印所有已配置 Bot（ID、名称、框架、活跃项目、运行态、渠道）
+  actions [options]      查看 L0「待我处理」Action Queue（--workspace / --category / --status）
+  todos [options]        查看本地轻清单（--view my-day|quadrant|all / --scope / --workspace）
+  reminders [options]    查看定时提醒与定时唤醒任务（--workspace / --scope personal|workspace / --status）
+  quiet-hours [options]  查看或设置夜间免打扰（--enable | --disable / --start 0..23 / --end 0..23）
   logs [options]         查询结构化日志（优先在线请求 /api/logs，离线自动回退本地 hub.log）
   lock                   紧急锁定 Hub（拦截出站发送与外部消息路由）
   unlock                 解除 Hub 锁定状态
@@ -227,7 +351,7 @@ export function renderHelpText(): string {
 全局参数:
   --dir <path>           显式指定数据目录（默认读取 HUB_BOT_DIR -> ~/.hub-bot，兼容 ~/.forge-hub）
   --url <url>            显式指定 Hub 地址（默认读取 HUB_BOT_URL -> http://127.0.0.1:9900）
-  --json                 以 JSON / JSON Lines 格式输出（适用于 status / doctor / bots / logs / migrate）
+  --json                 以 JSON / JSON Lines 格式输出（适用于 status / doctor / bots / actions / todos / reminders / quiet-hours / logs / migrate）
   -v, --version          打印版本号
   -h, --help             显示帮助信息
 `;
@@ -316,6 +440,164 @@ export async function runCli(argv: string[], deps: CliRuntimeDeps = {}): Promise
       } else {
         out(formatBotsTable(report.botsResult.bots));
       }
+      return 0;
+    }
+
+    case "actions": {
+      let categoryFilter: CliActionCategory | undefined;
+      if (parsed.category !== undefined) {
+        const c = parsed.category.trim().toLowerCase();
+        if (!isValidActionCategory(c)) {
+          errOut(`❌ 无效的 --category 参数: ${parsed.category}（可选值: decision | review | notice）`);
+          return 1;
+        }
+        categoryFilter = c;
+      }
+      let statusFilter: CliActionStatusFilter | undefined;
+      if (parsed.status !== undefined) {
+        const s = parsed.status.trim().toLowerCase();
+        if (!isValidActionStatus(s)) {
+          errOut(
+            `❌ 无效的 --status 参数: ${parsed.status}（可选值: unread | read | snoozed | archived | all）`,
+          );
+          return 1;
+        }
+        statusFilter = s;
+      }
+      const res = await queryHubActions({
+        workspaceId: parsed.workspace?.trim() || undefined,
+        category: categoryFilter,
+        status: statusFilter,
+        dirOverride: parsed.dir,
+        urlOverride: parsed.url,
+        env,
+        fetchImpl: deps.fetchImpl,
+      });
+      if (!res.ok) {
+        errOut(`❌ 查询待我处理列表失败: ${res.error}`);
+        return 1;
+      }
+      out(parsed.json ? JSON.stringify(res.data, null, 2) : formatActionsReport(res.data));
+      return 0;
+    }
+
+    case "todos": {
+      let viewFilter: CliTodoView | undefined;
+      if (parsed.view !== undefined) {
+        const v = parsed.view.trim().toLowerCase();
+        if (!isValidTodoView(v)) {
+          errOut(`❌ 无效的 --view 参数: ${parsed.view}（可选值: my-day | quadrant | all）`);
+          return 1;
+        }
+        viewFilter = v;
+      }
+      let scopeFilter: CliTodoScopeFilter | undefined;
+      if (parsed.scope !== undefined) {
+        const sc = parsed.scope.trim().toLowerCase();
+        if (!isValidTodoScope(sc)) {
+          errOut(`❌ 无效的 --scope 参数: ${parsed.scope}（可选值: all | personal | workspace）`);
+          return 1;
+        }
+        scopeFilter = sc;
+      }
+      const res = await queryHubTodos({
+        view: viewFilter,
+        scope: scopeFilter,
+        workspaceId: parsed.workspace?.trim() || undefined,
+        dirOverride: parsed.dir,
+        urlOverride: parsed.url,
+        env,
+        fetchImpl: deps.fetchImpl,
+      });
+      if (!res.ok) {
+        errOut(`❌ 查询轻清单失败: ${res.error}`);
+        return 1;
+      }
+      out(parsed.json ? JSON.stringify(res.data, null, 2) : formatTodosReport(res.data));
+      return 0;
+    }
+
+    case "reminders": {
+      let scopeFilter: CliReminderScopeFilter | undefined;
+      if (parsed.scope !== undefined) {
+        const sc = parsed.scope.trim().toLowerCase();
+        if (!isValidReminderScope(sc)) {
+          errOut(`❌ 无效的 --scope 参数: ${parsed.scope}（可选值: personal | workspace）`);
+          return 1;
+        }
+        scopeFilter = sc;
+      }
+      let statusFilter: CliReminderStatusFilter | undefined;
+      if (parsed.status !== undefined) {
+        const st = parsed.status.trim().toLowerCase();
+        if (!isValidReminderStatus(st)) {
+          errOut(
+            `❌ 无效的 --status 参数: ${parsed.status}（可选值: scheduled | completed | cancelled | expired | failed）`,
+          );
+          return 1;
+        }
+        statusFilter = st;
+      }
+      const res = await queryHubReminders({
+        workspaceId: parsed.workspace?.trim() || undefined,
+        scope: scopeFilter,
+        status: statusFilter,
+        dirOverride: parsed.dir,
+        urlOverride: parsed.url,
+        env,
+        fetchImpl: deps.fetchImpl,
+      });
+      if (!res.ok) {
+        errOut(`❌ 查询定时提醒失败: ${res.error}`);
+        return 1;
+      }
+      out(parsed.json ? JSON.stringify(res.data, null, 2) : formatRemindersReport(res.data));
+      return 0;
+    }
+
+    case "quiet-hours": {
+      if (parsed.enable && parsed.disable) {
+        errOut("❌ 不能同时指定 --enable 与 --disable");
+        return 1;
+      }
+      let startHour: number | undefined;
+      if (parsed.start !== undefined) {
+        const parsedStart = parseHourFlag(parsed.start);
+        if (parsedStart === null) {
+          errOut(`❌ 无效的 --start 参数: ${parsed.start || "(空)"}（需为 0..23 的整数）`);
+          return 1;
+        }
+        startHour = parsedStart;
+      }
+      let endHour: number | undefined;
+      if (parsed.end !== undefined) {
+        const parsedEnd = parseHourFlag(parsed.end);
+        if (parsedEnd === null) {
+          errOut(`❌ 无效的 --end 参数: ${parsed.end || "(空)"}（需为 0..23 的整数）`);
+          return 1;
+        }
+        endHour = parsedEnd;
+      }
+
+      const res = await queryOrUpdateQuietHours({
+        enable: parsed.enable,
+        disable: parsed.disable,
+        startHour,
+        endHour,
+        dirOverride: parsed.dir,
+        urlOverride: parsed.url,
+        env,
+        fetchImpl: deps.fetchImpl,
+      });
+      if (!res.ok) {
+        errOut(`❌ 操作夜间免打扰失败: ${res.error}`);
+        return 1;
+      }
+      out(
+        parsed.json
+          ? JSON.stringify({ quietHours: res.quietHours, updated: res.updated }, null, 2)
+          : formatQuietHoursReport(res.quietHours, res.updated),
+      );
       return 0;
     }
 

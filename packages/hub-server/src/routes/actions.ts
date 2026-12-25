@@ -25,9 +25,13 @@ const ListActionsQuerySchema = z.object({
   workspaceId: z.string().trim().min(1).optional(),
   category: ActionItemCategorySchema.optional(),
   status: z
-    .enum(["unread", "read", "archived", "all"] as const, {
-      error: "非法的待处理状态筛选（仅支持 unread / read / archived / all）",
+    .enum(["unread", "read", "archived", "snoozed", "all"] as const, {
+      error: "非法的待处理状态筛选（仅支持 unread / read / archived / snoozed / all）",
     })
+    .optional(),
+  includeSnoozed: z
+    .enum(["true", "false"] as const, { error: "includeSnoozed 查询参数必须是 true 或 false" })
+    .transform((v) => v === "true")
     .optional(),
   starred: z
     .enum(["true", "false"] as const, { error: "starred 查询参数必须是 true 或 false" })
@@ -92,6 +96,7 @@ export async function handleActionRoutes(
         workspaceId: workspaceIdParam,
         category: url.searchParams.get("category")?.trim() || undefined,
         status: url.searchParams.get("status")?.trim() || undefined,
+        includeSnoozed: url.searchParams.get("includeSnoozed")?.trim() || undefined,
         starred: url.searchParams.get("starred")?.trim() || undefined,
         q: url.searchParams.get("q")?.trim() || undefined,
         limit: url.searchParams.get("limit")?.trim() || undefined,
