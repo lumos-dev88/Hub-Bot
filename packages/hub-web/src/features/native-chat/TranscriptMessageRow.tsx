@@ -146,6 +146,7 @@ function ThreadContinuityWrapper({
 export interface TranscriptMessageRowProps {
   message: BotMessage;
   canRetry?: boolean;
+  isLatestAssistant?: boolean;
   onRetry?: (messageId: string) => void;
   chainTaskId?: string;
   chainStart?: boolean;
@@ -160,6 +161,7 @@ export interface TranscriptMessageRowProps {
 export const TranscriptMessageRow = memo(function TranscriptMessageRow({
   message,
   canRetry = false,
+  isLatestAssistant = false,
   onRetry,
   chainTaskId,
   chainStart = false,
@@ -497,9 +499,15 @@ export const TranscriptMessageRow = memo(function TranscriptMessageRow({
           <StreamingMarkdown content={answerText} streaming={false} />
         ) : null}
 
-        {/* Orca-style quiet bottom control bar */}
+        {/* Quiet bottom control bar: always visible on latest assistant turn, hover-reveal on history */}
         {!isError && (
-          <div className="mt-2 flex items-center gap-1.5 text-[11.5px] text-[#86868B] opacity-0 transition-opacity duration-150 focus-within:opacity-100 group-hover/bot-row:opacity-100">
+          <div
+            className={`mt-2 flex items-center gap-1.5 text-[11.5px] text-[#86868B] transition-opacity duration-150 ${
+              isLatestAssistant
+                ? "opacity-100"
+                : "opacity-0 focus-within:opacity-100 group-hover/bot-row:opacity-100"
+            }`}
+          >
             {answerText && (
               <button
                 type="button"

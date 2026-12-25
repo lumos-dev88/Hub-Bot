@@ -1,22 +1,35 @@
-import { memo, useEffect, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertCircle,
   Brain,
   ChevronDown,
   ChevronUp,
+  FilePenLine,
+  FileText,
+  GitBranch,
+  Globe,
+  Layers,
   Loader2,
   MessageSquareText,
+  Plug,
+  Search,
+  Terminal,
   Wrench,
 } from "lucide-react";
 import type { BotStreamViewState } from "../bots/useBotsStore";
 import {
+  classifyToolStep,
   deriveActiveTurnLine,
   describeSettledTurnHeadline,
   formatTurnDurationMs,
   formatTurnDurationSeconds,
+  stripMarkdownForPreview,
+  summarizeWorkStepActivities,
   type PartitionedBotMessage,
+  type ToolStepCategory,
   type TurnWorkStep,
 } from "./autoscroll";
+import { StreamingMarkdown } from "./StreamingMarkdown";
 
 function toSingleLinePreview(text: string, maxLen = 120): string {
   const single = text.replace(/\s+/g, " ").trim();
@@ -24,14 +37,130 @@ function toSingleLinePreview(text: string, maxLen = 120): string {
   return `${single.slice(0, maxLen)}…`;
 }
 
-function StepItem({ step }: { step: TurnWorkStep }) {
+function useDebouncedValue<T>(value: T, delayMs: number): T {
+  const [debounced, setDebounced] = useState(value);
+  useEffect(() => {
+    const timer = setTimeout(() => setDebounced(value), delayMs);
+    return () => clearTimeout(timer);
+  }, [value, delayMs]);
+  return debounced;
+}
+
+function ToolCategoryIcon({
+  category,
+  className,
+}: {
+  category: ToolStepCategory;
+  className?: string;
+}) {
+  switch (category) {
+    case "read":
+      return <FileText className={className} />;
+    case "edit":
+      return <FilePenLine className={className} />;
+    case "search":
+      return <Search className={className} />;
+    case "command":
+      return <Terminal className={className} />;
+    case "web":
+      return <Globe className={className} />;
+    case "mcp":
+      return <Plug className={className} />;
+    case "subagent":
+      return <GitBranch className={className} />;
+    case "context":
+      return <Layers className={className} />;
+    default:
+      return <Wrench className={className} />;
+  }
+}
+
+/**
+ * Bounded-height scrollable container for expanded work steps with edge fade masks
+ * and optional auto-follow during live streaming (pauses when user scrolls up).
+ */
+function WorkStepsList({
+  steps,
+  live = false,
+}: {
+  steps: TurnWorkStep[];
+  live?: boolean;
+}) {
+  const listRef = useRef<HTMLDivElement>(null);
+  const autoFollowRef = useRef(live);
+  const [fade, setFade] = useState<{ top: boolean; bottom: boolean }>({
+    top: false,
+    bottom: false,
+  });
+
+  const updateFade = useCallback(() => {
+    const el = listRef.current;
+    if (!el) return;
+    const hasOverflow = el.scrollHeight > el.clientHeight + 2;
+    const top = hasOverflow && el.scrollTop > 4;
+    const bottom = hasOverflow && el.scrollTop + el.clientHeight < el.scrollHeight - 4;
+    setFade((prev) => (prev.top === top && prev.bottom === bottom ? prev : { top, bottom }));
+  }, []);
+
+  const handleScroll = useCallback(() => {
+    const el = listRef.current;
+    if (!el) return;
+    if (live) {
+      autoFollowRef.current = el.scrollHeight - el.clientHeight - el.scrollTop <= 24;
+    }
+    updateFade();
+  }, [live, updateFade]);
+
+  useEffect(() => {
+    const el = listRef.current;
+    if (!el) return;
+    if (live && autoFollowRef.current) {
+      el.scrollTop = el.scrollHeight;
+    }
+    const raf = requestAnimationFrame(updateFade);
+    return () => cancelAnimationFrame(raf);
+  }, [steps, live, updateFade]);
+
+  const fadeClass =
+    fade.top && fade.bottom
+      ? "work-steps-mask-both"
+      : fade.top
+        ? "work-steps-mask-top"
+        : fade.bottom
+          ? "work-steps-mask-bottom"
+          : "";
+
+  return (
+    <div
+      ref={listRef}
+      onScroll={handleScroll}
+      className={`mt-1.5 max-h-[min(360px,42vh)] space-y-1 overflow-y-auto overscroll-contain ${fadeClass}`}
+    >
+      {steps.map((step, idx) => (
+        <StepItem
+          key={step.key}
+          step={step}
+          isLiveActive={live && idx === steps.length - 1}
+        />
+      ))}
+    </div>
+  );
+}
+
+function StepItem({
+  step,
+  isLiveActive = false,
+}: {
+  step: TurnWorkStep;
+  isLiveActive?: boolean;
+}) {
   const [open, setOpen] = useState(false);
 
   if (step.kind === "reasoning") {
-    const preview = toSingleLinePreview(step.text);
+    const preview = stripMarkdownForPreview(step.text);
     const expandable = step.text.trim().length > 0;
     return (
-      <div>
+      <div className="min-w-0">
         <button
           type="button"
           aria-expanded={expandable ? open : undefined}
@@ -47,7 +176,13 @@ function StepItem({ step }: { step: TurnWorkStep }) {
               <Brain className="size-3.5" />
             )}
           </span>
-          <span className="shrink-0 text-[#424245] group-hover/step:text-[#1D1D1F]">思考</span>
+          <span
+            className={`shrink-0 text-[#424245] group-hover/step:text-[#1D1D1F] ${
+              isLiveActive ? "shimmer" : ""
+            }`}
+          >
+            思考
+          </span>
           {preview && (
             <>
               <span className="shrink-0 text-[#AEAEB2]">·</span>
@@ -64,8 +199,8 @@ function StepItem({ step }: { step: TurnWorkStep }) {
         </button>
 
         {open && (
-          <div className="ml-6 mt-1.5 mb-1.5 max-h-64 overflow-y-auto whitespace-pre-wrap break-words rounded-[10px] bg-[#F5F5F7] px-3.5 py-2.5 text-[12.5px] leading-[1.6] text-[#424245]">
-            {step.text}
+          <div className="ml-6 mt-1.5 mb-1.5 max-h-64 overflow-y-auto rounded-[10px] bg-[#F5F5F7] px-3.5 py-2.5">
+            <StreamingMarkdown content={step.text} streaming={isLiveActive} compact />
           </div>
         )}
       </div>
@@ -76,7 +211,7 @@ function StepItem({ step }: { step: TurnWorkStep }) {
     const isLong = step.text.length > 100 || step.text.includes("\n");
     const preview = toSingleLinePreview(step.text, 100);
     return (
-      <div>
+      <div className="min-w-0">
         <button
           type="button"
           aria-expanded={isLong ? open : undefined}
@@ -110,6 +245,7 @@ function StepItem({ step }: { step: TurnWorkStep }) {
   const hasSummary = Boolean(step.summary && step.summary.trim().length > 0);
   const hasDetail = hasSummary || isLongName;
   const singleLineSummary = step.summary ? toSingleLinePreview(step.summary) : "";
+  const category = classifyToolStep(step.name);
 
   return (
     <div className="min-w-0">
@@ -129,7 +265,10 @@ function StepItem({ step }: { step: TurnWorkStep }) {
           ) : step.status === "error" ? (
             <AlertCircle className="size-3.5 text-[#D70015]" />
           ) : (
-            <Wrench className="size-3.5 text-[#86868B] transition-colors group-hover/step:text-[#424245]" />
+            <ToolCategoryIcon
+              category={category}
+              className="size-3.5 text-[#86868B] transition-colors group-hover/step:text-[#424245]"
+            />
           )}
         </span>
 
@@ -141,7 +280,7 @@ function StepItem({ step }: { step: TurnWorkStep }) {
             step.status === "error"
               ? "text-[#D70015]"
               : "text-[#424245] group-hover/step:text-[#1D1D1F]"
-          }`}
+          } ${step.status === "running" ? "shimmer" : ""}`}
         >
           {singleLineName}
         </span>
@@ -182,8 +321,8 @@ function StepItem({ step }: { step: TurnWorkStep }) {
 
 /**
  * Minimalist flat streaming-strip fold row rendered above settled assistant prose.
- * Collapsed: `[icon] 已处理 48s · 3 次工具`
- * Expanded:  `^ 已处理 48s · 3 次工具` followed by borderless flat step rows.
+ * Collapsed: `[icon] 已处理 48s · 读取文件并执行命令（3 次）`
+ * Expanded:  `^ 已处理 48s · ...` followed by bounded-height borderless flat step rows.
  */
 export const SettledTurnWorkBar = memo(function SettledTurnWorkBar({
   partitioned,
@@ -192,13 +331,24 @@ export const SettledTurnWorkBar = memo(function SettledTurnWorkBar({
 }) {
   const [expanded, setExpanded] = useState(false);
 
+  const activitySummary = useMemo(
+    () => summarizeWorkStepActivities(partitioned.workSteps),
+    [partitioned.workSteps],
+  );
+
   if (!partitioned.hasWorkSteps && partitioned.durationMs === undefined) {
     return null;
   }
 
   const headline = describeSettledTurnHeadline(partitioned);
   const metaParts: string[] = [];
-  if (partitioned.durationMs !== undefined && partitioned.toolCount > 0) {
+  if (activitySummary) {
+    metaParts.push(
+      partitioned.toolCount > 0
+        ? `${activitySummary}（${partitioned.toolCount} 次）`
+        : activitySummary,
+    );
+  } else if (partitioned.durationMs !== undefined && partitioned.toolCount > 0) {
     metaParts.push(`${partitioned.toolCount} 次工具`);
   }
   if (partitioned.failedToolCount > 0) {
@@ -224,12 +374,12 @@ export const SettledTurnWorkBar = memo(function SettledTurnWorkBar({
   }
 
   return (
-    <div className="mb-3">
+    <div className="mb-3 min-w-0">
       <button
         type="button"
         aria-expanded={expanded}
         onClick={() => setExpanded((v) => !v)}
-        className={`group/turn-bar inline-flex items-center gap-2 py-[3px] text-[13px] leading-[1.45] tabular-nums transition-colors ${toneClass}`}
+        className={`group/turn-bar inline-flex max-w-full min-w-0 items-center gap-2 py-[3px] text-[13px] leading-[1.45] tabular-nums transition-colors ${toneClass}`}
       >
         <span className="flex size-4 shrink-0 items-center justify-center text-[#86868B] transition-colors group-hover/turn-bar:text-current">
           {expanded ? (
@@ -240,28 +390,23 @@ export const SettledTurnWorkBar = memo(function SettledTurnWorkBar({
             <Brain className="size-3.5" />
           )}
         </span>
-        <span className="font-normal">{headline}</span>
+        <span className="shrink-0 font-normal">{headline}</span>
         {metaParts.length > 0 && (
-          <span className="text-[12.5px] font-normal text-[#86868B]">
+          <span className="min-w-0 truncate text-[12.5px] font-normal text-[#86868B]">
             · {metaParts.join(" · ")}
           </span>
         )}
       </button>
 
-      {expanded && (
-        <div className="mt-1.5 space-y-1">
-          {partitioned.workSteps.map((step) => (
-            <StepItem key={step.key} step={step} />
-          ))}
-        </div>
-      )}
+      {expanded && <WorkStepsList steps={partitioned.workSteps} />}
     </div>
   );
 });
 
 /**
  * Minimalist live streaming tool strip rendered during active turns.
- * Streams flat tool & reasoning rows in place (default expanded) with a single-line toggle header.
+ * Streams flat tool & reasoning rows in place (default expanded) with 150ms debounced
+ * live activity headline, shimmer cue, and bounded-height auto-following list.
  */
 export function LiveTurnWorkBar({
   stream,
@@ -289,27 +434,31 @@ export function LiveTurnWorkBar({
   const waitingFirstByteSeconds = isWaitingFirstByte ? elapsedSeconds : 0;
 
   const activity = deriveActiveTurnLine(stream, waitingFirstByteSeconds);
+  const stableActivityLabel = useDebouncedValue(activity.label, 150);
 
-  const liveSteps: TurnWorkStep[] = [];
-  stream.blocks.forEach((block, idx) => {
-    if (block.type === "reasoning" && block.text.trim()) {
-      liveSteps.push({
-        kind: "reasoning",
-        key: `live-r-${idx}`,
-        text: block.text.trim(),
-      });
-    } else if (block.type === "tool") {
-      liveSteps.push({
-        kind: "tool",
-        key: `live-t-${block.toolId}-${idx}`,
-        toolId: block.toolId,
-        name: block.name,
-        status: block.status,
-        summary: block.summary,
-        durationMs: block.durationMs,
-      });
-    }
-  });
+  const liveSteps: TurnWorkStep[] = useMemo(() => {
+    const out: TurnWorkStep[] = [];
+    stream.blocks.forEach((block, idx) => {
+      if (block.type === "reasoning" && block.text.trim()) {
+        out.push({
+          kind: "reasoning",
+          key: `live-r-${idx}`,
+          text: block.text.trim(),
+        });
+      } else if (block.type === "tool") {
+        out.push({
+          kind: "tool",
+          key: `live-t-${block.toolId}-${idx}`,
+          toolId: block.toolId,
+          name: block.name,
+          status: block.status,
+          summary: block.summary,
+          durationMs: block.durationMs,
+        });
+      }
+    });
+    return out;
+  }, [stream.blocks]);
 
   const canExpand = liveSteps.length > 0;
 
@@ -321,7 +470,7 @@ export function LiveTurnWorkBar({
         : "text-[#86868B]";
 
   return (
-    <div className="mb-3">
+    <div className="mb-3 min-w-0">
       <div
         role="status"
         className="flex flex-wrap items-center gap-2 py-[3px] text-[13px] leading-[1.45] tabular-nums"
@@ -345,12 +494,12 @@ export function LiveTurnWorkBar({
             )}
           </span>
 
-          <span className="shrink-0 font-normal">
+          <span className="shimmer shrink-0 font-normal">
             {stream.stopping ? "停止中" : `处理中 ${formatTurnDurationSeconds(elapsedSeconds)}`}
           </span>
 
           <span className={`min-w-0 truncate text-[12.5px] ${statusToneClass}`}>
-            · {activity.label}
+            · {stableActivityLabel}
           </span>
 
           {canExpand && (
@@ -375,13 +524,7 @@ export function LiveTurnWorkBar({
         )}
       </div>
 
-      {expanded && liveSteps.length > 0 && (
-        <div className="mt-1.5 space-y-1">
-          {liveSteps.map((step) => (
-            <StepItem key={step.key} step={step} />
-          ))}
-        </div>
-      )}
+      {expanded && liveSteps.length > 0 && <WorkStepsList steps={liveSteps} live />}
     </div>
   );
 }

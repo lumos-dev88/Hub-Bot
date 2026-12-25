@@ -481,6 +481,7 @@ export function NativeComposer({
       }
       if (e.key === "Escape") {
         e.preventDefault();
+        e.stopPropagation();
         setCursorPos(0);
         return;
       }

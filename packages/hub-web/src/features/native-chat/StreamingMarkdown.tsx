@@ -1,9 +1,11 @@
-import { memo, useMemo, useState, type ComponentPropsWithoutRef } from "react";
+import { memo, useEffect, useMemo, useRef, useState, type ComponentPropsWithoutRef } from "react";
 import ReactMarkdown, { type Components } from "react-markdown";
 import remarkCjkFriendly from "remark-cjk-friendly";
 import remarkGfm from "remark-gfm";
+import type { ThemedToken } from "shiki/core";
 import { Check, Copy, WrapText } from "lucide-react";
 import { useCopyToClipboard } from "@/hooks/use-copy-to-clipboard";
+import { highlightCodeLines, normalizeHighlightLang } from "./codeHighlight";
 import {
   repairTrailingStreamingMarkdown,
   splitStreamingMarkdownBlocks,
@@ -30,9 +32,53 @@ function CodeBlock({
 }) {
   const { isCopied, copyToClipboard } = useCopyToClipboard();
   const [wrapped, setWrapped] = useState(false);
+  const containerRef = useRef<HTMLDivElement>(null);
+  const [inView, setInView] = useState(() => typeof IntersectionObserver === "undefined");
+  const [tokenState, setTokenState] = useState<{
+    key: string;
+    lines: ThemedToken[][];
+  } | null>(null);
+
+  const normalizedLang = useMemo(() => normalizeHighlightLang(language), [language]);
+  const highlightKey = normalizedLang ? `${normalizedLang}\0${code}` : null;
+  const tokens =
+    highlightKey && tokenState?.key === highlightKey ? tokenState.lines : null;
+
+  useEffect(() => {
+    if (inView || !normalizedLang) return;
+    const el = containerRef.current;
+    if (!el || typeof IntersectionObserver === "undefined") return;
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((entry) => entry.isIntersecting)) {
+          setInView(true);
+          observer.disconnect();
+        }
+      },
+      { rootMargin: "200px 0px" },
+    );
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [inView, normalizedLang]);
+
+  useEffect(() => {
+    if (!inView || !normalizedLang || !highlightKey) return;
+    let cancelled = false;
+    void highlightCodeLines(code, normalizedLang).then((lines) => {
+      if (!cancelled && lines) {
+        setTokenState({ key: highlightKey, lines });
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [code, normalizedLang, highlightKey, inView]);
 
   return (
-    <div className="my-3 overflow-hidden rounded-[12px] bg-[#F5F5F7] text-[#1D1D1F]">
+    <div
+      ref={containerRef}
+      className="my-3 overflow-hidden rounded-[12px] bg-[#F5F5F7] text-[#1D1D1F]"
+    >
       <div className="flex items-center justify-between border-b border-[#E8E8ED] px-3.5 py-1.5 text-[11px] text-[#6E6E73]">
         <span className="font-mono font-medium lowercase">{language || "text"}</span>
         <div className="flex items-center gap-1">
@@ -77,7 +123,27 @@ function CodeBlock({
           wrapped ? "whitespace-pre-wrap break-words" : "whitespace-pre"
         }`}
       >
-        <code>{code}</code>
+        <code>
+          {tokens
+            ? tokens.map((line, lineIdx) => (
+                <span key={lineIdx}>
+                  {line.map((tok, tokIdx) => (
+                    <span
+                      key={tokIdx}
+                      style={{
+                        color: tok.color,
+                        fontStyle: tok.fontStyle && (tok.fontStyle & 1) ? "italic" : undefined,
+                        fontWeight: tok.fontStyle && (tok.fontStyle & 2) ? 600 : undefined,
+                      }}
+                    >
+                      {tok.content}
+                    </span>
+                  ))}
+                  {lineIdx < tokens.length - 1 ? "\n" : null}
+                </span>
+              ))
+            : code}
+        </code>
       </pre>
     </div>
   );
@@ -169,8 +235,8 @@ const MARKDOWN_COMPONENTS: Components = {
   ),
   hr: ({ ...props }) => <hr className="my-4 border-t border-[#E8E8ED]" {...props} />,
   table: ({ children, ...props }) => (
-    <div className="my-3 overflow-x-auto rounded-[10px] border border-[#E8E8ED]">
-      <table className="w-full border-collapse text-left text-[13px] tabular-nums" {...props}>
+    <div className="my-3 max-w-full overflow-x-auto rounded-[10px] border border-[#E8E8ED]">
+      <table className="w-max min-w-full border-collapse text-left text-[13px] tabular-nums" {...props}>
         {children}
       </table>
     </div>
@@ -181,12 +247,12 @@ const MARKDOWN_COMPONENTS: Components = {
     </thead>
   ),
   th: ({ children, ...props }) => (
-    <th className="border-b border-[#E8E8ED] px-3 py-2 font-medium" {...props}>
+    <th className="whitespace-nowrap border-b border-[#E8E8ED] px-3 py-2 font-medium" {...props}>
       {children}
     </th>
   ),
   td: ({ children, ...props }) => (
-    <td className="border-b border-[#E8E8ED]/80 px-3 py-2 align-top text-[#1D1D1F] last:border-b-0" {...props}>
+    <td className="max-w-[320px] border-b border-[#E8E8ED]/80 px-3 py-2 align-top break-words text-[#1D1D1F] last:border-b-0" {...props}>
       {children}
     </td>
   ),
@@ -225,12 +291,14 @@ const MemoizedMarkdownBlock = memo(function MemoizedMarkdownBlock({
 export interface StreamingMarkdownProps {
   content: string;
   streaming?: boolean;
+  compact?: boolean;
   className?: string;
 }
 
 export const StreamingMarkdown = memo(function StreamingMarkdown({
   content,
   streaming = false,
+  compact = false,
   className,
 }: StreamingMarkdownProps) {
   const blocks = useMemo(() => {
@@ -254,7 +322,9 @@ export const StreamingMarkdown = memo(function StreamingMarkdown({
 
   return (
     <div
-      className={`native-chat-markdown min-w-0 break-words text-[14.5px] leading-[1.65] text-[#1D1D1F] ${className ?? ""}`}
+      className={`native-chat-markdown min-w-0 break-words text-[14.5px] leading-[1.65] text-[#1D1D1F] ${
+        compact ? "native-chat-markdown-compact" : ""
+      } ${className ?? ""}`}
     >
       {blocks.map((block) => (
         <MemoizedMarkdownBlock key={block.key} text={block.text} />

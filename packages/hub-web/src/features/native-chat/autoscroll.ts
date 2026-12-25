@@ -325,3 +325,174 @@ export function describeSettledTurnHeadline(part: PartitionedBotMessage): string
   }
   return "已思考";
 }
+
+export type ToolStepCategory =
+  | "read"
+  | "edit"
+  | "search"
+  | "command"
+  | "web"
+  | "mcp"
+  | "subagent"
+  | "context"
+  | "other";
+
+const TOOL_CATEGORY_LABELS: Record<ToolStepCategory, string> = {
+  read: "读取文件",
+  edit: "编辑文件",
+  search: "搜索代码",
+  command: "执行命令",
+  web: "查阅网页",
+  mcp: "调用协作工具",
+  subagent: "委派子任务",
+  context: "更新上下文",
+  other: "调用工具",
+};
+
+/**
+ * Classifies a tool step name into a semantic activity category for icon & summary grouping.
+ */
+export function classifyToolStep(rawName: string): ToolStepCategory {
+  const name = rawName.trim();
+  const lower = name.toLowerCase();
+
+  if (
+    lower.startsWith("mcp tool") ||
+    lower.startsWith("mcp__") ||
+    lower.includes("send_message") ||
+    lower.includes("update_task") ||
+    lower.includes("blackboard") ||
+    lower.includes("channel_reply")
+  ) {
+    return "mcp";
+  }
+  if (
+    lower.includes("update_steps") ||
+    lower.includes("update_focus") ||
+    lower.includes("context") ||
+    lower.includes("skill") ||
+    lower.includes("memory")
+  ) {
+    return "context";
+  }
+  if (
+    lower.includes("subagent") ||
+    lower.includes("delegate") ||
+    lower.includes("swarm") ||
+    lower.includes("spawn")
+  ) {
+    return "subagent";
+  }
+  if (
+    lower.includes("web_search") ||
+    lower.includes("search_web") ||
+    lower.includes("read_url") ||
+    lower.includes("fetch") ||
+    lower.includes("browser")
+  ) {
+    return "web";
+  }
+  if (
+    lower.includes("edit") ||
+    lower.includes("write") ||
+    lower.includes("patch") ||
+    lower.includes("replace") ||
+    lower.includes("create_file") ||
+    lower.includes("delete_file")
+  ) {
+    return "edit";
+  }
+  if (
+    lower.includes("grep") ||
+    lower.includes("search") ||
+    lower.includes("find_") ||
+    lower.includes("glob") ||
+    lower.includes("scout") ||
+    lower.includes("list_dir")
+  ) {
+    return "search";
+  }
+  if (
+    lower.startsWith("file ") ||
+    lower.includes("read_file") ||
+    lower.includes("view_file") ||
+    lower.includes("read_resource")
+  ) {
+    return "read";
+  }
+  if (
+    lower.includes("run_command") ||
+    lower.includes("bash") ||
+    lower.includes("shell") ||
+    lower.includes("exec") ||
+    lower.includes("terminal") ||
+    /^(\.\/|\/|bun\s|npm\s|pnpm\s|yarn\s|git\s|node\s|python|sh\s|zsh\s|ls\s|cat\s|rg\s|grep\s)/.test(
+      lower,
+    )
+  ) {
+    return "command";
+  }
+  return "other";
+}
+
+/**
+ * Aggregates chronological work steps into a concise Chinese activity phrase
+ * (inspired by DeepSeek Harness `processTitle`), e.g. "读取文件、编辑文件并执行命令".
+ */
+export function summarizeWorkStepActivities(steps: TurnWorkStep[]): string | null {
+  const ordered: ToolStepCategory[] = [];
+  const seen = new Set<ToolStepCategory>();
+  let hasReasoning = false;
+
+  for (const step of steps) {
+    if (step.kind === "reasoning") {
+      hasReasoning = true;
+      continue;
+    }
+    if (step.kind !== "tool") continue;
+    const cat = classifyToolStep(step.name);
+    if (!seen.has(cat)) {
+      seen.add(cat);
+      ordered.push(cat);
+    }
+  }
+
+  const meaningful = ordered.filter((c) => c !== "other");
+  const list = meaningful.length > 0 ? meaningful : ordered;
+
+  if (list.length === 0) {
+    return hasReasoning ? "已完成分析" : null;
+  }
+
+  const labels = list.slice(0, 3).map((c) => TOOL_CATEGORY_LABELS[c]);
+  if (list.length === 1) return labels[0]!;
+  if (list.length === 2) return `${labels[0]}并${labels[1]}`;
+  if (list.length === 3) return `${labels[0]}、${labels[1]}并${labels[2]}`;
+  return `${labels[0]}、${labels[1]}、${labels[2]}等`;
+}
+
+/**
+ * Extracts a clean single-line preview from Markdown-formatted reasoning text
+ * by taking the first non-empty line of the latest paragraph and stripping inline markers.
+ */
+export function stripMarkdownForPreview(text: string, maxLen = 120): string {
+  const paragraphs = text
+    .split(/\n{2,}/)
+    .map((p) => p.trim())
+    .filter(Boolean);
+  const candidate = (paragraphs.at(-1) ?? text)
+    .split("\n")
+    .map((line) => line.trim())
+    .find(Boolean);
+  if (!candidate) return "";
+  const cleaned = candidate
+    .replace(/^#{1,6}\s+/, "")
+    .replace(/^[-*+]\s+/, "")
+    .replace(/\*\*(.+?)\*\*/g, "$1")
+    .replace(/__(.+?)__/g, "$1")
+    .replace(/`([^`]+)`/g, "$1")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (cleaned.length <= maxLen) return cleaned;
+  return `${cleaned.slice(0, maxLen)}…`;
+}

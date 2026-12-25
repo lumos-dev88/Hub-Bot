@@ -17,13 +17,17 @@ import {
 } from "../bots/catalog";
 import { EMPTY_STREAM, mapServerMessage } from "../bots/useBotsStore";
 import {
+  classifyToolStep,
   deriveActiveTurnLine,
   describeSettledTurnHeadline,
   formatTurnDurationMs,
   formatTurnDurationSeconds,
   isNearBottom,
   partitionBotMessage,
+  stripMarkdownForPreview,
+  summarizeWorkStepActivities,
 } from "./autoscroll";
+import { normalizeHighlightLang } from "./codeHighlight";
 import {
   repairTrailingStreamingMarkdown,
   splitStreamingMarkdownBlocks,
@@ -800,5 +804,52 @@ describe("HUB-10 — multimodal image validation, upload FormData, slim refs & m
       images: [],
     });
     expect(mappedWithoutImages.images).toBeUndefined();
+  });
+});
+
+describe("Chat UI P0 — semantic tool classification, activity summary, reasoning preview & Shiki lang normalization", () => {
+  it("classifies tool names into semantic categories and aggregates Chinese activity phrases", () => {
+    expect(classifyToolStep("File packages/hub-web/src/App.tsx")).toBe("read");
+    expect(classifyToolStep("edit_file")).toBe("edit");
+    expect(classifyToolStep("grep_search")).toBe("search");
+    expect(classifyToolStep("./packages/hub-web/node_modules/.bin/tsc -b")).toBe("command");
+    expect(classifyToolStep("MCP Tool send_message")).toBe("mcp");
+    expect(classifyToolStep("Run update_steps")).toBe("context");
+    expect(classifyToolStep("delegate")).toBe("subagent");
+    expect(classifyToolStep("search_web")).toBe("web");
+
+    expect(
+      summarizeWorkStepActivities([
+        { kind: "reasoning", key: "r1", text: "分析代码" },
+      ]),
+    ).toBe("已完成分析");
+
+    expect(
+      summarizeWorkStepActivities([
+        { kind: "tool", key: "t1", toolId: "1", name: "File a.ts", status: "done" },
+        { kind: "tool", key: "t2", toolId: "2", name: "bun test", status: "done" },
+      ]),
+    ).toBe("读取文件并执行命令");
+
+    expect(
+      summarizeWorkStepActivities([
+        { kind: "tool", key: "t1", toolId: "1", name: "grep", status: "done" },
+        { kind: "tool", key: "t2", toolId: "2", name: "File a.ts", status: "done" },
+        { kind: "tool", key: "t3", toolId: "3", name: "edit_file", status: "done" },
+        { kind: "tool", key: "t4", toolId: "4", name: "bun test", status: "done" },
+      ]),
+    ).toBe("搜索代码、读取文件、编辑文件等");
+  });
+
+  it("strips Markdown inline markers for reasoning single-line preview and normalizes highlight languages", () => {
+    const preview = stripMarkdownForPreview(
+      "第一段内容。\n\n## **定位问题** 检查 `TurnWorkAccordion.tsx` 溢出",
+    );
+    expect(preview).toBe("定位问题 检查 TurnWorkAccordion.tsx 溢出");
+
+    expect(normalizeHighlightLang("ts")).toBe("typescript");
+    expect(normalizeHighlightLang("language-bash")).toBe("shellscript");
+    expect(normalizeHighlightLang("py")).toBe("python");
+    expect(normalizeHighlightLang("unknown-lang-xyz")).toBeNull();
   });
 });

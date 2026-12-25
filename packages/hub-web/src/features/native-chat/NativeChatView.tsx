@@ -193,6 +193,48 @@ export function NativeChatView({
 
   const lastMessageId = useMemo(() => messages.at(-1)?.id ?? null, [messages]);
 
+  // Double-Escape shortcut to interrupt live streaming safely without accidental single-Esc stops
+  const [escStopArmed, setEscStopArmed] = useState(false);
+  const escArmedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    if (!isStreaming || isStopping) {
+      if (escArmedTimerRef.current) {
+        clearTimeout(escArmedTimerRef.current);
+        escArmedTimerRef.current = null;
+      }
+      setEscStopArmed(false);
+      return;
+    }
+
+    const onWindowKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== "Escape" || e.defaultPrevented || e.isComposing || e.repeat) return;
+      if (document.querySelector('[role="dialog"]')) return;
+
+      if (escArmedTimerRef.current) {
+        clearTimeout(escArmedTimerRef.current);
+        escArmedTimerRef.current = null;
+        setEscStopArmed(false);
+        onInterrupt();
+      } else {
+        setEscStopArmed(true);
+        escArmedTimerRef.current = setTimeout(() => {
+          escArmedTimerRef.current = null;
+          setEscStopArmed(false);
+        }, 1_500);
+      }
+    };
+
+    window.addEventListener("keydown", onWindowKeyDown);
+    return () => {
+      window.removeEventListener("keydown", onWindowKeyDown);
+      if (escArmedTimerRef.current) {
+        clearTimeout(escArmedTimerRef.current);
+        escArmedTimerRef.current = null;
+      }
+    };
+  }, [isStreaming, isStopping, botId, onInterrupt]);
+
   return (
     <div className="relative flex h-full min-h-0 flex-col bg-[#FFFFFF] text-[#1D1D1F]">
       {isDisabled && (
@@ -279,6 +321,7 @@ export function NativeChatView({
                       <TranscriptMessageRow
                         message={message}
                         canRetry={message.role === "bot" && message.id === lastMessageId && !isStreaming}
+                        isLatestAssistant={message.role === "bot" && message.id === lastMessageId && !isStreaming}
                         onRetry={handleRetry}
                         chainTaskId={continuity?.threadTaskId}
                         chainStart={continuity?.isChainStart}
@@ -294,9 +337,20 @@ export function NativeChatView({
         </div>
       </div>
 
-      {/* Frosted Jump-to-Latest Pill + Docked Queue Strip & Composer */}
+      {/* Frosted Jump-to-Latest Pill + Esc×2 Hint + Docked Queue Strip & Composer */}
       <div className="relative shrink-0 bg-[#FFFFFF] px-6 pt-1 pb-4">
-        {showJumpToLatest && !isEmpty && (
+        {escStopArmed && isStreaming && !isStopping && (
+          <div
+            role="status"
+            aria-live="polite"
+            className="pointer-events-none absolute -top-9 inset-x-0 flex justify-center"
+          >
+            <span className="rounded-full border border-[#E8E8ED] bg-white/95 px-3 py-1 text-[11.5px] font-medium text-[#424245] shadow-[var(--sh-popover)] backdrop-blur-xl">
+              再按一次 <kbd className="font-mono text-[#1D1D1F]">Esc</kbd> 停止生成
+            </span>
+          </div>
+        )}
+        {showJumpToLatest && !isEmpty && !escStopArmed && (
           <div className="pointer-events-none absolute -top-11 inset-x-0 flex justify-center">
             <button
               type="button"
