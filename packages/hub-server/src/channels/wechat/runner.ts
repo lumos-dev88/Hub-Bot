@@ -14,6 +14,7 @@ import { getUpdates, sendText } from "./ilink.js";
 import { downloadMediaItem, uploadAndSendMedia, type DownloadedMedia } from "./media.js";
 import { MSG_TYPE_USER, type MessageItem, type WeixinMessage } from "./types.js";
 import { stripMarkdown } from "./text-utils.js";
+import { AppError } from "../../core/http.js";
 import type { BotStore } from "../../bots/store.js";
 import type { WechatBotAccount } from "../../bots/types.js";
 
@@ -188,6 +189,7 @@ export class BotWechatRunner implements BotChannelRunner {
     private readonly onInboundMessage: ChannelInboundCallback,
     private readonly log: (msg: string) => void,
     private readonly logError: (msg: string) => void,
+    private readonly isLockedFn: () => boolean = () => false,
   ) {}
 
   get status(): ChannelRunnerStatus {
@@ -195,6 +197,7 @@ export class BotWechatRunner implements BotChannelRunner {
   }
 
   async sendText(text: string, to?: string): Promise<void> {
+    if (this.isLockedFn()) throw AppError.locked("Hub 当前已锁定，禁止微信出站发送");
     const account = this.store.getWechatAccount(this.botId);
     if (!account?.token || !account.baseUrl) throw new Error("当前 Bot 未绑定微信账号");
     const targetId = to?.trim() || this.lastContext?.senderId || account.userId;
@@ -205,6 +208,7 @@ export class BotWechatRunner implements BotChannelRunner {
   }
 
   async sendFile(filePath: string, to?: string): Promise<void> {
+    if (this.isLockedFn()) throw AppError.locked("Hub 当前已锁定，禁止微信出站发送文件");
     const account = this.store.getWechatAccount(this.botId);
     if (!account?.token || !account.baseUrl) throw new Error("当前 Bot 未绑定微信账号");
     const targetId = to?.trim() || this.lastContext?.senderId || account.userId;
@@ -306,6 +310,7 @@ export class BotWechatRunner implements BotChannelRunner {
           this.lastContext = { senderId, contextToken: ctxToken };
           try {
             await this.onInboundMessage(senderId, text, async (replyText) => {
+              if (this.isLockedFn()) throw AppError.locked("Hub 当前已锁定，禁止微信出站回复");
               const cleaned = stripMarkdown(replyText).trim();
               if (cleaned && !this.stopped) {
                 await sendText(account.baseUrl, account.token, senderId, cleaned, ctxToken);

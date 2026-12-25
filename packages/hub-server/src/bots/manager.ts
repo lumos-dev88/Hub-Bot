@@ -511,6 +511,10 @@ export class BotRuntimeManager {
     return this.devtailorGateway?.browserTools() ?? null;
   }
 
+  isHubLocked(): boolean {
+    return this.isHubLockedFn();
+  }
+
   async startDevTailorGateway(opts?: {
     dataDir?: string;
     port?: number;
@@ -521,7 +525,7 @@ export class BotRuntimeManager {
       dataDir: opts?.dataDir,
       port: opts?.port,
       host: opts?.host,
-      isLocked: () => isLocked(),
+      isLocked: () => this.isHubLockedFn(),
       log: (m: string) => this.logInfo(m, { module: "devtailor", channel: "devtailor" }),
       exchangePairCode: (code: string, deviceLabel?: string) => {
         const exchanged = this.store.exchangeDevTailorPairCode(code, deviceLabel);
@@ -608,11 +612,12 @@ export class BotRuntimeManager {
       botId,
       this.store,
       async (senderId, text, replySink) => {
-        if (isLocked()) return;
+        if (this.isHubLockedFn()) return;
         await this.dispatchPrompt(botId, text, "wechat", senderId, undefined, replySink);
       },
       (m) => this.logInfo(m, { module: "wechat", botId, channel: "wechat" }),
       (m) => this.logErr(m, { module: "wechat", botId, channel: "wechat" }),
+      () => this.isHubLockedFn(),
     );
   }
 
@@ -625,8 +630,9 @@ export class BotRuntimeManager {
       getCredentials: () => this.store.getDingTalkCredentials(botId),
       getAllowlist: () => this.store.getChannelAllowlist(botId, "dingtalk"),
       mediaDir: this.store.mediaDir(botId),
+      isLocked: () => this.isHubLockedFn(),
       onInboundMessage: async (senderId, text, replySink) => {
-        if (isLocked()) return;
+        if (this.isHubLockedFn()) return;
         await this.dispatchPrompt(botId, text, "dingtalk", senderId, undefined, replySink);
       },
       log: (m) => this.logInfo(m, { module: "dingtalk", botId, channel: "dingtalk" }),
@@ -643,9 +649,10 @@ export class BotRuntimeManager {
       getCredentials: () => this.store.getFeishuCredentials(botId),
       getAllowlist: () => this.store.getChannelAllowlist(botId, "feishu"),
       mediaDir: this.store.mediaDir(botId),
+      isLocked: () => this.isHubLockedFn(),
       resolveAsr: (audioPath) => resolveAsr("feishu", audioPath),
       onInboundMessage: async (senderId, text, replySink) => {
-        if (isLocked()) return;
+        if (this.isHubLockedFn()) return;
         await this.dispatchPrompt(botId, text, "feishu", senderId, undefined, replySink);
       },
       log: (m) => this.logInfo(m, { module: "feishu", botId, channel: "feishu" }),
@@ -682,6 +689,10 @@ export class BotRuntimeManager {
 
     const bot = this.store.getBot(hook.botId);
     if (!bot || !bot.enabled) return false;
+    if (this.isHubLockedFn()) {
+      this.logInfo("Hub 处于锁定状态，跳过重启后自动续跑与外部渠道推送", { botId: hook.botId });
+      return false;
+    }
 
     const sendWx = opts?.sendWechatText ?? sendText;
     const wxTarget = hook.notifyWechat ?? this.getWechatNotifyTarget(hook.botId);
@@ -689,6 +700,9 @@ export class BotRuntimeManager {
     if (hook.channel === "wechat" && wxTarget?.token && wxTarget.toUserId && wxTarget.baseUrl) {
       this.slots.get(hook.botId)?.wechat?.seedLastContext(wxTarget.toUserId, wxTarget.contextToken || "");
       replySink = async (replyText: string) => {
+        if (this.isHubLockedFn()) {
+          throw AppError.locked("Hub 当前已锁定，禁止重启续跑向微信推送");
+        }
         const cleaned = stripMarkdown(replyText).trim();
         if (cleaned) {
           await sendWx(wxTarget.baseUrl, wxTarget.token, wxTarget.toUserId, cleaned, wxTarget.contextToken || "");
@@ -1128,7 +1142,7 @@ export class BotRuntimeManager {
   }
 
   async collaborateWithBot(req: PeerBotCollabRequest): Promise<PeerBotCollabResult> {
-    if (isLocked()) {
+    if (this.isHubLockedFn()) {
       throw AppError.locked("Hub 当前处于紧急锁定状态，禁止执行跨 Bot 协同任务");
     }
     const fromBot = this.store.getBot(req.fromBotId);
@@ -1399,7 +1413,7 @@ export class BotRuntimeManager {
   }
 
   async recruitAgentStaff(callerBotId: string, input: RecruitAgentInput): Promise<BotRuntimeView> {
-    if (isLocked()) {
+    if (this.isHubLockedFn()) {
       throw AppError.locked("Hub 当前处于紧急锁定状态，禁止动态创建 Agent 员工");
     }
     let leaderBot: BotRecord | null = null;
@@ -1492,6 +1506,9 @@ export class BotRuntimeManager {
   }
 
   async assignTeamRole(callerBotId: string, input: AssignTeamRoleInput): Promise<BotRuntimeView> {
+    if (this.isHubLockedFn()) {
+      throw AppError.locked("Hub 当前处于紧急锁定状态，禁止调整团队架构或汇报关系");
+    }
     let callerWorkspaceId: string | undefined;
     if (callerBotId !== "human") {
       const caller = this.store.getBot(callerBotId);
@@ -1537,7 +1554,7 @@ export class BotRuntimeManager {
   }
 
   sendMailboxMessage(input: SendMailboxInput): SendMailboxResult {
-    if (isLocked()) {
+    if (this.isHubLockedFn()) {
       throw AppError.locked("Hub 当前处于紧急锁定状态，禁止投递跨 Bot 邮件");
     }
 
@@ -1621,7 +1638,7 @@ export class BotRuntimeManager {
     if (!recipient.enabled) {
       return { message, autoWakeScheduled: false, wakeSkippedReason: "recipient_paused" };
     }
-    if (this.shuttingDown || isLocked()) {
+    if (this.shuttingDown || this.isHubLockedFn()) {
       return { message, autoWakeScheduled: false, wakeSkippedReason: "hub_shutting_down_or_locked" };
     }
     if (nextHopCount > this.maxAutoWakeHops || (taskHops > 0 && taskHops > this.maxAutoWakeHops * 2)) {
@@ -1649,7 +1666,7 @@ export class BotRuntimeManager {
         await slot.queue.catch(() => {});
         this.pendingMailboxWakes.delete(botId);
 
-        if (this.shuttingDown || isLocked()) return;
+        if (this.shuttingDown || this.isHubLockedFn()) return;
         const bot = this.store.getBot(botId);
         if (!bot || !bot.enabled) return;
 
@@ -1709,7 +1726,7 @@ export class BotRuntimeManager {
       } finally {
         this.pendingMailboxWakes.delete(botId);
         // If new mail arrived while this wakeup turn was executing, schedule one follow-up pass
-        if (!this.shuttingDown && !isLocked() && this.store.countUnreadMailbox(botId) > 0) {
+        if (!this.shuttingDown && !this.isHubLockedFn() && this.store.countUnreadMailbox(botId) > 0) {
           const bot = this.store.getBot(botId);
           if (bot?.enabled) {
             this.scheduleMailboxWakeup(botId);
@@ -1735,7 +1752,7 @@ export class BotRuntimeManager {
     callerBotId: string,
     input: CreateTeamTaskInput,
   ): { task: SwarmTaskRecord; mailResult?: SendMailboxResult } {
-    if (isLocked()) {
+    if (this.isHubLockedFn()) {
       throw AppError.locked("Hub 当前处于紧急锁定状态，禁止派发蜂群任务");
     }
 
@@ -2099,7 +2116,11 @@ export class BotRuntimeManager {
             : {}),
         });
         if (turn.sink && !turn.toolReplied && res.finalText?.trim()) {
-          await turn.sink(res.finalText.trim(), botMessage.id);
+          if (this.isHubLockedFn()) {
+            this.logInfo(`Hub 当前已锁定，已拦截本轮结束向 ${channel} 渠道的兜底回复`, { botId, channel });
+          } else {
+            await turn.sink(res.finalText.trim(), botMessage.id);
+          }
         }
         slot.lastError = undefined;
         this.emitBotEvent(botId, { type: "turn_end", botId, botMessage });
@@ -2172,7 +2193,6 @@ export class BotRuntimeManager {
   async deliverToolReply(botId: string, text: string): Promise<{ delivered: boolean; note: string }> {
     const bot = this.store.getBot(botId);
     if (!bot) throw AppError.notFound("BOT_NOT_FOUND", `Bot 不存在: ${botId}`);
-    this.scout.onBotStopped(botId);
 
     const slot = this.slots.get(botId);
     const turn = slot?.activeTurn;
@@ -2216,6 +2236,9 @@ export class BotRuntimeManager {
     };
 
     if (turn?.sink) {
+      if (this.isHubLockedFn()) {
+        throw AppError.locked("Hub 当前已锁定，禁止向外发送渠道回复");
+      }
       await turn.sink(text, turn.botMessageId);
       turn.toolReplied = true;
       recordChannelSendTool(turn);
@@ -2266,8 +2289,9 @@ export class BotRuntimeManager {
     filePath: string,
     to?: string,
   ): Promise<void> {
-    this.scout.onBotStopped(botId);
-
+    if (this.isHubLockedFn()) {
+      throw AppError.locked("Hub 当前已锁定，禁止向外发送渠道文件");
+    }
     const slot = this.slots.get(botId);
     const runner = channel === "wechat" ? slot?.wechat : channel === "dingtalk" ? slot?.dingtalk : slot?.feishu;
     if (!runner || !runner.sendFile) {
@@ -2664,7 +2688,6 @@ export class BotRuntimeManager {
 
   async unbindChannel(botId: string, type: BotChannelType): Promise<BotRuntimeView> {
     if (!this.store.getBot(botId)) throw AppError.notFound("BOT_NOT_FOUND", `Bot 不存在: ${botId}`);
-    this.scout.onBotStopped(botId);
 
     const slot = this.slots.get(botId);
     if (type === "wechat" && slot?.wechat) {

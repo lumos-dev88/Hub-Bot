@@ -10,6 +10,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import type { FeishuBotCredentials } from "../../bots/types.js";
+import { AppError } from "../../core/http.js";
 import { ChannelHealth } from "../../core/channel-health.js";
 import { assertFileWithinMediaSizeLimit } from "../../core/media-guard.js";
 import {
@@ -173,6 +174,7 @@ export class BotFeishuRunner implements BotChannelRunner {
   }
 
   async sendText(text: string, to?: string): Promise<void> {
+    if (this.opts.isLocked?.()) throw AppError.locked("Hub 当前已锁定，禁止飞书出站发送");
     const client = this.requireActiveClient();
     const target = this.resolveTarget(to);
     const receiveIdType = resolveReceiveIdType(target);
@@ -188,6 +190,7 @@ export class BotFeishuRunner implements BotChannelRunner {
   }
 
   async sendFile(filePath: string, to?: string): Promise<void> {
+    if (this.opts.isLocked?.()) throw AppError.locked("Hub 当前已锁定，禁止飞书出站发送文件");
     const client = this.requireActiveClient();
     const target = this.resolveTarget(to);
     const receiveIdType = resolveReceiveIdType(target);

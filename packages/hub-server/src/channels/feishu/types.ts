@@ -91,4 +91,6 @@ export interface BotFeishuRunnerOptions {
   sdkFactory?: FeishuSdkFactory;
   /** Optional override for transient network retry delay (defaults to SEND_RETRY_DELAY_MS). */
   sendRetryDelayMs?: number;
+  /** Optional Hub emergency lock predicate; blocks outbound sendText/sendFile when true. */
+  isLocked?: () => boolean;
 }

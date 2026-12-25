@@ -52,7 +52,12 @@ export async function handleBotMcpRequest(
     return new Response(null, { status: 202 });
   }
 
-  const toolCtx = { botId, manager, restartHandler };
+  const toolCtx = {
+    botId,
+    manager,
+    restartHandler,
+    isHubLocked: () => manager.isHubLocked(),
+  };
 
   switch (msg.method) {
     case "initialize": {

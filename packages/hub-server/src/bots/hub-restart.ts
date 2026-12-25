@@ -538,7 +538,22 @@ function startHubProcess(job: WatchdogJobSpec): number | undefined {
   }
 }
 
+function isHubEmergencyLocked(hubDir: string): boolean {
+  const emergencyLockPath = path.join(hubDir, "lock.json");
+  if (!fs.existsSync(emergencyLockPath)) return false;
+  try {
+    const parsed = JSON.parse(fs.readFileSync(emergencyLockPath, "utf-8")) as { locked?: unknown };
+    return parsed.locked === true;
+  } catch {
+    // Fail-closed if lock.json is corrupted
+    return true;
+  }
+}
+
 async function notifyRestartOutcome(job: WatchdogJobSpec, record: LastRestartRecord): Promise<void> {
+  if (isHubEmergencyLocked(job.hubDir)) {
+    return;
+  }
   // When a post-restart resume hook is registered and Hub booted cleanly, let the Bot's
   // own resume turn verify and report the final result to avoid duplicate WeChat messages.
   // On rollback or failure, always send the watchdog alert immediately.
@@ -688,6 +703,12 @@ export function requestHubRestart(req: HubRestartRequest): HubRestartResponse {
   }
 
   const hubDir = path.resolve(req.hubDir || getHubDir());
+  if (isHubEmergencyLocked(hubDir)) {
+    return {
+      accepted: false,
+      message: "拒绝重启：[423 HUB_LOCKED] Hub 当前处于紧急锁定状态，请先解锁后再执行重启。",
+    };
+  }
   fs.mkdirSync(hubDir, { recursive: true });
   const cooldownMs = req.cooldownMs ?? DEFAULT_COOLDOWN_MS;
   const existingLock = readJsonSafe<RestartLockState>(lockFilePath(hubDir));

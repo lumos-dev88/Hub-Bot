@@ -513,7 +513,15 @@ const HUB_CORE_GROUP: BotToolGroup = {
   alwaysEnabled: true,
   listTools: () => [SEND_CHANNEL_REPLY_TOOL, RESTART_HUB_TOOL, GET_CHAT_HISTORY_TOOL],
   async callTool(ctx, name, args) {
+    const lockedCheck = ctx.isHubLocked ?? isLocked;
+
     if (name === "send_channel_reply") {
+      if (lockedCheck()) {
+        return {
+          isError: true,
+          content: [{ type: "text", text: "发送失败: [423 HUB_LOCKED] Hub 当前已锁定，禁止向外发送渠道回复" }],
+        };
+      }
       const parsed = SEND_CHANNEL_REPLY_ZOD.parseArgs(args);
       if (!parsed.ok) return parsed.error;
       try {
@@ -528,6 +536,12 @@ const HUB_CORE_GROUP: BotToolGroup = {
     }
 
     if (name === "restart_hub") {
+      if (lockedCheck()) {
+        return {
+          isError: true,
+          content: [{ type: "text", text: "重启被拒绝: [423 HUB_LOCKED] Hub 当前已锁定，请先解除锁定后再执行重启" }],
+        };
+      }
       const result = ctx.restartHandler({
         confirm: args.confirm === true,
         reason: typeof args.reason === "string" ? args.reason : "",

@@ -144,6 +144,8 @@ export interface BotDingTalkRunnerOptions {
   fetchImpl?: typeof fetch;
   /** Injectable WebSocket factory for hermetic Stream frame testing. */
   createWebSocket?: (url: string) => MinimalWebSocket;
+  /** Optional Hub emergency lock predicate; blocks outbound sendText/sendFile/reply when true. */
+  isLocked?: () => boolean;
   /** Override base reconnect backoff delay in ms (default 2000). */
   reconnectBaseDelayMs?: number;
   /** Override max reconnect backoff delay in ms (default 30000). */

@@ -473,6 +473,10 @@ describe("hub-scout end-to-end integration — conditional MCP, REST settings, a
       expect(bWarm?.isError).toBeUndefined();
       expect(manager.scout.leases.listLeases({ ownerBotId: botB.id })).toHaveLength(1);
 
+      // Sending a channel reply or unbinding a channel MUST NOT destroy the bot's active scout leases/batches
+      await manager.deliverToolReply(botB.id, "进度同步");
+      expect(manager.scout.leases.listLeases({ ownerBotId: botB.id })).toHaveLength(1);
+
       await manager.stopBot(botB.id, false);
       expect(manager.scout.leases.listLeases({ ownerBotId: botB.id })).toHaveLength(0);
 

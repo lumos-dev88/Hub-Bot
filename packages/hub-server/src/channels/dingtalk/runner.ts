@@ -7,6 +7,7 @@
 
 import fs from "node:fs";
 import path from "node:path";
+import { AppError } from "../../core/http.js";
 import type { DingTalkBotCredentials } from "../../bots/types.js";
 import type { BotChannelRunner, ChannelRunnerStatus } from "../contract.js";
 import { SEND_RETRY_DELAY_MS } from "../contract.js";
@@ -258,6 +259,7 @@ export class BotDingTalkRunner implements BotChannelRunner {
   }
 
   async sendText(text: string, to?: string): Promise<void> {
+    if (this.options.isLocked?.()) throw AppError.locked("Hub 当前已锁定，禁止钉钉出站发送");
     const trimmed = text.trim();
     if (!trimmed) return;
 
@@ -278,6 +280,7 @@ export class BotDingTalkRunner implements BotChannelRunner {
   }
 
   async sendFile(filePath: string, to?: string): Promise<void> {
+    if (this.options.isLocked?.()) throw AppError.locked("Hub 当前已锁定，禁止钉钉出站发送文件");
     const trimmedPath = filePath.trim();
     if (!trimmedPath) {
       throw new Error("钉钉 sendFile 的 filePath 不能为空");
@@ -635,6 +638,7 @@ export class BotDingTalkRunner implements BotChannelRunner {
     replyText: string,
     ctx: DingTalkConversationContext,
   ): Promise<void> {
+    if (this.options.isLocked?.()) throw AppError.locked("Hub 当前已锁定，禁止钉钉出站回复");
     const client = this.ensureClient();
     if (this.isSessionWebhookValid(ctx)) {
       try {
