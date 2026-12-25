@@ -25,6 +25,7 @@ import type {
   ActionItemStatus,
   ActionQueueCounts,
   BotRoleTier,
+  TableRowRef,
 } from "./types.js";
 
 const VALID_WORKSPACE_ID_RE = /^[a-zA-Z0-9_-]{1,64}$/;
@@ -69,6 +70,7 @@ export interface PushActionItemInput {
   subject: string;
   body: string;
   taskId?: string;
+  tableRef?: TableRowRef;
   quickReplies?: string[];
   starred?: boolean;
 }
@@ -267,6 +269,19 @@ export class ActionQueueStore {
         subject,
         body: typeof r.body === "string" ? r.body : "",
         ...(typeof r.taskId === "string" && r.taskId.trim() ? { taskId: r.taskId.trim() } : {}),
+        ...(r.tableRef &&
+        typeof r.tableRef === "object" &&
+        typeof r.tableRef.tableId === "string" &&
+        typeof r.tableRef.rowId === "string" &&
+        typeof r.tableRef.code === "string"
+          ? {
+              tableRef: {
+                tableId: r.tableRef.tableId,
+                rowId: r.tableRef.rowId,
+                code: r.tableRef.code,
+              },
+            }
+          : {}),
         ...(quickReplies && quickReplies.length > 0 ? { quickReplies } : {}),
         replies,
         createdAt: typeof r.createdAt === "string" && r.createdAt.trim() ? r.createdAt.trim() : this.nowFn().toISOString(),
@@ -445,6 +460,15 @@ export class ActionQueueStore {
       subject,
       body,
       ...(input.taskId?.trim() ? { taskId: input.taskId.trim() } : {}),
+      ...(input.tableRef
+        ? {
+            tableRef: {
+              tableId: input.tableRef.tableId,
+              rowId: input.tableRef.rowId,
+              code: input.tableRef.code,
+            },
+          }
+        : {}),
       ...(quickReplies && quickReplies.length > 0 ? { quickReplies } : {}),
       replies: [],
       createdAt: nowIso,

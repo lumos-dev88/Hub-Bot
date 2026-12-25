@@ -50,6 +50,8 @@ export interface ApiErrorEnvelope {
 | `LEASE_EVICTED` | `409` | 指定快筛热会话租约已被回收（`lru`/`ttl`/`released`/`over_budget`/`bot_stopped`/`workspace_deleted`），需省略 `leaseId` 新开槽位 |
 | `SCOUT_BATCH_NOT_FOUND` | `404` | 指定快筛批次 `batchId` 不存在 |
 | `ANNOUNCEMENT_NOT_FOUND` | `404` | 指定项目全局公告 `key` 不存在 |
+| `TABLE_NOT_FOUND` | `404` | 指定项目多维表格 `tableId` 不存在 |
+| `TABLE_ROW_NOT_FOUND` | `404` | 指定项目多维表格行 `rowId` 不存在 |
 | `BLACKBOARD_ENTRY_NOT_FOUND` | `404` | 指定共享黑板 `key` 不存在 |
 | `TOKEN_NOT_FOUND` | `404` | 待吊销的 DevTailor 设备 `tokenId` 不存在 |
 | `ROUTE_NOT_FOUND` | `404` | 请求的 HTTP 方法或 API 路径未注册 |
@@ -75,7 +77,16 @@ export interface ApiErrorEnvelope {
 | `GET /api/workspaces` | 必需 | 无 | `200` → `{ workspaces: WorkspaceSummary[] }`（含 `unreadActionCount`、`openTodoCount`、`scheduledTimerCount`） |
 | `POST /api/workspaces` | 必需 | `{ name: string, description?: string, rootDir?: string }` | `201` → `{ workspace: WorkspaceRecord }` |
 | `PATCH /api/workspaces/:workspaceId` | 必需 | `{ name?: string, description?: string, rootDir?: string }` | `200` → `{ workspace: WorkspaceRecord }` |
-| `DELETE /api/workspaces/:workspaceId` | 必需 | 无（非空或最后一个项目返回 `409 CONFLICT`；成功后级联清理该项目 `actions.json`、`announcements.json`、`todos/ws-<id>.json` 与 `scope=workspace` 定时任务，严禁触碰 `personal` 数据） | `200` → `{ deleted: true, workspaceId }` |
+| `DELETE /api/workspaces/:workspaceId` | 必需 | 无（非空或最后一个项目返回 `409 CONFLICT`；成功后级联清理该项目 `actions.json`、`announcements.json`、`tables.json`、`todos/ws-<id>.json` 与 `scope=workspace` 定时任务，严禁触碰 `personal` 数据） | `200` → `{ deleted: true, workspaceId }` |
+| `GET /api/workspaces/:workspaceId/tables` | 必需 | 无 | `200` → `{ workspaceId, tables: ProjectTableSummary[] }`（含 `rowCount` 与 4 语义态汇总 `statusCounts`） |
+| `PUT /api/workspaces/:workspaceId/tables/:tableId` | 必需 | `{ name, description?, codePrefix?, statusOptions?, columns?, defaultGroupBy? }`（每项目最多 5 表 / 12 自定义列，超限 `409 CONFLICT`；更新递增 `schemaVersion` 并保留历史行；锁态 `423 HUB_LOCKED`） | `200` → `{ table: ProjectTableSchema }` |
+| `DELETE /api/workspaces/:workspaceId/tables/:tableId` | 必需 | 无（仅 L0 REST 开放，MCP 永不暴露；锁态 `423 HUB_LOCKED`；不存在返回 `404 TABLE_NOT_FOUND`） | `200` → `{ deleted: true, workspaceId, tableId }` |
+| `GET /api/workspaces/:workspaceId/tables/:tableId/rows` | 必需 | Query: `?statusId=&semantic=&filterKey=&filterValue=&q=&groupBy=`（`groupBy` 支持 `status` 或任意 `single_select` 列 key） | `200` → `{ workspaceId, table, rows: ProjectTableRowView[], groups? }`（含实时聚合 `linkedTasksSummary`） |
+| `POST /api/workspaces/:workspaceId/tables/:tableId/rows` | 必需 | `{ title, description?, statusId?, cells?, ownerBotId?, ownerName?, blackboardRefs?, externalRef?, notifyReview? }`（每表上限 500 行超限 `409 CONFLICT`；`notifyReview=true` 且进入 `review` 语义态时自动推送 Action Queue 待验收卡片） | `201` → `{ table, row: ProjectTableRowView, created: true, actionItem? }` |
+| `GET /api/workspaces/:workspaceId/tables/:tableId/rows/:rowId` | 必需 | 无（不存在返回 `404 TABLE_ROW_NOT_FOUND`） | `200` → `{ workspaceId, table, row: ProjectTableRowView, linkedTasks }` |
+| `PATCH /api/workspaces/:workspaceId/tables/:tableId/rows/:rowId` | 必需 | 局部更新 `title`/`description`/`statusId`/`cells`（`null` 清空单元格）/`ownerBotId`/`ownerName`/`blackboardRefs`/`externalRef`/`notifyReview` | `200` → `{ table, row: ProjectTableRowView, created: false, actionItem? }` |
+| `POST /api/workspaces/:workspaceId/tables/:tableId/rows/:rowId/comments` | 必需 | `{ text: string (<=2000) }`（每行保留最新 100 条评论） | `201` → `{ table, row: ProjectTableRowView, comment: ProjectRowComment }` |
+| `DELETE /api/workspaces/:workspaceId/tables/:tableId/rows/:rowId` | 必需 | 无（仅 L0 REST 开放，MCP 永不暴露；不存在返回 `404 TABLE_ROW_NOT_FOUND`） | `200` → `{ deleted: true, workspaceId, tableId, rowId }` |
 | `GET /api/workspaces/:workspaceId/announcements` | 必需 | Query: `?includeExpired=true`（可选，默认仅返回未过期活跃公告） | `200` → `{ workspaceId, announcements: WorkspaceAnnouncementRecord[] }` |
 | `PUT /api/workspaces/:workspaceId/announcements/:key` | 必需 | `{ title: string (<=120), body: string (<=1500), pinnedForNewBots?: boolean, blackboardRefs?: string[], expiresAt?: string \| null, autoWake?: boolean }`（支持含 `/` 的 key；每项目活跃 `pinnedForNewBots` 最多 5 条、总活跃最多 20 条，超限 `409 CONFLICT`；锁态 `423 HUB_LOCKED`） | `200` → `{ announcement: WorkspaceAnnouncementRecord, wakeScheduledCount: number }` |
 | `DELETE /api/workspaces/:workspaceId/announcements/:key` | 必需 | 无（锁态 `423 HUB_LOCKED`，不存在返回 `404 ANNOUNCEMENT_NOT_FOUND`） | `200` → `{ deleted: true, workspaceId, key }` |

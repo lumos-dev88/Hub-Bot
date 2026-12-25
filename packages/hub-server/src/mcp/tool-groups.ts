@@ -9,6 +9,8 @@
  *   - `hub-schedule` (always mounted): `schedule_reminder`, `list_reminders`, `cancel_reminder`
  *   - `hub-inbox` (always mounted): `push_action_item`, `list_action_items`
  *   - `hub-todos` (always mounted): `create_todo`, `list_todos`, `update_todo`
+ *   - `hub-tables` (always mounted, role-tiered): `list_tables`, `query_rows`, `get_row` (all tiers);
+ *       `define_table_schema`, `upsert_row`, `comment_row` (L1 `leader` only; physical deletes never exposed in MCP)
  *   - `hub-scout` (conditionally mounted when `scout.isConfigured()`): `scout_run`, `scout_status`, `scout_release`, `scout_result`
  *   - `devtailor` (mounted when Bot has >= 1 paired DevTailor device): all 19 browser tools
  *   - `wechat` (mounted when Bot has a bound WeChat account): `wechat_send_file`, `wechat_send_voice`
@@ -73,6 +75,7 @@ export type BotToolGroupId =
   | "hub-schedule"
   | "hub-inbox"
   | "hub-todos"
+  | "hub-tables"
   | "hub-scout"
   | BotChannelType;
 
@@ -194,6 +197,14 @@ const CREATE_TEAM_TASK_ZOD = defineZodMcpTool({
     title: requiredTrimmedString("title").describe("任务标题"),
     description: z.string().optional().describe("具体任务说明与上下文文件路径"),
     acceptance: z.string().optional().describe("验收条件或测试命令"),
+    tableRef: z
+      .object({
+        tableId: requiredTrimmedString("tableRef.tableId").describe("关联的项目多维表格 ID"),
+        rowId: requiredTrimmedString("tableRef.rowId").describe("关联的表格行 ID"),
+        code: requiredTrimmedString("tableRef.code").describe("关联的表格行编号（如 HUB-1）"),
+      })
+      .optional()
+      .describe("可选：关联到项目多维表格的指定行（将自动实时汇总到行 linkedTasksSummary）"),
     assignee: requiredTrimmedString("assignee").describe("执行人 Bot ID 或精确名称（L2 负责人仅限派给本组直属员工）"),
     parentTaskId: z.string().optional().describe("可选：父任务 ID"),
     guidedDirs: z.array(z.string()).optional().describe("可选：引导聚焦的文件夹列表"),
@@ -468,6 +479,135 @@ const SCOUT_RESULT_ZOD = defineZodMcpTool({
   }),
 });
 
+const PROJECT_STATUS_SEMANTIC_SCHEMA = z.enum(["todo", "active", "review", "done"] as const);
+const PROJECT_OPTION_TONE_SCHEMA = z.enum(["neutral", "blue", "orange", "red"] as const);
+const PROJECT_COLUMN_TYPE_SCHEMA = z.enum([
+  "single_select",
+  "multi_select",
+  "text",
+  "number",
+  "date",
+  "url_or_ref",
+] as const);
+
+const LIST_TABLES_ZOD = defineZodMcpTool({
+  name: "list_tables",
+  description: "只读列出当前隔离项目下的所有内置多维表格及其行数与 4 语义状态（todo / active / review / done）统计。",
+  schema: z.object({}),
+});
+
+const QUERY_ROWS_ZOD = defineZodMcpTool({
+  name: "query_rows",
+  description:
+    "只读查询当前项目指定多维表格的行记录（含实时聚合的 linkedTasksSummary），支持按状态、语义态、自定义列筛选、关键词搜索及按 status / single_select 列分组。",
+  schema: z.object({
+    tableId: requiredTrimmedString("tableId").describe("目标多维表格 ID"),
+    statusId: z.string().optional().describe("可选：按精确状态 ID 过滤"),
+    semantic: PROJECT_STATUS_SEMANTIC_SCHEMA.optional().describe("可选：按语义态过滤（todo | active | review | done）"),
+    filterKey: z.string().optional().describe("可选：按自定义列 key 或 ownerBotId/status 过滤"),
+    filterValue: z.string().optional().describe("可选：与 filterKey 搭配的匹配值"),
+    q: z.string().optional().describe("可选：按编号、标题、描述或单元格内容模糊搜索"),
+    groupBy: z.string().optional().describe("可选：按 'status' 或任意 single_select 列 key 分组返回 groups"),
+  }),
+});
+
+const GET_ROW_ZOD = defineZodMcpTool({
+  name: "get_row",
+  description: "只读获取当前项目多维表格指定行的完整详情、评论记录及实时关联的 swarm-tasks 列表。",
+  schema: z.object({
+    tableId: requiredTrimmedString("tableId").describe("目标多维表格 ID"),
+    rowId: requiredTrimmedString("rowId").describe("目标行 ID"),
+  }),
+});
+
+const DEFINE_TABLE_SCHEMA_ZOD = defineZodMcpTool({
+  name: "define_table_schema",
+  description:
+    "【仅 L1 领导人 leader 专属】在当前项目下创建或演进多维表格 Schema（每项目最多 5 张表、每表最多 12 自定义列；更新自动递增 schemaVersion 并安全保留历史行数据）。",
+  schema: z.object({
+    tableId: requiredTrimmedString("tableId").describe("表格唯一 ID（^[a-zA-Z0-9_-]{1,48}$）"),
+    name: requiredTrimmedString("name").describe("表格名称（最多 60 字符）"),
+    description: z.string().nullable().optional().describe("可选：表格用途简介（最多 300 字符）"),
+    codePrefix: z.string().optional().describe("可选：行编号前缀（^[A-Z][A-Z0-9]{0,7}$，默认 ITEM）"),
+    statusOptions: z
+      .array(
+        z.object({
+          id: requiredTrimmedString("statusOption.id"),
+          label: requiredTrimmedString("statusOption.label"),
+          semantic: PROJECT_STATUS_SEMANTIC_SCHEMA,
+          tone: PROJECT_OPTION_TONE_SCHEMA.optional(),
+        }),
+      )
+      .optional()
+      .describe("可选：2..12 个状态选项，必须覆盖至少 1 个 todo 与 1 个 done 语义态"),
+    columns: z
+      .array(
+        z.object({
+          key: requiredTrimmedString("column.key"),
+          label: requiredTrimmedString("column.label"),
+          type: PROJECT_COLUMN_TYPE_SCHEMA,
+          options: z
+            .array(
+              z.object({
+                id: requiredTrimmedString("option.id"),
+                label: requiredTrimmedString("option.label"),
+                tone: PROJECT_OPTION_TONE_SCHEMA.optional(),
+              }),
+            )
+            .optional(),
+          required: z.boolean().optional(),
+          width: z.number().finite().optional(),
+        }),
+      )
+      .optional()
+      .describe("可选：最多 12 个自定义列（6 种类型：single_select / multi_select / text / number / date / url_or_ref）"),
+    defaultGroupBy: z.string().nullable().optional().describe("可选：默认分组列（'status' 或某 single_select 列 key）"),
+  }),
+});
+
+const UPSERT_ROW_ZOD = defineZodMcpTool({
+  name: "upsert_row",
+  description:
+    "【仅 L1 领导人 leader 专属】在当前项目多维表格中新增（省略 rowId）或局部更新（提供 rowId）一行记录；当行进入 review 语义态且显式传 notifyReview=true 时自动推送至 L0「待我处理」Action Queue。",
+  schema: z.object({
+    tableId: requiredTrimmedString("tableId").describe("目标多维表格 ID"),
+    rowId: z.string().optional().describe("可选：传入则更新已有行，省略则新建行并自动分配递增编号"),
+    title: z.string().optional().describe("行标题（新建必填，最多 160 字符）"),
+    description: z.string().nullable().optional().describe("可选：详细说明（最多 4000 字符，传 null 清空）"),
+    statusId: z.string().optional().describe("可选：状态选项 ID（须属于当前表的 statusOptions）"),
+    cells: z
+      .record(z.string(), z.union([z.string(), z.number().finite(), z.array(z.string()), z.null()]))
+      .optional()
+      .describe("可选：按列 Schema 严格校验的自定义单元格键值（传 null 清空该单元格）"),
+    ownerBotId: z.string().nullable().optional().describe("可选：负责 Bot ID"),
+    ownerName: z.string().nullable().optional().describe("可选：负责人显示名"),
+    blackboardRefs: z.array(z.string()).nullable().optional().describe("可选：关联的黑板文档 key 列表"),
+    externalRef: z
+      .object({
+        provider: requiredTrimmedString("externalRef.provider"),
+        id: requiredTrimmedString("externalRef.id"),
+        url: z.string().optional(),
+      })
+      .nullable()
+      .optional()
+      .describe("可选：外部引用（如 GitHub Issue / PR / 飞书文档）"),
+    notifyReview: z
+      .boolean()
+      .optional()
+      .describe("可选：当行状态处于 review 语义态时自动向「待我处理」推一条待验收卡片（默认 false）"),
+  }),
+});
+
+const COMMENT_ROW_ZOD = defineZodMcpTool({
+  name: "comment_row",
+  description: "【仅 L1 领导人 leader 专属】在当前项目多维表格指定行追加一条留痕评论（每行保留最新 100 条）。",
+  schema: z.object({
+    tableId: requiredTrimmedString("tableId").describe("目标多维表格 ID"),
+    rowId: requiredTrimmedString("rowId").describe("目标行 ID"),
+    text: requiredTrimmedString("text").describe("评论内容（最多 2000 字符）"),
+  }),
+});
+
 // Export generated tool definitions for external consumers / tests
 export const SEND_CHANNEL_REPLY_TOOL: BotMcpToolDefinition = SEND_CHANNEL_REPLY_ZOD.definition;
 export const GET_CHAT_HISTORY_TOOL: BotMcpToolDefinition = GET_CHAT_HISTORY_ZOD.definition;
@@ -498,6 +638,12 @@ export const SCOUT_RUN_TOOL: BotMcpToolDefinition = SCOUT_RUN_ZOD.definition;
 export const SCOUT_STATUS_TOOL: BotMcpToolDefinition = SCOUT_STATUS_ZOD.definition;
 export const SCOUT_RELEASE_TOOL: BotMcpToolDefinition = SCOUT_RELEASE_ZOD.definition;
 export const SCOUT_RESULT_TOOL: BotMcpToolDefinition = SCOUT_RESULT_ZOD.definition;
+export const LIST_TABLES_TOOL: BotMcpToolDefinition = LIST_TABLES_ZOD.definition;
+export const QUERY_ROWS_TOOL: BotMcpToolDefinition = QUERY_ROWS_ZOD.definition;
+export const GET_ROW_TOOL: BotMcpToolDefinition = GET_ROW_ZOD.definition;
+export const DEFINE_TABLE_SCHEMA_TOOL: BotMcpToolDefinition = DEFINE_TABLE_SCHEMA_ZOD.definition;
+export const UPSERT_ROW_TOOL: BotMcpToolDefinition = UPSERT_ROW_ZOD.definition;
+export const COMMENT_ROW_TOOL: BotMcpToolDefinition = COMMENT_ROW_ZOD.definition;
 
 function cleanDirList(dirs?: string[]): string[] | undefined {
   if (!dirs) return undefined;
@@ -784,6 +930,7 @@ const HUB_SWARM_MAILBOX_GROUP: BotToolGroup = {
           title: parsed.data.title,
           description: parsed.data.description,
           acceptance: parsed.data.acceptance,
+          tableRef: parsed.data.tableRef,
           assignee: parsed.data.assignee,
           parentTaskId: parsed.data.parentTaskId,
           guidedDirs: cleanDirList(parsed.data.guidedDirs),
@@ -1599,6 +1746,182 @@ const HUB_SCOUT_GROUP: BotToolGroup = {
   },
 };
 
+const HUB_TABLES_GROUP: BotToolGroup = {
+  id: "hub-tables",
+  label: "项目内置 AI 可定义多维表格引擎",
+  alwaysEnabled: true,
+  listTools: (ctx) => {
+    const self = ctx.manager.store.getBot(ctx.botId);
+    const tier: BotRoleTier = self?.tier ?? "worker";
+    const readOnlyTools = [LIST_TABLES_TOOL, QUERY_ROWS_TOOL, GET_ROW_TOOL];
+    if (tier === "leader") {
+      return [...readOnlyTools, DEFINE_TABLE_SCHEMA_TOOL, UPSERT_ROW_TOOL, COMMENT_ROW_TOOL];
+    }
+    return readOnlyTools;
+  },
+  async callTool(ctx, name, args) {
+    const tableToolNames = new Set([
+      "list_tables",
+      "query_rows",
+      "get_row",
+      "define_table_schema",
+      "upsert_row",
+      "comment_row",
+    ]);
+    if (!tableToolNames.has(name)) {
+      return null;
+    }
+
+    const lockedCheck = ctx.isHubLocked ?? isLocked;
+    const selfBot = ctx.manager.store.getBot(ctx.botId);
+    if (!selfBot) {
+      return {
+        isError: true,
+        content: [{ type: "text", text: `多维表格操作失败: Bot 不存在 (${ctx.botId})` }],
+      };
+    }
+    const workspaceId = selfBot.workspaceId;
+
+    const formatErr = (prefix: string, err: unknown): BotMcpToolCallResult => {
+      if (err instanceof AppError) {
+        return {
+          isError: true,
+          content: [{ type: "text", text: `${prefix}: [${err.status} ${err.code}] ${err.message}` }],
+        };
+      }
+      return {
+        isError: true,
+        content: [{ type: "text", text: `${prefix}: ${err instanceof Error ? err.message : String(err)}` }],
+      };
+    };
+
+    if (name === "list_tables") {
+      const parsed = LIST_TABLES_ZOD.parseArgs(args);
+      if (!parsed.ok) return parsed.error;
+      try {
+        const tables = ctx.manager.tables.listTables(workspaceId);
+        return { content: [{ type: "text", text: JSON.stringify({ workspaceId, tables }, null, 2) }] };
+      } catch (err) {
+        return formatErr("查询项目多维表格列表失败", err);
+      }
+    }
+
+    if (name === "query_rows") {
+      const parsed = QUERY_ROWS_ZOD.parseArgs(args);
+      if (!parsed.ok) return parsed.error;
+      try {
+        const result = ctx.manager.queryProjectTableRows(workspaceId, parsed.data.tableId, {
+          statusId: parsed.data.statusId,
+          semantic: parsed.data.semantic,
+          filterKey: parsed.data.filterKey,
+          filterValue: parsed.data.filterValue,
+          q: parsed.data.q,
+          groupBy: parsed.data.groupBy,
+        });
+        return { content: [{ type: "text", text: JSON.stringify({ workspaceId, ...result }, null, 2) }] };
+      } catch (err) {
+        return formatErr("查询表格行失败", err);
+      }
+    }
+
+    if (name === "get_row") {
+      const parsed = GET_ROW_ZOD.parseArgs(args);
+      if (!parsed.ok) return parsed.error;
+      try {
+        const detail = ctx.manager.getProjectTableRowDetail(workspaceId, parsed.data.tableId, parsed.data.rowId);
+        return { content: [{ type: "text", text: JSON.stringify({ workspaceId, ...detail }, null, 2) }] };
+      } catch (err) {
+        return formatErr("获取表格行详情失败", err);
+      }
+    }
+
+    // Write operations: strictly locked-guarded & L1 leader only
+    if (lockedCheck()) {
+      return {
+        isError: true,
+        content: [{ type: "text", text: "多维表格写入失败: [423 HUB_LOCKED] Hub 已锁定，禁止修改项目多维表格" }],
+      };
+    }
+    if (selfBot.tier !== "leader") {
+      return {
+        isError: true,
+        content: [
+          {
+            type: "text",
+            text: "多维表格写入失败: [403 FORBIDDEN] 仅 L1 领导人（leader）可定义表结构、增改行或发表评论",
+          },
+        ],
+      };
+    }
+
+    if (name === "define_table_schema") {
+      const parsed = DEFINE_TABLE_SCHEMA_ZOD.parseArgs(args);
+      if (!parsed.ok) return parsed.error;
+      try {
+        const table = ctx.manager.defineProjectTableSchema(
+          workspaceId,
+          {
+            id: parsed.data.tableId,
+            name: parsed.data.name,
+            description: parsed.data.description,
+            codePrefix: parsed.data.codePrefix,
+            statusOptions: parsed.data.statusOptions,
+            columns: parsed.data.columns,
+            defaultGroupBy: parsed.data.defaultGroupBy,
+          },
+          ctx.botId,
+        );
+        return { content: [{ type: "text", text: JSON.stringify({ table }, null, 2) }] };
+      } catch (err) {
+        return formatErr("定义项目多维表格 Schema 失败", err);
+      }
+    }
+
+    if (name === "upsert_row") {
+      const parsed = UPSERT_ROW_ZOD.parseArgs(args);
+      if (!parsed.ok) return parsed.error;
+      try {
+        const res = ctx.manager.upsertProjectTableRow(
+          workspaceId,
+          parsed.data.tableId,
+          {
+            rowId: parsed.data.rowId,
+            title: parsed.data.title,
+            description: parsed.data.description,
+            statusId: parsed.data.statusId,
+            cells: parsed.data.cells,
+            ownerBotId: parsed.data.ownerBotId,
+            ownerName: parsed.data.ownerName,
+            blackboardRefs: parsed.data.blackboardRefs,
+            externalRef: parsed.data.externalRef,
+            notifyReview: parsed.data.notifyReview,
+          },
+          ctx.botId,
+        );
+        return { content: [{ type: "text", text: JSON.stringify(res, null, 2) }] };
+      } catch (err) {
+        return formatErr("写入表格行失败", err);
+      }
+    }
+
+    // comment_row
+    const parsed = COMMENT_ROW_ZOD.parseArgs(args);
+    if (!parsed.ok) return parsed.error;
+    try {
+      const res = ctx.manager.commentProjectTableRow(
+        workspaceId,
+        parsed.data.tableId,
+        parsed.data.rowId,
+        parsed.data.text,
+        ctx.botId,
+      );
+      return { content: [{ type: "text", text: JSON.stringify(res, null, 2) }] };
+    } catch (err) {
+      return formatErr("追加表格行评论失败", err);
+    }
+  },
+};
+
 export const BOT_TOOL_GROUPS: readonly BotToolGroup[] = [
   HUB_CORE_GROUP,
   HUB_COLLAB_GROUP,
@@ -1606,6 +1929,7 @@ export const BOT_TOOL_GROUPS: readonly BotToolGroup[] = [
   HUB_SCHEDULE_GROUP,
   HUB_INBOX_GROUP,
   HUB_TODOS_GROUP,
+  HUB_TABLES_GROUP,
   HUB_SCOUT_GROUP,
   DEVTAILOR_GROUP,
   WECHAT_GROUP,

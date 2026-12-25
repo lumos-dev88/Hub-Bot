@@ -124,6 +124,7 @@ export interface ActionItemRecord {
   subject: string;
   body: string;
   taskId?: string;
+  tableRef?: TableRowRef;
   quickReplies?: string[];
   replies: ActionItemReply[];
   createdAt: string;
@@ -230,7 +231,133 @@ export type HubGlobalEvent =
       ts: string;
       workspaceId: string;
       reason: "created" | "updated" | "deleted";
+    }
+  | {
+      type: "table_updated";
+      ts: string;
+      workspaceId: string;
+      tableId: string;
+      rowId?: string;
+      reason:
+        | "schema_updated"
+        | "table_deleted"
+        | "row_created"
+        | "row_updated"
+        | "row_commented"
+        | "row_deleted";
     };
+
+export interface TableRowRef {
+  tableId: string;
+  rowId: string;
+  code: string;
+}
+
+export type ProjectStatusSemantic = "todo" | "active" | "review" | "done";
+
+export type ProjectOptionTone = "neutral" | "blue" | "orange" | "red";
+
+export type ProjectColumnType =
+  | "single_select"
+  | "multi_select"
+  | "text"
+  | "number"
+  | "date"
+  | "url_or_ref";
+
+export interface ProjectStatusOption {
+  id: string;
+  label: string;
+  semantic: ProjectStatusSemantic;
+  tone?: ProjectOptionTone;
+}
+
+export interface ProjectColumnOption {
+  id: string;
+  label: string;
+  tone?: ProjectOptionTone;
+}
+
+export interface ProjectTableColumn {
+  key: string;
+  label: string;
+  type: ProjectColumnType;
+  options?: ProjectColumnOption[];
+  required?: boolean;
+  width?: number;
+}
+
+export interface ProjectTableSchema {
+  id: string;
+  workspaceId: string;
+  name: string;
+  description?: string;
+  codePrefix: string;
+  nextSeq: number;
+  schemaVersion: number;
+  statusOptions: ProjectStatusOption[];
+  columns: ProjectTableColumn[];
+  defaultGroupBy?: string;
+  createdByBotId: string;
+  createdByName: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ProjectRowComment {
+  id: string;
+  authorBotId: string;
+  authorName: string;
+  text: string;
+  createdAt: string;
+}
+
+export interface ProjectRowExternalRef {
+  provider: string;
+  id: string;
+  url?: string;
+}
+
+export interface ProjectTableRow {
+  id: string;
+  tableId: string;
+  workspaceId: string;
+  code: string;
+  title: string;
+  description?: string;
+  statusId: string;
+  cells: Record<string, string | string[] | number>;
+  ownerBotId?: string;
+  ownerName?: string;
+  blackboardRefs?: string[];
+  externalRef?: ProjectRowExternalRef;
+  comments: ProjectRowComment[];
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface LinkedTasksRollup {
+  total: number;
+  pending: number;
+  inProgress: number;
+  review: number;
+  completed: number;
+  blocked: number;
+}
+
+export interface ProjectTableRowView extends ProjectTableRow {
+  statusSemantic: ProjectStatusSemantic;
+  statusLabel: string;
+  linkedTasksSummary: LinkedTasksRollup;
+}
+
+export type TaskInterruptionReason =
+  | "adapter_error"
+  | "upstream_error_text"
+  | "silent_exit"
+  | "bot_paused"
+  | "orphaned_idle"
+  | "turn_stalled";
 
 export interface SwarmTaskRecord {
   id: string;
@@ -238,6 +365,7 @@ export interface SwarmTaskRecord {
   title: string;
   description: string;
   acceptance?: string;
+  tableRef?: TableRowRef;
   status: SwarmTaskStatus;
   creatorBotId: string;
   creatorBotName: string;
@@ -247,6 +375,11 @@ export interface SwarmTaskRecord {
   guidedDirs?: string[];
   resultSummary?: string;
   wakeHopsUsed: number;
+  autoRetryCount?: number;
+  lastFailureReason?: TaskInterruptionReason;
+  lastFailureMessage?: string;
+  lastAlertedAt?: string;
+  lastAlertReason?: TaskInterruptionReason;
   createdAt: string;
   updatedAt: string;
 }

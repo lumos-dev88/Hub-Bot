@@ -118,6 +118,13 @@ const CreateTaskBodySchema = z.object({
   title: requiredTrimmedString("任务标题"),
   description: optString("description"),
   acceptance: optString("acceptance"),
+  tableRef: z
+    .object({
+      tableId: requiredTrimmedString("tableRef.tableId"),
+      rowId: requiredTrimmedString("tableRef.rowId"),
+      code: requiredTrimmedString("tableRef.code"),
+    })
+    .optional(),
   assignee: requiredTrimmedString("任务执行人"),
   parentTaskId: optString("parentTaskId"),
   guidedDirs: optStringArray("guidedDirs"),
@@ -327,6 +334,7 @@ export async function handleBotRoutes(
           title: body.title,
           description: body.description,
           acceptance: body.acceptance,
+          tableRef: body.tableRef,
           assignee: body.assignee,
           parentTaskId: body.parentTaskId,
           guidedDirs: body.guidedDirs,

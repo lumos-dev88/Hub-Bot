@@ -1577,4 +1577,186 @@ describe("workspace CLI subcommands (actions / todos / reminders / quiet-hours) 
     expect(errCode).toBe(1);
     expect(errLines.at(-1)).toContain("[WORKSPACE_NOT_FOUND] 顶层项目不存在: ws-missing (requestId=req_ann_404)");
   });
+
+  test("hub-bot tables [--workspace] [--table] [--group-by] [--json] queries table list & grouped rows and surfaces ApiEnvelope errors", async () => {
+    expect(
+      parseCliArgs(["tables", "--workspace", "ws-1", "--table", "roadmap", "--group-by=priority", "--json"]),
+    ).toMatchObject({
+      command: "tables",
+      workspace: "ws-1",
+      table: "roadmap",
+      groupBy: "priority",
+      json: true,
+      unknownFlags: [],
+    });
+
+    const fakeHubDir = path.join(sandboxRoot, "hub-tables-cli");
+    fs.mkdirSync(fakeHubDir, { recursive: true, mode: 0o700 });
+    fs.writeFileSync(path.join(fakeHubDir, "api-token"), "tbl-cli-tok", { mode: 0o600 });
+
+    const seenUrls: string[] = [];
+    const mockFetch: FetchLike = async (input, init) => {
+      const url = String(input);
+      seenUrls.push(url);
+      const headers = (init?.headers ?? {}) as Record<string, string>;
+      expect(headers.Authorization).toBe("Bearer tbl-cli-tok");
+
+      if (url.endsWith("/api/workspaces/ws-default/tables")) {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            data: {
+              workspaceId: "ws-default",
+              tables: [
+                {
+                  table: {
+                    id: "roadmap",
+                    workspaceId: "ws-default",
+                    name: "迭代需求排期表",
+                    description: "L0 与 L1 共用规划表",
+                    codePrefix: "HUB",
+                    nextSeq: 3,
+                    schemaVersion: 2,
+                    statusOptions: [],
+                    columns: [{ key: "priority", label: "优先级", type: "single_select" }],
+                    defaultGroupBy: "status",
+                    createdAt: "2026-12-25T06:00:00.000Z",
+                    updatedAt: "2026-12-25T06:10:00.000Z",
+                  },
+                  rowCount: 2,
+                  statusCounts: { todo: 1, active: 0, review: 1, done: 0 },
+                },
+              ],
+            },
+            requestId: "req_tbl_list",
+          }),
+          { status: 200 },
+        );
+      }
+
+      if (url.includes("/api/workspaces/ws-1/tables/roadmap/rows")) {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            data: {
+              workspaceId: "ws-1",
+              table: {
+                id: "roadmap",
+                workspaceId: "ws-1",
+                name: "迭代需求排期表",
+                codePrefix: "HUB",
+                nextSeq: 2,
+                schemaVersion: 1,
+                statusOptions: [],
+                columns: [],
+                createdAt: "2026-12-25T06:00:00.000Z",
+                updatedAt: "2026-12-25T06:00:00.000Z",
+              },
+              rows: [
+                {
+                  id: "row-1",
+                  tableId: "roadmap",
+                  workspaceId: "ws-1",
+                  code: "HUB-1",
+                  title: "落地多维表格引擎",
+                  statusId: "review",
+                  statusSemantic: "review",
+                  statusLabel: "待我验收",
+                  cells: { priority: "p0" },
+                  ownerName: "hub后端",
+                  linkedTasksSummary: {
+                    total: 2,
+                    pending: 0,
+                    inProgress: 1,
+                    review: 0,
+                    completed: 1,
+                    blocked: 0,
+                  },
+                  updatedAt: "2026-12-25T06:20:00.000Z",
+                },
+              ],
+              groups: [
+                {
+                  key: "p0",
+                  label: "P0 紧急",
+                  tone: "red",
+                  count: 1,
+                  rows: [
+                    {
+                      id: "row-1",
+                      tableId: "roadmap",
+                      workspaceId: "ws-1",
+                      code: "HUB-1",
+                      title: "落地多维表格引擎",
+                      statusId: "review",
+                      statusSemantic: "review",
+                      statusLabel: "待我验收",
+                      cells: { priority: "p0" },
+                      ownerName: "hub后端",
+                      linkedTasksSummary: {
+                        total: 2,
+                        pending: 0,
+                        inProgress: 1,
+                        review: 0,
+                        completed: 1,
+                        blocked: 0,
+                      },
+                      updatedAt: "2026-12-25T06:20:00.000Z",
+                    },
+                  ],
+                },
+              ],
+            },
+            requestId: "req_tbl_rows",
+          }),
+          { status: 200 },
+        );
+      }
+
+      return new Response(
+        JSON.stringify({
+          ok: false,
+          error: { code: "TABLE_NOT_FOUND", message: "项目多维表格不存在: missing" },
+          requestId: "req_tbl_404",
+        }),
+        { status: 404 },
+      );
+    };
+
+    const outLines: string[] = [];
+    const errLines: string[] = [];
+    const deps = {
+      env: { HUB_BOT_DIR: fakeHubDir, HUB_BOT_URL: "http://127.0.0.1:9900" },
+      fetchImpl: mockFetch,
+      stdout: (m: string) => outLines.push(m),
+      stderr: (m: string) => errLines.push(m),
+    };
+
+    // 1. Table list
+    expect(await runCli(["tables"], deps)).toBe(0);
+    expect(seenUrls[0]).toBe("http://127.0.0.1:9900/api/workspaces/ws-default/tables");
+    expect(outLines.at(-1)).toContain("项目多维表格列表 (项目: ws-default)");
+    expect(outLines.at(-1)).toContain("迭代需求排期表 [roadmap]");
+    expect(outLines.at(-1)).toContain("待排期:1 | 进行中:0 | 待验收:1 | 已完成:0");
+
+    // 2. Grouped rows
+    expect(await runCli(["tables", "--workspace", "ws-1", "--table", "roadmap", "--group-by", "priority"], deps)).toBe(0);
+    expect(seenUrls[1]).toBe("http://127.0.0.1:9900/api/workspaces/ws-1/tables/roadmap/rows?groupBy=priority");
+    expect(outLines.at(-1)).toContain("[P0 紧急] (1)");
+    expect(outLines.at(-1)).toContain("[HUB-1] (待我验收) 落地多维表格引擎");
+    expect(outLines.at(-1)).toContain("任务:1/2");
+
+    // 3. --json output
+    expect(await runCli(["tables", "--workspace", "ws-1", "--table", "roadmap", "--json"], deps)).toBe(0);
+    const jsonData = JSON.parse(outLines.at(-1)!);
+    expect(jsonData.rows[0].code).toBe("HUB-1");
+
+    // 4. --group-by without --table rejected cleanly
+    expect(await runCli(["tables", "--group-by", "status"], deps)).toBe(1);
+    expect(errLines.at(-1)).toContain("--table");
+
+    // 5. 404 TABLE_NOT_FOUND surfaces formatted error envelope
+    expect(await runCli(["tables", "--table", "missing"], deps)).toBe(1);
+    expect(errLines.at(-1)).toContain("[TABLE_NOT_FOUND] 项目多维表格不存在: missing (requestId=req_tbl_404)");
+  });
 });

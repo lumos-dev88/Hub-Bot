@@ -31,11 +31,29 @@ import { BotFeishuRunner } from "../channels/feishu/index.js";
 import { consumePendingPostRestartHook } from "./hub-restart.js";
 import { ActionQueueStore, type ActionReplyWakeResult } from "./action-queue.js";
 import { WorkspaceAnnouncementStore } from "./announcements.js";
+import {
+  ProjectTableStore,
+  type DefineTableSchemaInput,
+  type ProjectTableGroup,
+  type QueryTableRowsOptions,
+  type UpsertTableRowInput,
+} from "./project-tables.js";
 import { BotStore, type ActivePairCode } from "./store.js";
 import { QuietHoursStore } from "./quiet-hours.js";
 import { ScoutService } from "./scout.js";
 import type { ScoutBatchSnapshot } from "./scout-pool.js";
 import type { ScoutFetchLike } from "./scout-runner.js";
+import {
+  buildTaskAutoRetryPrompt,
+  buildTaskInterruptionAlertBody,
+  classifyUpstreamErrorText,
+  describeInterruptionReason,
+  isRetryableAdapterError,
+  resolveTaskWatchdogConfig,
+  shouldSuppressWatchdogAlert,
+  type ResolvedTaskWatchdogConfig,
+  type TaskWatchdogOptions,
+} from "./task-watchdog.js";
 import { TimerScheduler, type TimerSchedulerOptions } from "./timers.js";
 import { TodoStore } from "./todos.js";
 import type {
@@ -59,12 +77,19 @@ import type {
   BotRuntimeView,
   BotStreamEvent,
   HubGlobalEvent,
+  LinkedTasksRollup,
   MailboxMessageKind,
   NormalizedAgentEvent,
+  ProjectRowComment,
+  ProjectTableRow,
+  ProjectTableRowView,
+  ProjectTableSchema,
   PromptResult,
   ScheduledTimerRecord,
   SwarmTaskRecord,
   SwarmTaskStatus,
+  TableRowRef,
+  TaskInterruptionReason,
   WorkspaceAnnouncementRecord,
   WorkspaceDraftInput,
   WorkspaceRecord,
@@ -112,6 +137,7 @@ export interface CreateTeamTaskInput {
   title: string;
   description?: string;
   acceptance?: string;
+  tableRef?: TableRowRef;
   assignee: string;
   parentTaskId?: string;
   guidedDirs?: string[];
@@ -324,10 +350,27 @@ interface ActiveChannelTurn {
   statusLabel?: string;
   callChain: string[];
   mailHopCount: number;
+  startedAt: number;
+  lastActivityAt: number;
+  trackedTaskIds: Set<string>;
+  sentMailRecipients: Set<string>;
+  sentMailTaskIds: Set<string>;
+  delegatedParentTaskIds: Set<string>;
   streamText: string;
   reasoningText: string;
   tools: BotMessageToolCall[];
   pendingTools: Map<string, PendingTurnTool>;
+}
+
+interface TurnSettlementSummary {
+  outcome: "ok" | "error" | "shutdown";
+  finalText: string;
+  errorMessage?: string;
+  durationMs: number;
+  toolCount: number;
+  sentMailRecipients: Set<string>;
+  sentMailTaskIds: Set<string>;
+  delegatedParentTaskIds: Set<string>;
 }
 
 interface ActiveDirectoryLease {
@@ -395,6 +438,7 @@ export class BotRuntimeManager {
   readonly actions: ActionQueueStore;
   readonly todos: TodoStore;
   readonly announcements: WorkspaceAnnouncementStore;
+  readonly tables: ProjectTableStore;
   private readonly slots = new Map<string, BotSlot>();
   private readonly eventListeners = new Map<string, Set<(ev: BotStreamEvent) => void>>();
   private readonly globalEventListeners = new Set<(ev: HubGlobalEvent) => void>();
@@ -405,6 +449,8 @@ export class BotRuntimeManager {
   private readonly pendingMailboxWakes = new Set<string>();
   private readonly pendingAnnouncementWakes = new Set<string>();
   private readonly mailboxWakePromises = new Set<Promise<void>>();
+  private readonly pendingTaskRetryTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  private readonly taskWatchdogConfig: ResolvedTaskWatchdogConfig;
   private readonly maxAutoWakeHops: number;
   private readonly maxStaffBots: number;
   private readonly createAdapter: AdapterFactory;
@@ -427,6 +473,7 @@ export class BotRuntimeManager {
     sendWechatText?: typeof sendText;
     isHubLocked?: () => boolean;
     timerOptions?: Partial<Pick<TimerSchedulerOptions, "tickIntervalMs" | "expiryWindowMs" | "now">>;
+    taskWatchdogOptions?: TaskWatchdogOptions;
     scoutFetchImpl?: ScoutFetchLike;
     scoutCoalesceMs?: number;
     scoutDisableRg?: boolean;
@@ -444,6 +491,7 @@ export class BotRuntimeManager {
     this.isHubLockedFn = opts?.isHubLocked ?? isLocked;
     this.maxAutoWakeHops = Math.max(1, opts?.maxAutoWakeHops ?? DEFAULT_MAX_AUTO_WAKE_HOPS);
     this.maxStaffBots = Math.max(2, opts?.maxStaffBots ?? DEFAULT_MAX_STAFF_BOTS);
+    this.taskWatchdogConfig = resolveTaskWatchdogConfig(opts?.taskWatchdogOptions);
     this.baseLogger = createLogger({ module: "bots" });
     this.customLog = opts?.log;
     this.customLogError = opts?.logError;
@@ -453,6 +501,21 @@ export class BotRuntimeManager {
       hubDir: this.store.hubDir,
       now: () => this.nowFn(),
       hasWorkspace: (workspaceId) => Boolean(this.store.getWorkspace(workspaceId)),
+    });
+    this.tables = new ProjectTableStore({
+      hubDir: this.store.hubDir,
+      now: () => this.nowFn(),
+      hasWorkspace: (workspaceId) => Boolean(this.store.getWorkspace(workspaceId)),
+      onEvent: (ev) => {
+        this.emitGlobalEvent({
+          type: "table_updated",
+          ts: this.nowFn().toISOString(),
+          workspaceId: ev.workspaceId,
+          tableId: ev.tableId,
+          ...(ev.rowId ? { rowId: ev.rowId } : {}),
+          reason: ev.reason,
+        });
+      },
     });
     this.scout = new ScoutService({
       hubDir: this.store.hubDir,
@@ -472,6 +535,7 @@ export class BotRuntimeManager {
       getQuietHours: () => this.quietHours.getConfig(),
       onTickMaintenance: () => {
         this.actions.resurfaceDueSnoozed();
+        this.runTaskWatchdogSweep();
       },
       onEvent: (ev) => {
         this.emitGlobalEvent({
@@ -951,6 +1015,7 @@ export class BotRuntimeManager {
     }
 
     this.scout.onBotStopped(botId);
+    this.cancelPendingTaskRetriesForBot(botId);
 
     const slot = this.slots.get(botId);
     if (slot) {
@@ -980,6 +1045,7 @@ export class BotRuntimeManager {
 
   async stopAll(): Promise<void> {
     this.shuttingDown = true;
+    this.clearAllPendingTaskRetries();
     this.timers.stop();
     this.scout.stop();
     const ids = [...this.slots.keys()];
@@ -1063,6 +1129,8 @@ export class BotRuntimeManager {
     this.todos.purgeWorkspace(workspaceId);
     this.timers.purgeWorkspace(workspaceId);
     this.announcements.purgeWorkspace(workspaceId);
+    this.tables.purgeWorkspace(workspaceId);
+    this.cancelPendingTaskRetriesForWorkspace(workspaceId);
     this.scout.onWorkspaceDeleted(workspaceId);
     this.emitGlobalEvent({
       type: "workspace_updated",
@@ -1681,7 +1749,10 @@ export class BotRuntimeManager {
     let currentTurnHop = 0;
     let senderWorkspaceId: string | undefined;
 
-    if (input.fromBotId !== "human") {
+    if (input.fromBotId === "system:watchdog") {
+      fromBotName = "系统看门狗";
+      fromTier = "human";
+    } else if (input.fromBotId !== "human") {
       const sender = this.store.getBot(input.fromBotId);
       if (!sender) {
         throw AppError.notFound("BOT_NOT_FOUND", `发件方 Bot 不存在: ${input.fromBotId}`);
@@ -1698,7 +1769,7 @@ export class BotRuntimeManager {
     if (!recipient) {
       throw AppError.notFound("BOT_NOT_FOUND", `未找到收件方 Agent Bot: ${input.to}`);
     }
-    if (input.fromBotId !== "human" && input.fromBotId === recipient.id) {
+    if (input.fromBotId !== "human" && input.fromBotId !== "system:watchdog" && input.fromBotId === recipient.id) {
       throw AppError.badRequest("Bot 不能向自己的邮箱投递消息", "VALIDATION_ERROR", { field: "to" });
     }
 
@@ -1730,9 +1801,13 @@ export class BotRuntimeManager {
     });
 
     // Attach concise tool card summary on sender's active turn if running
-    if (input.fromBotId !== "human") {
+    if (input.fromBotId !== "human" && input.fromBotId !== "system:watchdog") {
       const senderTurn = this.slots.get(input.fromBotId)?.activeTurn;
       if (senderTurn) {
+        senderTurn.sentMailRecipients.add(recipient.id);
+        if (input.taskId?.trim()) {
+          senderTurn.sentMailTaskIds.add(input.taskId.trim());
+        }
         const shortSummary = `✉ → ${recipient.name} [${message.kind}] ${message.subject}`;
         for (const pending of senderTurn.pendingTools.values()) {
           if (/send_message/i.test(pending.name) && !pending.summary) {
@@ -1833,12 +1908,45 @@ export class BotRuntimeManager {
             ? `✉ [来自 ${latest.fromBotName}] ${summaryText}`
             : `✉ [收件箱 · ${unread.length} 条新消息] 最新来自 ${latest.fromBotName}: ${summaryText}`;
 
-        await this.dispatchPrompt(botId, wakeupPrompt, "mailbox", latest.fromBotName, undefined, undefined, {
-          displayText: displaySummary,
-          statusLabel: `正在处理来自「${latest.fromBotName}」的邮箱信件…`,
-          mailHopCount: maxHop,
-          ...(guidedFromMails.length > 0 ? { scopedDirsOverride: guidedFromMails } : {}),
-        });
+        const trackedTaskIds = [
+          ...new Set(
+            unread
+              .filter((m) => Boolean(m.taskId?.trim()) && (m.kind === "assign" || m.kind === "ask"))
+              .map((m) => m.taskId!.trim()),
+          ),
+        ];
+
+        let settled: TurnSettlementSummary | null = null;
+        try {
+          await this.dispatchPrompt(botId, wakeupPrompt, "mailbox", latest.fromBotName, undefined, undefined, {
+            displayText: displaySummary,
+            statusLabel: `正在处理来自「${latest.fromBotName}」的邮箱信件…`,
+            mailHopCount: maxHop,
+            trackedTaskIds,
+            onTurnSettled: (summary) => {
+              settled = summary;
+            },
+            ...(guidedFromMails.length > 0 ? { scopedDirsOverride: guidedFromMails } : {}),
+          });
+        } catch (err) {
+          this.logErr(`Bot ${botId} 异步邮箱自动唤醒执行失败: ${String(err)}`, { botId });
+          if (!settled) {
+            settled = {
+              outcome: "error",
+              finalText: "",
+              errorMessage: err instanceof Error ? err.message : String(err),
+              durationMs: 0,
+              toolCount: 0,
+              sentMailRecipients: new Set(),
+              sentMailTaskIds: new Set(),
+              delegatedParentTaskIds: new Set(),
+            };
+          }
+        }
+
+        if (settled) {
+          this.handleMailboxTurnClosedLoop(botId, unread, trackedTaskIds, settled);
+        }
       } catch (err) {
         this.logErr(`Bot ${botId} 异步邮箱自动唤醒执行失败: ${String(err)}`, { botId });
       } finally {
@@ -1864,6 +1972,403 @@ export class BotRuntimeManager {
     while (this.mailboxWakePromises.size > 0 && Date.now() < deadline) {
       await Promise.allSettled([...this.mailboxWakePromises]);
     }
+  }
+
+  private cancelPendingTaskRetriesForBot(botId: string): void {
+    for (const [taskId, timer] of [...this.pendingTaskRetryTimers.entries()]) {
+      const task = this.store.getSwarmTask(taskId);
+      if (!task || task.assigneeBotId === botId) {
+        clearTimeout(timer);
+        this.pendingTaskRetryTimers.delete(taskId);
+      }
+    }
+  }
+
+  private cancelPendingTaskRetriesForWorkspace(workspaceId: string): void {
+    for (const [taskId, timer] of [...this.pendingTaskRetryTimers.entries()]) {
+      const task = this.store.getSwarmTask(taskId);
+      if (!task || task.workspaceId === workspaceId) {
+        clearTimeout(timer);
+        this.pendingTaskRetryTimers.delete(taskId);
+      }
+    }
+  }
+
+  private clearAllPendingTaskRetries(): void {
+    for (const timer of this.pendingTaskRetryTimers.values()) {
+      clearTimeout(timer);
+    }
+    this.pendingTaskRetryTimers.clear();
+  }
+
+  private hasActiveChildTasks(task: SwarmTaskRecord): boolean {
+    return this.store
+      .listSwarmTasks({ workspaceId: task.workspaceId })
+      .some(
+        (t) =>
+          t.parentTaskId === task.id &&
+          (t.status === "pending" || t.status === "in_progress"),
+      );
+  }
+
+  private handleMailboxTurnClosedLoop(
+    botId: string,
+    unread: Array<{
+      fromBotId: string;
+      fromBotName: string;
+      kind: MailboxMessageKind;
+      subject: string;
+      taskId?: string;
+    }>,
+    trackedTaskIds: string[],
+    outcome: TurnSettlementSummary,
+  ): void {
+    if (outcome.outcome === "shutdown" || this.shuttingDown || this.isHubLockedFn()) {
+      return;
+    }
+
+    let turnFailure: { reason: TaskInterruptionReason; retryable: boolean; detail: string } | null = null;
+    if (outcome.outcome === "error") {
+      const msg = outcome.errorMessage || "未知适配器异常";
+      turnFailure = {
+        reason: "adapter_error",
+        retryable: isRetryableAdapterError(msg),
+        detail: msg,
+      };
+    } else {
+      const check = classifyUpstreamErrorText(outcome.finalText);
+      if (check.isError) {
+        turnFailure = {
+          reason: "upstream_error_text",
+          retryable: check.retryable,
+          detail: check.summary,
+        };
+      }
+    }
+
+    const alertedSenders = new Set<string>();
+
+    // 1. Closed-loop audit on every tracked delegated SwarmTask in this turn
+    for (const taskId of trackedTaskIds) {
+      const task = this.store.getSwarmTask(taskId);
+      if (!task || task.assigneeBotId !== botId) continue;
+      if (task.status !== "pending" && task.status !== "in_progress") continue;
+
+      if (turnFailure) {
+        if (
+          turnFailure.retryable &&
+          this.tryScheduleTaskAutoRetry(task, turnFailure.reason, turnFailure.detail)
+        ) {
+          continue;
+        }
+        const escalated = this.escalateTaskInterruption(task, turnFailure.reason, turnFailure.detail, {
+          durationMs: outcome.durationMs,
+          toolCount: outcome.toolCount,
+        });
+        if (escalated && task.creatorBotId !== "human") {
+          alertedSenders.add(task.creatorBotId);
+        }
+        continue;
+      }
+
+      // Clean turn: guard against legitimate non-terminal pauses (replied to creator, delegated to child, etc.)
+      if (outcome.sentMailRecipients.has(task.creatorBotId)) continue;
+      if (outcome.delegatedParentTaskIds.has(task.id) || this.hasActiveChildTasks(task)) continue;
+      if (outcome.sentMailTaskIds.has(task.id)) continue;
+      if (this.pendingMailboxWakes.has(botId) || this.store.countUnreadMailbox(botId) > 0) continue;
+
+      const escalated = this.escalateTaskInterruption(
+        task,
+        "silent_exit",
+        outcome.finalText || "(空回复)",
+        {
+          durationMs: outcome.durationMs,
+          toolCount: outcome.toolCount,
+        },
+      );
+      if (escalated && task.creatorBotId !== "human") {
+        alertedSenders.add(task.creatorBotId);
+      }
+    }
+
+    // 2. For taskless assign/ask mails that hit a hard/upstream error, notify sender once
+    if (turnFailure) {
+      const worker = this.store.getBot(botId);
+      const workerName = worker?.name ?? botId;
+      for (const mail of unread) {
+        if (mail.taskId?.trim()) continue;
+        if (mail.kind !== "assign" && mail.kind !== "ask") continue;
+        if (mail.fromBotId === "human" || mail.fromBotId === "system:watchdog" || mail.fromBotId === botId) continue;
+        if (alertedSenders.has(mail.fromBotId)) continue;
+        const senderBot = this.store.getBot(mail.fromBotId);
+        if (!senderBot || !senderBot.enabled) continue;
+        alertedSenders.add(mail.fromBotId);
+        try {
+          this.sendMailboxMessage({
+            fromBotId: "system:watchdog",
+            to: senderBot.id,
+            kind: "notice",
+            subject: `[协作中断告警] ${workerName} 处理「${mail.subject.slice(0, 40)}」异常中断`,
+            body: [
+              `「${workerName}」（${botId}）处理你发送的信件「${mail.subject}」时发生异常中断：`,
+              `- 归因: ${describeInterruptionReason(turnFailure.reason)} (${turnFailure.reason})`,
+              `- 已运行耗时: ${Math.round(outcome.durationMs / 1000)}s · 工具数: ${outcome.toolCount}`,
+              `- 错误摘要: ${turnFailure.detail.slice(0, 320)}`,
+            ].join("\n"),
+          });
+        } catch (err) {
+          this.logErr(`看门狗通知无单发件方失败: ${String(err)}`, { module: "watchdog", botId });
+        }
+      }
+    }
+  }
+
+  private tryScheduleTaskAutoRetry(
+    task: SwarmTaskRecord,
+    reason: TaskInterruptionReason,
+    detail: string,
+  ): boolean {
+    if (this.shuttingDown || this.isHubLockedFn()) return false;
+    const currentRetries = task.autoRetryCount ?? 0;
+    if (currentRetries >= this.taskWatchdogConfig.maxAutoRetries) return false;
+    if (this.pendingTaskRetryTimers.has(task.id)) return true;
+
+    const assignee = this.store.getBot(task.assigneeBotId);
+    if (!assignee || !assignee.enabled) return false;
+
+    const nextAttempt = currentRetries + 1;
+    this.store.updateSwarmTask(
+      task.id,
+      {
+        autoRetryCount: nextAttempt,
+        lastFailureReason: reason,
+        lastFailureMessage: detail,
+      },
+      task.workspaceId,
+    );
+
+    this.logInfo(
+      `任务 ${task.id} 命中可重试瞬断 (${reason})，将在 ${this.taskWatchdogConfig.retryDelayMs}ms 后自动续跑 (${nextAttempt}/${this.taskWatchdogConfig.maxAutoRetries})`,
+      { module: "watchdog", workspaceId: task.workspaceId, botId: task.assigneeBotId, taskId: task.id },
+    );
+
+    const timer = setTimeout(() => {
+      this.pendingTaskRetryTimers.delete(task.id);
+      if (this.shuttingDown || this.isHubLockedFn()) return;
+
+      const latestTask = this.store.getSwarmTask(task.id);
+      if (!latestTask || (latestTask.status !== "pending" && latestTask.status !== "in_progress")) return;
+      const latestAssignee = this.store.getBot(latestTask.assigneeBotId);
+      if (!latestAssignee || !latestAssignee.enabled) return;
+      if ((this.slots.get(latestAssignee.id)?.activeTurns ?? 0) > 0) return;
+
+      try {
+        const retryPrompt = buildTaskAutoRetryPrompt({
+          task: latestTask,
+          reason,
+          detail,
+          attempt: nextAttempt,
+          maxRetries: this.taskWatchdogConfig.maxAutoRetries,
+        });
+        this.sendMailboxMessage({
+          fromBotId: "system:watchdog",
+          to: latestAssignee.id,
+          kind: "assign",
+          subject: `[自动续跑 ${nextAttempt}/${this.taskWatchdogConfig.maxAutoRetries}] ${latestTask.title}`,
+          body: retryPrompt,
+          taskId: latestTask.id,
+          guidedDirs: latestTask.guidedDirs,
+        });
+      } catch (err) {
+        this.logErr(`任务 ${latestTask.id} 自动续跑投递失败，转为立即告警: ${String(err)}`, {
+          module: "watchdog",
+          workspaceId: latestTask.workspaceId,
+          taskId: latestTask.id,
+        });
+        this.escalateTaskInterruption(latestTask, reason, detail);
+      }
+    }, this.taskWatchdogConfig.retryDelayMs);
+
+    if (typeof timer.unref === "function") timer.unref();
+    this.pendingTaskRetryTimers.set(task.id, timer);
+    return true;
+  }
+
+  private escalateTaskInterruption(
+    task: SwarmTaskRecord,
+    reason: TaskInterruptionReason,
+    detail: string,
+    stats?: { durationMs?: number; toolCount?: number },
+  ): boolean {
+    if (this.shuttingDown || this.isHubLockedFn()) return false;
+
+    const nowMs = this.nowFn().getTime();
+    if (shouldSuppressWatchdogAlert(task, reason, nowMs, this.taskWatchdogConfig.alertCooldownMs)) {
+      return false;
+    }
+
+    const nowIso = new Date(nowMs).toISOString();
+    const updatedTask = this.store.updateSwarmTask(
+      task.id,
+      {
+        lastFailureReason: reason,
+        lastFailureMessage: detail,
+        lastAlertedAt: nowIso,
+        lastAlertReason: reason,
+      },
+      task.workspaceId,
+    );
+
+    const autoRetryCount = updatedTask.autoRetryCount ?? 0;
+    const alertBody = buildTaskInterruptionAlertBody({
+      task: updatedTask,
+      reason,
+      detail,
+      durationMs: stats?.durationMs,
+      toolCount: stats?.toolCount,
+      autoRetryCount,
+      maxAutoRetries: this.taskWatchdogConfig.maxAutoRetries,
+    });
+    const subject = `[任务中断告警] ${updatedTask.assigneeBotName} · ${updatedTask.title}`.slice(0, 120);
+
+    let creatorNotifiedAndWoken = false;
+    let creatorBot: BotRecord | null = null;
+    if (updatedTask.creatorBotId !== "human" && updatedTask.creatorBotId !== updatedTask.assigneeBotId) {
+      creatorBot = this.store.getBot(updatedTask.creatorBotId);
+      if (creatorBot && creatorBot.enabled) {
+        try {
+          const mailRes = this.sendMailboxMessage({
+            fromBotId: "system:watchdog",
+            to: creatorBot.id,
+            kind: "notice",
+            subject,
+            body: alertBody,
+            taskId: updatedTask.id,
+          });
+          creatorNotifiedAndWoken = mailRes.autoWakeScheduled;
+        } catch (err) {
+          this.logErr(`看门狗唤醒派单方 ${creatorBot.id} 失败: ${String(err)}`, {
+            module: "watchdog",
+            workspaceId: updatedTask.workspaceId,
+            taskId: updatedTask.id,
+          });
+        }
+      }
+    }
+
+    // L0 Action Queue fallback: whenever human dispatched, creator unavailable/not woken, or retry already exhausted
+    const needsHumanFallback =
+      updatedTask.creatorBotId === "human" ||
+      !creatorNotifiedAndWoken ||
+      autoRetryCount >= this.taskWatchdogConfig.maxAutoRetries;
+
+    if (needsHumanFallback) {
+      const workspaceLeader = this.store
+        .listBots(updatedTask.workspaceId)
+        .find((b) => b.enabled && b.tier === "leader");
+      const replyTarget =
+        (creatorBot && creatorBot.enabled ? creatorBot : null) ??
+        workspaceLeader ??
+        null;
+      try {
+        this.actions.pushAction({
+          workspaceId: updatedTask.workspaceId,
+          category: "decision",
+          fromBotId: replyTarget ? replyTarget.id : "human",
+          fromBotName: replyTarget ? `${replyTarget.name} · 系统看门狗` : "系统看门狗",
+          fromTier: replyTarget ? replyTarget.tier : "human",
+          subject,
+          body: alertBody,
+          taskId: updatedTask.id,
+          ...(updatedTask.tableRef ? { tableRef: updatedTask.tableRef } : {}),
+          quickReplies: ["续派原人", "改派其他员工", "暂缓处理"],
+        });
+      } catch (err) {
+        this.logErr(`看门狗写入待我处理告警失败: ${String(err)}`, {
+          module: "watchdog",
+          workspaceId: updatedTask.workspaceId,
+          taskId: updatedTask.id,
+        });
+      }
+    }
+
+    this.logInfo(`已触发任务中断告警 (${reason})`, {
+      module: "watchdog",
+      workspaceId: updatedTask.workspaceId,
+      taskId: updatedTask.id,
+      assigneeBotId: updatedTask.assigneeBotId,
+      creatorNotifiedAndWoken,
+      needsHumanFallback,
+    });
+    return true;
+  }
+
+  /**
+   * Periodic maintenance sweep (invoked by `timers.onTickMaintenance`) catching:
+   *   1. Long-running stalled active turns (zero streaming/tool activity >= stallThresholdMs)
+   *   2. Orphaned idle tasks (e.g. left pending/in_progress after Hub restart or paused assignee)
+   */
+  runTaskWatchdogSweep(): number {
+    if (this.shuttingDown || this.isHubLockedFn()) return 0;
+    const nowMs = this.nowFn().getTime();
+    const openTasks = this.store
+      .listSwarmTasks()
+      .filter((t) => t.status === "pending" || t.status === "in_progress");
+
+    let alertsEmitted = 0;
+    for (const task of openTasks) {
+      if (this.pendingTaskRetryTimers.has(task.id)) continue;
+
+      const slot = this.slots.get(task.assigneeBotId);
+      const activeTurn = slot?.activeTurn;
+
+      // Case A: Assignee is actively running this task, check for prolonged silence/stall
+      if (slot && slot.activeTurns > 0 && activeTurn?.trackedTaskIds.has(task.id)) {
+        const silentMs = nowMs - activeTurn.lastActivityAt;
+        if (silentMs >= this.taskWatchdogConfig.stallThresholdMs) {
+          const alerted = this.escalateTaskInterruption(
+            task,
+            "turn_stalled",
+            `已连续 ${Math.round(silentMs / 60_000)} 分钟无流式输出或工具调用进展`,
+            {
+              durationMs: nowMs - activeTurn.startedAt,
+              toolCount: activeTurn.tools.length + activeTurn.pendingTools.size,
+            },
+          );
+          if (alerted) alertsEmitted++;
+        }
+        continue;
+      }
+
+      // Case B: Assignee is idle (activeTurns === 0)
+      if (slot && slot.activeTurns > 0) continue;
+      if (this.pendingMailboxWakes.has(task.assigneeBotId)) continue;
+      if (this.store.countUnreadMailbox(task.assigneeBotId) > 0) continue;
+      if (this.hasActiveChildTasks(task)) continue;
+
+      const assignee = this.store.getBot(task.assigneeBotId);
+      if (!assignee || !assignee.enabled) {
+        const alerted = this.escalateTaskInterruption(
+          task,
+          "bot_paused",
+          assignee ? `执行人「${assignee.name}」当前处于暂停状态` : `执行人 Bot (${task.assigneeBotId}) 已被删除`,
+        );
+        if (alerted) alertsEmitted++;
+        continue;
+      }
+
+      const updatedMs = Date.parse(task.updatedAt);
+      if (!Number.isNaN(updatedMs) && nowMs - updatedMs >= this.taskWatchdogConfig.orphanGraceMs) {
+        const alerted = this.escalateTaskInterruption(
+          task,
+          "orphaned_idle",
+          `任务已保持 ${task.status} 超过 ${Math.round((nowMs - updatedMs) / 60_000)} 分钟且执行人处于空闲（可能因 Hub 重启或会话中断遗留）`,
+        );
+        if (alerted) alertsEmitted++;
+      }
+    }
+
+    return alertsEmitted;
   }
 
   createTeamTask(
@@ -1901,12 +2406,27 @@ export class BotRuntimeManager {
       );
     }
 
+    let validatedTableRef: TableRowRef | undefined;
+    if (input.tableRef) {
+      const { row } = this.tables.getRow(
+        assignee.workspaceId,
+        input.tableRef.tableId,
+        input.tableRef.rowId,
+      );
+      validatedTableRef = {
+        tableId: row.tableId,
+        rowId: row.id,
+        code: row.code,
+      };
+    }
+
     const guidedDirs = (input.guidedDirs ?? []).map((d) => d.trim()).filter(Boolean);
     const task = this.store.createSwarmTask({
       workspaceId: assignee.workspaceId,
       title: input.title,
       description: input.description,
       acceptance: input.acceptance,
+      ...(validatedTableRef ? { tableRef: validatedTableRef } : {}),
       creatorBotId: callerBotId,
       creatorBotName: creatorName,
       assigneeBotId: assignee.id,
@@ -1914,6 +2434,10 @@ export class BotRuntimeManager {
       parentTaskId: input.parentTaskId,
       guidedDirs,
     });
+
+    if (callerBotId !== "human" && input.parentTaskId?.trim()) {
+      this.slots.get(callerBotId)?.activeTurn?.delegatedParentTaskIds.add(input.parentTaskId.trim());
+    }
 
     let mailResult: SendMailboxResult | undefined;
     if (input.notifyAssignee !== false && assignee.id !== callerBotId) {
@@ -2011,6 +2535,8 @@ export class BotRuntimeManager {
       callChain?: string[];
       collab?: BotCollabSummary;
       mailHopCount?: number;
+      trackedTaskIds?: string[];
+      onTurnSettled?: (summary: TurnSettlementSummary) => void;
     },
   ): Promise<PromptResult> {
     const bot = this.store.getBot(botId);
@@ -2114,7 +2640,7 @@ export class BotRuntimeManager {
         ? () => {}
         : await this.acquireDirectoryWriteLeases(botId, editableDirs, callChain);
 
-      const turnStartedAt = Date.now();
+      const turnStartedAt = this.nowFn().getTime();
       slot.activeTurns++;
       const turnId = `m-${Date.now().toString(36)}-${crypto.randomBytes(3).toString("hex")}`;
       const turn: ActiveChannelTurn = {
@@ -2126,6 +2652,12 @@ export class BotRuntimeManager {
         ...(statusLabel ? { statusLabel } : {}),
         callChain,
         mailHopCount: options?.mailHopCount ?? 0,
+        startedAt: turnStartedAt,
+        lastActivityAt: turnStartedAt,
+        trackedTaskIds: new Set(options?.trackedTaskIds ?? []),
+        sentMailRecipients: new Set(),
+        sentMailTaskIds: new Set(),
+        delegatedParentTaskIds: new Set(),
         streamText: "",
         reasoningText: "",
         tools: [],
@@ -2157,12 +2689,15 @@ export class BotRuntimeManager {
 
       const handleEvent = (ev: NormalizedAgentEvent): void => {
         if (ev.type === "delta" && ev.text) {
+          turn.lastActivityAt = this.nowFn().getTime();
           turn.streamText += ev.text;
           this.emitBotEvent(botId, { type: "delta", botId, text: ev.text });
         } else if (ev.type === "reasoning_delta" && ev.text) {
+          turn.lastActivityAt = this.nowFn().getTime();
           turn.reasoningText += ev.text;
           this.emitBotEvent(botId, { type: "reasoning_delta", botId, text: ev.text });
         } else if (ev.type === "tool_start") {
+          turn.lastActivityAt = this.nowFn().getTime();
           turn.pendingTools.set(ev.toolId, {
             toolId: ev.toolId,
             name: ev.name,
@@ -2170,6 +2705,7 @@ export class BotRuntimeManager {
           });
           this.emitBotEvent(botId, { type: "tool_start", botId, toolId: ev.toolId, name: ev.name });
         } else if (ev.type === "tool_end") {
+          turn.lastActivityAt = this.nowFn().getTime();
           const pending = turn.pendingTools.get(ev.toolId);
           turn.pendingTools.delete(ev.toolId);
           const durationMs = ev.durationMs ?? (pending ? Math.max(0, Date.now() - pending.startedAt) : undefined);
@@ -2300,6 +2836,15 @@ export class BotRuntimeManager {
         }
         slot.lastError = undefined;
         this.emitBotEvent(botId, { type: "turn_end", botId, botMessage });
+        options?.onTurnSettled?.({
+          outcome: "ok",
+          finalText,
+          durationMs: Math.max(0, this.nowFn().getTime() - turnStartedAt),
+          toolCount: turn.tools.length,
+          sentMailRecipients: new Set(turn.sentMailRecipients),
+          sentMailTaskIds: new Set(turn.sentMailTaskIds),
+          delegatedParentTaskIds: new Set(turn.delegatedParentTaskIds),
+        });
         return res;
       } catch (err) {
         const errText = String(err);
@@ -2320,6 +2865,15 @@ export class BotRuntimeManager {
           });
           slot.lastError = undefined;
           this.emitBotEvent(botId, { type: "turn_end", botId, botMessage });
+          options?.onTurnSettled?.({
+            outcome: "shutdown",
+            finalText,
+            durationMs: Math.max(0, this.nowFn().getTime() - turnStartedAt),
+            toolCount: turn.tools.length,
+            sentMailRecipients: new Set(turn.sentMailRecipients),
+            sentMailTaskIds: new Set(turn.sentMailTaskIds),
+            delegatedParentTaskIds: new Set(turn.delegatedParentTaskIds),
+          });
           return { finalText, sessionId: slot.adapter?.health().sessionId };
         }
         flushPendingTools("error");
@@ -2328,7 +2882,7 @@ export class BotRuntimeManager {
           botId,
           channel,
           turnId,
-          durationMs: Date.now() - turnStartedAt,
+          durationMs: Math.max(0, this.nowFn().getTime() - turnStartedAt),
         });
         this.emitBotEvent(botId, { type: "error", botId, code: "BOT_ERROR", message: slot.lastError });
         const botMessage = this.store.appendMessage(botId, {
@@ -2344,12 +2898,22 @@ export class BotRuntimeManager {
                 collab: {
                   ...options.collab,
                   status: "error",
-                  durationMs: Date.now() - turnStartedAt,
+                  durationMs: Math.max(0, this.nowFn().getTime() - turnStartedAt),
                 },
               }
             : {}),
         });
         this.emitBotEvent(botId, { type: "turn_end", botId, botMessage });
+        options?.onTurnSettled?.({
+          outcome: "error",
+          finalText: turn.streamText.trim(),
+          errorMessage: slot.lastError,
+          durationMs: Math.max(0, this.nowFn().getTime() - turnStartedAt),
+          toolCount: turn.tools.length,
+          sentMailRecipients: new Set(turn.sentMailRecipients),
+          sentMailTaskIds: new Set(turn.sentMailTaskIds),
+          delegatedParentTaskIds: new Set(turn.delegatedParentTaskIds),
+        });
         throw err;
       } finally {
         releaseLeases();
@@ -2614,6 +3178,243 @@ export class BotRuntimeManager {
       out.push(realPath);
     }
     return out;
+  }
+
+  // ── Workspace Built-In AI-Definable Multi-Dimensional Tables ─────────────
+
+  enrichTableRow(
+    workspaceId: string,
+    table: ProjectTableSchema,
+    row: ProjectTableRow,
+    preloadedTasks?: SwarmTaskRecord[],
+  ): ProjectTableRowView {
+    const statusOpt = table.statusOptions.find((o) => o.id === row.statusId);
+    const tasks = preloadedTasks ?? this.store.listSwarmTasks({ workspaceId });
+    const summary: LinkedTasksRollup = {
+      total: 0,
+      pending: 0,
+      inProgress: 0,
+      review: 0,
+      completed: 0,
+      blocked: 0,
+    };
+    for (const t of tasks) {
+      if (t.tableRef?.tableId !== table.id || t.tableRef?.rowId !== row.id) continue;
+      summary.total++;
+      if (t.status === "pending") summary.pending++;
+      else if (t.status === "in_progress") summary.inProgress++;
+      else if (t.status === "review") summary.review++;
+      else if (t.status === "completed") summary.completed++;
+      else if (t.status === "blocked") summary.blocked++;
+    }
+    return {
+      ...row,
+      statusSemantic: statusOpt?.semantic ?? "todo",
+      statusLabel: statusOpt?.label ?? row.statusId,
+      linkedTasksSummary: summary,
+    };
+  }
+
+  queryProjectTableRows(
+    workspaceId: string,
+    tableId: string,
+    opts?: QueryTableRowsOptions,
+  ): {
+    table: ProjectTableSchema;
+    rows: ProjectTableRowView[];
+    groups?: ProjectTableGroup<ProjectTableRowView>[];
+  } {
+    const raw = this.tables.queryRows(workspaceId, tableId, opts);
+    const tasks = this.store.listSwarmTasks({ workspaceId });
+    const enrichedById = new Map<string, ProjectTableRowView>();
+    const rows = raw.rows.map((r) => {
+      const view = this.enrichTableRow(workspaceId, raw.table, r, tasks);
+      enrichedById.set(r.id, view);
+      return view;
+    });
+    const groups = raw.groups?.map((g) => ({
+      ...g,
+      rows: g.rows.map((r) => enrichedById.get(r.id) ?? this.enrichTableRow(workspaceId, raw.table, r, tasks)),
+    }));
+    return {
+      table: raw.table,
+      rows,
+      ...(groups ? { groups } : {}),
+    };
+  }
+
+  getProjectTableRowDetail(
+    workspaceId: string,
+    tableId: string,
+    rowId: string,
+  ): {
+    table: ProjectTableSchema;
+    row: ProjectTableRowView;
+    linkedTasks: Array<{
+      id: string;
+      title: string;
+      status: SwarmTaskStatus;
+      assigneeBotId: string;
+      assigneeBotName: string;
+      updatedAt: string;
+    }>;
+  } {
+    const { table, row } = this.tables.getRow(workspaceId, tableId, rowId);
+    const allTasks = this.store.listSwarmTasks({ workspaceId });
+    const matchedTasks = allTasks.filter(
+      (t) => t.tableRef?.tableId === table.id && t.tableRef?.rowId === row.id,
+    );
+    return {
+      table,
+      row: this.enrichTableRow(workspaceId, table, row, matchedTasks),
+      linkedTasks: matchedTasks.map((t) => ({
+        id: t.id,
+        title: t.title,
+        status: t.status,
+        assigneeBotId: t.assigneeBotId,
+        assigneeBotName: t.assigneeBotName,
+        updatedAt: t.updatedAt,
+      })),
+    };
+  }
+
+  private assertTableWriteAccess(
+    workspaceId: string,
+    callerBotId = "human",
+    allowLeaderBot = true,
+  ): { botId: string; name: string } {
+    if (this.isHubLockedFn()) {
+      throw AppError.locked("Hub 当前处于紧急锁定状态，禁止修改项目多维表格");
+    }
+    const cleanCaller = callerBotId?.trim() || "human";
+    if (cleanCaller === "human" || cleanCaller === "system") {
+      return { botId: cleanCaller, name: cleanCaller === "human" ? "Human" : "System" };
+    }
+    const caller = this.store.getBot(cleanCaller);
+    if (!caller) {
+      throw AppError.notFound("BOT_NOT_FOUND", `发起方 Bot 不存在: ${cleanCaller}`);
+    }
+    if (!allowLeaderBot) {
+      throw AppError.forbidden("物理删除表格或行仅限 L0 人类管理员通过控制台操作，Bot 不可物理删除");
+    }
+    if (caller.tier !== "leader") {
+      throw AppError.forbidden("仅 L1 领导人（leader）可修改项目多维表格结构、行数据或发表评论");
+    }
+    if (caller.workspaceId !== workspaceId) {
+      throw AppError.forbidden("禁止跨项目操作其他隔离项目的多维表格");
+    }
+    return { botId: caller.id, name: caller.name };
+  }
+
+  defineProjectTableSchema(
+    workspaceId: string,
+    input: DefineTableSchemaInput,
+    callerBotId = "human",
+  ): ProjectTableSchema {
+    const caller = this.assertTableWriteAccess(workspaceId, callerBotId, true);
+    return this.tables.defineTableSchema(workspaceId, input, caller);
+  }
+
+  deleteProjectTable(
+    workspaceId: string,
+    tableId: string,
+    callerBotId = "human",
+  ): { deleted: true; workspaceId: string; tableId: string } {
+    this.assertTableWriteAccess(workspaceId, callerBotId, false);
+    this.tables.deleteTable(workspaceId, tableId);
+    return { deleted: true, workspaceId, tableId };
+  }
+
+  upsertProjectTableRow(
+    workspaceId: string,
+    tableId: string,
+    input: UpsertTableRowInput & { notifyReview?: boolean },
+    callerBotId = "human",
+  ): {
+    table: ProjectTableSchema;
+    row: ProjectTableRowView;
+    created: boolean;
+    actionItem?: ActionItemRecord;
+  } {
+    const caller = this.assertTableWriteAccess(workspaceId, callerBotId, true);
+
+    let ownerName = input.ownerName;
+    if (input.ownerBotId && input.ownerName === undefined) {
+      const ownerBot = this.store.getBot(input.ownerBotId.trim());
+      if (ownerBot && ownerBot.workspaceId === workspaceId) {
+        ownerName = ownerBot.name;
+      }
+    }
+
+    const res = this.tables.upsertRow(
+      workspaceId,
+      tableId,
+      {
+        ...input,
+        ...(ownerName !== undefined ? { ownerName } : {}),
+      },
+      caller,
+    );
+    const rowView = this.enrichTableRow(workspaceId, res.table, res.row);
+
+    let actionItem: ActionItemRecord | undefined;
+    if (input.notifyReview === true && rowView.statusSemantic === "review") {
+      const callerBot =
+        caller.botId !== "human" && caller.botId !== "system"
+          ? this.store.getBot(caller.botId)
+          : null;
+      actionItem = this.actions.pushAction({
+        workspaceId,
+        category: "review",
+        fromBotId: caller.botId,
+        fromBotName: caller.name,
+        fromTier: callerBot ? callerBot.tier : "human",
+        subject: `[待验收 ${res.row.code}] ${res.row.title}`,
+        body:
+          res.row.description?.trim() ||
+          `项目多维表格「${res.table.name}」行 ${res.row.code}（${res.row.title}）已进入「${rowView.statusLabel}」，请审阅验收。`,
+        tableRef: {
+          tableId: res.table.id,
+          rowId: res.row.id,
+          code: res.row.code,
+        },
+        quickReplies: ["通过验收", "退回修改"],
+      });
+    }
+
+    return {
+      table: res.table,
+      row: rowView,
+      created: res.created,
+      ...(actionItem ? { actionItem } : {}),
+    };
+  }
+
+  commentProjectTableRow(
+    workspaceId: string,
+    tableId: string,
+    rowId: string,
+    text: string,
+    callerBotId = "human",
+  ): { table: ProjectTableSchema; row: ProjectTableRowView; comment: ProjectRowComment } {
+    const caller = this.assertTableWriteAccess(workspaceId, callerBotId, true);
+    const res = this.tables.addComment(workspaceId, tableId, rowId, text, caller);
+    return {
+      table: res.table,
+      row: this.enrichTableRow(workspaceId, res.table, res.row),
+      comment: res.comment,
+    };
+  }
+
+  deleteProjectTableRow(
+    workspaceId: string,
+    tableId: string,
+    rowId: string,
+    callerBotId = "human",
+  ): { deleted: true; workspaceId: string; tableId: string; rowId: string } {
+    this.assertTableWriteAccess(workspaceId, callerBotId, false);
+    this.tables.deleteRow(workspaceId, tableId, rowId);
+    return { deleted: true, workspaceId, tableId, rowId };
   }
 
   // ── Workspace Global Announcements & Urgent Broadcast Wakeup ─────────────
@@ -2918,6 +3719,7 @@ export class BotRuntimeManager {
 
   async interruptBot(botId: string): Promise<boolean> {
     this.scout.onBotStopped(botId);
+    this.cancelPendingTaskRetriesForBot(botId);
 
     const slot = this.slots.get(botId);
     if (!slot?.adapter) return false;

@@ -12,6 +12,7 @@
  *   hub-bot quiet-hours [options]    查看或更新夜间免打扰（Quiet Hours）配置
  *   hub-bot scout [--probe] [--json] 查看内置并发代码快筛引擎（hub-scout）网关、槽位与租约状态
  *   hub-bot announcements [options]  查看指定项目的全局公告邮箱（含新人常驻信与黑板指针）
+ *   hub-bot tables [options]         查看项目内置多维表格列表或指定表的行记录/分组视图
  *   hub-bot logs [filters]           查询结构化日志（优先在线 GET /api/logs，离线回退本地 hub.log）
  *   hub-bot lock                     紧急锁定 Hub（拦截出站与外部转发）
  *   hub-bot unlock                   解除 Hub 锁定
@@ -43,6 +44,8 @@ import {
   formatQuietHoursReport,
   formatRemindersReport,
   formatScoutReport,
+  formatTableRowsReport,
+  formatTablesListReport,
   formatTodosReport,
   isValidActionCategory,
   isValidActionStatus,
@@ -55,6 +58,8 @@ import {
   queryHubAnnouncements,
   queryHubReminders,
   queryHubScout,
+  queryHubTableRows,
+  queryHubTables,
   queryHubTodos,
   queryOrUpdateQuietHours,
   type CliActionCategory,
@@ -75,6 +80,7 @@ export type CliCommandName =
   | "quiet-hours"
   | "scout"
   | "announcements"
+  | "tables"
   | "logs"
   | "lock"
   | "unlock"
@@ -96,6 +102,8 @@ export interface ParsedCliArgs {
   module?: string;
   limit?: string;
   workspace?: string;
+  table?: string;
+  groupBy?: string;
   category?: string;
   status?: string;
   view?: string;
@@ -123,6 +131,7 @@ const VALID_COMMANDS = new Set<string>([
   "quiet-hours",
   "scout",
   "announcements",
+  "tables",
   "logs",
   "lock",
   "unlock",
@@ -192,6 +201,22 @@ export function parseCliArgs(argv: string[]): ParsedCliArgs {
     }
     if (arg.startsWith("--workspace=")) {
       result.workspace = arg.slice("--workspace=".length);
+      continue;
+    }
+    if (arg === "--table" && argv[i + 1] && !argv[i + 1].startsWith("-")) {
+      result.table = argv[++i];
+      continue;
+    }
+    if (arg.startsWith("--table=")) {
+      result.table = arg.slice("--table=".length);
+      continue;
+    }
+    if (arg === "--group-by" && argv[i + 1] && !argv[i + 1].startsWith("-")) {
+      result.groupBy = argv[++i];
+      continue;
+    }
+    if (arg.startsWith("--group-by=")) {
+      result.groupBy = arg.slice("--group-by=".length);
       continue;
     }
     if (arg === "--category" && argv[i + 1] && !argv[i + 1].startsWith("-")) {
@@ -350,6 +375,7 @@ export function renderHelpText(): string {
   quiet-hours [options]  查看或设置夜间免打扰（--enable | --disable / --start 0..23 / --end 0..23）
   scout [--probe]        查看并发代码快筛引擎（hub-scout）网关、槽位、热租约与批次状态
   announcements [opts]   查看项目全局公告邮箱与新人常驻欢迎信（--workspace <id>）
+  tables [options]       查看项目内置多维表格（--workspace <id> / --table <tableId> / --group-by <col>）
   logs [options]         查询结构化日志（优先在线请求 /api/logs，离线自动回退本地 hub.log）
   lock                   紧急锁定 Hub（拦截出站发送与外部消息路由）
   unlock                 解除 Hub 锁定状态
@@ -369,7 +395,7 @@ export function renderHelpText(): string {
 全局参数:
   --dir <path>           显式指定数据目录（默认读取 HUB_BOT_DIR -> ~/.hub-bot，兼容 ~/.forge-hub）
   --url <url>            显式指定 Hub 地址（默认读取 HUB_BOT_URL -> http://127.0.0.1:9900）
-  --json                 以 JSON / JSON Lines 格式输出（适用于 status / doctor / bots / actions / todos / reminders / quiet-hours / scout / announcements / logs / migrate）
+  --json                 以 JSON / JSON Lines 格式输出（适用于 status / doctor / bots / actions / todos / reminders / quiet-hours / scout / announcements / tables / logs / migrate）
   -v, --version          打印版本号
   -h, --help             显示帮助信息
 `;
@@ -648,6 +674,43 @@ export async function runCli(argv: string[], deps: CliRuntimeDeps = {}): Promise
         return 1;
       }
       out(parsed.json ? JSON.stringify(res.data, null, 2) : formatAnnouncementsReport(res.data));
+      return 0;
+    }
+
+    case "tables": {
+      if (parsed.table) {
+        const res = await queryHubTableRows({
+          workspaceId: parsed.workspace,
+          tableId: parsed.table,
+          groupBy: parsed.groupBy,
+          dirOverride: parsed.dir,
+          urlOverride: parsed.url,
+          env,
+          fetchImpl: deps.fetchImpl,
+        });
+        if (!res.ok) {
+          errOut(`❌ 查询多维表格行失败: ${res.error}`);
+          return 1;
+        }
+        out(parsed.json ? JSON.stringify(res.data, null, 2) : formatTableRowsReport(res.data));
+        return 0;
+      }
+      if (parsed.groupBy) {
+        errOut("❌ 使用 --group-by 时必须同时指定 --table <tableId>");
+        return 1;
+      }
+      const res = await queryHubTables({
+        workspaceId: parsed.workspace,
+        dirOverride: parsed.dir,
+        urlOverride: parsed.url,
+        env,
+        fetchImpl: deps.fetchImpl,
+      });
+      if (!res.ok) {
+        errOut(`❌ 查询项目多维表格列表失败: ${res.error}`);
+        return 1;
+      }
+      out(parsed.json ? JSON.stringify(res.data, null, 2) : formatTablesListReport(res.data));
       return 0;
     }
 

@@ -10,6 +10,7 @@ import { createLogger } from "./core/logger.js";
 import { handleHealth, handleLogs, handleStatus } from "./routes/health.js";
 import { handleBotRoutes, handleBotWsClose, handleBotWsMessage, handleBotWsOpen } from "./routes/bots.js";
 import { handleWorkspaceRoutes } from "./routes/workspaces.js";
+import { handleProjectTableRoutes } from "./routes/tables.js";
 import { handleTimerRoutes } from "./routes/timers.js";
 import { handleActionRoutes } from "./routes/actions.js";
 import { handleTodoRoutes } from "./routes/todos.js";
@@ -151,6 +152,9 @@ export function startHttpServer(
         // Multi-Bot Streamable HTTP MCP Endpoint & CRUD Routes
         const botMcpRes = await handleBotMcpRequest(req, routePath, manager);
         if (botMcpRes) return finish(botMcpRes);
+
+        const tableRes = await handleProjectTableRoutes(req, routePath, manager, requestId);
+        if (tableRes) return finish(tableRes);
 
         const wsRes = await handleWorkspaceRoutes(req, routePath, manager, requestId);
         if (wsRes) return finish(wsRes);

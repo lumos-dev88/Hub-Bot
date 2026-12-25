@@ -90,6 +90,9 @@ describe("Bot MCP tool groups (auto-mounted by channel binding)", () => {
       "create_todo",
       "list_todos",
       "update_todo",
+      "list_tables",
+      "query_rows",
+      "get_row",
     ]);
 
     // Calling an unbound channel tool must be rejected
@@ -129,6 +132,9 @@ describe("Bot MCP tool groups (auto-mounted by channel binding)", () => {
       "create_todo",
       "list_todos",
       "update_todo",
+      "list_tables",
+      "query_rows",
+      "get_row",
       "get_page_snapshot",
       "click_page",
     ]);
@@ -144,6 +150,7 @@ describe("Bot MCP tool groups (auto-mounted by channel binding)", () => {
     expect(summaryBound.find((g) => g.id === "hub-schedule")).toMatchObject({ enabled: true, toolCount: 3 });
     expect(summaryBound.find((g) => g.id === "hub-inbox")).toMatchObject({ enabled: true, toolCount: 2 });
     expect(summaryBound.find((g) => g.id === "hub-todos")).toMatchObject({ enabled: true, toolCount: 3 });
+    expect(summaryBound.find((g) => g.id === "hub-tables")).toMatchObject({ enabled: true, toolCount: 3 });
     expect(summaryBound.find((g) => g.id === "devtailor")).toMatchObject({ enabled: true, toolCount: 2 });
 
     // Calling a DevTailor browser tool now succeeds
@@ -180,6 +187,9 @@ describe("Bot MCP tool groups (auto-mounted by channel binding)", () => {
       "create_todo",
       "list_todos",
       "update_todo",
+      "list_tables",
+      "query_rows",
+      "get_row",
     ]);
   });
 
@@ -567,12 +577,27 @@ describe("Bot MCP tool groups (auto-mounted by channel binding)", () => {
     expect(leadTools).not.toContain("publish_announcement");
     expect(workerTools).not.toContain("publish_announcement");
 
+    // hub-tables role tiering: all tiers get read-only tools, ONLY L1 leader gets write tools, NO tier gets physical delete tools
+    for (const t of ["list_tables", "query_rows", "get_row"]) {
+      expect(leaderTools).toContain(t);
+      expect(leadTools).toContain(t);
+      expect(workerTools).toContain(t);
+    }
+    for (const t of ["define_table_schema", "upsert_row", "comment_row"]) {
+      expect(leaderTools).toContain(t);
+      expect(leadTools).not.toContain(t);
+      expect(workerTools).not.toContain(t);
+    }
+    expect(leaderTools).not.toContain("delete_table");
+    expect(leaderTools).not.toContain("delete_row");
+
     const leaderSummary = summarizeBotToolGroups({
       botId: leader.id,
       manager,
       restartHandler: () => ({ accepted: false, message: "noop" }),
     });
     expect(leaderSummary.find((g) => g.id === "hub-swarm")).toMatchObject({ enabled: true, toolCount: 9 });
+    expect(leaderSummary.find((g) => g.id === "hub-tables")).toMatchObject({ enabled: true, toolCount: 6 });
 
     await manager.stopAll();
   });

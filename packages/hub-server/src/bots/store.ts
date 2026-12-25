@@ -43,6 +43,8 @@ import {
   type MailboxMessageKind,
   type SwarmTaskRecord,
   type SwarmTaskStatus,
+  type TableRowRef,
+  type TaskInterruptionReason,
   type WechatBotAccount,
   type WorkspaceDraftInput,
   type WorkspaceRecord,
@@ -1178,6 +1180,7 @@ export class BotStore {
     title: string;
     description?: string;
     acceptance?: string;
+    tableRef?: TableRowRef;
     creatorBotId: string;
     creatorBotName: string;
     assigneeBotId: string;
@@ -1201,6 +1204,15 @@ export class BotStore {
       title: title.slice(0, 160),
       description: (input.description ?? "").trim(),
       ...(input.acceptance?.trim() ? { acceptance: input.acceptance.trim() } : {}),
+      ...(input.tableRef
+        ? {
+            tableRef: {
+              tableId: input.tableRef.tableId,
+              rowId: input.tableRef.rowId,
+              code: input.tableRef.code,
+            },
+          }
+        : {}),
       status: "pending",
       creatorBotId: input.creatorBotId,
       creatorBotName: input.creatorBotName,
@@ -1226,6 +1238,11 @@ export class BotStore {
       resultSummary?: string;
       acceptance?: string;
       guidedDirs?: string[];
+      autoRetryCount?: number;
+      lastFailureReason?: TaskInterruptionReason | null;
+      lastFailureMessage?: string | null;
+      lastAlertedAt?: string | null;
+      lastAlertReason?: TaskInterruptionReason | null;
     },
     workspaceId?: string,
   ): SwarmTaskRecord {
@@ -1243,6 +1260,7 @@ export class BotStore {
     if (workspaceId?.trim() && cur.workspaceId !== workspaceId.trim()) {
       throw AppError.forbidden("禁止跨项目修改其他隔离项目的任务单");
     }
+    const clearDiagnostics = patch.status === "review" || patch.status === "completed";
     const updated: SwarmTaskRecord = {
       ...cur,
       ...(patch.status !== undefined ? { status: patch.status } : {}),
@@ -1251,8 +1269,26 @@ export class BotStore {
       ...(patch.resultSummary !== undefined ? { resultSummary: patch.resultSummary.trim() } : {}),
       ...(patch.acceptance !== undefined ? { acceptance: patch.acceptance.trim() } : {}),
       ...(patch.guidedDirs !== undefined ? { guidedDirs: patch.guidedDirs } : {}),
+      ...(patch.autoRetryCount !== undefined ? { autoRetryCount: Math.max(0, patch.autoRetryCount) } : {}),
       updatedAt: new Date().toISOString(),
     };
+    if (clearDiagnostics) {
+      delete updated.lastFailureReason;
+      delete updated.lastFailureMessage;
+      delete updated.lastAlertedAt;
+      delete updated.lastAlertReason;
+    } else {
+      if (patch.lastFailureReason === null) delete updated.lastFailureReason;
+      else if (patch.lastFailureReason !== undefined) updated.lastFailureReason = patch.lastFailureReason;
+      if (patch.lastFailureMessage === null) delete updated.lastFailureMessage;
+      else if (patch.lastFailureMessage !== undefined) {
+        updated.lastFailureMessage = patch.lastFailureMessage.trim().slice(0, 400);
+      }
+      if (patch.lastAlertedAt === null) delete updated.lastAlertedAt;
+      else if (patch.lastAlertedAt !== undefined) updated.lastAlertedAt = patch.lastAlertedAt;
+      if (patch.lastAlertReason === null) delete updated.lastAlertReason;
+      else if (patch.lastAlertReason !== undefined) updated.lastAlertReason = patch.lastAlertReason;
+    }
     all[idx] = updated;
     writeJsonAtomic(this.swarmTasksFile(), all, 0o600);
     return updated;

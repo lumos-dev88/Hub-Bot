@@ -11,6 +11,7 @@
  *   - `quiet-hours` -> GET / PUT /api/settings/quiet-hours
  *   - `scout`       -> GET /api/settings/scout
  *   - `announcements` -> GET /api/workspaces/:workspaceId/announcements
+ *   - `tables`      -> GET /api/workspaces/:workspaceId/tables(/:tableId/rows)
  */
 
 import { fetchWithTimeout, parseApiEnvelope, type FetchLike } from "./doctor.js";
@@ -83,6 +84,78 @@ export interface CliWorkspaceAnnouncement {
 export interface CliAnnouncementsResponseData {
   workspaceId: string;
   announcements: CliWorkspaceAnnouncement[];
+}
+
+export interface CliProjectTableSchema {
+  id: string;
+  workspaceId: string;
+  name: string;
+  description?: string;
+  codePrefix: string;
+  nextSeq: number;
+  schemaVersion: number;
+  statusOptions: Array<{ id: string; label: string; semantic: string; tone?: string }>;
+  columns: Array<{
+    key: string;
+    label: string;
+    type: string;
+    options?: Array<{ id: string; label: string; tone?: string }>;
+    required?: boolean;
+  }>;
+  defaultGroupBy?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface CliProjectTableSummary {
+  table: CliProjectTableSchema;
+  rowCount: number;
+  statusCounts: { todo: number; active: number; review: number; done: number };
+}
+
+export interface CliTablesListResponseData {
+  workspaceId: string;
+  tables: CliProjectTableSummary[];
+}
+
+export interface CliProjectTableRowView {
+  id: string;
+  tableId: string;
+  workspaceId: string;
+  code: string;
+  title: string;
+  description?: string;
+  statusId: string;
+  statusSemantic: string;
+  statusLabel: string;
+  cells: Record<string, string | string[] | number>;
+  ownerBotId?: string;
+  ownerName?: string;
+  comments?: Array<{ id: string; authorName: string; text: string; createdAt: string }>;
+  linkedTasksSummary: {
+    total: number;
+    pending: number;
+    inProgress: number;
+    review: number;
+    completed: number;
+    blocked: number;
+  };
+  updatedAt: string;
+}
+
+export interface CliProjectTableGroup {
+  key: string;
+  label: string;
+  tone?: string;
+  count: number;
+  rows: CliProjectTableRowView[];
+}
+
+export interface CliTableRowsResponseData {
+  workspaceId: string;
+  table: CliProjectTableSchema;
+  rows: CliProjectTableRowView[];
+  groups?: CliProjectTableGroup[];
 }
 
 export interface CliTodoItem {
@@ -753,5 +826,106 @@ export function formatAnnouncementsReport(data: CliAnnouncementsResponseData): s
     lines.push(`    摘要: ${preview.length > 100 ? `${preview.slice(0, 100)}…` : preview}`);
   }
 
+  return lines.join("\n");
+}
+
+// ── 7. hub-bot tables ───────────────────────────────────────────────────────
+
+export async function queryHubTables(
+  opts: CliApiConnectionOptions & { workspaceId?: string } = {},
+): Promise<CliApiCallResult<CliTablesListResponseData>> {
+  const wsId = opts.workspaceId?.trim() || "ws-default";
+  return await callHubApi<CliTablesListResponseData>(
+    `/api/workspaces/${encodeURIComponent(wsId)}/tables`,
+    opts,
+  );
+}
+
+export async function queryHubTableRows(
+  opts: CliApiConnectionOptions & {
+    workspaceId?: string;
+    tableId: string;
+    groupBy?: string;
+  },
+): Promise<CliApiCallResult<CliTableRowsResponseData>> {
+  const wsId = opts.workspaceId?.trim() || "ws-default";
+  const params = new URLSearchParams();
+  if (opts.groupBy?.trim()) params.set("groupBy", opts.groupBy.trim());
+  const qs = params.toString();
+  return await callHubApi<CliTableRowsResponseData>(
+    `/api/workspaces/${encodeURIComponent(wsId)}/tables/${encodeURIComponent(opts.tableId.trim())}/rows${qs ? `?${qs}` : ""}`,
+    opts,
+  );
+}
+
+export function formatTablesListReport(data: CliTablesListResponseData): string {
+  const lines: string[] = [];
+  lines.push(`📊 项目多维表格列表 (项目: ${data.workspaceId})`);
+  lines.push("────────────────────────────────────────────────────────");
+  lines.push(`共 ${data.tables.length} 张表 (上限 5 张)`);
+  lines.push("");
+
+  if (data.tables.length === 0) {
+    lines.push("  (该项目暂无多维表格)");
+    return lines.join("\n");
+  }
+
+  for (const item of data.tables) {
+    const t = item.table;
+    const sc = item.statusCounts;
+    const gbTip = t.defaultGroupBy ? ` · 默认分组:${t.defaultGroupBy}` : "";
+    lines.push(`  • ${t.name} [${t.id}] (前缀:${t.codePrefix} · v${t.schemaVersion} · ${t.columns.length}列 · ${item.rowCount}行${gbTip})`);
+    lines.push(
+      `    状态统计: 待排期:${sc.todo} | 进行中:${sc.active} | 待验收:${sc.review} | 已完成:${sc.done}`,
+    );
+    if (t.description) {
+      lines.push(`    简介: ${t.description}`);
+    }
+  }
+  return lines.join("\n");
+}
+
+function formatTableRowLine(row: CliProjectTableRowView): string {
+  const ownerTip = row.ownerName ? ` · 负责:${row.ownerName}` : "";
+  const tasks = row.linkedTasksSummary;
+  const taskTip =
+    tasks && tasks.total > 0
+      ? ` · 任务:${tasks.completed}/${tasks.total}(进行:${tasks.inProgress}/待审:${tasks.review}/阻塞:${tasks.blocked})`
+      : "";
+  const cellPairs = Object.entries(row.cells ?? {}).map(([k, v]) =>
+    Array.isArray(v) ? `${k}=[${v.join(",")}]` : `${k}=${String(v)}`,
+  );
+  const cellTip = cellPairs.length > 0 ? ` · ${cellPairs.join(" · ")}` : "";
+  return `  • [${row.code}] (${row.statusLabel}) ${row.title}${ownerTip}${taskTip}${cellTip}`;
+}
+
+export function formatTableRowsReport(data: CliTableRowsResponseData): string {
+  const lines: string[] = [];
+  lines.push(`📋 ${data.table.name} [${data.table.id}] (项目: ${data.workspaceId} · 共 ${data.rows.length} 行)`);
+  lines.push("────────────────────────────────────────────────────────");
+
+  if (data.groups && data.groups.length > 0) {
+    for (const grp of data.groups) {
+      lines.push(`[${grp.label}] (${grp.count})`);
+      if (grp.rows.length === 0) {
+        lines.push("  (空)");
+      } else {
+        for (const row of grp.rows) {
+          lines.push(formatTableRowLine(row));
+        }
+      }
+      lines.push("");
+    }
+    return lines.join("\n").trimEnd();
+  }
+
+  if (data.rows.length === 0) {
+    lines.push("  (暂无行数据)");
+    return lines.join("\n");
+  }
+
+  for (const row of data.rows) {
+    lines.push(formatTableRowLine(row));
+  }
   return lines.join("\n");
 }
