@@ -10,6 +10,7 @@
  *   - `reminders`   -> GET /api/timers
  *   - `quiet-hours` -> GET / PUT /api/settings/quiet-hours
  *   - `scout`       -> GET /api/settings/scout
+ *   - `announcements` -> GET /api/workspaces/:workspaceId/announcements
  */
 
 import { fetchWithTimeout, parseApiEnvelope, type FetchLike } from "./doctor.js";
@@ -61,6 +62,27 @@ export interface CliActionsResponseData {
   items: CliActionItem[];
   total: number;
   counts: CliActionCounts;
+}
+
+export interface CliWorkspaceAnnouncement {
+  key: string;
+  workspaceId: string;
+  title: string;
+  body: string;
+  pinnedForNewBots: boolean;
+  blackboardRefs?: string[];
+  createdByBotId: string;
+  createdByName: string;
+  version: number;
+  createdAt: string;
+  updatedAt: string;
+  expiresAt?: string;
+  readBy: Record<string, number>;
+}
+
+export interface CliAnnouncementsResponseData {
+  workspaceId: string;
+  announcements: CliWorkspaceAnnouncement[];
 }
 
 export interface CliTodoItem {
@@ -686,6 +708,49 @@ export function formatScoutReport(data: CliScoutStatusResponseData): string {
         `  • ${b.batchId} (${b.status}) — 进度:${b.done}/${b.total} · Bot:${b.ownerBotId} · 项目:${b.workspaceId}${b.detached ? " · 后台" : ""}`,
       );
     }
+  }
+
+  return lines.join("\n");
+}
+
+// ── 6. hub-bot announcements ────────────────────────────────────────────────
+
+export async function queryHubAnnouncements(
+  opts: CliApiConnectionOptions & { workspaceId?: string } = {},
+): Promise<CliApiCallResult<CliAnnouncementsResponseData>> {
+  const wsId = opts.workspaceId?.trim() || "ws-default";
+  return await callHubApi<CliAnnouncementsResponseData>(
+    `/api/workspaces/${encodeURIComponent(wsId)}/announcements`,
+    opts,
+  );
+}
+
+export function formatAnnouncementsReport(data: CliAnnouncementsResponseData): string {
+  const lines: string[] = [];
+  const pinnedCount = data.announcements.filter((a) => a.pinnedForNewBots).length;
+  lines.push(`📢 项目全局公告邮箱 (项目: ${data.workspaceId})`);
+  lines.push("────────────────────────────────────────────────────────");
+  lines.push(`统计: 共 ${data.announcements.length} 条活跃公告 | 常驻新人信: ${pinnedCount}/5`);
+  lines.push("");
+
+  if (data.announcements.length === 0) {
+    lines.push("  (该项目暂无活跃全局公告)");
+    return lines.join("\n");
+  }
+
+  for (const item of data.announcements) {
+    const pinBadge = item.pinnedForNewBots ? "📌常驻新人" : "📣广播";
+    const readCount = Object.keys(item.readBy ?? {}).length;
+    const expTip = item.expiresAt ? ` · 过期:${formatShortTs(item.expiresAt)}` : "";
+    lines.push(`  • [${pinBadge}] ${item.title} (${item.key} · v${item.version})`);
+    lines.push(
+      `    发布人: ${item.createdByName} · 更新: ${formatShortTs(item.updatedAt)} · 已读Bot:${readCount}${expTip}`,
+    );
+    if (item.blackboardRefs && item.blackboardRefs.length > 0) {
+      lines.push(`    黑板指针: ${item.blackboardRefs.join(", ")}`);
+    }
+    const preview = item.body.replace(/\s+/g, " ").trim();
+    lines.push(`    摘要: ${preview.length > 100 ? `${preview.slice(0, 100)}…` : preview}`);
   }
 
   return lines.join("\n");

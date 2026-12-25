@@ -37,6 +37,25 @@ const UpdateWorkspaceBodySchema = z.object({
     .transform((v) => (v === null ? "" : v)),
 });
 
+const UpsertAnnouncementBodySchema = z.object({
+  title: requiredTrimmedString("公告标题"),
+  body: requiredTrimmedString("公告正文"),
+  pinnedForNewBots: z.boolean({ error: "字段 pinnedForNewBots 必须是布尔值" }).optional(),
+  blackboardRefs: z
+    .array(z.string({ error: "字段 blackboardRefs 必须是字符串数组" }))
+    .optional(),
+  expiresAt: z.string({ error: "字段 expiresAt 必须是字符串" }).nullable().optional(),
+  autoWake: z.boolean({ error: "字段 autoWake 必须是布尔值" }).optional(),
+});
+
+function safeDecodeSegment(raw: string, field: string): string {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    throw AppError.badRequest(`URL 路径参数 ${field} 编码非法`, "VALIDATION_ERROR", { field });
+  }
+}
+
 export async function handleWorkspaceRoutes(
   req: Request,
   routePath: string,
@@ -62,10 +81,54 @@ export async function handleWorkspaceRoutes(
       return apiOk(requestId, { workspace }, { status: 201 });
     }
 
-    const segments = routePath.split("/").filter(Boolean); // ["workspaces", workspaceId]
-    const workspaceId = segments[1] ? decodeURIComponent(segments[1]) : "";
+    const segments = routePath.split("/").filter(Boolean); // ["workspaces", workspaceId, ...]
+    const workspaceId = segments[1] ? safeDecodeSegment(segments[1], "workspaceId") : "";
     if (!workspaceId) {
       throw AppError.badRequest("缺少 workspaceId", "VALIDATION_ERROR", { field: "workspaceId" });
+    }
+
+    // GET /workspaces/:workspaceId/announcements
+    if (req.method === "GET" && segments.length === 3 && segments[2] === "announcements") {
+      const url = new URL(req.url);
+      const includeExpired = url.searchParams.get("includeExpired") === "true";
+      const announcements = manager.announcements.listAnnouncements(workspaceId, { includeExpired });
+      return apiOk(requestId, { workspaceId, announcements });
+    }
+
+    // PUT /workspaces/:workspaceId/announcements/:key (supports URL-encoded or slash keys)
+    if (req.method === "PUT" && segments.length >= 4 && segments[2] === "announcements") {
+      const key = segments
+        .slice(3)
+        .map((s) => safeDecodeSegment(s, "key"))
+        .join("/");
+      const body = await parseBodyWithSchema(req, UpsertAnnouncementBodySchema);
+      const result = manager.publishWorkspaceAnnouncement({
+        workspaceId,
+        key,
+        title: body.title,
+        body: body.body,
+        pinnedForNewBots: body.pinnedForNewBots,
+        blackboardRefs: body.blackboardRefs,
+        expiresAt: body.expiresAt,
+        autoWake: body.autoWake ?? false,
+        callerBotId: "human",
+        callerName: "Human",
+      });
+      return apiOk(requestId, result);
+    }
+
+    // DELETE /workspaces/:workspaceId/announcements/:key
+    if (req.method === "DELETE" && segments.length >= 4 && segments[2] === "announcements") {
+      const key = segments
+        .slice(3)
+        .map((s) => safeDecodeSegment(s, "key"))
+        .join("/");
+      const result = manager.deleteWorkspaceAnnouncement({
+        workspaceId,
+        key,
+        callerBotId: "human",
+      });
+      return apiOk(requestId, result);
     }
 
     // PATCH /workspaces/:workspaceId

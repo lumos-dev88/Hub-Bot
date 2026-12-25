@@ -30,6 +30,7 @@ import { BotDingTalkRunner } from "../channels/dingtalk/index.js";
 import { BotFeishuRunner } from "../channels/feishu/index.js";
 import { consumePendingPostRestartHook } from "./hub-restart.js";
 import { ActionQueueStore, type ActionReplyWakeResult } from "./action-queue.js";
+import { WorkspaceAnnouncementStore } from "./announcements.js";
 import { BotStore, type ActivePairCode } from "./store.js";
 import { QuietHoursStore } from "./quiet-hours.js";
 import { ScoutService } from "./scout.js";
@@ -64,6 +65,7 @@ import type {
   ScheduledTimerRecord,
   SwarmTaskRecord,
   SwarmTaskStatus,
+  WorkspaceAnnouncementRecord,
   WorkspaceDraftInput,
   WorkspaceRecord,
   WorkspaceSummary,
@@ -114,6 +116,24 @@ export interface CreateTeamTaskInput {
   parentTaskId?: string;
   guidedDirs?: string[];
   notifyAssignee?: boolean;
+}
+
+export interface PublishWorkspaceAnnouncementInput {
+  workspaceId: string;
+  key: string;
+  title: string;
+  body: string;
+  pinnedForNewBots?: boolean;
+  blackboardRefs?: string[];
+  expiresAt?: string | null;
+  autoWake?: boolean;
+  callerBotId?: string;
+  callerName?: string;
+}
+
+export interface PublishWorkspaceAnnouncementResult {
+  announcement: WorkspaceAnnouncementRecord;
+  wakeScheduledCount: number;
 }
 
 const DEFAULT_MAX_AUTO_WAKE_HOPS = 8;
@@ -171,6 +191,96 @@ export function buildWorkspaceScopeBlock(
     `${lines}${hintLine}\n` +
     `</workspace_scope>`
   );
+}
+
+export function buildWorkspaceOnboardingBlock(params: {
+  bot: BotRecord;
+  workspace: WorkspaceRecord | null;
+  reportsToName?: string;
+  blackboardEntries: Array<{ key: string; title: string }>;
+  scoutConfigured: boolean;
+}): string {
+  const { bot, workspace, reportsToName, blackboardEntries, scoutConfigured } = params;
+  const workspaceName = workspace?.name || bot.workspaceId;
+  const attrs = [
+    `bot=${JSON.stringify(bot.name)}`,
+    `tier=${JSON.stringify(bot.tier)}`,
+    `role=${JSON.stringify(bot.roleTitle || bot.tier)}`,
+    `workspace=${JSON.stringify(workspaceName)}`,
+    `workspace_id=${JSON.stringify(bot.workspaceId)}`,
+    `no_reply="true"`,
+  ].join(" ");
+
+  const identityParts = [
+    `身份: ${bot.name}（tier=${bot.tier}${bot.roleTitle ? ` · ${bot.roleTitle}` : ""}）`,
+    `所属项目: ${workspaceName}（${bot.workspaceId}${workspace?.rootDir ? ` · 根目录: ${workspace.rootDir}` : ""}）`,
+    ...(reportsToName ? [`汇报上级: ${reportsToName}`] : []),
+  ];
+
+  const bbSlice = blackboardEntries.slice(0, 12);
+  const bbSection =
+    bbSlice.length > 0
+      ? [
+          `项目共享黑板已有文档（共 ${blackboardEntries.length} 篇${blackboardEntries.length > 12 ? "，展示前 12 篇" : ""}，可按需 blackboard_read）：`,
+          ...bbSlice.map((e) => `  - ${e.key}: ${e.title}`),
+        ].join("\n")
+      : "项目共享黑板当前暂无文档。";
+
+  const step3 = scoutConfigured
+    ? "3. 需要了解陌生代码目录、调用链或影响面时，优先调用 hub-bot 的 scout_run 并发只读快筛，再精读关键文件。"
+    : "3. 需要了解代码实现时，按项目目录边界按需查阅相关文件。";
+
+  return [
+    `<workspace_onboarding ${attrs}>`,
+    `【新人入职一次性指引（仅首轮注入，系统只读提示 no_reply="true"，无需向系统回信）】`,
+    ...identityParts,
+    bbSection,
+    "建议摸底顺序：",
+    "1. 先阅读随本轮附带的项目全局公告及关键黑板契约（blackboard_read）。",
+    "2. 查阅团队组织架构与当前任务板（get_org_chart / list_team_tasks）。",
+    step3,
+    "注意：若本轮只是普通寒暄、简单问答或明确单点指令，请直接回复，无需主动扫描代码库。",
+    `</workspace_onboarding>`,
+  ].join("\n");
+}
+
+export function buildWorkspaceAnnouncementsBlock(
+  workspaceName: string,
+  workspaceId: string,
+  announcements: WorkspaceAnnouncementRecord[],
+): string {
+  if (announcements.length === 0) return "";
+  const outerAttrs = [
+    `workspace=${JSON.stringify(workspaceName)}`,
+    `workspace_id=${JSON.stringify(workspaceId)}`,
+    `count=${JSON.stringify(String(announcements.length))}`,
+    `no_reply="true"`,
+  ].join(" ");
+
+  const itemBlocks = announcements.map((a) => {
+    const attrs = [
+      `key=${JSON.stringify(a.key)}`,
+      `version=${JSON.stringify(String(a.version))}`,
+      `pinned=${JSON.stringify(String(a.pinnedForNewBots))}`,
+      `author=${JSON.stringify(a.createdByName)}`,
+      `updated_at=${JSON.stringify(a.updatedAt)}`,
+      ...(a.blackboardRefs && a.blackboardRefs.length > 0
+        ? [`blackboard_refs=${JSON.stringify(a.blackboardRefs.join(","))}`]
+        : []),
+    ].join(" ");
+    const refsLine =
+      a.blackboardRefs && a.blackboardRefs.length > 0
+        ? `\n关联黑板指针（按需 blackboard_read）: ${a.blackboardRefs.join(", ")}`
+        : "";
+    return `  <announcement ${attrs}>\n【${a.title}】\n${a.body}${refsLine}\n  </announcement>`;
+  });
+
+  return [
+    `<workspace_announcements ${outerAttrs}>`,
+    `【项目全局公告（系统只读投递 no_reply="true"，请知悉并遵循，无需向系统回信）】`,
+    ...itemBlocks,
+    `</workspace_announcements>`,
+  ].join("\n");
 }
 
 export type AdapterFactory = (bot: BotRecord) => BotAgentAdapter | null;
@@ -284,6 +394,7 @@ export class BotRuntimeManager {
   readonly timers: TimerScheduler;
   readonly actions: ActionQueueStore;
   readonly todos: TodoStore;
+  readonly announcements: WorkspaceAnnouncementStore;
   private readonly slots = new Map<string, BotSlot>();
   private readonly eventListeners = new Map<string, Set<(ev: BotStreamEvent) => void>>();
   private readonly globalEventListeners = new Set<(ev: HubGlobalEvent) => void>();
@@ -292,6 +403,7 @@ export class BotRuntimeManager {
   private readonly activeDirLeases: ActiveDirectoryLease[] = [];
   private readonly dirLeaseWaiters: Array<() => void> = [];
   private readonly pendingMailboxWakes = new Set<string>();
+  private readonly pendingAnnouncementWakes = new Set<string>();
   private readonly mailboxWakePromises = new Set<Promise<void>>();
   private readonly maxAutoWakeHops: number;
   private readonly maxStaffBots: number;
@@ -337,6 +449,11 @@ export class BotRuntimeManager {
     this.customLogError = opts?.logError;
     this.nowFn = opts?.timerOptions?.now ?? (() => new Date());
     this.quietHours = new QuietHoursStore(this.store.hubDir);
+    this.announcements = new WorkspaceAnnouncementStore({
+      hubDir: this.store.hubDir,
+      now: () => this.nowFn(),
+      hasWorkspace: (workspaceId) => Boolean(this.store.getWorkspace(workspaceId)),
+    });
     this.scout = new ScoutService({
       hubDir: this.store.hubDir,
       isLocked: () => this.isHubLockedFn(),
@@ -945,6 +1062,7 @@ export class BotRuntimeManager {
     this.actions.purgeWorkspace(workspaceId);
     this.todos.purgeWorkspace(workspaceId);
     this.timers.purgeWorkspace(workspaceId);
+    this.announcements.purgeWorkspace(workspaceId);
     this.scout.onWorkspaceDeleted(workspaceId);
     this.emitGlobalEvent({
       type: "workspace_updated",
@@ -1906,7 +2024,8 @@ export class BotRuntimeManager {
       channel === "mailbox" ||
       channel === "timer" ||
       channel === "action-reply" ||
-      channel === "scout";
+      channel === "scout" ||
+      channel === "announcement";
     const isExternalChannel = channel !== "dashboard" && !isPeerBotChannel;
     const channelEvent = isInternal ? "post_restart_hook" : "message";
     const channelBody = isExternalChannel
@@ -1934,11 +2053,61 @@ export class BotRuntimeManager {
       // Empty folder selection = full global access (NOT read-only); only explicit `options.readOnlyScope` (e.g. `consult`) restricts writes
       const readOnlyScope = Boolean(options?.readOnlyScope);
       const scoutHint =
-        !isInternal && channel !== "scout"
+        !isInternal && channel !== "scout" && channel !== "announcement"
           ? this.scout.buildPromptHint(bot.workspaceId)
           : undefined;
       const scopeBlock = buildWorkspaceScopeBlock(editableDirs, readOnlyScope, scoutHint);
-      const promptText = scopeBlock ? `${scopeBlock}\n\n${channelBody}` : channelBody;
+
+      let onboardingBlock = "";
+      let announcementsBlock = "";
+      let pendingSilentAnnouncements: { workspaceId: string; items: Array<{ key: string; version: number }> } | null =
+        null;
+      if (!isInternal && channel !== "scout" && channel !== "announcement") {
+        const latestBot = this.store.getBot(botId) ?? bot;
+        const workspace = this.store.getWorkspace(latestBot.workspaceId);
+        const unreadAnnouncements = this.announcements.peekUnreadForBot(
+          latestBot.workspaceId,
+          botId,
+          latestBot.createdAt,
+        );
+        if (this.store.listMessages(botId, 1).length === 0) {
+          const workspaceBots = this.store.listBots(latestBot.workspaceId);
+          const blackboardEntries = this.store.listBlackboardEntries(latestBot.workspaceId);
+          const hasProjectContext =
+            editableDirs.length > 0 ||
+            Boolean(latestBot.frameworkConfig?.workingDir?.trim()) ||
+            Boolean(workspace?.rootDir?.trim()) ||
+            Boolean(latestBot.reportsTo?.trim()) ||
+            workspaceBots.some((b) => b.id !== botId) ||
+            blackboardEntries.length > 0 ||
+            unreadAnnouncements.length > 0;
+          if (hasProjectContext) {
+            const reportsToBot = latestBot.reportsTo ? this.store.getBot(latestBot.reportsTo) : null;
+            onboardingBlock = buildWorkspaceOnboardingBlock({
+              bot: latestBot,
+              workspace,
+              reportsToName: reportsToBot?.name,
+              blackboardEntries: blackboardEntries.map((e) => ({ key: e.key, title: e.title })),
+              scoutConfigured: Boolean(this.scout.buildPromptHint(latestBot.workspaceId)),
+            });
+          }
+        }
+        if (unreadAnnouncements.length > 0) {
+          announcementsBlock = buildWorkspaceAnnouncementsBlock(
+            workspace?.name || latestBot.workspaceId,
+            latestBot.workspaceId,
+            unreadAnnouncements,
+          );
+          pendingSilentAnnouncements = {
+            workspaceId: latestBot.workspaceId,
+            items: unreadAnnouncements.map((a) => ({ key: a.key, version: a.version })),
+          };
+        }
+      }
+
+      const promptText = [scopeBlock, onboardingBlock, announcementsBlock, channelBody]
+        .filter(Boolean)
+        .join("\n\n");
       const callChain = options?.callChain ?? [botId];
 
       const releaseLeases = readOnlyScope
@@ -2086,6 +2255,13 @@ export class BotRuntimeManager {
           handleEvent,
         );
         flushPendingTools("done");
+        if (pendingSilentAnnouncements) {
+          this.announcements.markReadForBot(
+            pendingSilentAnnouncements.workspaceId,
+            botId,
+            pendingSilentAnnouncements.items,
+          );
+        }
         if (res.sessionId) this.store.saveSessionId(bot.id, res.sessionId, primaryWorkingDir);
         this.logInfo(`对话轮次完成`, {
           botId,
@@ -2438,6 +2614,147 @@ export class BotRuntimeManager {
       out.push(realPath);
     }
     return out;
+  }
+
+  // ── Workspace Global Announcements & Urgent Broadcast Wakeup ─────────────
+
+  publishWorkspaceAnnouncement(
+    input: PublishWorkspaceAnnouncementInput,
+  ): PublishWorkspaceAnnouncementResult {
+    if (this.isHubLockedFn()) {
+      throw AppError.locked("Hub 当前处于紧急锁定状态，禁止发布项目全局公告");
+    }
+
+    const callerBotId = input.callerBotId?.trim() || "human";
+    let callerName = input.callerName?.trim() || "Human";
+    if (callerBotId !== "human" && callerBotId !== "system") {
+      const caller = this.store.getBot(callerBotId);
+      if (!caller) {
+        throw AppError.notFound("BOT_NOT_FOUND", `发起方 Bot 不存在: ${callerBotId}`);
+      }
+      if (caller.tier !== "leader") {
+        throw AppError.forbidden("仅 L1 领导人（leader）可发布或更新项目全局公告");
+      }
+      if (caller.workspaceId !== input.workspaceId) {
+        throw AppError.forbidden("禁止跨项目发布全局公告");
+      }
+      callerName = caller.name;
+    }
+
+    const announcement = this.announcements.upsertAnnouncement(
+      input.workspaceId,
+      {
+        key: input.key,
+        title: input.title,
+        body: input.body,
+        pinnedForNewBots: input.pinnedForNewBots,
+        blackboardRefs: input.blackboardRefs,
+        expiresAt: input.expiresAt,
+      },
+      { botId: callerBotId, name: callerName },
+    );
+
+    let wakeScheduledCount = 0;
+    if (input.autoWake === true && !this.shuttingDown) {
+      const targets = this.store
+        .listBots(announcement.workspaceId)
+        .filter((b) => b.enabled && b.id !== callerBotId);
+      for (const target of targets) {
+        this.scheduleAnnouncementWakeup(announcement.workspaceId, target.id, announcement.title);
+        wakeScheduledCount++;
+      }
+    }
+
+    return { announcement, wakeScheduledCount };
+  }
+
+  deleteWorkspaceAnnouncement(input: {
+    workspaceId: string;
+    key: string;
+    callerBotId?: string;
+  }): { deleted: true; workspaceId: string; key: string } {
+    if (this.isHubLockedFn()) {
+      throw AppError.locked("Hub 当前处于紧急锁定状态，禁止下架项目全局公告");
+    }
+
+    const callerBotId = input.callerBotId?.trim() || "human";
+    if (callerBotId !== "human" && callerBotId !== "system") {
+      const caller = this.store.getBot(callerBotId);
+      if (!caller) {
+        throw AppError.notFound("BOT_NOT_FOUND", `发起方 Bot 不存在: ${callerBotId}`);
+      }
+      if (caller.tier !== "leader") {
+        throw AppError.forbidden("仅 L1 领导人（leader）可下架项目全局公告");
+      }
+      if (caller.workspaceId !== input.workspaceId) {
+        throw AppError.forbidden("禁止跨项目下架全局公告");
+      }
+    }
+
+    this.announcements.deleteAnnouncement(input.workspaceId, input.key);
+    return { deleted: true, workspaceId: input.workspaceId, key: input.key };
+  }
+
+  private scheduleAnnouncementWakeup(workspaceId: string, botId: string, headline: string): void {
+    if (this.shuttingDown || this.isHubLockedFn() || this.pendingAnnouncementWakes.has(botId)) return;
+    this.pendingAnnouncementWakes.add(botId);
+
+    const task = (async () => {
+      try {
+        await Promise.resolve();
+        const slot = this.getOrCreateSlot(botId);
+        await slot.queue.catch(() => {});
+        this.pendingAnnouncementWakes.delete(botId);
+        if (this.shuttingDown || this.isHubLockedFn()) return;
+        const latestBot = this.store.getBot(botId);
+        if (!latestBot || !latestBot.enabled || latestBot.workspaceId !== workspaceId) return;
+
+        const unread = this.announcements.peekUnreadForBot(
+          workspaceId,
+          botId,
+          latestBot.createdAt,
+        );
+        if (unread.length === 0) return;
+
+        const workspace = this.store.getWorkspace(workspaceId);
+        const wakePrompt = buildWorkspaceAnnouncementsBlock(
+          workspace?.name || workspaceId,
+          workspaceId,
+          unread,
+        );
+        await this.dispatchPrompt(
+          botId,
+          wakePrompt,
+          "announcement",
+          "system:announcement",
+          undefined,
+          undefined,
+          {
+            displayText: `[项目全局公告 · ${headline}]`,
+            statusLabel: `收到项目全局公告「${headline}」…`,
+            readOnlyScope: true,
+          },
+        );
+        this.announcements.markReadForBot(
+          workspaceId,
+          botId,
+          unread.map((a) => ({ key: a.key, version: a.version })),
+        );
+      } catch (err) {
+        this.logErr(`项目全局公告紧急唤醒 Bot ${botId} 失败: ${String(err)}`, {
+          module: "announcements",
+          workspaceId,
+          botId,
+        });
+      } finally {
+        this.pendingAnnouncementWakes.delete(botId);
+      }
+    })();
+
+    this.mailboxWakePromises.add(task);
+    void task.finally(() => {
+      this.mailboxWakePromises.delete(task);
+    });
   }
 
   private scheduleScoutWakeup(botId: string, batches: ScoutBatchSnapshot[]): void {

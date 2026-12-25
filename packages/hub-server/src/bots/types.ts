@@ -293,6 +293,22 @@ export interface BotBlackboardEntry {
   updatedAt: string;
 }
 
+export interface WorkspaceAnnouncementRecord {
+  key: string;
+  workspaceId: string;
+  title: string;
+  body: string;
+  pinnedForNewBots: boolean;
+  blackboardRefs?: string[];
+  createdByBotId: string;
+  createdByName: string;
+  version: number;
+  createdAt: string;
+  updatedAt: string;
+  expiresAt?: string;
+  readBy: Record<string, number>;
+}
+
 export interface BotCollabSummary {
   direction: "outbound" | "inbound";
   peerBotId: string;

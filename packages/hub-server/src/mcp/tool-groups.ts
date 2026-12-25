@@ -228,6 +228,22 @@ const ASSIGN_TEAM_ROLE_ZOD = defineZodMcpTool({
   }),
 });
 
+const PUBLISH_ANNOUNCEMENT_ZOD = defineZodMcpTool({
+  name: "publish_announcement",
+  description:
+    "【仅 L1 领导人 leader 专属】在当前项目全局公告邮箱中按 key 幂等发布/更新项目级公告，或传 delete=true 下架公告。常驻新人欢迎信可设 pinnedForNewBots=true（每项目最多 5 条，正文上限 1500 字，长文档请写共享黑板并通过 blackboardRefs 引用）；默认静默入箱（autoWake=false，零空跑）。",
+  schema: z.object({
+    key: requiredTrimmedString("key").describe("公告唯一 key（^[a-zA-Z0-9._:/-]{1,64}$，按 key 幂等覆盖更新）"),
+    title: z.string().optional().describe("公告标题（发布/更新必填，最多 120 字符）"),
+    body: z.string().optional().describe("公告正文（发布/更新必填，最多 1500 字符；长文档请写黑板并用 blackboardRefs 引用）"),
+    pinnedForNewBots: z.boolean().optional().describe("可选：是否为新人常驻必读信（默认 false；每项目活跃上限 5 条）"),
+    blackboardRefs: z.array(z.string()).optional().describe("可选：关联的项目共享黑板 key 列表"),
+    expiresAt: z.string().nullable().optional().describe("可选：过期时间（ISO 8601 字符串，传 null 清除过期时间）"),
+    autoWake: z.boolean().optional().describe("可选：是否立即异步唤醒同项目其他已启用 Bot（默认 false 静默入箱，仅紧急变更传 true）"),
+    delete: z.boolean().optional().describe("可选：为 true 时按 key 下架该公告"),
+  }),
+});
+
 const WECHAT_SEND_FILE_ZOD = defineZodMcpTool({
   name: "wechat_send_file",
   description:
@@ -465,6 +481,7 @@ export const UPDATE_TASK_STATUS_TOOL: BotMcpToolDefinition = UPDATE_TASK_STATUS_
 export const CREATE_TEAM_TASK_TOOL: BotMcpToolDefinition = CREATE_TEAM_TASK_ZOD.definition;
 export const RECRUIT_AGENT_TOOL: BotMcpToolDefinition = RECRUIT_AGENT_ZOD.definition;
 export const ASSIGN_TEAM_ROLE_TOOL: BotMcpToolDefinition = ASSIGN_TEAM_ROLE_ZOD.definition;
+export const PUBLISH_ANNOUNCEMENT_TOOL: BotMcpToolDefinition = PUBLISH_ANNOUNCEMENT_ZOD.definition;
 export const WECHAT_SEND_FILE_TOOL: BotMcpToolDefinition = WECHAT_SEND_FILE_ZOD.definition;
 export const WECHAT_SEND_VOICE_TOOL: BotMcpToolDefinition = WECHAT_SEND_VOICE_ZOD.definition;
 export const DINGTALK_SEND_FILE_TOOL: BotMcpToolDefinition = DINGTALK_SEND_FILE_ZOD.definition;
@@ -609,7 +626,7 @@ const HUB_SWARM_MAILBOX_GROUP: BotToolGroup = {
       return [...base, CREATE_TEAM_TASK_TOOL];
     }
     if (tier === "leader") {
-      return [...base, CREATE_TEAM_TASK_TOOL, RECRUIT_AGENT_TOOL, ASSIGN_TEAM_ROLE_TOOL];
+      return [...base, CREATE_TEAM_TASK_TOOL, RECRUIT_AGENT_TOOL, ASSIGN_TEAM_ROLE_TOOL, PUBLISH_ANNOUNCEMENT_TOOL];
     }
     return base;
   },
@@ -623,6 +640,7 @@ const HUB_SWARM_MAILBOX_GROUP: BotToolGroup = {
       "create_team_task",
       "recruit_agent",
       "assign_team_role",
+      "publish_announcement",
     ]);
     if (!swarmToolNames.has(name)) {
       return null;
@@ -679,6 +697,7 @@ const HUB_SWARM_MAILBOX_GROUP: BotToolGroup = {
       const markAsRead = parsed.data.markAsRead !== false;
 
       try {
+        const selfBot = ctx.manager.store.getBot(ctx.botId);
         const messages = ctx.manager.store.listMailboxMessages(ctx.botId, { status, limit });
         if (markAsRead && messages.some((m) => m.status === "unread")) {
           ctx.manager.store.consumeUnreadMailbox(
@@ -686,6 +705,11 @@ const HUB_SWARM_MAILBOX_GROUP: BotToolGroup = {
             messages.filter((m) => m.status === "unread").map((m) => m.id),
           );
         }
+        const unreadAnnouncements = selfBot
+          ? markAsRead
+            ? ctx.manager.announcements.consumeUnreadForBot(selfBot.workspaceId, ctx.botId, selfBot.createdAt)
+            : ctx.manager.announcements.peekUnreadForBot(selfBot.workspaceId, ctx.botId, selfBot.createdAt)
+          : [];
         return {
           content: [
             {
@@ -694,6 +718,7 @@ const HUB_SWARM_MAILBOX_GROUP: BotToolGroup = {
                 {
                   unreadRemaining: ctx.manager.store.countUnreadMailbox(ctx.botId),
                   messages,
+                  unreadAnnouncements,
                 },
                 null,
                 2,
@@ -854,6 +879,62 @@ const HUB_SWARM_MAILBOX_GROUP: BotToolGroup = {
         return {
           isError: true,
           content: [{ type: "text", text: `调整团队角色失败: ${err instanceof Error ? err.message : String(err)}` }],
+        };
+      }
+    }
+
+    if (name === "publish_announcement") {
+      if (lockedCheck()) {
+        return {
+          isError: true,
+          content: [{ type: "text", text: "发布项目公告失败: [423 HUB_LOCKED] Hub 已锁定，禁止发布或下架项目全局公告" }],
+        };
+      }
+      const parsed = PUBLISH_ANNOUNCEMENT_ZOD.parseArgs(args);
+      if (!parsed.ok) return parsed.error;
+      const selfBot = ctx.manager.store.getBot(ctx.botId);
+      if (!selfBot) {
+        return {
+          isError: true,
+          content: [{ type: "text", text: `发布项目公告失败: Bot 不存在 (${ctx.botId})` }],
+        };
+      }
+      if (selfBot.tier !== "leader") {
+        return {
+          isError: true,
+          content: [{ type: "text", text: "发布项目公告失败: [403 FORBIDDEN] 仅 L1 领导人（leader）可发布或下架项目全局公告" }],
+        };
+      }
+      try {
+        if (parsed.data.delete === true) {
+          const removed = ctx.manager.deleteWorkspaceAnnouncement({
+            workspaceId: selfBot.workspaceId,
+            key: parsed.data.key,
+            callerBotId: ctx.botId,
+          });
+          return {
+            content: [{ type: "text", text: JSON.stringify(removed, null, 2) }],
+          };
+        }
+        const result = ctx.manager.publishWorkspaceAnnouncement({
+          workspaceId: selfBot.workspaceId,
+          key: parsed.data.key,
+          title: parsed.data.title ?? "",
+          body: parsed.data.body ?? "",
+          pinnedForNewBots: parsed.data.pinnedForNewBots,
+          blackboardRefs: parsed.data.blackboardRefs,
+          expiresAt: parsed.data.expiresAt,
+          autoWake: parsed.data.autoWake ?? false,
+          callerBotId: ctx.botId,
+          callerName: selfBot.name,
+        });
+        return {
+          content: [{ type: "text", text: JSON.stringify(result, null, 2) }],
+        };
+      } catch (err) {
+        return {
+          isError: true,
+          content: [{ type: "text", text: `发布项目公告失败: ${err instanceof Error ? err.message : String(err)}` }],
         };
       }
     }

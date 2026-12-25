@@ -20,8 +20,9 @@ description: >-
    - 每个 Bot 拥有层级属性 `tier: "leader" | "lead" | "worker"` 与汇报上级 `reportsTo?: string`（防环校验，删除节点自动上移从属关系）。
    - **L1 `leader`（领导人）**拥有 `recruit_agent` / `assign_team_role` 动态建立负责人与分派员工（受 `maxStaffBots=12` 软上限保护）；**L1 `leader` 与 L2 `lead`（负责人）**拥有 `create_team_task` 派单权；全员标配主流训练原生 `send_message` / `check_mailbox` / `get_org_chart` / `list_team_tasks` / `update_task_status`。
    - **异步投递 + 空闲自动唤醒（对齐 Claude Code Agent Teams `<teammate_message>`）+ 防乒乓跳数预算**：邮件非阻塞写入 `<botId>/mailbox.jsonl`；收件方空闲时以 `<mailbox_inbox><teammate_message ...>` 批量唤醒，仅声明「本回合普通文本输出对其他 Agent 不可见，需沟通时调 `send_message`」，**严禁按 `kind` 做硬编码分类自动回信兜底或强加教条规则**，回复与否完全由模型自主判断；单条自动唤醒链超过 `maxAutoWakeHops=8` 时暂停自动唤醒防死循环。
-4. **跨 Bot 共享黑板 (`blackboard_read` / `blackboard_write`) 与纯异步通信收口**：
+4. **跨 Bot 共享黑板 (`blackboard_read` / `blackboard_write`)、项目全局公告邮箱 (`announcements.json`) 与纯异步通信收口**：
    - 遵循「高带宽契约走共享磁盘/黑板（`<HUB_DIR>/state/blackboard/entries.json`），跨 Agent 派单与沟通**统一走异步邮箱（`create_team_task` / `send_message`）**」。
+   - **项目全局公告邮箱与首轮入职指引**：按 `workspaceId` 物理隔离存盘 `<HUB_DIR>/state/workspaces/<workspaceId>/announcements.json`（`0700`/`0600` 原子写），按 `key` 幂等 Upsert（`version++`）、每项目活跃 `pinnedForNewBots: true` 上限 5 条 / 总活跃 20 条 / 正文上限 1500 字；默认静默入箱（`autoWake: false` 零空跑），新 Bot 仅继承 `pinnedForNewBots: true` 常驻信，存量 Bot 接收 `botCreatedAt <= updatedAt` 广播；首次有项目上下文的真实回合自动一次性注入 `<workspace_onboarding no_reply="true">`，非内部非 `scout` 回合静默合并 `<workspace_announcements no_reply="true">`；仅 `autoWake: true` 经独立内部通道 `"announcement"` 空闲唤醒（不写 `mailbox.jsonl`、不扣 `hopCount`）。
    - MCP 工具面**不暴露同步阻塞 RPC 工具（`collaborate_with_bot` / `list_peer_bots` 已从 MCP 下线）**，防止上级回合同步挂起等待下级导致阻塞、串行化与客户端 MCP 工具超时。
 
 ## 2. `BotAgentAdapter` 真探活与 MCP 自动挂载契约
@@ -43,7 +44,7 @@ description: >-
 ## 3. 动态 Streamable HTTP MCP 工具组 (`/mcp/bots/:botId`)
 
 - 工具组定义收敛于 `packages/hub-server/src/mcp/tool-groups.ts`。
-- 常驻工具组：`hub-core`（通道回复、聊天历史、安全自举重启）、`hub-collab`（`blackboard_read`、`blackboard_write` 共享黑板）、`hub-swarm`（`get_org_chart`、`send_message`、`check_mailbox`、`list_team_tasks`、`update_task_status` 及按层级开放的 `create_team_task` / `recruit_agent` / `assign_team_role`）、`hub-schedule`（`schedule_reminder`、`list_reminders`、`cancel_reminder`，持久化 `<HUB_DIR>/state/timers.json`）、`hub-inbox`（`push_action_item`、`list_action_items`，按项目隔离存储 `<HUB_DIR>/state/workspaces/<workspaceId>/actions.json`）与 `hub-todos`（`create_todo`、`list_todos`、`update_todo`，物理分文件硬隔离 `todos/personal.json` 与 `todos/ws-<workspaceId>.json`，严禁 L2/L3 读写 `personal`）。
+- 常驻工具组：`hub-core`（通道回复、聊天历史、安全自举重启）、`hub-collab`（`blackboard_read`、`blackboard_write` 共享黑板）、`hub-swarm`（`get_org_chart`、`send_message`、`check_mailbox`（含 `unreadAnnouncements`）、`list_team_tasks`、`update_task_status` 及按层级开放的 `create_team_task` / `recruit_agent` / `assign_team_role` / `publish_announcement`（仅 L1 `leader`））、`hub-schedule`（`schedule_reminder`、`list_reminders`、`cancel_reminder`，持久化 `<HUB_DIR>/state/timers.json`）、`hub-inbox`（`push_action_item`、`list_action_items`，按项目隔离存储 `<HUB_DIR>/state/workspaces/<workspaceId>/actions.json`）与 `hub-todos`（`create_todo`、`list_todos`、`update_todo`，物理分文件硬隔离 `todos/personal.json` 与 `todos/ws-<workspaceId>.json`，严禁 L2/L3 读写 `personal`）。
 - 条件挂载工具组：`hub-scout`（`scout_run`、`scout_status`、`scout_release`、`scout_result`）仅在 `<HUB_DIR>/state/scout-config.json` 配置并启用时动态挂载（未配置时零暴露）；转后台的批量快筛通过独立内部通道 `"scout"` 走 `slot.queue` 空闲投递 `<scout_results>` 回调唤醒（不写入 `mailbox.jsonl`，不影响 `unreadMailCount` 与 `hopCount`，L1 `leader` 在 `"scout"` 回合可经 `deliverToolReply` 主动推微信）。
 - 渠道工具组取决于**该 `botId` 当前已绑定的渠道状态**（绑定微信解锁 `wechat` 工具组；绑定钉钉/飞书解锁对应文件外发工具；配对至少 1 台 DevTailor 设备解锁 19 项 `devtailor` 浏览器工具）。
 

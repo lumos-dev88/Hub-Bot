@@ -42,6 +42,7 @@
 | `hub-bot reminders [--workspace] [--scope] [--status] [--json]` | 调用 `GET /api/timers` 查看持久化定时提醒与定时唤醒任务列表 |
 | `hub-bot quiet-hours [--enable\|--disable] [--start 0..23] [--end 0..23] [--json]` | 查看或合并更新夜间免打扰（Quiet Hours）配置（`GET/PUT /api/settings/quiet-hours`） |
 | `hub-bot scout [--probe] [--json]` | 调用 `GET /api/settings/scout` 查看内置并发代码快筛引擎（`hub-scout`）网关、槽位、热租约与批次状态 |
+| `hub-bot announcements [--workspace <id>] [--json]` | 调用 `GET /api/workspaces/:workspaceId/announcements` 查看项目全局公告邮箱与新人常驻欢迎信 |
 | `hub-bot logs [--bot] [--level] [--module] [--limit] [--json]` | 在线调用 `GET /api/logs` 或离线回退过滤本地 `hub.log` JSONL |
 | `hub-bot lock` / `hub-bot unlock` | 开启或解除全局紧急锁定 |
 | `hub-bot migrate [--dry-run]` | 非破坏性将 `~/.forge-hub` 有效资产复制至 `~/.hub-bot` |

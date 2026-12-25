@@ -1488,4 +1488,93 @@ describe("workspace CLI subcommands (actions / todos / reminders / quiet-hours) 
     expect(errCode).toBe(1);
     expect(errLines.at(-1)).toContain("[UNAUTHORIZED] 未授权访问快筛状态 (requestId=req_scout_401)");
   });
+
+  test("hub-bot announcements [--workspace <id>] [--json] queries workspace announcements and handles ApiEnvelope errors", async () => {
+    expect(parseCliArgs(["announcements", "--workspace", "ws-alpha", "--json"])).toMatchObject({
+      command: "announcements",
+      workspace: "ws-alpha",
+      json: true,
+      unknownFlags: [],
+    });
+
+    const fakeHubDir = path.join(sandboxRoot, "hub-announcements-cli");
+    fs.mkdirSync(fakeHubDir, { recursive: true, mode: 0o700 });
+    fs.writeFileSync(path.join(fakeHubDir, "api-token"), "ann-cli-tok", { mode: 0o600 });
+
+    const seenUrls: string[] = [];
+    const mockFetch: FetchLike = async (input, init) => {
+      const url = String(input);
+      seenUrls.push(url);
+      const headers = (init?.headers ?? {}) as Record<string, string>;
+      expect(headers.Authorization).toBe("Bearer ann-cli-tok");
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          data: {
+            workspaceId: url.includes("ws-alpha") ? "ws-alpha" : "ws-default",
+            announcements: [
+              {
+                key: "onboarding/welcome",
+                workspaceId: url.includes("ws-alpha") ? "ws-alpha" : "ws-default",
+                title: "项目架构与开发红线",
+                body: "请先阅读黑板契约后再动手改代码。",
+                pinnedForNewBots: true,
+                blackboardRefs: ["contract/workspace-announcements-v1"],
+                createdByBotId: "bot-leader",
+                createdByName: "项目架构师",
+                version: 2,
+                createdAt: "2026-12-25T05:00:00.000Z",
+                updatedAt: "2026-12-25T05:10:00.000Z",
+                readBy: { "bot-leader": 2, "bot-worker": 2 },
+              },
+            ],
+          },
+          requestId: "req_ann_1",
+        }),
+        { status: 200 },
+      );
+    };
+
+    const outLines: string[] = [];
+    const errLines: string[] = [];
+    const deps = {
+      env: { HUB_BOT_DIR: fakeHubDir, HUB_BOT_URL: "http://127.0.0.1:9900" },
+      fetchImpl: mockFetch,
+      stdout: (m: string) => outLines.push(m),
+      stderr: (m: string) => errLines.push(m),
+    };
+
+    // Default workspace -> ws-default
+    expect(await runCli(["announcements"], deps)).toBe(0);
+    expect(seenUrls[0]).toBe("http://127.0.0.1:9900/api/workspaces/ws-default/announcements");
+    expect(outLines.at(-1)).toContain("项目全局公告邮箱 (项目: ws-default)");
+    expect(outLines.at(-1)).toContain("常驻新人信: 1/5");
+    expect(outLines.at(-1)).toContain("📌常驻新人");
+    expect(outLines.at(-1)).toContain("onboarding/welcome · v2");
+    expect(outLines.at(-1)).toContain("contract/workspace-announcements-v1");
+
+    // Explicit --workspace + --json
+    expect(await runCli(["announcements", "--workspace", "ws-alpha", "--json"], deps)).toBe(0);
+    expect(seenUrls[1]).toBe("http://127.0.0.1:9900/api/workspaces/ws-alpha/announcements");
+    const parsedJson = JSON.parse(outLines.at(-1)!);
+    expect(parsedJson.workspaceId).toBe("ws-alpha");
+    expect(parsedJson.announcements).toHaveLength(1);
+    expect(parsedJson.announcements[0].version).toBe(2);
+
+    // Error envelope surfaces [error.code] message (requestId=...)
+    const errCode = await runCli(["announcements", "--workspace", "ws-missing"], {
+      ...deps,
+      fetchImpl: async () =>
+        new Response(
+          JSON.stringify({
+            ok: false,
+            error: { code: "WORKSPACE_NOT_FOUND", message: "顶层项目不存在: ws-missing" },
+            requestId: "req_ann_404",
+          }),
+          { status: 404 },
+        ),
+    });
+    expect(errCode).toBe(1);
+    expect(errLines.at(-1)).toContain("[WORKSPACE_NOT_FOUND] 顶层项目不存在: ws-missing (requestId=req_ann_404)");
+  });
 });

@@ -537,4 +537,43 @@ describe("Bot MCP tool groups (auto-mounted by channel binding)", () => {
       await manager.stopAll();
     }
   });
+
+  it("exposes publish_announcement in hub-swarm ONLY to L1 leader, not to L2 lead or L3 worker", async () => {
+    const dir = makeTempDir("hub-swarm-announce-tier-");
+    const store = new BotStore(dir);
+    const manager = new BotRuntimeManager({ store, log: () => {}, logError: () => {} });
+
+    const leader = store.createBot({ name: "L1 架构师", framework: "antigravity", tier: "leader" });
+    const lead = store.createBot({ name: "L2 负责人", framework: "antigravity", tier: "lead", reportsTo: leader.id });
+    const worker = store.createBot({ name: "L3 员工", framework: "antigravity", tier: "worker", reportsTo: lead.id });
+
+    const leaderTools = listToolsForBot({
+      botId: leader.id,
+      manager,
+      restartHandler: () => ({ accepted: false, message: "noop" }),
+    }).map((t) => t.name);
+    const leadTools = listToolsForBot({
+      botId: lead.id,
+      manager,
+      restartHandler: () => ({ accepted: false, message: "noop" }),
+    }).map((t) => t.name);
+    const workerTools = listToolsForBot({
+      botId: worker.id,
+      manager,
+      restartHandler: () => ({ accepted: false, message: "noop" }),
+    }).map((t) => t.name);
+
+    expect(leaderTools).toContain("publish_announcement");
+    expect(leadTools).not.toContain("publish_announcement");
+    expect(workerTools).not.toContain("publish_announcement");
+
+    const leaderSummary = summarizeBotToolGroups({
+      botId: leader.id,
+      manager,
+      restartHandler: () => ({ accepted: false, message: "noop" }),
+    });
+    expect(leaderSummary.find((g) => g.id === "hub-swarm")).toMatchObject({ enabled: true, toolCount: 9 });
+
+    await manager.stopAll();
+  });
 });

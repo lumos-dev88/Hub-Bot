@@ -11,6 +11,7 @@
  *   hub-bot reminders [filters]      查看持久化定时提醒与定时唤醒任务列表
  *   hub-bot quiet-hours [options]    查看或更新夜间免打扰（Quiet Hours）配置
  *   hub-bot scout [--probe] [--json] 查看内置并发代码快筛引擎（hub-scout）网关、槽位与租约状态
+ *   hub-bot announcements [options]  查看指定项目的全局公告邮箱（含新人常驻信与黑板指针）
  *   hub-bot logs [filters]           查询结构化日志（优先在线 GET /api/logs，离线回退本地 hub.log）
  *   hub-bot lock                     紧急锁定 Hub（拦截出站与外部转发）
  *   hub-bot unlock                   解除 Hub 锁定
@@ -38,6 +39,7 @@ import {
 } from "./service.js";
 import {
   formatActionsReport,
+  formatAnnouncementsReport,
   formatQuietHoursReport,
   formatRemindersReport,
   formatScoutReport,
@@ -50,6 +52,7 @@ import {
   isValidTodoView,
   parseHourFlag,
   queryHubActions,
+  queryHubAnnouncements,
   queryHubReminders,
   queryHubScout,
   queryHubTodos,
@@ -71,6 +74,7 @@ export type CliCommandName =
   | "reminders"
   | "quiet-hours"
   | "scout"
+  | "announcements"
   | "logs"
   | "lock"
   | "unlock"
@@ -118,6 +122,7 @@ const VALID_COMMANDS = new Set<string>([
   "reminders",
   "quiet-hours",
   "scout",
+  "announcements",
   "logs",
   "lock",
   "unlock",
@@ -344,6 +349,7 @@ export function renderHelpText(): string {
   reminders [options]    查看定时提醒与定时唤醒任务（--workspace / --scope personal|workspace / --status）
   quiet-hours [options]  查看或设置夜间免打扰（--enable | --disable / --start 0..23 / --end 0..23）
   scout [--probe]        查看并发代码快筛引擎（hub-scout）网关、槽位、热租约与批次状态
+  announcements [opts]   查看项目全局公告邮箱与新人常驻欢迎信（--workspace <id>）
   logs [options]         查询结构化日志（优先在线请求 /api/logs，离线自动回退本地 hub.log）
   lock                   紧急锁定 Hub（拦截出站发送与外部消息路由）
   unlock                 解除 Hub 锁定状态
@@ -363,7 +369,7 @@ export function renderHelpText(): string {
 全局参数:
   --dir <path>           显式指定数据目录（默认读取 HUB_BOT_DIR -> ~/.hub-bot，兼容 ~/.forge-hub）
   --url <url>            显式指定 Hub 地址（默认读取 HUB_BOT_URL -> http://127.0.0.1:9900）
-  --json                 以 JSON / JSON Lines 格式输出（适用于 status / doctor / bots / actions / todos / reminders / quiet-hours / scout / logs / migrate）
+  --json                 以 JSON / JSON Lines 格式输出（适用于 status / doctor / bots / actions / todos / reminders / quiet-hours / scout / announcements / logs / migrate）
   -v, --version          打印版本号
   -h, --help             显示帮助信息
 `;
@@ -626,6 +632,22 @@ export async function runCli(argv: string[], deps: CliRuntimeDeps = {}): Promise
         return 1;
       }
       out(parsed.json ? JSON.stringify(res.data, null, 2) : formatScoutReport(res.data));
+      return 0;
+    }
+
+    case "announcements": {
+      const res = await queryHubAnnouncements({
+        workspaceId: parsed.workspace,
+        dirOverride: parsed.dir,
+        urlOverride: parsed.url,
+        env,
+        fetchImpl: deps.fetchImpl,
+      });
+      if (!res.ok) {
+        errOut(`❌ 查询项目全局公告失败: ${res.error}`);
+        return 1;
+      }
+      out(parsed.json ? JSON.stringify(res.data, null, 2) : formatAnnouncementsReport(res.data));
       return 0;
     }
 
