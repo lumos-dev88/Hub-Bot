@@ -9,12 +9,23 @@
 import { z } from "zod";
 import { AppError, parseJsonObject } from "./http.js";
 import type {
+  ActionItemCategory,
+  ActionItemReplyChannel,
+  ActionItemStatus,
   AgentFrameworkId,
   BotChannelType,
   BotFrameworkConfig,
   BotRoleTier,
   MailboxMessageKind,
   SwarmTaskStatus,
+  TimerKind,
+  TimerRepeatRule,
+  TimerScope,
+  TimerStatus,
+  TodoQuadrant,
+  TodoScope,
+  TodoSource,
+  TodoStatus,
 } from "../bots/types.js";
 
 export { z };
@@ -49,6 +60,67 @@ export const SwarmTaskStatusSchema = z.enum(
   ["pending", "in_progress", "review", "completed", "blocked"] as const satisfies readonly SwarmTaskStatus[],
   { error: "非法的任务状态" },
 );
+
+export const TimerScopeSchema = z.enum(
+  ["personal", "workspace"] as const satisfies readonly TimerScope[],
+  { error: "非法的作用域（仅支持 personal / workspace）" },
+);
+
+export const TimerKindSchema = z.enum(
+  ["notify_user", "wake_bot"] as const satisfies readonly TimerKind[],
+  { error: "非法的定时任务类型（仅支持 notify_user / wake_bot）" },
+);
+
+export const TimerRepeatRuleSchema = z.enum(
+  ["none", "daily", "weekdays", "weekly"] as const satisfies readonly TimerRepeatRule[],
+  { error: "非法的重复规则（仅支持 none / daily / weekdays / weekly）" },
+);
+
+export const TimerStatusSchema = z.enum(
+  ["scheduled", "firing", "completed", "cancelled", "expired", "failed"] as const satisfies readonly TimerStatus[],
+  { error: "非法的定时任务状态" },
+);
+
+export const ActionItemCategorySchema = z.enum(
+  ["decision", "review", "notice"] as const satisfies readonly ActionItemCategory[],
+  { error: "非法的待处理分类（仅支持 decision / review / notice）" },
+);
+
+export const ActionItemStatusSchema = z.enum(
+  ["unread", "read", "archived"] as const satisfies readonly ActionItemStatus[],
+  { error: "非法的待处理状态（仅支持 unread / read / archived）" },
+);
+
+export const ActionItemReplyChannelSchema = z.enum(
+  ["desktop", "wechat", "bot"] as const satisfies readonly ActionItemReplyChannel[],
+  { error: "非法的回复通道（仅支持 desktop / wechat / bot）" },
+);
+
+export const TodoScopeSchema = z.enum(
+  ["personal", "workspace"] as const satisfies readonly TodoScope[],
+  { error: "非法的清单作用域（仅支持 personal / workspace）" },
+);
+
+export const TodoStatusSchema = z.enum(
+  ["open", "done"] as const satisfies readonly TodoStatus[],
+  { error: "非法的清单状态（仅支持 open / done）" },
+);
+
+export const TodoSourceSchema = z.enum(
+  ["desktop", "wechat", "bot", "system"] as const satisfies readonly TodoSource[],
+  { error: "非法的清单来源（仅支持 desktop / wechat / bot / system）" },
+);
+
+export const TodoQuadrantSchema = z.enum(
+  ["q1_do_now", "q2_schedule", "q3_delegated", "q4_later"] as const satisfies readonly TodoQuadrant[],
+  { error: "非法的四象限标识" },
+);
+
+export const TodoStepInputSchema = z.object({
+  id: z.string({ error: "步骤 id 必须是字符串" }).trim().min(1).optional(),
+  title: z.string({ error: "步骤标题不能为空" }).trim().min(1, "步骤标题不能为空"),
+  done: z.boolean({ error: "步骤 done 必须是布尔值" }).optional(),
+});
 
 /**
  * Helper for HTTP JSON fields where clients may send `null` to mean "omitted".

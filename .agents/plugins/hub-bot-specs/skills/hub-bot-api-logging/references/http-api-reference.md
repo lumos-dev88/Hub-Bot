@@ -42,6 +42,9 @@ export interface ApiErrorEnvelope {
 | `BOT_NOT_FOUND` | `404` | 指定 `botId` 不存在 |
 | `PROJECT_NOT_FOUND` | `404` | 指定 `projectId` 在目标 Bot 下不存在 |
 | `TASK_NOT_FOUND` | `404` | 指定蜂群任务 `taskId` 不存在 |
+| `TIMER_NOT_FOUND` | `404` | 指定定时提醒/唤醒任务 `timerId` 不存在 |
+| `ACTION_NOT_FOUND` | `404` | 指定 L0 待我处理事项 `actionId` 不存在 |
+| `TODO_NOT_FOUND` | `404` | 指定本地轻清单待办 `todoId` 不存在 |
 | `BLACKBOARD_ENTRY_NOT_FOUND` | `404` | 指定共享黑板 `key` 不存在 |
 | `TOKEN_NOT_FOUND` | `404` | 待吊销的 DevTailor 设备 `tokenId` 不存在 |
 | `ROUTE_NOT_FOUND` | `404` | 请求的 HTTP 方法或 API 路径未注册 |
@@ -170,6 +173,40 @@ interface BotRuntimeView {
 | `DELETE /api/bots/:botId/channels/devtailor/tokens/:tokenId` | 无 | `200` → `{ bot: BotRuntimeView }` |
 | `PUT /api/bots/:botId/channels/:type/allowlist` | `{ allowlist: string[] }` | `200` → `{ bot: BotRuntimeView }` |
 | `DELETE /api/bots/:botId/channels/:type` | 无 | `200` → `{ bot: BotRuntimeView }` |
+
+### 3.4 定时提醒与定时唤醒调度 (`/api/timers`)
+
+持久化于 `<HUB_BOT_DIR>/state/timers.json`（`0600` 原子写入），支持零 Token 微信文本提醒（`notify_user`）与同项目 Bot 唤醒（`wake_bot`）。
+
+| 方法与路径 | 请求参数 / Body | 状态码与 Response `data` |
+| :--- | :--- | :--- |
+| `GET /api/timers` | Query: `?workspaceId=&scope=personal\|workspace&status=scheduled\|firing\|completed\|cancelled\|expired\|failed` | `200` → `{ timers: ScheduledTimerRecord[] }` |
+| `POST /api/timers` | `{ title, message?, kind?: "notify_user" \| "wake_bot", scope?: "personal" \| "workspace", workspaceId?, targetBotId?, fireAt? \| delayMinutes?, repeatRule?: "none" \| "daily" \| "weekdays" \| "weekly", linkedTodoId? }`（`fireAt` ISO 时间与正数 `delayMinutes` 二选一） | `201` → `{ timer: ScheduledTimerRecord }` |
+| `PATCH /api/timers/:timerId` | `{ title?, message?, fireAt? \| delayMinutes?, repeatRule?, status?, targetBotId?, linkedTodoId? }`（不存在返回 `404 TIMER_NOT_FOUND`） | `200` → `{ timer: ScheduledTimerRecord }` |
+| `DELETE /api/timers/:timerId` | 无（不存在返回 `404 TIMER_NOT_FOUND`） | `200` → `{ deleted: true, timerId }` |
+
+### 3.5 L0「待我处理」Action Queue (`/api/actions`)
+
+按顶层项目物理隔离存储于 `<HUB_BOT_DIR>/state/workspaces/<workspaceId>/actions.json`（`0600` 原子写入），支持决策/审阅/知会分类、星标/稍后/归档、原地回复并自动唤醒发件 Bot。
+
+| 方法与路径 | 请求参数 / Body | 状态码与 Response `data` |
+| :--- | :--- | :--- |
+| `GET /api/actions` | Query: `?workspaceId=&category=decision\|review\|notice&status=unread\|read\|archived\|all&starred=true\|false&q=&limit=50&offset=0`（省略 `status` 默认隐藏 `archived`） | `200` → `{ workspaceId, items: ActionItemRecord[], total, counts: { all, unread, decision, review, notice, archived, starred } }` |
+| `GET /api/actions/:actionId` | Query: `?workspaceId=`（不存在返回 `404 ACTION_NOT_FOUND`） | `200` → `{ item: ActionItemRecord }` |
+| `PATCH /api/actions/:actionId` | `{ status?: "unread" \| "read" \| "archived", starred?: boolean, snoozedUntil?: string \| null }` | `200` → `{ item: ActionItemRecord }` |
+| `POST /api/actions/:actionId/reply` | `{ text, archive?: boolean, channel?: "desktop" \| "wechat" \| "bot" }`（锁定时返回 `423 HUB_LOCKED`；默认 `archive=true` 并异步唤醒 `fromBotId`，Bot 暂停/不存在时保留回复并返回 `wakeDispatched: false`） | `200` → `{ item, reply, wakeDispatched, wakeSkippedReason? }` |
+| `DELETE /api/actions/:actionId` | Query: `?workspaceId=`（不存在返回 `404 ACTION_NOT_FOUND`） | `200` → `{ deleted: true, actionId }` |
+
+### 3.6 本地轻清单：我的一天与自动四象限 (`/api/todos`)
+
+物理分文件硬隔离：个人待办 `<HUB_BOT_DIR>/state/todos/personal.json`（`workspaceId` 恒为空），项目待办 `<HUB_BOT_DIR>/state/todos/ws-<workspaceId>.json`（`0600` 原子写入）。L2/L3（`lead`/`worker`）调用 MCP 严禁读写 `personal` 作用域（`403 FORBIDDEN`）。
+
+| 方法与路径 | 请求参数 / Body | 状态码与 Response `data` |
+| :--- | :--- | :--- |
+| `GET /api/todos` | Query: `?view=all\|my-day\|quadrant&scope=all\|personal\|workspace&workspaceId=&date=YYYY-MM-DD&status=open\|done&starred=true\|false` | `200` → `view=all`: `{ view, todos }`；`view=my-day`: `{ view, date, scope, open, completed, suggestions, counts }`；`view=quadrant`: `{ view, scope, q1_do_now, q2_schedule, q3_delegated, q4_later, counts }`（`scope=personal` 时绝不混入项目 Action/Task） |
+| `POST /api/todos` | `{ title, scope?: "personal" \| "workspace", workspaceId?, notes?, steps?, myDayDate?, starred?, dueAt?, remindAt?, repeatRule?, urgent?, important?, source?, linkedBotId?, linkedTaskId?, createTimer?: boolean }`（`createTimer=true` 须提供 `remindAt` 并自动联动创建 `notify_user` 定时提醒） | `201` → `{ todo: TodoItemRecord }` |
+| `PATCH /api/todos/:todoId` | `{ title?, notes?, steps?, status?: "open" \| "done", myDayDate?, starred?, dueAt?, remindAt?, repeatRule?, urgent?, important?, linkedBotId?, linkedTaskId? }`（不存在返回 `404 TODO_NOT_FOUND`） | `200` → `{ todo: TodoItemRecord }` |
+| `DELETE /api/todos/:todoId` | 无（不存在返回 `404 TODO_NOT_FOUND`） | `200` → `{ deleted: true, todoId }` |
 
 ## 4. SSE、WebSocket 与 Streamable HTTP MCP 协议
 

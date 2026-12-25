@@ -1,0 +1,591 @@
+/**
+ * Hub-Bot — L0 "Pending My Action" Action Queue Store
+ *
+ * Physical storage per isolated workspace:
+ *   `<HUB_DIR>/state/workspaces/<workspaceId>/actions.json` (0700 dir / 0600 atomic write)
+ *
+ * Responsibilities:
+ *   - Collect structured human-in-the-loop items pushed by Bots (`decision` / `review` / `notice`)
+ *   - Support read/unread/star/snooze/archive workflow, counts, search, and pagination
+ *   - In-place reply (`replyToAction`) with default auto-archive and async sender-Bot wake
+ *   - Hard cross-workspace isolation and global emergency lock protection
+ */
+
+import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import { isLocked } from "../core/config.js";
+import { AppError } from "../core/http.js";
+import { createLogger } from "../core/logger.js";
+import type {
+  ActionItemCategory,
+  ActionItemRecord,
+  ActionItemReply,
+  ActionItemReplyChannel,
+  ActionItemStatus,
+  ActionQueueCounts,
+  BotRoleTier,
+} from "./types.js";
+
+const VALID_WORKSPACE_ID_RE = /^[a-zA-Z0-9_-]{1,64}$/;
+const VALID_CATEGORIES = new Set<ActionItemCategory>(["decision", "review", "notice"]);
+const VALID_STATUSES = new Set<ActionItemStatus>(["unread", "read", "archived"]);
+const VALID_REPLY_CHANNELS = new Set<ActionItemReplyChannel>(["desktop", "wechat", "bot"]);
+const MAX_QUICK_REPLIES = 8;
+
+const actionsLogger = createLogger({ module: "actions" });
+
+function ensureDir(dir: string, mode = 0o700): void {
+  fs.mkdirSync(dir, { recursive: true, mode });
+}
+
+function writeJsonAtomic(filePath: string, data: unknown, mode = 0o600): void {
+  ensureDir(path.dirname(filePath), 0o700);
+  const tmp = `${filePath}.tmp.${process.pid}.${Date.now()}.${crypto.randomBytes(3).toString("hex")}`;
+  fs.writeFileSync(tmp, JSON.stringify(data, null, 2), { encoding: "utf-8", mode });
+  try {
+    fs.chmodSync(tmp, mode);
+  } catch {
+    // best-effort on non-POSIX
+  }
+  fs.renameSync(tmp, filePath);
+}
+
+function readJsonSafe<T>(filePath: string, fallback: T): T {
+  try {
+    if (!fs.existsSync(filePath)) return fallback;
+    return JSON.parse(fs.readFileSync(filePath, "utf-8")) as T;
+  } catch {
+    return fallback;
+  }
+}
+
+export interface PushActionItemInput {
+  workspaceId: string;
+  category?: ActionItemCategory;
+  fromBotId: string;
+  fromBotName: string;
+  fromTier: BotRoleTier | "human";
+  subject: string;
+  body: string;
+  taskId?: string;
+  quickReplies?: string[];
+  starred?: boolean;
+}
+
+export interface ListActionItemsFilter {
+  workspaceId?: string;
+  category?: ActionItemCategory;
+  status?: ActionItemStatus | "all";
+  starred?: boolean;
+  q?: string;
+  limit?: number;
+  offset?: number;
+}
+
+export interface ListActionItemsResult {
+  workspaceId: string;
+  items: ActionItemRecord[];
+  total: number;
+  counts: ActionQueueCounts;
+}
+
+export interface UpdateActionItemInput {
+  status?: ActionItemStatus;
+  starred?: boolean;
+  snoozedUntil?: string | null;
+}
+
+export interface ReplyActionItemInput {
+  text: string;
+  archive?: boolean;
+  channel?: ActionItemReplyChannel;
+  from?: "human" | "bot";
+  botId?: string;
+  botName?: string;
+}
+
+export interface ActionReplyWakeResult {
+  wakeDispatched: boolean;
+  wakeSkippedReason?: string;
+}
+
+export interface ReplyActionItemResult {
+  item: ActionItemRecord;
+  reply: ActionItemReply;
+  wakeDispatched: boolean;
+  wakeSkippedReason?: string;
+}
+
+export interface ActionQueueStoreOptions {
+  hubDir: string;
+  now?: () => Date;
+  isLocked?: () => boolean;
+  hasWorkspace?: (workspaceId: string) => boolean;
+  listWorkspaceIds?: () => string[];
+  getDefaultWorkspaceId?: () => string;
+  onReplyWakeBot?: (item: ActionItemRecord, reply: ActionItemReply) => ActionReplyWakeResult;
+}
+
+export class ActionQueueStore {
+  readonly hubDir: string;
+  private readonly nowFn: () => Date;
+  private readonly isLockedFn: () => boolean;
+  private readonly hasWorkspaceFn?: (workspaceId: string) => boolean;
+  private readonly listWorkspaceIdsFn?: () => string[];
+  private readonly getDefaultWorkspaceIdFn?: () => string;
+  private readonly onReplyWakeBotFn?: (item: ActionItemRecord, reply: ActionItemReply) => ActionReplyWakeResult;
+
+  constructor(opts: ActionQueueStoreOptions) {
+    this.hubDir = opts.hubDir;
+    this.nowFn = opts.now ?? (() => new Date());
+    this.isLockedFn = opts.isLocked ?? isLocked;
+    this.hasWorkspaceFn = opts.hasWorkspace;
+    this.listWorkspaceIdsFn = opts.listWorkspaceIds;
+    this.getDefaultWorkspaceIdFn = opts.getDefaultWorkspaceId;
+    this.onReplyWakeBotFn = opts.onReplyWakeBot;
+  }
+
+  // ── Path & Validation Helpers ─────────────────────────────────────────────
+
+  actionsFile(workspaceId: string): string {
+    const cleanWs = workspaceId.trim();
+    if (!VALID_WORKSPACE_ID_RE.test(cleanWs)) {
+      throw AppError.badRequest(`非法的项目 ID: ${workspaceId}`, "VALIDATION_ERROR", { field: "workspaceId" });
+    }
+    return path.join(this.hubDir, "state", "workspaces", cleanWs, "actions.json");
+  }
+
+  private resolveWorkspaceId(rawWorkspaceId?: string): string {
+    const trimmed = rawWorkspaceId?.trim();
+    if (!trimmed) {
+      return this.getDefaultWorkspaceIdFn?.() ?? "ws-default";
+    }
+    if (!VALID_WORKSPACE_ID_RE.test(trimmed)) {
+      throw AppError.badRequest(`非法的项目 ID: ${trimmed}`, "VALIDATION_ERROR", { field: "workspaceId" });
+    }
+    if (this.hasWorkspaceFn && !this.hasWorkspaceFn(trimmed)) {
+      throw AppError.notFound("WORKSPACE_NOT_FOUND", `顶层项目不存在: ${trimmed}`);
+    }
+    return trimmed;
+  }
+
+  private discoverWorkspaceIds(): string[] {
+    const set = new Set<string>();
+    if (this.listWorkspaceIdsFn) {
+      for (const wsId of this.listWorkspaceIdsFn()) {
+        if (VALID_WORKSPACE_ID_RE.test(wsId)) set.add(wsId);
+      }
+    }
+    const wsRoot = path.join(this.hubDir, "state", "workspaces");
+    try {
+      if (fs.existsSync(wsRoot)) {
+        for (const entry of fs.readdirSync(wsRoot, { withFileTypes: true })) {
+          if (entry.isDirectory() && VALID_WORKSPACE_ID_RE.test(entry.name)) {
+            set.add(entry.name);
+          }
+        }
+      }
+    } catch {
+      // ignore
+    }
+    if (set.size === 0) {
+      set.add(this.getDefaultWorkspaceIdFn?.() ?? "ws-default");
+    }
+    return [...set];
+  }
+
+  private normalizeReply(raw: unknown): ActionItemReply | null {
+    if (!raw || typeof raw !== "object") return null;
+    const r = raw as Partial<ActionItemReply>;
+    const id = typeof r.id === "string" ? r.id.trim() : "";
+    const text = typeof r.text === "string" ? r.text : "";
+    if (!id || !text.trim()) return null;
+    const channel: ActionItemReplyChannel = VALID_REPLY_CHANNELS.has(r.channel as ActionItemReplyChannel)
+      ? (r.channel as ActionItemReplyChannel)
+      : "desktop";
+    return {
+      id,
+      ts: typeof r.ts === "string" && r.ts.trim() ? r.ts.trim() : this.nowFn().toISOString(),
+      from: r.from === "bot" ? "bot" : "human",
+      ...(typeof r.botId === "string" && r.botId.trim() ? { botId: r.botId.trim() } : {}),
+      ...(typeof r.botName === "string" && r.botName.trim() ? { botName: r.botName.trim() } : {}),
+      text,
+      channel,
+    };
+  }
+
+  private loadWorkspaceItems(workspaceId: string): ActionItemRecord[] {
+    const file = this.actionsFile(workspaceId);
+    const raw = readJsonSafe<unknown>(file, []);
+    if (!Array.isArray(raw)) return [];
+    const out: ActionItemRecord[] = [];
+    for (const entry of raw) {
+      if (!entry || typeof entry !== "object") continue;
+      const r = entry as Partial<ActionItemRecord>;
+      const id = typeof r.id === "string" ? r.id.trim() : "";
+      const subject = typeof r.subject === "string" ? r.subject.trim() : "";
+      if (!id || !subject) continue;
+      const category: ActionItemCategory = VALID_CATEGORIES.has(r.category as ActionItemCategory)
+        ? (r.category as ActionItemCategory)
+        : "notice";
+      const status: ActionItemStatus = VALID_STATUSES.has(r.status as ActionItemStatus)
+        ? (r.status as ActionItemStatus)
+        : "unread";
+      const replies: ActionItemReply[] = Array.isArray(r.replies)
+        ? r.replies.map((item) => this.normalizeReply(item)).filter((item): item is ActionItemReply => item !== null)
+        : [];
+      const quickReplies = Array.isArray(r.quickReplies)
+        ? r.quickReplies
+            .filter((q): q is string => typeof q === "string" && q.trim().length > 0)
+            .map((q) => q.trim())
+            .slice(0, MAX_QUICK_REPLIES)
+        : undefined;
+      out.push({
+        id,
+        workspaceId,
+        category,
+        status,
+        starred: Boolean(r.starred),
+        ...(typeof r.snoozedUntil === "string" && r.snoozedUntil.trim() ? { snoozedUntil: r.snoozedUntil.trim() } : {}),
+        fromBotId: typeof r.fromBotId === "string" && r.fromBotId.trim() ? r.fromBotId.trim() : "human",
+        fromBotName: typeof r.fromBotName === "string" && r.fromBotName.trim() ? r.fromBotName.trim() : "Agent",
+        fromTier:
+          r.fromTier === "leader" || r.fromTier === "lead" || r.fromTier === "worker" || r.fromTier === "human"
+            ? r.fromTier
+            : "worker",
+        subject,
+        body: typeof r.body === "string" ? r.body : "",
+        ...(typeof r.taskId === "string" && r.taskId.trim() ? { taskId: r.taskId.trim() } : {}),
+        ...(quickReplies && quickReplies.length > 0 ? { quickReplies } : {}),
+        replies,
+        createdAt: typeof r.createdAt === "string" && r.createdAt.trim() ? r.createdAt.trim() : this.nowFn().toISOString(),
+        updatedAt: typeof r.updatedAt === "string" && r.updatedAt.trim() ? r.updatedAt.trim() : this.nowFn().toISOString(),
+        ...(typeof r.readAt === "string" && r.readAt.trim() ? { readAt: r.readAt.trim() } : {}),
+        ...(typeof r.archivedAt === "string" && r.archivedAt.trim() ? { archivedAt: r.archivedAt.trim() } : {}),
+      });
+    }
+    return out;
+  }
+
+  private saveWorkspaceItems(workspaceId: string, items: ActionItemRecord[]): void {
+    writeJsonAtomic(this.actionsFile(workspaceId), items, 0o600);
+  }
+
+  private locateAction(
+    actionId: string,
+    workspaceId?: string,
+    strictWorkspace = false,
+  ): { workspaceId: string; items: ActionItemRecord[]; index: number } | null {
+    const cleanId = actionId.trim();
+    if (!cleanId) return null;
+
+    if (workspaceId?.trim()) {
+      const wsId = this.resolveWorkspaceId(workspaceId);
+      const items = this.loadWorkspaceItems(wsId);
+      const index = items.findIndex((i) => i.id === cleanId);
+      if (index >= 0) {
+        return { workspaceId: wsId, items, index };
+      }
+      if (strictWorkspace) {
+        for (const otherWs of this.discoverWorkspaceIds()) {
+          if (otherWs === wsId) continue;
+          const otherItems = this.loadWorkspaceItems(otherWs);
+          if (otherItems.some((i) => i.id === cleanId)) {
+            throw AppError.forbidden("禁止跨项目访问或操作其他隔离项目的待处理事项");
+          }
+        }
+      }
+      return null;
+    }
+
+    for (const wsId of this.discoverWorkspaceIds()) {
+      const items = this.loadWorkspaceItems(wsId);
+      const index = items.findIndex((i) => i.id === cleanId);
+      if (index >= 0) {
+        return { workspaceId: wsId, items, index };
+      }
+    }
+    return null;
+  }
+
+  // ── CRUD & Workflow Operations ────────────────────────────────────────────
+
+  computeCounts(items: ActionItemRecord[]): ActionQueueCounts {
+    const counts: ActionQueueCounts = {
+      all: 0,
+      unread: 0,
+      decision: 0,
+      review: 0,
+      notice: 0,
+      archived: 0,
+      starred: 0,
+    };
+    for (const item of items) {
+      if (item.status === "archived") {
+        counts.archived++;
+        continue;
+      }
+      counts.all++;
+      if (item.status === "unread") counts.unread++;
+      if (item.category === "decision") counts.decision++;
+      else if (item.category === "review") counts.review++;
+      else counts.notice++;
+      if (item.starred) counts.starred++;
+    }
+    return counts;
+  }
+
+  pushAction(input: PushActionItemInput): ActionItemRecord {
+    const workspaceId = this.resolveWorkspaceId(input.workspaceId);
+    const subject = (input.subject ?? "").trim();
+    if (!subject) {
+      throw AppError.badRequest("标题 subject 不能为空", "VALIDATION_ERROR", { field: "subject" });
+    }
+    const body = (input.body ?? "").trim();
+    if (!body) {
+      throw AppError.badRequest("正文 body 不能为空", "VALIDATION_ERROR", { field: "body" });
+    }
+    const category: ActionItemCategory = input.category ?? "notice";
+    if (!VALID_CATEGORIES.has(category)) {
+      throw AppError.badRequest(`非法的待处理分类: ${String(category)}`, "VALIDATION_ERROR", { field: "category" });
+    }
+
+    const quickReplies = input.quickReplies
+      ?.map((q) => q.trim())
+      .filter(Boolean)
+      .slice(0, MAX_QUICK_REPLIES);
+
+    const nowIso = this.nowFn().toISOString();
+    const record: ActionItemRecord = {
+      id: `act-${Date.now().toString(36)}-${crypto.randomBytes(3).toString("hex")}`,
+      workspaceId,
+      category,
+      status: "unread",
+      starred: Boolean(input.starred),
+      fromBotId: input.fromBotId.trim() || "human",
+      fromBotName: input.fromBotName.trim() || input.fromBotId.trim() || "Agent",
+      fromTier: input.fromTier,
+      subject,
+      body,
+      ...(input.taskId?.trim() ? { taskId: input.taskId.trim() } : {}),
+      ...(quickReplies && quickReplies.length > 0 ? { quickReplies } : {}),
+      replies: [],
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
+
+    const existing = this.loadWorkspaceItems(workspaceId);
+    existing.push(record);
+    this.saveWorkspaceItems(workspaceId, existing);
+
+    actionsLogger.info("已写入待我处理事项", {
+      actionId: record.id,
+      workspaceId,
+      category: record.category,
+      fromBotId: record.fromBotId,
+      taskId: record.taskId,
+    });
+    return record;
+  }
+
+  listActions(filter?: ListActionItemsFilter): ListActionItemsResult {
+    const workspaceId = this.resolveWorkspaceId(filter?.workspaceId);
+    const allItems = this.loadWorkspaceItems(workspaceId);
+    const counts = this.computeCounts(allItems);
+
+    let filtered = allItems;
+    if (!filter?.status) {
+      filtered = filtered.filter((item) => item.status !== "archived");
+    } else if (filter.status !== "all") {
+      filtered = filtered.filter((item) => item.status === filter.status);
+    }
+
+    if (filter?.category) {
+      filtered = filtered.filter((item) => item.category === filter.category);
+    }
+    if (typeof filter?.starred === "boolean") {
+      filtered = filtered.filter((item) => item.starred === filter.starred);
+    }
+    if (filter?.q?.trim()) {
+      const needle = filter.q.trim().toLowerCase();
+      filtered = filtered.filter((item) => {
+        if (item.subject.toLowerCase().includes(needle)) return true;
+        if (item.body.toLowerCase().includes(needle)) return true;
+        if (item.fromBotName.toLowerCase().includes(needle)) return true;
+        if (item.taskId?.toLowerCase().includes(needle)) return true;
+        return item.replies.some((r) => r.text.toLowerCase().includes(needle));
+      });
+    }
+
+    filtered = [...filtered].sort((a, b) => {
+      const diff = Date.parse(b.updatedAt) - Date.parse(a.updatedAt);
+      if (diff !== 0) return diff;
+      return b.createdAt.localeCompare(a.createdAt);
+    });
+
+    const total = filtered.length;
+    const offset = Math.max(0, Math.floor(filter?.offset ?? 0));
+    const limit = Math.max(1, Math.min(200, Math.floor(filter?.limit ?? 50)));
+    const items = filtered.slice(offset, offset + limit);
+
+    return { workspaceId, items, total, counts };
+  }
+
+  listActiveWorkspaceActions(workspaceId?: string): ActionItemRecord[] {
+    const wsId = this.resolveWorkspaceId(workspaceId);
+    return this.loadWorkspaceItems(wsId).filter((item) => item.status !== "archived");
+  }
+
+  getAction(actionId: string, workspaceId?: string, strictWorkspace = false): ActionItemRecord {
+    const hit = this.locateAction(actionId, workspaceId, strictWorkspace);
+    if (!hit) {
+      throw AppError.notFound("ACTION_NOT_FOUND", `待处理事项不存在: ${actionId}`);
+    }
+    return hit.items[hit.index]!;
+  }
+
+  updateAction(
+    actionId: string,
+    patch: UpdateActionItemInput,
+    opts?: { workspaceId?: string; strictWorkspace?: boolean },
+  ): ActionItemRecord {
+    const hit = this.locateAction(actionId, opts?.workspaceId, opts?.strictWorkspace);
+    if (!hit) {
+      throw AppError.notFound("ACTION_NOT_FOUND", `待处理事项不存在: ${actionId}`);
+    }
+    const cur = hit.items[hit.index]!;
+    const nowIso = this.nowFn().toISOString();
+    const next: ActionItemRecord = { ...cur };
+
+    if (patch.status !== undefined) {
+      if (!VALID_STATUSES.has(patch.status)) {
+        throw AppError.badRequest(`非法的待处理状态: ${String(patch.status)}`, "VALIDATION_ERROR", {
+          field: "status",
+        });
+      }
+      next.status = patch.status;
+      if (patch.status === "read") {
+        next.readAt = cur.readAt ?? nowIso;
+        delete next.archivedAt;
+      } else if (patch.status === "unread") {
+        delete next.readAt;
+        delete next.archivedAt;
+      } else if (patch.status === "archived") {
+        next.readAt = cur.readAt ?? nowIso;
+        next.archivedAt = nowIso;
+      }
+    }
+
+    if (patch.starred !== undefined) {
+      next.starred = Boolean(patch.starred);
+    }
+
+    if (patch.snoozedUntil !== undefined) {
+      if (patch.snoozedUntil === null || !patch.snoozedUntil.trim()) {
+        delete next.snoozedUntil;
+      } else {
+        const ms = Date.parse(patch.snoozedUntil.trim());
+        if (!Number.isFinite(ms)) {
+          throw AppError.badRequest("snoozedUntil 必须是合法的 ISO 8601 时间字符串", "VALIDATION_ERROR", {
+            field: "snoozedUntil",
+          });
+        }
+        next.snoozedUntil = new Date(ms).toISOString();
+      }
+    }
+
+    next.updatedAt = nowIso;
+    hit.items[hit.index] = next;
+    this.saveWorkspaceItems(hit.workspaceId, hit.items);
+    return next;
+  }
+
+  replyToAction(
+    actionId: string,
+    input: ReplyActionItemInput,
+    opts?: { workspaceId?: string; strictWorkspace?: boolean },
+  ): ReplyActionItemResult {
+    if (this.isLockedFn()) {
+      throw AppError.locked("Hub 当前处于紧急锁定状态，禁止回复待处理事项并唤醒 Bot");
+    }
+
+    const text = (input.text ?? "").trim();
+    if (!text) {
+      throw AppError.badRequest("回复内容 text 不能为空", "VALIDATION_ERROR", { field: "text" });
+    }
+
+    const hit = this.locateAction(actionId, opts?.workspaceId, opts?.strictWorkspace);
+    if (!hit) {
+      throw AppError.notFound("ACTION_NOT_FOUND", `待处理事项不存在: ${actionId}`);
+    }
+
+    const cur = hit.items[hit.index]!;
+    const nowIso = this.nowFn().toISOString();
+    const channel: ActionItemReplyChannel = input.channel ?? "desktop";
+    if (!VALID_REPLY_CHANNELS.has(channel)) {
+      throw AppError.badRequest(`非法的回复通道: ${String(channel)}`, "VALIDATION_ERROR", { field: "channel" });
+    }
+
+    const reply: ActionItemReply = {
+      id: `arep-${Date.now().toString(36)}-${crypto.randomBytes(3).toString("hex")}`,
+      ts: nowIso,
+      from: input.from ?? "human",
+      ...(input.botId?.trim() ? { botId: input.botId.trim() } : {}),
+      ...(input.botName?.trim() ? { botName: input.botName.trim() } : {}),
+      text,
+      channel,
+    };
+
+    const shouldArchive = input.archive !== false;
+    const next: ActionItemRecord = {
+      ...cur,
+      replies: [...cur.replies, reply],
+      status: shouldArchive ? "archived" : cur.status === "unread" ? "read" : cur.status,
+      readAt: cur.readAt ?? nowIso,
+      ...(shouldArchive ? { archivedAt: nowIso } : {}),
+      updatedAt: nowIso,
+    };
+
+    // Persist reply BEFORE waking sender Bot so reply is never lost even if Bot is paused/deleted
+    hit.items[hit.index] = next;
+    this.saveWorkspaceItems(hit.workspaceId, hit.items);
+
+    let wakeResult: ActionReplyWakeResult = {
+      wakeDispatched: false,
+      wakeSkippedReason: "wake_handler_not_configured",
+    };
+    if (this.onReplyWakeBotFn) {
+      wakeResult = this.onReplyWakeBotFn(next, reply);
+    }
+
+    actionsLogger.info("已保存待处理事项回复", {
+      actionId: next.id,
+      workspaceId: hit.workspaceId,
+      archived: shouldArchive,
+      wakeDispatched: wakeResult.wakeDispatched,
+      ...(wakeResult.wakeSkippedReason ? { wakeSkippedReason: wakeResult.wakeSkippedReason } : {}),
+    });
+
+    return {
+      item: next,
+      reply,
+      wakeDispatched: wakeResult.wakeDispatched,
+      ...(wakeResult.wakeSkippedReason ? { wakeSkippedReason: wakeResult.wakeSkippedReason } : {}),
+    };
+  }
+
+  deleteAction(actionId: string, opts?: { workspaceId?: string; strictWorkspace?: boolean }): boolean {
+    const hit = this.locateAction(actionId, opts?.workspaceId, opts?.strictWorkspace);
+    if (!hit) {
+      throw AppError.notFound("ACTION_NOT_FOUND", `待处理事项不存在: ${actionId}`);
+    }
+    hit.items.splice(hit.index, 1);
+    this.saveWorkspaceItems(hit.workspaceId, hit.items);
+    actionsLogger.info("已删除待处理事项", {
+      actionId: actionId.trim(),
+      workspaceId: hit.workspaceId,
+    });
+    return true;
+  }
+}

@@ -17,7 +17,7 @@ import { AcpAdapter, antigravityAcpSpec, resolveWorkingDir } from "../adapters/a
 import { ClaudeAdapter } from "../adapters/claude-adapter.js";
 import { CodexAdapter } from "../adapters/codex-adapter.js";
 import type { BotChannelRunner } from "../channels/contract.js";
-import { sendText } from "../channels/wechat/ilink.js";
+import { chunkText, sendText } from "../channels/wechat/ilink.js";
 import { stripMarkdown } from "../channels/wechat/text-utils.js";
 import {
   BotWechatRunner,
@@ -28,9 +28,14 @@ import {
 import { BotDingTalkRunner } from "../channels/dingtalk/index.js";
 import { BotFeishuRunner } from "../channels/feishu/index.js";
 import { consumePendingPostRestartHook } from "./hub-restart.js";
+import { ActionQueueStore, type ActionReplyWakeResult } from "./action-queue.js";
 import { BotStore, type ActivePairCode } from "./store.js";
+import { TimerScheduler, type TimerSchedulerOptions } from "./timers.js";
+import { TodoStore } from "./todos.js";
 import type {
   AcpHttpMcpServer,
+  ActionItemRecord,
+  ActionItemReply,
   AgentFrameworkId,
   BotActiveTurnSnapshot,
   BotAgentAdapter,
@@ -50,6 +55,7 @@ import type {
   MailboxMessageKind,
   NormalizedAgentEvent,
   PromptResult,
+  ScheduledTimerRecord,
   SwarmTaskRecord,
   SwarmTaskStatus,
   WorkspaceDraftInput,
@@ -261,6 +267,9 @@ export function defaultAdapterFactory(bot: BotRecord): BotAgentAdapter | null {
 export class BotRuntimeManager {
   readonly store: BotStore;
   readonly wechatQr: WechatQrManager;
+  readonly timers: TimerScheduler;
+  readonly actions: ActionQueueStore;
+  readonly todos: TodoStore;
   private readonly slots = new Map<string, BotSlot>();
   private readonly eventListeners = new Map<string, Set<(ev: BotStreamEvent) => void>>();
   private readonly executedPostRestartJobs = new Set<string>();
@@ -272,6 +281,8 @@ export class BotRuntimeManager {
   private readonly maxStaffBots: number;
   private readonly createAdapter: AdapterFactory;
   private readonly runnerFactories: ChannelRunnerFactories;
+  private readonly sendWechatTextFn: typeof sendText;
+  private readonly isHubLockedFn: () => boolean;
   private readonly baseLogger: Logger;
   private readonly customLog?: (msg: string) => void;
   private readonly customLogError?: (msg: string) => void;
@@ -285,6 +296,9 @@ export class BotRuntimeManager {
     createAdapter?: AdapterFactory;
     runnerFactories?: ChannelRunnerFactories;
     browserTools?: BrowserToolsProvider | null;
+    sendWechatText?: typeof sendText;
+    isHubLocked?: () => boolean;
+    timerOptions?: Partial<Pick<TimerSchedulerOptions, "tickIntervalMs" | "expiryWindowMs" | "now">>;
     maxAutoWakeHops?: number;
     maxStaffBots?: number;
     log?: (msg: string) => void;
@@ -295,11 +309,72 @@ export class BotRuntimeManager {
     this.createAdapter = opts?.createAdapter ?? defaultAdapterFactory;
     this.runnerFactories = opts?.runnerFactories ?? {};
     this.customBrowserTools = opts?.browserTools ?? null;
+    this.sendWechatTextFn = opts?.sendWechatText ?? sendText;
+    this.isHubLockedFn = opts?.isHubLocked ?? isLocked;
     this.maxAutoWakeHops = Math.max(1, opts?.maxAutoWakeHops ?? DEFAULT_MAX_AUTO_WAKE_HOPS);
     this.maxStaffBots = Math.max(2, opts?.maxStaffBots ?? DEFAULT_MAX_STAFF_BOTS);
     this.baseLogger = createLogger({ module: "bots" });
     this.customLog = opts?.log;
     this.customLogError = opts?.logError;
+    this.timers = new TimerScheduler({
+      hubDir: this.store.hubDir,
+      ...(opts?.timerOptions ?? {}),
+      isLocked: () => this.isHubLockedFn(),
+      sendWechatText: async (botId, text) => {
+        await this.sendProactiveWechatText(botId, text);
+      },
+      wakeBot: async (timer) => {
+        await this.dispatchTimerWake(timer);
+      },
+      resolveBotInWorkspace: (idOrName, workspaceId) => this.store.findBotByIdOrName(idOrName, workspaceId),
+      resolveBotGlobal: (idOrName) => this.store.findBotByIdOrName(idOrName),
+      hasWorkspace: (workspaceId) => Boolean(this.store.getWorkspace(workspaceId)),
+      getDefaultWorkspaceId: () => this.store.defaultWorkspaceId(),
+      findWechatBot: (workspaceId) => {
+        const scoped = workspaceId ? this.store.listBots(workspaceId) : this.store.listBots();
+        const pickPreferred = (list: BotRecord[]): BotRecord | null =>
+          list.find((b) => b.tier === "leader" && Boolean(this.getWechatNotifyTarget(b.id))) ??
+          list.find((b) => Boolean(this.getWechatNotifyTarget(b.id))) ??
+          null;
+        return pickPreferred(scoped);
+      },
+    });
+    this.actions = new ActionQueueStore({
+      hubDir: this.store.hubDir,
+      ...(opts?.timerOptions?.now ? { now: opts.timerOptions.now } : {}),
+      isLocked: () => this.isHubLockedFn(),
+      hasWorkspace: (workspaceId) => Boolean(this.store.getWorkspace(workspaceId)),
+      listWorkspaceIds: () => this.store.listWorkspaces().map((w) => w.id),
+      getDefaultWorkspaceId: () => this.store.defaultWorkspaceId(),
+      onReplyWakeBot: (item, reply) => this.scheduleActionReplyWake(item, reply),
+    });
+    this.todos = new TodoStore({
+      hubDir: this.store.hubDir,
+      ...(opts?.timerOptions?.now ? { now: opts.timerOptions.now } : {}),
+      hasWorkspace: (workspaceId) => Boolean(this.store.getWorkspace(workspaceId)),
+      listWorkspaceIds: () => this.store.listWorkspaces().map((w) => w.id),
+      getDefaultWorkspaceId: () => this.store.defaultWorkspaceId(),
+      getWorkspaceActions: (workspaceId) => this.actions.listActiveWorkspaceActions(workspaceId),
+      getWorkspaceTasks: (workspaceId) => this.store.listSwarmTasks({ workspaceId }),
+      createLinkedTimer: (todo, caller) =>
+        this.timers.createTimer(
+          {
+            title: todo.title,
+            message: todo.notes || todo.title,
+            kind: "notify_user",
+            scope: todo.scope,
+            ...(todo.workspaceId ? { workspaceId: todo.workspaceId } : {}),
+            fireAt: todo.remindAt!,
+            repeatRule: todo.repeatRule,
+            linkedTodoId: todo.id,
+            creatorBotId: caller.botId,
+          },
+          caller,
+        ),
+      cancelLinkedTimer: (timerId) => {
+        this.timers.cancelTimer(timerId);
+      },
+    });
   }
 
   private logInfo(msg: string, ctx?: LogContext): void {
@@ -682,6 +757,7 @@ export class BotRuntimeManager {
 
   async stopAll(): Promise<void> {
     this.shuttingDown = true;
+    this.timers.stop();
     const ids = [...this.slots.keys()];
     await Promise.all(ids.map((id) => this.stopBot(id, false)));
     this.slots.clear();
@@ -1674,7 +1750,8 @@ export class BotRuntimeManager {
 
     const isInternal = Boolean(options?.internal);
     const statusLabel = options?.statusLabel;
-    const isPeerBotChannel = channel === "peer-bot" || channel === "mailbox";
+    const isPeerBotChannel =
+      channel === "peer-bot" || channel === "mailbox" || channel === "timer" || channel === "action-reply";
     const isExternalChannel = channel !== "dashboard" && !isPeerBotChannel;
     const channelEvent = isInternal ? "post_restart_hook" : "message";
     const channelBody = isExternalChannel
@@ -2002,6 +2079,17 @@ export class BotRuntimeManager {
     }
 
     if (turn) {
+      if (
+        (turn.channel === "mailbox" || turn.channel === "timer" || turn.channel === "action-reply") &&
+        bot.tier === "leader" &&
+        !this.isHubLockedFn() &&
+        this.getWechatNotifyTarget(botId)
+      ) {
+        await this.sendProactiveWechatText(botId, text);
+        turn.toolReplied = true;
+        recordChannelSendTool(turn);
+        return { delivered: true, note: "已通过微信主动推送回复并记录到本轮工具流" };
+      }
       turn.toolReplied = true;
       recordChannelSendTool(turn);
       return { delivered: false, note: "当前无外部渠道上下文，已记录到本轮工具流" };
@@ -2037,6 +2125,166 @@ export class BotRuntimeManager {
       throw AppError.conflict("CONFLICT", `当前 Bot 的 ${channel} 渠道未运行或不支持文件发送`);
     }
     await runner.sendFile(filePath, to);
+  }
+
+  private async dispatchTimerWake(timer: ScheduledTimerRecord): Promise<void> {
+    if (this.isHubLockedFn()) {
+      throw AppError.locked("Hub 当前处于紧急锁定状态，跳过定时唤醒");
+    }
+    const targetBotId = timer.targetBotId?.trim();
+    if (!targetBotId) {
+      throw AppError.badRequest("wake_bot 任务缺少 targetBotId", "VALIDATION_ERROR", {
+        field: "targetBotId",
+      });
+    }
+    const targetBot = this.store.getBot(targetBotId);
+    if (!targetBot) {
+      throw AppError.notFound("BOT_NOT_FOUND", `定时唤醒目标 Bot 不存在: ${targetBotId}`);
+    }
+    if (timer.workspaceId && targetBot.workspaceId !== timer.workspaceId) {
+      throw AppError.forbidden("禁止跨项目定时唤醒：目标 Bot 不属于该任务所在项目");
+    }
+    if (!targetBot.enabled) {
+      throw AppError.conflict("BOT_PAUSED", `目标 Bot「${targetBot.name}」当前已暂停，无法定时唤醒`);
+    }
+
+    const wakePrompt = [
+      `<scheduled_timer id=${JSON.stringify(timer.id)} title=${JSON.stringify(timer.title)} fire_at=${JSON.stringify(timer.fireAt)} repeat_rule=${JSON.stringify(timer.repeatRule)}>`,
+      timer.message,
+      `</scheduled_timer>`,
+    ].join("\n");
+
+    await this.dispatchPrompt(
+      targetBot.id,
+      wakePrompt,
+      "timer",
+      "system:timer",
+      undefined,
+      undefined,
+      {
+        displayText: `[定时唤醒 · ${timer.title}] ${timer.message}`,
+        statusLabel: `定时任务「${timer.title}」已唤醒…`,
+      },
+    );
+  }
+
+  async sendProactiveWechatText(
+    botId: string,
+    text: string,
+    sendWechatText?: typeof sendText,
+  ): Promise<{ delivered: boolean; toUserId: string; chunks: number }> {
+    if (this.isHubLockedFn()) {
+      throw AppError.locked("Hub 当前处于紧急锁定状态，禁止主动发送微信消息");
+    }
+    const bot = this.store.getBot(botId);
+    if (!bot) {
+      throw AppError.notFound("BOT_NOT_FOUND", `Bot 不存在: ${botId}`);
+    }
+    const cleaned = stripMarkdown(text).trim();
+    if (!cleaned) {
+      throw AppError.badRequest("微信推送文本不能为空", "VALIDATION_ERROR", { field: "text" });
+    }
+    const target = this.getWechatNotifyTarget(botId);
+    if (!target) {
+      throw AppError.conflict("CONFLICT", `Bot「${bot.name}」未绑定可用的微信账号或接收者`);
+    }
+
+    const chunks = chunkText(cleaned).length;
+    const sender = sendWechatText ?? this.sendWechatTextFn;
+    try {
+      await sender(target.baseUrl, target.token, target.toUserId, cleaned, target.contextToken);
+      this.logInfo("主动微信文本推送成功", {
+        module: "wechat",
+        botId,
+        channel: "wechat",
+        toUserId: target.toUserId,
+        length: cleaned.length,
+        chunks,
+      });
+      return { delivered: true, toUserId: target.toUserId, chunks };
+    } catch (err) {
+      this.logErr(`主动微信文本推送失败: ${err instanceof Error ? err.message : String(err)}`, {
+        module: "wechat",
+        botId,
+        channel: "wechat",
+        toUserId: target.toUserId,
+      });
+      throw err;
+    }
+  }
+
+  private scheduleActionReplyWake(item: ActionItemRecord, reply: ActionItemReply): ActionReplyWakeResult {
+    if (reply.from !== "human") {
+      return { wakeDispatched: false, wakeSkippedReason: "reply_not_from_human" };
+    }
+    if (this.shuttingDown || this.isHubLockedFn()) {
+      return { wakeDispatched: false, wakeSkippedReason: "hub_shutting_down_or_locked" };
+    }
+    const targetBotId = item.fromBotId?.trim();
+    if (!targetBotId || targetBotId === "human") {
+      return { wakeDispatched: false, wakeSkippedReason: "sender_is_not_bot" };
+    }
+    const targetBot = this.store.getBot(targetBotId);
+    if (!targetBot) {
+      return { wakeDispatched: false, wakeSkippedReason: "sender_bot_not_found" };
+    }
+    if (targetBot.workspaceId !== item.workspaceId) {
+      return { wakeDispatched: false, wakeSkippedReason: "cross_workspace_blocked" };
+    }
+    if (!targetBot.enabled) {
+      return { wakeDispatched: false, wakeSkippedReason: "sender_bot_paused" };
+    }
+
+    const attrs = [
+      `action_id=${JSON.stringify(item.id)}`,
+      `category=${JSON.stringify(item.category)}`,
+      `subject=${JSON.stringify(item.subject)}`,
+      ...(item.taskId ? [`task_id=${JSON.stringify(item.taskId)}`] : []),
+      `reply_id=${JSON.stringify(reply.id)}`,
+      `channel=${JSON.stringify(reply.channel)}`,
+    ].join(" ");
+
+    const wakePrompt = [
+      `<human_action_reply ${attrs}>`,
+      reply.text,
+      `</human_action_reply>`,
+    ].join("\n");
+
+    const task = (async () => {
+      try {
+        await Promise.resolve();
+        if (this.shuttingDown || this.isHubLockedFn()) return;
+        await this.dispatchPrompt(targetBot.id, wakePrompt, "action-reply", "human", undefined, undefined, {
+          displayText: `[待我处理回复 · ${item.subject}] ${reply.text}`,
+          statusLabel: `收到用户对「${item.subject}」的回复…`,
+        });
+      } catch (err) {
+        this.logErr(`Action Queue 回复唤醒 Bot ${targetBot.id} 失败: ${String(err)}`, {
+          botId: targetBot.id,
+          actionId: item.id,
+        });
+      }
+    })();
+
+    this.mailboxWakePromises.add(task);
+    void task.finally(() => {
+      this.mailboxWakePromises.delete(task);
+    });
+
+    return { wakeDispatched: true };
+  }
+
+  findWorkspaceWechatBot(workspaceId: string, preferredBotId?: string): BotRecord | null {
+    if (preferredBotId) {
+      const preferred = this.store.getBot(preferredBotId);
+      if (preferred && preferred.workspaceId === workspaceId && this.getWechatNotifyTarget(preferred.id)) {
+        return preferred;
+      }
+    }
+    const wsBots = this.store.listBots(workspaceId);
+    const leaderWithWx = wsBots.find((b) => b.tier === "leader" && Boolean(this.getWechatNotifyTarget(b.id)));
+    if (leaderWithWx) return leaderWithWx;
+    return wsBots.find((b) => Boolean(this.getWechatNotifyTarget(b.id))) ?? null;
   }
 
   getWechatNotifyTarget(botId: string): {

@@ -64,6 +64,130 @@ export interface BotMailboxMessage {
 
 export type SwarmTaskStatus = "pending" | "in_progress" | "review" | "completed" | "blocked";
 
+export type TimerScope = "personal" | "workspace";
+
+export type TimerKind = "notify_user" | "wake_bot";
+
+export type TimerRepeatRule = "none" | "daily" | "weekdays" | "weekly";
+
+export type TimerStatus = "scheduled" | "firing" | "completed" | "cancelled" | "expired" | "failed";
+
+export interface ScheduledTimerRecord {
+  id: string;
+  scope: TimerScope;
+  workspaceId?: string;
+  creatorBotId: string;
+  kind: TimerKind;
+  title: string;
+  message: string;
+  targetBotId?: string;
+  fireAt: string;
+  repeatRule: TimerRepeatRule;
+  status: TimerStatus;
+  lastFiredAt?: string;
+  lastError?: string;
+  linkedTodoId?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type ActionItemCategory = "decision" | "review" | "notice";
+
+export type ActionItemStatus = "unread" | "read" | "archived";
+
+export type ActionItemReplyChannel = "desktop" | "wechat" | "bot";
+
+export interface ActionItemReply {
+  id: string;
+  ts: string;
+  from: "human" | "bot";
+  botId?: string;
+  botName?: string;
+  text: string;
+  channel: ActionItemReplyChannel;
+}
+
+export interface ActionItemRecord {
+  id: string;
+  workspaceId: string;
+  category: ActionItemCategory;
+  status: ActionItemStatus;
+  starred: boolean;
+  snoozedUntil?: string;
+  fromBotId: string;
+  fromBotName: string;
+  fromTier: BotRoleTier | "human";
+  subject: string;
+  body: string;
+  taskId?: string;
+  quickReplies?: string[];
+  replies: ActionItemReply[];
+  createdAt: string;
+  updatedAt: string;
+  readAt?: string;
+  archivedAt?: string;
+}
+
+export interface ActionQueueCounts {
+  all: number;
+  unread: number;
+  decision: number;
+  review: number;
+  notice: number;
+  archived: number;
+  starred: number;
+}
+
+export type TodoScope = "personal" | "workspace";
+
+export type TodoStatus = "open" | "done";
+
+export type TodoSource = "desktop" | "wechat" | "bot" | "system";
+
+export type TodoQuadrant = "q1_do_now" | "q2_schedule" | "q3_delegated" | "q4_later";
+
+export interface TodoStep {
+  id: string;
+  title: string;
+  done: boolean;
+}
+
+export interface TodoItemRecord {
+  id: string;
+  scope: TodoScope;
+  workspaceId?: string;
+  title: string;
+  notes?: string;
+  steps: TodoStep[];
+  status: TodoStatus;
+  myDayDate?: string;
+  starred: boolean;
+  dueAt?: string;
+  remindAt?: string;
+  repeatRule: TimerRepeatRule;
+  urgent: boolean;
+  important: boolean;
+  source: TodoSource;
+  linkedBotId?: string;
+  linkedTaskId?: string;
+  timerId?: string;
+  createdAt: string;
+  updatedAt: string;
+  completedAt?: string;
+}
+
+export interface QuadrantAggregatedItem {
+  quadrant: TodoQuadrant;
+  itemType: "todo" | "action" | "task";
+  id: string;
+  title: string;
+  scope: TodoScope;
+  workspaceId?: string;
+  todo?: TodoItemRecord;
+  action?: ActionItemRecord;
+  task?: SwarmTaskRecord;
+}
+
 export interface SwarmTaskRecord {
   id: string;
   workspaceId: string;

@@ -10,6 +10,9 @@ import { createLogger } from "./core/logger.js";
 import { handleHealth, handleLogs, handleStatus } from "./routes/health.js";
 import { handleBotRoutes, handleBotWsClose, handleBotWsMessage, handleBotWsOpen } from "./routes/bots.js";
 import { handleWorkspaceRoutes } from "./routes/workspaces.js";
+import { handleTimerRoutes } from "./routes/timers.js";
+import { handleActionRoutes } from "./routes/actions.js";
+import { handleTodoRoutes } from "./routes/todos.js";
 import { getBotManager, type BotRuntimeManager } from "./bots/manager.js";
 import { handleBotMcpRequest } from "./mcp/mcp-endpoint.js";
 import {
@@ -149,6 +152,15 @@ export function startHttpServer(
 
         const wsRes = await handleWorkspaceRoutes(req, routePath, manager, requestId);
         if (wsRes) return finish(wsRes);
+
+        const timerRes = await handleTimerRoutes(req, routePath, manager, requestId);
+        if (timerRes) return finish(timerRes);
+
+        const actionRes = await handleActionRoutes(req, routePath, manager, requestId);
+        if (actionRes) return finish(actionRes);
+
+        const todoRes = await handleTodoRoutes(req, routePath, manager, requestId);
+        if (todoRes) return finish(todoRes);
 
         const botRes = await handleBotRoutes(req, routePath, manager, requestId);
         if (botRes) return finish(botRes);

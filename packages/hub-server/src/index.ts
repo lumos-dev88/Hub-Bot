@@ -90,6 +90,9 @@ async function main() {
       logError(`DevTailor 网关启动异常: ${String(err)}`);
     });
 
+  // Start persistent scheduled timers & wake loop
+  manager.timers.start();
+
   // Start enabled multi-bot runtimes in background
   void manager.startEnabledBots().catch((err) => {
     logError(`启动已启用 Bot 失败: ${String(err)}`);
@@ -102,6 +105,7 @@ async function main() {
     log("────────────────────────────────────────");
     log(`收到 ${signal}，正常关闭（运行 ${uptime}s）`);
     log("────────────────────────────────────────");
+    manager.timers.stop();
     await manager.stopAll();
     httpServer.stop();
     removePid();

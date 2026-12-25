@@ -43,7 +43,8 @@ description: >-
 ## 3. 动态 Streamable HTTP MCP 工具组 (`/mcp/bots/:botId`)
 
 - 工具组定义收敛于 `packages/hub-server/src/mcp/tool-groups.ts`。
-- `hub-core`（通道回复、聊天历史、安全自举重启）、`hub-swarm`（`get_org_chart`、`send_message`、`check_mailbox`、`list_team_tasks`、`update_task_status` 及按层级开放的 `create_team_task` / `recruit_agent` / `assign_team_role`）与 `hub-collab`（仅暴露 `blackboard_read`、`blackboard_write` 共享黑板）始终常驻；渠道工具组取决于**该 `botId` 当前已绑定的渠道状态**（绑定微信解锁 `wechat` 工具组；绑定钉钉/飞书解锁对应文件外发工具；配对至少 1 台 DevTailor 设备解锁 19 项 `devtailor` 浏览器工具）。
+- 常驻工具组：`hub-core`（通道回复、聊天历史、安全自举重启）、`hub-collab`（`blackboard_read`、`blackboard_write` 共享黑板）、`hub-swarm`（`get_org_chart`、`send_message`、`check_mailbox`、`list_team_tasks`、`update_task_status` 及按层级开放的 `create_team_task` / `recruit_agent` / `assign_team_role`）、`hub-schedule`（`schedule_reminder`、`list_reminders`、`cancel_reminder`，持久化 `<HUB_DIR>/state/timers.json`）、`hub-inbox`（`push_action_item`、`list_action_items`，按项目隔离存储 `<HUB_DIR>/state/workspaces/<workspaceId>/actions.json`）与 `hub-todos`（`create_todo`、`list_todos`、`update_todo`，物理分文件硬隔离 `todos/personal.json` 与 `todos/ws-<workspaceId>.json`，严禁 L2/L3 读写 `personal`）。
+- 渠道工具组取决于**该 `botId` 当前已绑定的渠道状态**（绑定微信解锁 `wechat` 工具组；绑定钉钉/飞书解锁对应文件外发工具；配对至少 1 台 DevTailor 设备解锁 19 项 `devtailor` 浏览器工具）。
 
 ## 4. 详细参考手册（按需查阅）
 

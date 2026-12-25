@@ -82,6 +82,14 @@ describe("Bot MCP tool groups (auto-mounted by channel binding)", () => {
       "get_org_chart",
       "list_team_tasks",
       "update_task_status",
+      "schedule_reminder",
+      "list_reminders",
+      "cancel_reminder",
+      "push_action_item",
+      "list_action_items",
+      "create_todo",
+      "list_todos",
+      "update_todo",
     ]);
 
     // Calling an unbound channel tool must be rejected
@@ -113,6 +121,14 @@ describe("Bot MCP tool groups (auto-mounted by channel binding)", () => {
       "get_org_chart",
       "list_team_tasks",
       "update_task_status",
+      "schedule_reminder",
+      "list_reminders",
+      "cancel_reminder",
+      "push_action_item",
+      "list_action_items",
+      "create_todo",
+      "list_todos",
+      "update_todo",
       "get_page_snapshot",
       "click_page",
     ]);
@@ -125,6 +141,9 @@ describe("Bot MCP tool groups (auto-mounted by channel binding)", () => {
     expect(summaryBound.find((g) => g.id === "hub-core")).toMatchObject({ enabled: true, toolCount: 3 });
     expect(summaryBound.find((g) => g.id === "hub-collab")).toMatchObject({ enabled: true, toolCount: 2 });
     expect(summaryBound.find((g) => g.id === "hub-swarm")).toMatchObject({ enabled: true, toolCount: 5 });
+    expect(summaryBound.find((g) => g.id === "hub-schedule")).toMatchObject({ enabled: true, toolCount: 3 });
+    expect(summaryBound.find((g) => g.id === "hub-inbox")).toMatchObject({ enabled: true, toolCount: 2 });
+    expect(summaryBound.find((g) => g.id === "hub-todos")).toMatchObject({ enabled: true, toolCount: 3 });
     expect(summaryBound.find((g) => g.id === "devtailor")).toMatchObject({ enabled: true, toolCount: 2 });
 
     // Calling a DevTailor browser tool now succeeds
@@ -153,6 +172,14 @@ describe("Bot MCP tool groups (auto-mounted by channel binding)", () => {
       "get_org_chart",
       "list_team_tasks",
       "update_task_status",
+      "schedule_reminder",
+      "list_reminders",
+      "cancel_reminder",
+      "push_action_item",
+      "list_action_items",
+      "create_todo",
+      "list_todos",
+      "update_todo",
     ]);
   });
 
