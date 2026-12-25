@@ -94,6 +94,10 @@ const CreateRowBodySchema = z.object({
   blackboardRefs: z.array(z.string()).nullable().optional(),
   externalRef: ExternalRefSchema.nullable().optional(),
   notifyReview: z.boolean({ error: "notifyReview 必须是布尔值" }).optional(),
+  reviewComment: z
+    .string({ error: "reviewComment 必须是字符串" })
+    .max(2000, "reviewComment 最多 2000 字符")
+    .optional(),
 });
 
 const PatchRowBodySchema = z.object({
@@ -106,6 +110,10 @@ const PatchRowBodySchema = z.object({
   blackboardRefs: z.array(z.string()).nullable().optional(),
   externalRef: ExternalRefSchema.nullable().optional(),
   notifyReview: z.boolean({ error: "notifyReview 必须是布尔值" }).optional(),
+  reviewComment: z
+    .string({ error: "reviewComment 必须是字符串" })
+    .max(2000, "reviewComment 最多 2000 字符")
+    .optional(),
 });
 
 const AddCommentBodySchema = z.object({
@@ -257,6 +265,7 @@ export async function handleProjectTableRoutes(
                 blackboardRefs: body.blackboardRefs,
                 externalRef: body.externalRef,
                 notifyReview: body.notifyReview,
+                reviewComment: body.reviewComment,
               },
               "human",
             );

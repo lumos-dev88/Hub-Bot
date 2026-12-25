@@ -567,7 +567,12 @@ export const useDesktopStore = create<DesktopStore>((set, get) => ({
           ? { ...state.selectedRowDetail, table: res.table, row: res.row }
           : state.selectedRowDetail,
     }));
-    await get().refreshTables(workspaceId);
+    await Promise.all([
+      get().refreshTables(workspaceId),
+      res.archivedActionIds && res.archivedActionIds.length > 0
+        ? get().refreshActions(workspaceId)
+        : Promise.resolve(),
+    ]);
     return res;
   },
 

@@ -767,4 +767,234 @@ describe("BotRuntimeManager, MCP hub-tables, Action Queue & swarm-tasks integrat
       await manager.stopAll();
     }
   });
+
+  it("closes bidirectional review/reject loop between Project Tables and Action Queue without Bot echo loops", async () => {
+    const hubDir = makeTempDir("hub-tables-review-loop-");
+    const store = new BotStore(hubDir);
+    const ws = store.createWorkspace({ name: "ReviewLoopWS" });
+    const leader = store.createBot({
+      name: "架构师L1",
+      workspaceId: ws.id,
+      tier: "leader",
+      framework: "antigravity",
+      frameworkConfig: {},
+    });
+    const worker = store.createBot({
+      name: "后端L3",
+      workspaceId: ws.id,
+      tier: "worker",
+      reportsTo: leader.id,
+      framework: "antigravity",
+      frameworkConfig: {},
+    });
+
+    const dispatchedPrompts: Array<{ botId: string; channel: string; text: string }> = [];
+    const globalEvents: HubGlobalEvent[] = [];
+    const manager = new BotRuntimeManager({
+      store,
+      log: () => {},
+      logError: () => {},
+    });
+    manager.subscribeGlobalEvents((ev) => globalEvents.push(ev));
+
+    // Stub dispatchPrompt so mailbox/action-reply wakes are captured cleanly without spawning CLI
+    (manager as unknown as { dispatchPrompt: (...args: unknown[]) => Promise<{ finalText: string }> }).dispatchPrompt =
+      async (botId: unknown, text: unknown, channel: unknown) => {
+        dispatchedPrompts.push({
+          botId: String(botId),
+          channel: String(channel),
+          text: String(text),
+        });
+        return { finalText: "ack" };
+      };
+
+    try {
+      manager.defineProjectTableSchema(
+        ws.id,
+        { id: "roadmap", name: "路线图", codePrefix: "HUB" },
+        leader.id,
+      );
+
+      // Row 1: enters review with notifyReview=true -> creates Action Queue review card
+      const created1 = manager.upsertProjectTableRow(
+        ws.id,
+        "roadmap",
+        {
+          title: "实现验收通过自动归档",
+          statusId: "review",
+          ownerBotId: leader.id,
+          notifyReview: true,
+        },
+        leader.id,
+      );
+      expect(created1.actionItem?.category).toBe("review");
+      expect(created1.actionItem?.tableRef?.code).toBe("HUB-1");
+
+      // Also push an unrelated decision card referencing HUB-1 to verify it is NOT auto-archived
+      const decisionCard = manager.actions.pushAction({
+        workspaceId: ws.id,
+        category: "decision",
+        fromBotId: leader.id,
+        fromBotName: leader.name,
+        fromTier: "leader",
+        subject: "严重告警：需人工拍板",
+        body: "独立决策告警",
+        tableRef: { tableId: "roadmap", rowId: created1.row.id, code: "HUB-1" },
+      });
+
+      // 1) L0 accepts HUB-1 in Project Tables (review -> done via HTTP PATCH)
+      const acceptRes = await handleProjectTableRoutes(
+        new Request(`http://127.0.0.1/api/workspaces/${ws.id}/tables/roadmap/rows/${created1.row.id}`, {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ statusId: "done" }),
+        }),
+        `/workspaces/${ws.id}/tables/roadmap/rows/${created1.row.id}`,
+        manager,
+        "req_accept_1",
+      );
+      expect(acceptRes?.status).toBe(200);
+      const acceptJson = (await acceptRes!.json()) as {
+        data: { row: { statusSemantic: string }; archivedActionIds?: string[]; reviewWake?: unknown };
+      };
+      expect(acceptJson.data.row.statusSemantic).toBe("done");
+      expect(acceptJson.data.archivedActionIds).toEqual([created1.actionItem!.id]);
+      expect(acceptJson.data.reviewWake).toBeUndefined(); // accepting does not wake L1 noisily
+
+      const archivedReview = manager.actions.getAction(created1.actionItem!.id, ws.id, true);
+      expect(archivedReview.status).toBe("archived");
+      expect(archivedReview.replies.at(-1)?.text).toContain("通过验收");
+      // Decision card remains active
+      expect(manager.actions.getAction(decisionCard.id, ws.id, true).status).toBe("unread");
+
+      // 2) Row 2: enters review -> L0 rejects via single atomic PATCH with reviewComment
+      const created2 = manager.upsertProjectTableRow(
+        ws.id,
+        "roadmap",
+        {
+          title: "实现退回修改自动唤醒",
+          statusId: "review",
+          notifyReview: true, // no ownerBotId -> should fall back to workspace L1 leader
+        },
+        leader.id,
+      );
+      expect(created2.actionItem).toBeDefined();
+
+      const rejectRes = await handleProjectTableRoutes(
+        new Request(`http://127.0.0.1/api/workspaces/${ws.id}/tables/roadmap/rows/${created2.row.id}`, {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            statusId: "active",
+            reviewComment: "【退回修改】请补充 423 锁定单测",
+          }),
+        }),
+        `/workspaces/${ws.id}/tables/roadmap/rows/${created2.row.id}`,
+        manager,
+        "req_reject_2",
+      );
+      expect(rejectRes?.status).toBe(200);
+      const rejectJson = (await rejectRes!.json()) as {
+        data: {
+          row: { statusSemantic: string; comments: Array<{ text: string }> };
+          archivedActionIds?: string[];
+          reviewWake?: { dispatched: boolean; targetBotId?: string; targetBotName?: string };
+        };
+      };
+      expect(rejectJson.data.row.statusSemantic).toBe("active");
+      expect(rejectJson.data.row.comments).toHaveLength(1);
+      expect(rejectJson.data.row.comments[0]?.text).toContain("请补充 423 锁定单测");
+      expect(rejectJson.data.archivedActionIds).toEqual([created2.actionItem!.id]);
+      expect(rejectJson.data.reviewWake?.dispatched).toBe(true);
+      expect(rejectJson.data.reviewWake?.targetBotId).toBe(leader.id);
+      expect(rejectJson.data.reviewWake?.targetBotName).toBe(leader.name);
+
+      // Wait for async mailbox wakeup microtask
+      await new Promise((r) => setTimeout(r, 25));
+      const leaderInbox = store.listMailboxMessages(leader.id, { status: "all", limit: 10 });
+      expect(leaderInbox.some((m) => m.subject.includes("[退回修改 HUB-2]") && m.body.includes("请补充 423 锁定单测"))).toBe(
+        true,
+      );
+      expect(dispatchedPrompts.some((p) => p.botId === leader.id && p.channel === "mailbox")).toBe(true);
+
+      // 3) Bot MCP updates (callerBotId = leader.id) or normal todo->active NEVER trigger human reject wakes
+      const beforeMailCount = store.listMailboxMessages(leader.id, { status: "all", limit: 50 }).length;
+      const row3 = manager.upsertProjectTableRow(
+        ws.id,
+        "roadmap",
+        { title: "普通排期行", statusId: "todo", ownerBotId: worker.id },
+        leader.id,
+      );
+      const todoToActive = manager.upsertProjectTableRow(
+        ws.id,
+        "roadmap",
+        { rowId: row3.row.id, statusId: "active" },
+        "human",
+      );
+      expect(todoToActive.reviewWake).toBeUndefined();
+
+      // Leader moving row3 review -> active via MCP must not wake itself
+      manager.upsertProjectTableRow(ws.id, "roadmap", { rowId: row3.row.id, statusId: "review" }, leader.id);
+      const botMovedBack = manager.upsertProjectTableRow(
+        ws.id,
+        "roadmap",
+        { rowId: row3.row.id, statusId: "active" },
+        leader.id,
+      );
+      expect(botMovedBack.reviewWake).toBeUndefined();
+      expect(store.listMailboxMessages(leader.id, { status: "all", limit: 50 }).length).toBe(beforeMailCount);
+
+      // 4) Reverse loop: Action Queue exact reply "通过验收" syncs review row -> done
+      const row4 = manager.upsertProjectTableRow(
+        ws.id,
+        "roadmap",
+        { title: "邮箱侧通过验收同步", statusId: "review", ownerBotId: leader.id, notifyReview: true },
+        leader.id,
+      );
+      const replyAccept = manager.actions.replyToAction(
+        row4.actionItem!.id,
+        { text: "通过验收", archive: true, channel: "desktop" },
+        { workspaceId: ws.id, strictWorkspace: true },
+      );
+      expect(replyAccept.wakeDispatched).toBe(true);
+      await new Promise((r) => setTimeout(r, 25));
+
+      const row4After = manager.getProjectTableRowDetail(ws.id, "roadmap", row4.row.id);
+      expect(row4After.row.statusSemantic).toBe("done");
+      expect(row4After.row.comments.at(-1)?.text).toContain("【待我处理 · 通过验收】");
+      const wakeForRow4 = dispatchedPrompts.find(
+        (p) => p.channel === "action-reply" && p.text.includes(`row_code="HUB-4"`),
+      );
+      expect(wakeForRow4?.text).toContain(`table_id="roadmap"`);
+      expect(wakeForRow4?.text).toContain(`row_id="${row4.row.id}"`);
+
+      // 5) Reverse loop: Action Queue exact "退回修改：..." syncs review row -> active; free-form text does NOT mutate status
+      const row5 = manager.upsertProjectTableRow(
+        ws.id,
+        "roadmap",
+        { title: "邮箱侧自由文本与退回同步", statusId: "review", ownerBotId: leader.id, notifyReview: true },
+        leader.id,
+      );
+      // Free-form text -> keeps row in review
+      manager.actions.replyToAction(
+        row5.actionItem!.id,
+        { text: "我晚上再仔细看一下", archive: false, channel: "desktop" },
+        { workspaceId: ws.id, strictWorkspace: true },
+      );
+      expect(manager.getProjectTableRowDetail(ws.id, "roadmap", row5.row.id).row.statusSemantic).toBe("review");
+
+      // Exact prefix "退回修改：" -> flips row to active + logs comment
+      manager.actions.replyToAction(
+        row5.actionItem!.id,
+        { text: "退回修改：按钮间距再拉开一点", archive: true, channel: "desktop" },
+        { workspaceId: ws.id, strictWorkspace: true },
+      );
+      const row5After = manager.getProjectTableRowDetail(ws.id, "roadmap", row5.row.id);
+      expect(row5After.row.statusSemantic).toBe("active");
+      expect(row5After.row.comments.at(-1)?.text).toContain("按钮间距再拉开一点");
+      expect(globalEvents.some((e) => e.type === "action_updated" && e.reason === "updated")).toBe(true);
+    } finally {
+      await manager.stopAll();
+    }
+  });
 });

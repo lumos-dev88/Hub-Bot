@@ -27,6 +27,7 @@ import type {
   ProjectTableCellValue,
   ProjectTableColumn,
   ProjectTableRowDetailResult,
+  UpsertProjectTableRowResult,
 } from "./api";
 import {
   findStatusIdBySemantic,
@@ -47,7 +48,7 @@ export interface ProjectRowModalProps {
   onClose: () => void;
   onPrevRow?: () => void;
   onNextRow?: () => void;
-  onPatchRow: (patch: PatchProjectTableRowInput) => Promise<void>;
+  onPatchRow: (patch: PatchProjectTableRowInput) => Promise<UpsertProjectTableRowResult | void>;
   onAddComment: (text: string) => Promise<void>;
   onDeleteRow: () => Promise<void>;
   onNavigateToBot?: (botId: string) => void;
@@ -169,8 +170,15 @@ function ProjectRowModalBody({
     setBusyAction("accept");
     setFeedback(null);
     try {
-      await onPatchRow({ statusId: doneStatusId });
-      setFeedback({ tone: "info", text: "已通过验收并流转至已完成状态" });
+      const res = await onPatchRow({ statusId: doneStatusId });
+      const archivedCount = res?.archivedActionIds?.length ?? 0;
+      setFeedback({
+        tone: "info",
+        text:
+          archivedCount > 0
+            ? `已通过验收并自动归档 ${archivedCount} 条待我处理审阅卡片`
+            : "已通过验收并流转至已完成状态",
+      });
     } catch (err) {
       setFeedback({
         tone: "error",
@@ -187,12 +195,25 @@ function ProjectRowModalBody({
     setBusyAction("reject");
     setFeedback(null);
     try {
-      await onPatchRow({ statusId: activeStatusId });
       const note = rejectNote.trim();
-      await onAddComment(note ? `【退回修改】${note}` : "【退回修改】请按评审意见继续调整后重新提审。");
+      const reviewComment = note
+        ? `【退回修改】${note}`
+        : "【退回修改】请按评审意见继续调整后重新提审。";
+      const res = await onPatchRow({ statusId: activeStatusId, reviewComment });
       setRejectNote("");
       setRejectMode(false);
-      setFeedback({ tone: "info", text: "已退回修改并写入评审评论" });
+      const archivedCount = res?.archivedActionIds?.length ?? 0;
+      const wakeSuffix = res?.reviewWake?.dispatched
+        ? `并自动唤醒 ${res.reviewWake.targetBotName || "负责人"}`
+        : res?.reviewWake?.skippedReason
+          ? `（未自动唤醒：${res.reviewWake.skippedReason}）`
+          : "";
+      const archiveSuffix =
+        archivedCount > 0 ? `，已归档 ${archivedCount} 条待审阅` : "";
+      setFeedback({
+        tone: "info",
+        text: `已退回修改、写入评审评论${wakeSuffix}${archiveSuffix}`,
+      });
     } catch (err) {
       setFeedback({
         tone: "error",

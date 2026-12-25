@@ -629,6 +629,82 @@ export class ActionQueueStore {
     return next;
   }
 
+  /**
+   * Automatically archives active (non-archived) Action Queue items linked to a specific
+   * project table row (`tableRef`). Used when the human owner accepts or rejects a row
+   * directly inside the Project Tables modal so inbox badges stay in sync without stale items.
+   */
+  archiveActionsByTableRef(
+    workspaceId: string,
+    tableId: string,
+    rowId: string,
+    opts?: {
+      categories?: ActionItemCategory[];
+      note?: string;
+      excludeActionId?: string;
+    },
+  ): string[] {
+    const wsId = this.resolveWorkspaceId(workspaceId);
+    const cleanTableId = tableId.trim();
+    const cleanRowId = rowId.trim();
+    if (!cleanTableId || !cleanRowId) return [];
+
+    const allowedCategories = new Set<ActionItemCategory>(opts?.categories ?? ["review"]);
+    const items = this.loadWorkspaceItems(wsId);
+    const nowIso = this.nowFn().toISOString();
+    const note = opts?.note?.trim();
+    const archivedIds: string[] = [];
+
+    for (let i = 0; i < items.length; i++) {
+      const cur = items[i]!;
+      if (cur.status === "archived") continue;
+      if (opts?.excludeActionId && cur.id === opts.excludeActionId) continue;
+      if (!allowedCategories.has(cur.category)) continue;
+      if (cur.tableRef?.tableId !== cleanTableId || cur.tableRef?.rowId !== cleanRowId) continue;
+
+      const next: ActionItemRecord = {
+        ...cur,
+        status: "archived",
+        readAt: cur.readAt ?? nowIso,
+        archivedAt: nowIso,
+        updatedAt: nowIso,
+      };
+      delete next.snoozedUntil;
+      if (note) {
+        next.replies = [
+          ...cur.replies,
+          {
+            id: `arep-${Date.now().toString(36)}-${crypto.randomBytes(3).toString("hex")}`,
+            ts: nowIso,
+            from: "human",
+            text: note,
+            channel: "desktop",
+          },
+        ];
+      }
+      items[i] = next;
+      archivedIds.push(next.id);
+    }
+
+    if (archivedIds.length === 0) return [];
+
+    this.saveWorkspaceItems(wsId, items);
+    for (const actionId of archivedIds) {
+      actionsLogger.info("已按项目规划行自动归档关联待处理事项", {
+        actionId,
+        workspaceId: wsId,
+        tableId: cleanTableId,
+        rowId: cleanRowId,
+      });
+      this.onEventFn?.({
+        workspaceId: wsId,
+        actionId,
+        reason: "updated",
+      });
+    }
+    return archivedIds;
+  }
+
   replyToAction(
     actionId: string,
     input: ReplyActionItemInput,

@@ -1469,8 +1469,9 @@ export function ProjectTablesView({
         }
         onPatchRow={async (patch) => {
           if (activeTableId && selectedRowId) {
-            await patchTableRow(workspaceId, activeTableId, selectedRowId, patch);
+            return patchTableRow(workspaceId, activeTableId, selectedRowId, patch);
           }
+          return undefined;
         }}
         onAddComment={async (text) => {
           if (activeTableId && selectedRowId) {

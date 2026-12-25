@@ -81,6 +81,7 @@ import type {
   MailboxMessageKind,
   NormalizedAgentEvent,
   ProjectRowComment,
+  ProjectStatusSemantic,
   ProjectTableRow,
   ProjectTableRowView,
   ProjectTableSchema,
@@ -3328,15 +3329,33 @@ export class BotRuntimeManager {
   upsertProjectTableRow(
     workspaceId: string,
     tableId: string,
-    input: UpsertTableRowInput & { notifyReview?: boolean },
+    input: UpsertTableRowInput & { notifyReview?: boolean; reviewComment?: string },
     callerBotId = "human",
   ): {
     table: ProjectTableSchema;
     row: ProjectTableRowView;
     created: boolean;
     actionItem?: ActionItemRecord;
+    comment?: ProjectRowComment;
+    archivedActionIds?: string[];
+    reviewWake?: {
+      dispatched: boolean;
+      targetBotId?: string;
+      targetBotName?: string;
+      skippedReason?: string;
+    };
   } {
     const caller = this.assertTableWriteAccess(workspaceId, callerBotId, true);
+
+    let prevSemantic: ProjectStatusSemantic | undefined;
+    if (input.rowId?.trim()) {
+      try {
+        const existing = this.tables.getRow(workspaceId, tableId, input.rowId.trim());
+        prevSemantic = existing.table.statusOptions.find((o) => o.id === existing.row.statusId)?.semantic;
+      } catch {
+        // let tables.upsertRow report TABLE_NOT_FOUND / TABLE_ROW_NOT_FOUND cleanly
+      }
+    }
 
     let ownerName = input.ownerName;
     if (input.ownerBotId && input.ownerName === undefined) {
@@ -3355,7 +3374,25 @@ export class BotRuntimeManager {
       },
       caller,
     );
-    const rowView = this.enrichTableRow(workspaceId, res.table, res.row);
+
+    const trimmedReviewComment = input.reviewComment?.trim();
+    let commentRecord: ProjectRowComment | undefined;
+    let finalTable = res.table;
+    let finalRow = res.row;
+    if (trimmedReviewComment) {
+      const commentRes = this.tables.addComment(
+        workspaceId,
+        res.table.id,
+        res.row.id,
+        trimmedReviewComment,
+        caller,
+      );
+      finalTable = commentRes.table;
+      finalRow = commentRes.row;
+      commentRecord = commentRes.comment;
+    }
+
+    const rowView = this.enrichTableRow(workspaceId, finalTable, finalRow);
 
     let actionItem: ActionItemRecord | undefined;
     if (input.notifyReview === true && rowView.statusSemantic === "review") {
@@ -3369,25 +3406,156 @@ export class BotRuntimeManager {
         fromBotId: caller.botId,
         fromBotName: caller.name,
         fromTier: callerBot ? callerBot.tier : "human",
-        subject: `[待验收 ${res.row.code}] ${res.row.title}`,
+        subject: `[待验收 ${finalRow.code}] ${finalRow.title}`,
         body:
-          res.row.description?.trim() ||
-          `项目多维表格「${res.table.name}」行 ${res.row.code}（${res.row.title}）已进入「${rowView.statusLabel}」，请审阅验收。`,
+          finalRow.description?.trim() ||
+          `项目多维表格「${finalTable.name}」行 ${finalRow.code}（${finalRow.title}）已进入「${rowView.statusLabel}」，请审阅验收。`,
         tableRef: {
-          tableId: res.table.id,
-          rowId: res.row.id,
-          code: res.row.code,
+          tableId: finalTable.id,
+          rowId: finalRow.id,
+          code: finalRow.code,
         },
         quickReplies: ["通过验收", "退回修改"],
       });
     }
 
+    // Closed-loop review transitions initiated by L0 human (never triggered on Bot MCP calls to prevent echo loops)
+    let archivedActionIds: string[] | undefined;
+    let reviewWake:
+      | {
+          dispatched: boolean;
+          targetBotId?: string;
+          targetBotName?: string;
+          skippedReason?: string;
+        }
+      | undefined;
+
+    if (!res.created && callerBotId === "human" && prevSemantic && prevSemantic !== rowView.statusSemantic) {
+      const isHumanAccept = prevSemantic === "review" && rowView.statusSemantic === "done";
+      const isHumanReject =
+        (prevSemantic === "review" && rowView.statusSemantic === "active") ||
+        (prevSemantic === "done" && rowView.statusSemantic === "active" && Boolean(trimmedReviewComment));
+
+      if (isHumanAccept) {
+        const archived = this.actions.archiveActionsByTableRef(
+          workspaceId,
+          finalTable.id,
+          finalRow.id,
+          {
+            categories: ["review"],
+            note: trimmedReviewComment
+              ? `已在项目规划表通过验收（${finalRow.code}）：${trimmedReviewComment}`
+              : `已在项目规划表通过验收（${finalRow.code}）`,
+          },
+        );
+        if (archived.length > 0) archivedActionIds = archived;
+      } else if (isHumanReject) {
+        const archived = this.actions.archiveActionsByTableRef(
+          workspaceId,
+          finalTable.id,
+          finalRow.id,
+          {
+            categories: ["review"],
+            note: trimmedReviewComment
+              ? `已在项目规划表退回修改（${finalRow.code}）：${trimmedReviewComment}`
+              : `已在项目规划表退回修改（${finalRow.code}）`,
+          },
+        );
+        if (archived.length > 0) archivedActionIds = archived;
+
+        reviewWake = this.wakeBotForTableRowRejection(
+          workspaceId,
+          finalTable,
+          rowView,
+          trimmedReviewComment,
+        );
+      }
+    }
+
     return {
-      table: res.table,
+      table: finalTable,
       row: rowView,
       created: res.created,
       ...(actionItem ? { actionItem } : {}),
+      ...(commentRecord ? { comment: commentRecord } : {}),
+      ...(archivedActionIds ? { archivedActionIds } : {}),
+      ...(reviewWake ? { reviewWake } : {}),
     };
+  }
+
+  private wakeBotForTableRowRejection(
+    workspaceId: string,
+    table: ProjectTableSchema,
+    row: ProjectTableRowView,
+    reviewComment?: string,
+  ): {
+    dispatched: boolean;
+    targetBotId?: string;
+    targetBotName?: string;
+    skippedReason?: string;
+  } {
+    if (this.shuttingDown || this.isHubLockedFn()) {
+      return { dispatched: false, skippedReason: "hub_shutting_down_or_locked" };
+    }
+
+    let targetBot: BotRecord | null = null;
+    if (row.ownerBotId?.trim()) {
+      const candidate = this.store.getBot(row.ownerBotId.trim());
+      if (candidate && candidate.workspaceId === workspaceId && candidate.enabled) {
+        targetBot = candidate;
+      }
+    }
+    if (!targetBot) {
+      targetBot =
+        this.store
+          .listBots(workspaceId)
+          .find((b) => b.enabled && b.tier === "leader") ?? null;
+    }
+    if (!targetBot) {
+      return { dispatched: false, skippedReason: "no_active_owner_or_leader" };
+    }
+
+    const bodyLines = [
+      `老板已在项目多维表格「${table.name}」（tableId=${table.id}）将 **${row.code} · ${row.title}** 退回修改（当前状态：${row.statusLabel}）。`,
+      ...(reviewComment ? [`**退回意见**：\n${reviewComment}`] : []),
+      ...(row.linkedTasksSummary.total > 0
+        ? [
+            `当前关联子单汇总：${row.linkedTasksSummary.completed}/${row.linkedTasksSummary.total} 已完成` +
+              (row.linkedTasksSummary.inProgress > 0 ? `，${row.linkedTasksSummary.inProgress} 进行中` : "") +
+              (row.linkedTasksSummary.blocked > 0 ? `，${row.linkedTasksSummary.blocked} 阻塞` : ""),
+          ]
+        : []),
+      `请调用 get_row(tableId="${table.id}", rowId="${row.id}") 查看完整详情与评论，统筹修订并重新提审。`,
+    ];
+
+    try {
+      const mailRes = this.sendMailboxMessage({
+        fromBotId: "human",
+        to: targetBot.id,
+        kind: "assign",
+        subject: `[退回修改 ${row.code}] ${row.title}`,
+        body: bodyLines.join("\n\n"),
+      });
+      return {
+        dispatched: mailRes.autoWakeScheduled,
+        targetBotId: targetBot.id,
+        targetBotName: targetBot.name,
+        ...(mailRes.autoWakeScheduled ? {} : { skippedReason: "mailbox_wake_not_scheduled" }),
+      };
+    } catch (err) {
+      this.logErr(`退回修改唤醒 Bot ${targetBot.id} 失败: ${String(err)}`, {
+        module: "tables",
+        workspaceId,
+        tableId: table.id,
+        rowId: row.id,
+      });
+      return {
+        dispatched: false,
+        targetBotId: targetBot.id,
+        targetBotName: targetBot.name,
+        skippedReason: err instanceof Error ? err.message : "mailbox_send_failed",
+      };
+    }
   }
 
   commentProjectTableRow(
@@ -3624,10 +3792,64 @@ export class BotRuntimeManager {
     });
   }
 
+  private syncTableRowFromActionReply(item: ActionItemRecord, reply: ActionItemReply): void {
+    if (reply.from !== "human" || item.category !== "review" || !item.tableRef) return;
+    const text = reply.text.trim();
+    const isExactAccept = text === "通过验收";
+    const isExactReject =
+      text === "退回修改" || text.startsWith("退回修改：") || text.startsWith("退回修改:");
+    if (!isExactAccept && !isExactReject) return;
+
+    try {
+      const { table, row } = this.tables.getRow(
+        item.workspaceId,
+        item.tableRef.tableId,
+        item.tableRef.rowId,
+      );
+      const currentSemantic = table.statusOptions.find((o) => o.id === row.statusId)?.semantic;
+      if (currentSemantic !== "review") return;
+
+      const targetSemantic: ProjectStatusSemantic = isExactAccept ? "done" : "active";
+      const targetOpt = table.statusOptions.find((o) => o.semantic === targetSemantic);
+      if (!targetOpt) return;
+
+      const humanCaller = { botId: "human", name: "Human" };
+      this.tables.upsertRow(
+        item.workspaceId,
+        table.id,
+        { rowId: row.id, statusId: targetOpt.id },
+        humanCaller,
+      );
+      const commentPrefix = isExactAccept ? "【待我处理 · 通过验收】" : "【待我处理 · 退回修改】";
+      this.tables.addComment(
+        item.workspaceId,
+        table.id,
+        row.id,
+        `${commentPrefix}${text}`,
+        humanCaller,
+      );
+
+      // Also archive any duplicate active review cards referencing the same row
+      this.actions.archiveActionsByTableRef(item.workspaceId, table.id, row.id, {
+        categories: ["review"],
+        excludeActionId: item.id,
+        note: `已在待我处理同步处理（${row.code}）：${text}`,
+      });
+    } catch (err) {
+      this.logErr(`同步 Action 回复至项目多维表失败: ${String(err)}`, {
+        module: "tables",
+        workspaceId: item.workspaceId,
+        actionId: item.id,
+      });
+    }
+  }
+
   private scheduleActionReplyWake(item: ActionItemRecord, reply: ActionItemReply): ActionReplyWakeResult {
     if (reply.from !== "human") {
       return { wakeDispatched: false, wakeSkippedReason: "reply_not_from_human" };
     }
+    this.syncTableRowFromActionReply(item, reply);
+
     if (this.shuttingDown || this.isHubLockedFn()) {
       return { wakeDispatched: false, wakeSkippedReason: "hub_shutting_down_or_locked" };
     }
@@ -3651,6 +3873,13 @@ export class BotRuntimeManager {
       `category=${JSON.stringify(item.category)}`,
       `subject=${JSON.stringify(item.subject)}`,
       ...(item.taskId ? [`task_id=${JSON.stringify(item.taskId)}`] : []),
+      ...(item.tableRef
+        ? [
+            `table_id=${JSON.stringify(item.tableRef.tableId)}`,
+            `row_id=${JSON.stringify(item.tableRef.rowId)}`,
+            `row_code=${JSON.stringify(item.tableRef.code)}`,
+          ]
+        : []),
       `reply_id=${JSON.stringify(reply.id)}`,
       `channel=${JSON.stringify(reply.channel)}`,
     ].join(" ");

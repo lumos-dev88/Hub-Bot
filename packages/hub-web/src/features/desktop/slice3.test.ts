@@ -228,12 +228,33 @@ describe("Phase 6 Slice 3 (HUB-7) — AI Multi-Dimensional Tables & Row Detail M
 
     const patchPayloads: Array<{ rowId: string; body: Record<string, unknown> }> = [];
 
+    let actionsRefreshed = 0;
+
     mockFetch((url, init) => {
       const method = init?.method ?? "GET";
       const body =
         typeof init?.body === "string"
           ? (JSON.parse(init.body) as Record<string, unknown>)
           : undefined;
+
+      if (url.startsWith("/api/actions") && method === "GET") {
+        actionsRefreshed += 1;
+        return envelopeOk({
+          workspaceId: "ws-hub",
+          items: [],
+          total: 0,
+          counts: {
+            all: 0,
+            unread: 0,
+            decision: 0,
+            review: 0,
+            notice: 0,
+            archived: 1,
+            starred: 0,
+            snoozed: 0,
+          },
+        });
+      }
 
       if (url === "/api/workspaces/ws-hub/tables" && method === "GET") {
         return envelopeOk({ workspaceId: "ws-hub", tables: [summary()] });
@@ -289,6 +310,19 @@ describe("Phase 6 Slice 3 (HUB-7) — AI Multi-Dimensional Tables & Row Detail M
                 else nextCells[k] = v as ProjectTableRowView["cells"][string];
               }
             }
+            const addedComments =
+              typeof body?.reviewComment === "string" && body.reviewComment.trim()
+                ? [
+                    ...r.comments,
+                    {
+                      id: `c-rc-${Date.now()}`,
+                      authorBotId: "human",
+                      authorName: "Human",
+                      text: body.reviewComment.trim(),
+                      createdAt: "2026-12-25T08:40:00.000Z",
+                    },
+                  ]
+                : r.comments;
             return {
               ...r,
               ...(body?.title ? { title: String(body.title) } : {}),
@@ -299,10 +333,27 @@ describe("Phase 6 Slice 3 (HUB-7) — AI Multi-Dimensional Tables & Row Detail M
               statusSemantic: statusOpt?.semantic ?? r.statusSemantic,
               statusLabel: statusOpt?.label ?? r.statusLabel,
               cells: nextCells,
+              comments: addedComments,
             };
           });
           const updated = rows.find((r) => r.id === rowId)!;
-          return envelopeOk({ table: schema, row: updated, created: false });
+          const isReviewClosedLoop =
+            typeof body?.reviewComment === "string" || body?.statusId === "done";
+          return envelopeOk({
+            table: schema,
+            row: updated,
+            created: false,
+            ...(isReviewClosedLoop ? { archivedActionIds: ["act-review-12"] } : {}),
+            ...(typeof body?.reviewComment === "string"
+              ? {
+                  reviewWake: {
+                    dispatched: true,
+                    targetBotId: "bot-l1",
+                    targetBotName: "项目架构师",
+                  },
+                }
+              : {}),
+          });
         }
         if (method === "DELETE") {
           rows = rows.filter((r) => r.id !== rowId);
@@ -353,9 +404,15 @@ describe("Phase 6 Slice 3 (HUB-7) — AI Multi-Dimensional Tables & Row Detail M
     expect(useDesktopStore.getState().selectedRowDetail?.row.cells.note).toBeUndefined();
     expect(useDesktopStore.getState().selectedRowDetail?.row.cells.modules).toEqual(["web", "cli"]);
 
-    // Reject review -> active + comment
-    await store.patchTableRow("ws-hub", "roadmap", "row-12", { statusId: "active" });
-    await store.addTableRowComment("ws-hub", "roadmap", "row-12", "【退回修改】请补充边界用例");
+    // Reject review -> single atomic PATCH with reviewComment (archives review card + wakes L1 + refreshes actions)
+    const rejectResult = await store.patchTableRow("ws-hub", "roadmap", "row-12", {
+      statusId: "active",
+      reviewComment: "【退回修改】请补充边界用例",
+    });
+    expect(rejectResult.archivedActionIds).toEqual(["act-review-12"]);
+    expect(rejectResult.reviewWake?.dispatched).toBe(true);
+    expect(rejectResult.reviewWake?.targetBotName).toBe("项目架构师");
+    expect(actionsRefreshed).toBeGreaterThanOrEqual(1);
     expect(useDesktopStore.getState().selectedRowDetail?.row.statusSemantic).toBe("active");
     expect(useDesktopStore.getState().selectedRowDetail?.row.comments).toHaveLength(1);
 

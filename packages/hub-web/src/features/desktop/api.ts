@@ -537,6 +537,14 @@ export interface PatchProjectTableRowInput {
   blackboardRefs?: string[] | null;
   externalRef?: ProjectRowExternalRef | null;
   notifyReview?: boolean;
+  reviewComment?: string;
+}
+
+export interface ProjectTableReviewWakeResult {
+  dispatched: boolean;
+  targetBotId?: string;
+  targetBotName?: string;
+  skippedReason?: string;
 }
 
 export interface UpsertProjectTableRowResult {
@@ -544,6 +552,9 @@ export interface UpsertProjectTableRowResult {
   row: ProjectTableRowView;
   created: boolean;
   actionItem?: ActionItemRecord;
+  comment?: ProjectRowComment;
+  archivedActionIds?: string[];
+  reviewWake?: ProjectTableReviewWakeResult;
 }
 
 export interface CommentProjectTableRowResult {
