@@ -433,52 +433,166 @@ export function prepareTextForSpeech(rawText: string): string {
   // 4. Bare URLs & file URLs -> "链接" (never swallow trailing CJK punctuation)
   text = text.replace(/(?:https?|file):\/\/[^\s<>()[\]"'）】》，。！？；、]+/gi, "链接");
 
-  // 5. Process line-oriented Markdown syntax (tables, headings, blockquotes, hr, list markers)
+  // 5. Dev verification commands & test summary -> natural spoken Chinese
+  text = text.replace(/\b(?:\.\/[^\s]*\/)?tsc\b[^\n：:]*?(?=[：:\n]|$)/gi, "类型检查");
+  text = text.replace(/\bbun\s+run\s+typecheck\b/gi, "类型检查");
+  text = text.replace(/\bbun\s+test\b[^\n：:]*?(?=[：:\n]|$)/gi, "单元测试");
+  text = text.replace(/\bbun\s+run\s+lint(?::\w+)?\b/gi, "代码规范检查");
+  text = text.replace(/\bbun\s+run\s+(?:--filter\s+\S+\s+)?build\b/gi, "项目构建");
+  text = text.replace(/\b(\d+)\s+pass\s*\/\s*(\d+)\s+fail\b/gi, "$1 项通过，$2 项失败");
+  text = text.replace(/[（(]\s*\d+\s+expect(?:s|\(\)\s*calls?)?\s*[)）]/gi, "");
+  text = text.replace(/\bconsole\.(?:log|warn|error|debug)\b/gi, "调试日志");
+
+  // 6. Strip machine IDs, commit hashes, line anchors & pure-ID/path parentheticals
+  const idPattern =
+    /\b(?:task|mail|row|bot|ws|rst|sb|ho|msg|action|todo|timer)-[a-z0-9]{4,}(?:-[a-z0-9]+)*\b|\breq_[a-z0-9_]+\b|\bjob=[a-z0-9-]+\b|\bcommit\s+[0-9a-f]{7,40}\b|#L\d+(?:-L\d+)?/gi;
+  const dirPathPattern =
+    /(?:~\/|(?:packages|src|apps|server|web|cli)\/|(?:\/[a-zA-Z0-9_.-]+){2,})[a-zA-Z0-9_./-]*/g;
+
+  text = text.replace(/[（(][^（）()]{0,120}[)）]/g, (match) => {
+    const inner = match.slice(1, -1).trim();
+    const stripped = inner
+      .replace(idPattern, "")
+      .replace(dirPathPattern, "")
+      .replace(/^(?:任务单|任务|单号|仅修改|仅限修改|仅限|路径|目录|文件|详见|见|如)\s*[：:]?\s*/g, "")
+      .replace(/[·,，、\s]+/g, "")
+      .trim();
+    if (!stripped) return "";
+    // Drop pure short technical format/permission parens like (AMR/OGG) or (0700/0600)
+    if (/^(?:[A-Z0-9/_.-]{2,12}(?:\s*\/\s*[A-Z0-9/_.-]{2,12})*)$/.test(inner)) {
+      return "";
+    }
+    const cleanedInner = inner
+      .replace(idPattern, "")
+      .replace(dirPathPattern, "")
+      .replace(/\b([45]\d\d)\s+[A-Z][A-Z0-9_]{2,}\b/g, "$1")
+      .replace(/[·,，、\s]+$/g, "")
+      .replace(/^[·,，、\s]+/g, "")
+      .trim();
+    return cleanedInner ? `（${cleanedInner}）` : "";
+  });
+  text = text.replace(idPattern, "");
+
+  const codeFileToken =
+    /(?:[a-zA-Z0-9_.-]+\/)*[a-zA-Z0-9_.-]+\.(?:tsx?|jsx?|mjs|cjs|json|s?css|md|go|py|rs|sh|ya?ml|toml|sql|html)\b/;
+  const httpRouteToken =
+    /(?:\b(?:GET|POST|PUT|PATCH|DELETE)(?:\s*\/\s*(?:GET|POST|PUT|PATCH|DELETE))*\s+)?\/(?:api|mcp|v\d)\/[a-zA-Z0-9_./:*-]+/;
+
+  // 7. Process line-oriented Markdown & noisy dev enumerations
   const lines = text.split("\n").map((line) => {
     const trimmed = line.trim();
     if (!trimmed) return "";
-    // Horizontal rule
     if (/^([-*_])\1{2,}$/.test(trimmed)) return "";
-    // Markdown table delimiter row (e.g., | --- | :---: |)
     if (/^\|?[\s:-]+\|[\s|:-]*$/.test(trimmed)) return "";
+
     let cleaned = line;
-    // Strip heading markers
     cleaned = cleaned.replace(/^\s*#{1,6}\s+/, "");
-    // Strip blockquote markers
     cleaned = cleaned.replace(/^\s*(?:>\s?)+/, "");
-    // Strip task checkbox & unordered bullet markers
     cleaned = cleaned.replace(/^\s*[-*+•]\s+(?:\[[ xX]\]\s+)?/, "");
-    // Strip numbered list marker prefix while keeping content
     cleaned = cleaned.replace(/^\s*\d+[.)]\s+/, "");
-    // Table cells: replace pipes with pauses
     if (cleaned.includes("|")) {
       cleaned = cleaned
         .replace(/^\s*\|/, "")
         .replace(/\|\s*$/, "")
         .replace(/\s*\|\s*/g, "，");
     }
+
+    // Drop code file lists right before dash ("http.ts、settings.ts — ")
+    cleaned = cleaned.replace(
+      new RegExp(
+        `([：:]\\s*)(?:${codeFileToken.source})(?:\\s*[、,，与和&]\\s*${codeFileToken.source})*\\s*(?:—|--|–)\\s*`,
+        "gi",
+      ),
+      "$1",
+    );
+    // Drop trailing filename-only value ("隔离单测：tts.test.ts" -> "隔离单测")
+    cleaned = cleaned.replace(
+      new RegExp(
+        `([：:]\\s*)(?:${codeFileToken.source})(?:\\s*[、,，与和&]\\s*${codeFileToken.source})*\\s*$`,
+        "gi",
+      ),
+      "",
+    );
+    // Replace remaining multi-file comma lists (2+ filenames) with concise phrase
+    cleaned = cleaned.replace(
+      new RegExp(`(?:${codeFileToken.source})(?:\\s*[、,，与和&]\\s*${codeFileToken.source})+`, "gi"),
+      "相关文件",
+    );
+
+    // Collapse HTTP API endpoint lists (preserving trailing parentheticals like "（带 423 校验）")
+    cleaned = cleaned.replace(
+      new RegExp(
+        `(?:${httpRouteToken.source})(?:\\s*[（(][^（）()]{1,40}[)）])?(?:\\s*[、,，与和]\\s*(?:${httpRouteToken.source})(?:\\s*[（(][^（）()]{1,40}[)）])?)+`,
+        "gi",
+      ),
+      (m) => {
+        const paren = m.match(/[（(][^（）()]{1,40}[)）]/);
+        return paren ? `多条服务端接口${paren[0]}` : "多条服务端接口";
+      },
+    );
+    cleaned = cleaned.replace(new RegExp(httpRouteToken.source, "gi"), "对应接口");
+    cleaned = cleaned.replace(/\s+\/[a-z][a-z0-9_-]*(?:\/[a-z0-9_:-]+)+/gi, " 接口");
+
+    // Strip remaining directory paths, octal modes, verbose HTTP enum suffixes & env constants
+    cleaned = cleaned.replace(dirPathPattern, "");
+    cleaned = cleaned.replace(/\b0[67]00(?:\s*\/\s*0[67]00)?\s*/g, "");
+    cleaned = cleaned.replace(/\b([45]\d\d)\s+[A-Z][A-Z0-9_]{2,}\b/g, "$1");
+    cleaned = cleaned.replace(/旧\s*\b[A-Z0-9]+(?:_[A-Z0-9]+){2,}\b/g, "旧版配置");
+    cleaned = cleaned.replace(/\b[A-Z0-9]+(?:_[A-Z0-9]+){2,}\b/g, "环境变量");
+    // Drop dotted object.method references like manager.sendChannelVoice (preserve filenames/decimals)
+    cleaned = cleaned.replace(/\b([a-z][a-zA-Z0-9]*)\.([a-z][a-zA-Z0-9_]{3,})\b/g, "");
+    // Soften snake_case identifiers into spaced tokens
+    cleaned = cleaned.replace(/\b([a-z]+(?:_[a-z0-9]+)+)\b/g, (m) => m.replace(/_/g, " "));
+
+    // Spoken symbols & emphasis markers
+    cleaned = cleaned.replace(/(?:≤|<=)\s*(\d+)\s*s\b/gi, "$1 秒以内");
+    cleaned = cleaned.replace(/(?:≥|>=)\s*(\d+)\s*s\b/gi, "$1 秒以上");
+    cleaned = cleaned.replace(/(?:≤|<=)\s*(\d+)/g, "不超过 $1");
+    cleaned = cleaned.replace(/(?:≥|>=)\s*(\d+)/g, "不少于 $1");
+    cleaned = cleaned.replace(/\s*(?:→|->|=>)\s*/g, "到");
+    cleaned = cleaned.replace(/\s*(?:—|--)\s*/g, "，");
+    cleaned = cleaned.replace(/([\u4e00-\u9fa5A-Za-z0-9])\s*\/\s*([\u4e00-\u9fa5])/g, "$1、$2");
+    cleaned = cleaned.replace(/(\d+\s*[\u4e00-\u9fa5]+)\s*\/\s*(\d+\s*[A-Za-z]+)/g, "$1、$2");
+    cleaned = cleaned.replace(/\b([A-Za-z]+)\s*\+\s*([A-Za-z]+)\b/g, "$1 和 $2");
+    cleaned = cleaned.replace(/\b([A-Za-z]+)\s*\/\s*([A-Za-z]+)\b/g, "$1 和 $2");
+
+    cleaned = cleaned.replace(/\*\*([^*]+)\*\*/g, "$1");
+    cleaned = cleaned.replace(/__([^_]+)__/g, "$1");
+    cleaned = cleaned.replace(/~~([^~]+)~~/g, "$1");
+    cleaned = cleaned.replace(/(^|[\s（(【「“])\*([^*\n]+)\*(?=[\s.,!?;:，。！？；：）)】」”]|$)/g, "$1$2");
+    cleaned = cleaned.replace(/(^|[\s（(【「“])_([^_\n]+)_(?=[\s.,!?;:，。！？；：）)】」”]|$)/g, "$1$2");
+
+    // Tidy duplicate punctuation & stray spaces
+    cleaned = cleaned
+      .replace(/[：:]\s*[，,。]/g, "，")
+      .replace(/（\s*）/g, "")
+      .replace(/\(\s*\)/g, "")
+      .replace(/[，,]{2,}/g, "，")
+      .replace(/[、]{2,}/g, "、")
+      .replace(/[ \t]{2,}/g, " ")
+      .replace(/\s+([，。！？；、：])/g, "$1")
+      .replace(/([，。！？；、：])\s+/g, "$1")
+      .replace(/([（(])\s+/g, "$1")
+      .replace(/\s+([)）])/g, "$1")
+      .replace(/([\u4e00-\u9fa5])\s+([\u4e00-\u9fa5])/g, "$1$2")
+      .trim();
+
     return cleaned;
   });
-  text = lines.join("\n");
 
-  // 6. Strip emphasis & strikethrough markers
-  text = text.replace(/\*\*([^*]+)\*\*/g, "$1");
-  text = text.replace(/__([^_]+)__/g, "$1");
-  text = text.replace(/~~([^~]+)~~/g, "$1");
-  text = text.replace(/(^|[\s（(【「“])\*([^*\n]+)\*(?=[\s.,!?;:，。！？；：）)】」”]|$)/g, "$1$2");
-  text = text.replace(/(^|[\s（(【「“])_([^_\n]+)_(?=[\s.,!?;:，。！？；：）)】」”]|$)/g, "$1$2");
-
-  // 7. Normalize whitespace and blank lines
-  text = text
-    .replace(/[ \t]+/g, " ")
-    .replace(/\n{3,}/g, "\n\n")
-    .split("\n")
-    .map((line) => line.trim())
-    .filter((line) => line.length > 0)
+  const nonEmptyLines = lines.filter((line) => line.length > 0);
+  if (nonEmptyLines.length <= 1) {
+    return nonEmptyLines[0] ?? "";
+  }
+  // Add natural pause punctuation only at non-final lines that lack terminal punctuation
+  return nonEmptyLines
+    .map((line, idx) =>
+      idx < nonEmptyLines.length - 1 && !/[。！？；.!?;：:，,]$/.test(line)
+        ? `${line}。`
+        : line,
+    )
     .join("\n")
     .trim();
-
-  return text;
 }
 
 function splitLongSegment(segment: string, maxChunkLen: number): string[] {
@@ -486,8 +600,9 @@ function splitLongSegment(segment: string, maxChunkLen: number): string[] {
   if (!trimmed) return [];
   if (trimmed.length <= maxChunkLen) return [trimmed];
 
-  // Try sentence-ending punctuation first
-  const sentenceParts = trimmed.match(/[^。！？；.!?;…\n]+[。！？；.!?;…]*["'”’）)]*/g) ?? [trimmed];
+  // English `.` only ends a sentence when followed by whitespace or end-of-line (never inside tts.ts or 0.5)
+  const sentenceParts =
+    trimmed.match(/(?:[^。！？；!?;….\n]|\.(?!\s|$))+[。！？；!?;….]*["'”’）)]*/g) ?? [trimmed];
   const packed: string[] = [];
   let current = "";
 

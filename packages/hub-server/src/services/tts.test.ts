@@ -773,7 +773,31 @@ describe("Three-channel sendVoice (WeChat / DingTalk / Feishu) & MCP send_channe
     const cleaned = prepareTextForSpeech(
       "请查看 [tts.ts](file:///Users/demo/packages/hub-server/src/services/tts.ts#L10) 和 file:///tmp/a.log。",
     );
-    expect(cleaned).toBe("请查看 tts.ts 和 链接。");
+    expect(cleaned).toBe("请查看 tts.ts 和链接。");
+
+    // Engineering status reports strip noisy task IDs, file enumerations, CLI flags & API paths idempotently
+    const devReport = [
+      "已完成 HUB-13 后端（任务单 task-my38n63o-be5d68）并提交 review。",
+      "核心交付（仅修改 packages/hub-server/）",
+      "错误码与 REST API：http.ts、settings.ts、tts.ts — GET/PUT /api/settings/tts（带 423 HUB_LOCKED 校验）、POST /api/tts/speak。",
+      "隔离单测：tts.test.ts",
+      "tsc -p packages/hub-server/tsconfig.json --noEmit：0 错误",
+      "bun test packages/hub-server：421 pass / 0 fail（2848 expects）",
+      "变更文件 console.log 扫描：0 处。",
+    ].join("\n");
+    const spoken = prepareTextForSpeech(devReport);
+    expect(spoken).not.toContain("task-my38n63o-be5d68");
+    expect(spoken).not.toContain("packages/hub-server");
+    expect(spoken).not.toContain("http.ts");
+    expect(spoken).not.toContain("tts.test.ts");
+    expect(spoken).not.toContain("--noEmit");
+    expect(spoken).not.toContain("2848 expects");
+    expect(spoken).not.toContain("console.log");
+    expect(spoken).toContain("类型检查：0 错误");
+    expect(spoken).toContain("单元测试：421 项通过，0 项失败");
+    expect(spoken).toContain("调试日志扫描：0 处");
+    // Must be strictly idempotent across client + server double-clean
+    expect(prepareTextForSpeech(spoken)).toBe(spoken);
 
     // Build synthetic MP3 frame with a 10+4=14 byte ID3v2 header ("ID3", ver 3.0, flags 0, size 4)
     const id3Chunk1 = Buffer.concat([

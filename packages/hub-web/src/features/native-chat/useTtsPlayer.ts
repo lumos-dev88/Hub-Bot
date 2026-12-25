@@ -74,6 +74,50 @@ export function cleanTextForClientSpeech(rawText: string): string {
   );
   text = text.replace(/(?:https?|file):\/\/[^\s<>()[\]"'）】》，。！？；、]+/gi, "链接");
 
+  // Common dev verification commands & test summary -> natural spoken Chinese
+  text = text.replace(/\b(?:\.\/[^\s]*\/)?tsc\b[^\n：:]*?(?=[：:\n]|$)/gi, "类型检查");
+  text = text.replace(/\bbun\s+run\s+typecheck\b/gi, "类型检查");
+  text = text.replace(/\bbun\s+test\b[^\n：:]*?(?=[：:\n]|$)/gi, "单元测试");
+  text = text.replace(/\bbun\s+run\s+lint(?::\w+)?\b/gi, "代码规范检查");
+  text = text.replace(/\bbun\s+run\s+(?:--filter\s+\S+\s+)?build\b/gi, "项目构建");
+  text = text.replace(/\b(\d+)\s+pass\s*\/\s*(\d+)\s+fail\b/gi, "$1 项通过，$2 项失败");
+  text = text.replace(/[（(]\s*\d+\s+expect(?:s|\(\)\s*calls?)?\s*[)）]/gi, "");
+  text = text.replace(/\bconsole\.(?:log|warn|error|debug)\b/gi, "调试日志");
+
+  // Strip machine IDs, commit hashes, line anchors & pure-ID/path parentheticals
+  const idPattern =
+    /\b(?:task|mail|row|bot|ws|rst|sb|ho|msg|action|todo|timer)-[a-z0-9]{4,}(?:-[a-z0-9]+)*\b|\breq_[a-z0-9_]+\b|\bjob=[a-z0-9-]+\b|\bcommit\s+[0-9a-f]{7,40}\b|#L\d+(?:-L\d+)?/gi;
+  const dirPathPattern =
+    /(?:~\/|(?:packages|src|apps|server|web|cli)\/|(?:\/[a-zA-Z0-9_.-]+){2,})[a-zA-Z0-9_./-]*/g;
+
+  text = text.replace(/[（(][^（）()]{0,120}[)）]/g, (match) => {
+    const inner = match.slice(1, -1).trim();
+    const stripped = inner
+      .replace(idPattern, "")
+      .replace(dirPathPattern, "")
+      .replace(/^(?:任务单|任务|单号|仅修改|仅限修改|仅限|路径|目录|文件|详见|见|如)\s*[：:]?\s*/g, "")
+      .replace(/[·,，、\s]+/g, "")
+      .trim();
+    if (!stripped) return "";
+    if (/^(?:[A-Z0-9/_.-]{2,12}(?:\s*\/\s*[A-Z0-9/_.-]{2,12})*)$/.test(inner)) {
+      return "";
+    }
+    const cleanedInner = inner
+      .replace(idPattern, "")
+      .replace(dirPathPattern, "")
+      .replace(/\b([45]\d\d)\s+[A-Z][A-Z0-9_]{2,}\b/g, "$1")
+      .replace(/[·,，、\s]+$/g, "")
+      .replace(/^[·,，、\s]+/g, "")
+      .trim();
+    return cleanedInner ? `（${cleanedInner}）` : "";
+  });
+  text = text.replace(idPattern, "");
+
+  const codeFileToken =
+    /(?:[a-zA-Z0-9_.-]+\/)*[a-zA-Z0-9_.-]+\.(?:tsx?|jsx?|mjs|cjs|json|s?css|md|go|py|rs|sh|ya?ml|toml|sql|html)\b/;
+  const httpRouteToken =
+    /(?:\b(?:GET|POST|PUT|PATCH|DELETE)(?:\s*\/\s*(?:GET|POST|PUT|PATCH|DELETE))*\s+)?\/(?:api|mcp|v\d)\/[a-zA-Z0-9_./:*-]+/;
+
   const lines = text.split("\n").map((line) => {
     const trimmed = line.trim();
     if (!trimmed) return "";
@@ -90,21 +134,91 @@ export function cleanTextForClientSpeech(rawText: string): string {
         .replace(/\|\s*$/, "")
         .replace(/\s*\|\s*/g, "，");
     }
+
+    cleaned = cleaned.replace(
+      new RegExp(
+        `([：:]\\s*)(?:${codeFileToken.source})(?:\\s*[、,，与和&]\\s*${codeFileToken.source})*\\s*(?:—|--|–)\\s*`,
+        "gi",
+      ),
+      "$1",
+    );
+    cleaned = cleaned.replace(
+      new RegExp(
+        `([：:]\\s*)(?:${codeFileToken.source})(?:\\s*[、,，与和&]\\s*${codeFileToken.source})*\\s*$`,
+        "gi",
+      ),
+      "",
+    );
+    cleaned = cleaned.replace(
+      new RegExp(`(?:${codeFileToken.source})(?:\\s*[、,，与和&]\\s*${codeFileToken.source})+`, "gi"),
+      "相关文件",
+    );
+
+    cleaned = cleaned.replace(
+      new RegExp(
+        `(?:${httpRouteToken.source})(?:\\s*[（(][^（）()]{1,40}[)）])?(?:\\s*[、,，与和]\\s*(?:${httpRouteToken.source})(?:\\s*[（(][^（）()]{1,40}[)）])?)+`,
+        "gi",
+      ),
+      (m) => {
+        const paren = m.match(/[（(][^（）()]{1,40}[)）]/);
+        return paren ? `多条服务端接口${paren[0]}` : "多条服务端接口";
+      },
+    );
+    cleaned = cleaned.replace(new RegExp(httpRouteToken.source, "gi"), "对应接口");
+    cleaned = cleaned.replace(/\s+\/[a-z][a-z0-9_-]*(?:\/[a-z0-9_:-]+)+/gi, " 接口");
+
+    cleaned = cleaned.replace(dirPathPattern, "");
+    cleaned = cleaned.replace(/\b0[67]00(?:\s*\/\s*0[67]00)?\s*/g, "");
+    cleaned = cleaned.replace(/\b([45]\d\d)\s+[A-Z][A-Z0-9_]{2,}\b/g, "$1");
+    cleaned = cleaned.replace(/旧\s*\b[A-Z0-9]+(?:_[A-Z0-9]+){2,}\b/g, "旧版配置");
+    cleaned = cleaned.replace(/\b[A-Z0-9]+(?:_[A-Z0-9]+){2,}\b/g, "环境变量");
+    cleaned = cleaned.replace(/\b([a-z][a-zA-Z0-9]*)\.([a-z][a-zA-Z0-9_]{3,})\b/g, "");
+    cleaned = cleaned.replace(/\b([a-z]+(?:_[a-z0-9]+)+)\b/g, (m) => m.replace(/_/g, " "));
+
+    cleaned = cleaned.replace(/(?:≤|<=)\s*(\d+)\s*s\b/gi, "$1 秒以内");
+    cleaned = cleaned.replace(/(?:≥|>=)\s*(\d+)\s*s\b/gi, "$1 秒以上");
+    cleaned = cleaned.replace(/(?:≤|<=)\s*(\d+)/g, "不超过 $1");
+    cleaned = cleaned.replace(/(?:≥|>=)\s*(\d+)/g, "不少于 $1");
+    cleaned = cleaned.replace(/\s*(?:→|->|=>)\s*/g, "到");
+    cleaned = cleaned.replace(/\s*(?:—|--)\s*/g, "，");
+    cleaned = cleaned.replace(/([\u4e00-\u9fa5A-Za-z0-9])\s*\/\s*([\u4e00-\u9fa5])/g, "$1、$2");
+    cleaned = cleaned.replace(/(\d+\s*[\u4e00-\u9fa5]+)\s*\/\s*(\d+\s*[A-Za-z]+)/g, "$1、$2");
+    cleaned = cleaned.replace(/\b([A-Za-z]+)\s*\+\s*([A-Za-z]+)\b/g, "$1 和 $2");
+    cleaned = cleaned.replace(/\b([A-Za-z]+)\s*\/\s*([A-Za-z]+)\b/g, "$1 和 $2");
+
+    cleaned = cleaned.replace(/\*\*([^*]+)\*\*/g, "$1");
+    cleaned = cleaned.replace(/__([^_]+)__/g, "$1");
+    cleaned = cleaned.replace(/~~([^~]+)~~/g, "$1");
+
+    cleaned = cleaned
+      .replace(/[：:]\s*[，,。]/g, "，")
+      .replace(/（\s*）/g, "")
+      .replace(/\(\s*\)/g, "")
+      .replace(/[，,]{2,}/g, "，")
+      .replace(/[、]{2,}/g, "、")
+      .replace(/[ \t]{2,}/g, " ")
+      .replace(/\s+([，。！？；、：])/g, "$1")
+      .replace(/([，。！？；、：])\s+/g, "$1")
+      .replace(/([（(])\s+/g, "$1")
+      .replace(/\s+([)）])/g, "$1")
+      .replace(/([\u4e00-\u9fa5])\s+([\u4e00-\u9fa5])/g, "$1$2")
+      .trim();
+
     return cleaned;
   });
 
-  text = lines.join("\n");
-  text = text.replace(/\*\*([^*]+)\*\*/g, "$1");
-  text = text.replace(/__([^_]+)__/g, "$1");
-  text = text.replace(/~~([^~]+)~~/g, "$1");
-  text = text
-    .replace(/[ \t]+/g, " ")
-    .replace(/\n{3,}/g, "\n\n")
-    .split("\n")
-    .map((line) => line.trim())
-    .filter((line) => line.length > 0)
-    .join("\n")
-    .trim();
+  const nonEmptyLines = lines.filter((line) => line.length > 0);
+  text =
+    nonEmptyLines.length <= 1
+      ? (nonEmptyLines[0] ?? "")
+      : nonEmptyLines
+          .map((line, idx) =>
+            idx < nonEmptyLines.length - 1 && !/[。！？；.!?;：:，,]$/.test(line)
+              ? `${line}。`
+              : line,
+          )
+          .join("\n")
+          .trim();
 
   if (text.length > MAX_STREAMING_TOTAL_CHARS) {
     text = text.slice(0, MAX_STREAMING_TOTAL_CHARS);
@@ -164,7 +278,9 @@ export function splitTextForStreamingSpeech(
   for (const para of cleaned.split(/\n+/)) {
     const p = para.trim();
     if (!p) continue;
-    const parts = p.match(/[^。！？；.!?;…\n]+[。！？；.!?;…]*["'”’）)]*/g) ?? [p];
+    // English `.` only ends a sentence when followed by whitespace or end-of-line (never inside tts.ts or 0.5)
+    const parts =
+      p.match(/(?:[^。！？；!?;….\n]|\.(?!\s|$))+[。！？；!?;….]*["'”’）)]*/g) ?? [p];
     for (const part of parts) {
       const s = part.trim();
       if (s) sentences.push(s);

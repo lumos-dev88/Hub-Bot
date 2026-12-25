@@ -334,6 +334,17 @@ describe("HUB-13 — Global Single-Instance TtsPlayerController & formatAudioTim
     );
     expect(cleaned).toBe("查看 tts.ts 与 prepareTextForSpeech。");
 
+    // Never split inside filenames/decimals and drop noisy task IDs, file lists & CLI commands
+    const noisyDev =
+      "已完成 HUB-13（任务单 task-my38n63o-be5d68）。\n错误码：http.ts、tts.ts — GET/PUT /api/settings/tts、POST /api/tts/speak。\nbun test packages/hub-server：421 pass / 0 fail（2848 expects）";
+    const devSegs = splitTextForStreamingSpeech(noisyDev, 70, 160);
+    expect(devSegs.join(" ")).not.toContain("task-my38n63o");
+    expect(devSegs.join(" ")).not.toContain("http.ts");
+    expect(devSegs.join(" ")).toContain("421 项通过，0 项失败");
+    expect(splitTextForStreamingSpeech("升级 v0.3.0 和 tts.ts 体验。", 70, 160)).toEqual([
+      "升级 v0.3.0 和 tts.ts 体验。",
+    ]);
+
     const longReply = [
       "第一句话尽量短，确保两秒内开声。",
       "第二句详细展开后端语音合成的并发与滑动空闲超时策略，保证长回复不再卡在四十五秒。",
