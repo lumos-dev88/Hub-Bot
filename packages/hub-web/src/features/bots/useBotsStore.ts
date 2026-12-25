@@ -2,6 +2,8 @@ import { create } from "zustand";
 import {
   apiActivateBotProject,
   apiAddBotProject,
+  apiCancelQueuedMessage,
+  apiClearQueuedMessages,
   apiCreateBot,
   apiCreateWorkspace,
   apiDeleteBot,
@@ -9,6 +11,8 @@ import {
   apiDeleteWorkspace,
   apiFetchBotMessages,
   apiInterruptBot,
+  apiResumeQueuedMessages,
+  apiSendQueuedMessageNow,
   apiSetBotSelectedProjects,
   apiStartBot,
   apiStopBot,
@@ -31,6 +35,9 @@ import {
   type BotConfig,
   type BotDraft,
   type BotMessage,
+  type BotMessageBlock,
+  type BotQueuedMessage,
+  type BotQueuePauseReason,
   type WorkspaceDraft,
   type WorkspaceRecord,
   type WorkspaceSummary,
@@ -46,10 +53,19 @@ export interface BotLiveToolItem {
 
 export interface BotStreamViewState {
   isStreaming: boolean;
+  turnId?: string;
+  startedAt?: number;
+  stopping?: boolean;
   text: string;
   reasoning?: string;
   statusLabel?: string;
   tools: BotLiveToolItem[];
+  blocks: BotMessageBlock[];
+}
+
+export interface BotQueueViewState {
+  items: BotQueuedMessage[];
+  pausedReason: BotQueuePauseReason | null;
 }
 
 export type BotWsConnectionState = "connecting" | "connected" | "reconnecting" | "closed";
@@ -62,6 +78,7 @@ export interface BotsDataSlice {
   messagesByBot: Record<string, BotMessage[]>;
   loadingMessagesByBot: Record<string, boolean>;
   streamStateByBot: Record<string, BotStreamViewState>;
+  queueByBot: Record<string, BotQueueViewState>;
   connectionStateByBot: Record<string, BotWsConnectionState>;
 }
 
@@ -90,8 +107,12 @@ export interface BotsStore extends BotsDataSlice {
   switchProject: (botId: string, projectId: string) => Promise<void>;
   setSelectedProjects: (botId: string, selectedProjectIds: string[]) => Promise<void>;
   toggleProjectSelection: (botId: string, projectId: string) => Promise<void>;
-  sendMessage: (botId: string, text: string) => void;
+  sendMessage: (botId: string, text: string, deliveryMode?: "queue" | "steer") => void;
   interruptBot: (botId: string) => void;
+  cancelQueuedMessage: (botId: string, queueId: string) => void;
+  clearQueuedMessages: (botId: string) => void;
+  resumeQueuedMessages: (botId: string) => void;
+  sendQueuedMessageNow: (botId: string, queueId: string) => void;
   reset: () => void;
 }
 
@@ -100,7 +121,67 @@ const EMPTY_STREAM: BotStreamViewState = {
   text: "",
   reasoning: "",
   tools: [],
+  blocks: [],
 };
+
+const EMPTY_QUEUE: BotQueueViewState = {
+  items: [],
+  pausedReason: null,
+};
+
+function appendLiveTextBlock(blocks: BotMessageBlock[], text: string): BotMessageBlock[] {
+  if (!text) return blocks;
+  const last = blocks.at(-1);
+  if (last && last.type === "text") {
+    return [...blocks.slice(0, -1), { type: "text", text: last.text + text }];
+  }
+  return [...blocks, { type: "text", text }];
+}
+
+function appendLiveReasoningBlock(blocks: BotMessageBlock[], text: string): BotMessageBlock[] {
+  if (!text) return blocks;
+  const last = blocks.at(-1);
+  if (last && last.type === "reasoning" && last.completedAt === undefined) {
+    return [...blocks.slice(0, -1), { ...last, text: last.text + text }];
+  }
+  return [...blocks, { type: "reasoning", text, startedAt: Date.now() }];
+}
+
+function upsertLiveToolBlock(
+  blocks: BotMessageBlock[],
+  tool: {
+    toolId: string;
+    name: string;
+    status: "running" | "done" | "error";
+    summary?: string;
+    durationMs?: number;
+  },
+): BotMessageBlock[] {
+  const idx = blocks.findIndex((b) => b.type === "tool" && b.toolId === tool.toolId);
+  if (idx >= 0) {
+    return blocks.map((b, i) => {
+      if (i !== idx || b.type !== "tool") return b;
+      return {
+        ...b,
+        name: tool.name || b.name,
+        status: tool.status,
+        summary: tool.summary ?? b.summary,
+        durationMs: tool.durationMs ?? b.durationMs,
+      };
+    });
+  }
+  return [
+    ...blocks,
+    {
+      type: "tool",
+      toolId: tool.toolId,
+      name: tool.name,
+      status: tool.status,
+      ...(tool.summary !== undefined ? { summary: tool.summary } : {}),
+      ...(tool.durationMs !== undefined ? { durationMs: tool.durationMs } : {}),
+    },
+  ];
+}
 
 // ── Pure Transformation & Reducer Helpers (testable without DOM) ────────────
 
@@ -115,6 +196,8 @@ export function mapServerMessage(m: ServerBotMessage): BotMessage {
     ts: m.ts,
     meta: m.meta || m.channel,
     ...(m.tools && m.tools.length > 0 ? { tools: m.tools } : {}),
+    ...(m.blocks && m.blocks.length > 0 ? { blocks: m.blocks } : {}),
+    ...(m.turnMeta ? { turnMeta: m.turnMeta } : {}),
     ...(m.scopedDirs && m.scopedDirs.length > 0 ? { scopedDirs: m.scopedDirs } : {}),
     ...(m.collab ? { collab: m.collab } : {}),
   };
@@ -228,6 +311,7 @@ export function deriveBotsFromViews(
     selectedDirs: v.selectedDirs,
     lockedWriteDirs: v.runtime.lockedWriteDirs,
     unreadMailCount: v.runtime.unreadMailCount ?? 0,
+    queuedCount: v.runtime.queuedCount ?? 0,
     activeProjectId: v.activeProjectId,
     messages: messagesByBot[v.bot.id] ?? [],
   }));
@@ -240,15 +324,36 @@ export function reduceBotWsEvent(
 ): Partial<BotsDataSlice> {
   if (event.type === "connected") {
     const turn = event.activeTurn;
+    const nextQueueByBot =
+      event.queuedMessages !== undefined || event.queuePausedReason !== undefined
+        ? {
+            ...state.queueByBot,
+            [botId]: {
+              items: event.queuedMessages ?? [],
+              pausedReason: event.queuePausedReason ?? null,
+            },
+          }
+        : state.queueByBot;
     return {
+      queueByBot: nextQueueByBot,
       streamStateByBot: {
         ...state.streamStateByBot,
         [botId]: turn
           ? {
               isStreaming: true,
+              turnId: turn.turnId,
+              startedAt: turn.startedAt ?? state.streamStateByBot[botId]?.startedAt ?? Date.now(),
+              stopping: Boolean(turn.stopping),
               text: turn.text,
               reasoning: turn.reasoning ?? "",
               tools: turn.tools,
+              blocks:
+                turn.blocks ??
+                [
+                  ...(turn.reasoning ? [{ type: "reasoning" as const, text: turn.reasoning }] : []),
+                  ...turn.tools.map((t) => ({ type: "tool" as const, ...t })),
+                  ...(turn.text ? [{ type: "text" as const, text: turn.text }] : []),
+                ],
               ...(turn.statusLabel ? { statusLabel: turn.statusLabel } : {}),
             }
           : { ...EMPTY_STREAM },
@@ -272,9 +377,13 @@ export function reduceBotWsEvent(
         ...state.streamStateByBot,
         [botId]: {
           isStreaming: true,
+          turnId: event.turnId,
+          startedAt: event.startedAt ?? Date.now(),
+          stopping: false,
           text: "",
           reasoning: "",
           tools: [],
+          blocks: [],
           ...(event.statusLabel ? { statusLabel: event.statusLabel } : {}),
         },
       },
@@ -286,7 +395,12 @@ export function reduceBotWsEvent(
     return {
       streamStateByBot: {
         ...state.streamStateByBot,
-        [botId]: { ...current, isStreaming: true, text: current.text + event.text },
+        [botId]: {
+          ...current,
+          isStreaming: true,
+          text: current.text + event.text,
+          blocks: appendLiveTextBlock(current.blocks, event.text),
+        },
       },
     };
   }
@@ -300,6 +414,7 @@ export function reduceBotWsEvent(
           ...current,
           isStreaming: true,
           reasoning: (current.reasoning ?? "") + event.text,
+          blocks: appendLiveReasoningBlock(current.blocks, event.text),
         },
       },
     };
@@ -317,6 +432,11 @@ export function reduceBotWsEvent(
           tools: exists
             ? current.tools
             : [...current.tools, { toolId: event.toolId, name: event.name, status: "running" }],
+          blocks: upsertLiveToolBlock(current.blocks, {
+            toolId: event.toolId,
+            name: event.name,
+            status: "running",
+          }),
         },
       },
     };
@@ -343,7 +463,17 @@ export function reduceBotWsEvent(
     return {
       streamStateByBot: {
         ...state.streamStateByBot,
-        [botId]: { ...current, isStreaming: true, tools: nextTools },
+        [botId]: {
+          ...current,
+          isStreaming: true,
+          tools: nextTools,
+          blocks: upsertLiveToolBlock(current.blocks, {
+            toolId: event.toolId,
+            name: event.name,
+            status: "running",
+            summary: event.summary,
+          }),
+        },
       },
     };
   }
@@ -377,8 +507,46 @@ export function reduceBotWsEvent(
     return {
       streamStateByBot: {
         ...state.streamStateByBot,
-        [botId]: { ...current, tools: nextTools },
+        [botId]: {
+          ...current,
+          tools: nextTools,
+          blocks: upsertLiveToolBlock(current.blocks, {
+            toolId: event.toolId,
+            name: event.name,
+            status: nextStatus,
+            summary: event.summary,
+            durationMs: event.durationMs,
+          }),
+        },
       },
+    };
+  }
+
+  if (event.type === "turn_stopping") {
+    const current = state.streamStateByBot[botId];
+    if (!current || !current.isStreaming) return {};
+    return {
+      streamStateByBot: {
+        ...state.streamStateByBot,
+        [botId]: { ...current, stopping: true },
+      },
+    };
+  }
+
+  if (event.type === "queue_updated") {
+    return {
+      queueByBot: {
+        ...state.queueByBot,
+        [botId]: {
+          items: event.items,
+          pausedReason: event.pausedReason,
+        },
+      },
+      serverViews: state.serverViews.map((v) =>
+        v.bot.id === botId
+          ? { ...v, runtime: { ...v.runtime, queuedCount: event.items.length } }
+          : v,
+      ),
     };
   }
 
@@ -441,6 +609,7 @@ const INITIAL_STATE: BotsDataSlice = {
   messagesByBot: {},
   loadingMessagesByBot: {},
   streamStateByBot: {},
+  queueByBot: {},
   connectionStateByBot: {},
 };
 
@@ -577,6 +746,42 @@ export const useBotsStore = create<BotsStore>((set, get) => ({
     let cancelled = false;
     void get().refetchMessages(botId);
 
+    // Frame-level coalescing for high-frequency delta chunks (Orca 16ms rAF paint alignment)
+    let pendingKind: "delta" | "reasoning_delta" | null = null;
+    let pendingText = "";
+    let rafId: number | null = null;
+
+    const flushPending = () => {
+      if (rafId !== null && typeof cancelAnimationFrame === "function") {
+        cancelAnimationFrame(rafId);
+      }
+      rafId = null;
+      if (!pendingKind || !pendingText) {
+        pendingKind = null;
+        pendingText = "";
+        return;
+      }
+      const kind = pendingKind;
+      const text = pendingText;
+      pendingKind = null;
+      pendingText = "";
+      if (!cancelled) {
+        get().applyWsEvent(botId, { type: kind, botId, text });
+      }
+    };
+
+    const scheduleFlush = () => {
+      if (rafId !== null) return;
+      if (typeof requestAnimationFrame === "function") {
+        rafId = requestAnimationFrame(() => {
+          rafId = null;
+          flushPending();
+        });
+      } else {
+        flushPending();
+      }
+    };
+
     const handle = connectBotWs(botId, {
       onConnectionChange: (connState) => {
         if (!cancelled) {
@@ -587,6 +792,16 @@ export const useBotsStore = create<BotsStore>((set, get) => ({
       },
       onEvent: (event) => {
         if (cancelled) return;
+        if (event.type === "delta" || event.type === "reasoning_delta") {
+          if (pendingKind && pendingKind !== event.type) {
+            flushPending();
+          }
+          pendingKind = event.type;
+          pendingText += event.text;
+          scheduleFlush();
+          return;
+        }
+        flushPending();
         get().applyWsEvent(botId, event);
       },
     });
@@ -594,6 +809,12 @@ export const useBotsStore = create<BotsStore>((set, get) => ({
     activeWsRef = { botId, handle };
     return () => {
       cancelled = true;
+      if (rafId !== null && typeof cancelAnimationFrame === "function") {
+        cancelAnimationFrame(rafId);
+      }
+      rafId = null;
+      pendingKind = null;
+      pendingText = "";
       handle.close();
       if (activeWsRef?.handle === handle) {
         activeWsRef = null;
@@ -673,8 +894,8 @@ export const useBotsStore = create<BotsStore>((set, get) => ({
     get().upsertServerView(updated);
   },
 
-  sendMessage: (botId, text) => {
-    if (activeWsRef?.botId === botId && activeWsRef.handle.send(text)) {
+  sendMessage: (botId, text, deliveryMode) => {
+    if (activeWsRef?.botId === botId && activeWsRef.handle.send(text, deliveryMode)) {
       return;
     }
 
@@ -689,7 +910,14 @@ export const useBotsStore = create<BotsStore>((set, get) => ({
       },
       streamStateByBot: {
         ...state.streamStateByBot,
-        [botId]: { isStreaming: true, text: "", reasoning: "", tools: [] },
+        [botId]: {
+          isStreaming: true,
+          startedAt: Date.now(),
+          text: "",
+          reasoning: "",
+          tools: [],
+          blocks: [],
+        },
       },
     }));
 
@@ -706,7 +934,12 @@ export const useBotsStore = create<BotsStore>((set, get) => ({
             return {
               streamStateByBot: {
                 ...state.streamStateByBot,
-                [botId]: { ...cur, isStreaming: true, text: cur.text + ev.text },
+                [botId]: {
+                  ...cur,
+                  isStreaming: true,
+                  text: cur.text + ev.text,
+                  blocks: appendLiveTextBlock(cur.blocks, ev.text),
+                },
               },
             };
           });
@@ -716,7 +949,12 @@ export const useBotsStore = create<BotsStore>((set, get) => ({
             return {
               streamStateByBot: {
                 ...state.streamStateByBot,
-                [botId]: { ...cur, isStreaming: true, reasoning: (cur.reasoning ?? "") + ev.text },
+                [botId]: {
+                  ...cur,
+                  isStreaming: true,
+                  reasoning: (cur.reasoning ?? "") + ev.text,
+                  blocks: appendLiveReasoningBlock(cur.blocks, ev.text),
+                },
               },
             };
           });
@@ -729,6 +967,11 @@ export const useBotsStore = create<BotsStore>((set, get) => ({
                 [botId]: {
                   ...cur,
                   tools: [...cur.tools, { toolId: ev.toolId, name: ev.name, status: "running" }],
+                  blocks: upsertLiveToolBlock(cur.blocks, {
+                    toolId: ev.toolId,
+                    name: ev.name,
+                    status: "running",
+                  }),
                 },
               },
             };
@@ -736,14 +979,20 @@ export const useBotsStore = create<BotsStore>((set, get) => ({
         } else if (ev.type === "tool_end") {
           set((state) => {
             const cur = state.streamStateByBot[botId] ?? { ...EMPTY_STREAM, isStreaming: true };
+            const status = ev.ok ? "done" : "error";
             return {
               streamStateByBot: {
                 ...state.streamStateByBot,
                 [botId]: {
                   ...cur,
                   tools: cur.tools.map((t) =>
-                    t.toolId === ev.toolId ? { ...t, status: ev.ok ? "done" : "error" } : t,
+                    t.toolId === ev.toolId ? { ...t, status } : t,
                   ),
+                  blocks: upsertLiveToolBlock(cur.blocks, {
+                    toolId: ev.toolId,
+                    name: ev.toolId,
+                    status,
+                  }),
                 },
               },
             };
@@ -769,10 +1018,72 @@ export const useBotsStore = create<BotsStore>((set, get) => ({
 
   interruptBot: (botId) => {
     streamAbortControllers[botId]?.abort();
+    set((state) => {
+      const cur = state.streamStateByBot[botId];
+      if (!cur?.isStreaming) return {};
+      return {
+        streamStateByBot: {
+          ...state.streamStateByBot,
+          [botId]: { ...cur, stopping: true },
+        },
+      };
+    });
     if (activeWsRef?.botId === botId && activeWsRef.handle.interrupt()) {
       return;
     }
     void apiInterruptBot(botId).catch(() => {});
+  },
+
+  cancelQueuedMessage: (botId, queueId) => {
+    if (activeWsRef?.botId === botId && activeWsRef.handle.cancelQueue(queueId)) {
+      return;
+    }
+    void apiCancelQueuedMessage(botId, queueId)
+      .then((res) =>
+        set((state) => ({
+          queueByBot: { ...state.queueByBot, [botId]: res },
+        })),
+      )
+      .catch(() => {});
+  },
+
+  clearQueuedMessages: (botId) => {
+    if (activeWsRef?.botId === botId && activeWsRef.handle.clearQueue()) {
+      return;
+    }
+    void apiClearQueuedMessages(botId)
+      .then((res) =>
+        set((state) => ({
+          queueByBot: { ...state.queueByBot, [botId]: res },
+        })),
+      )
+      .catch(() => {});
+  },
+
+  resumeQueuedMessages: (botId) => {
+    if (activeWsRef?.botId === botId && activeWsRef.handle.resumeQueue()) {
+      return;
+    }
+    void apiResumeQueuedMessages(botId)
+      .then((res) =>
+        set((state) => ({
+          queueByBot: { ...state.queueByBot, [botId]: res },
+        })),
+      )
+      .catch(() => {});
+  },
+
+  sendQueuedMessageNow: (botId, queueId) => {
+    if (activeWsRef?.botId === botId && activeWsRef.handle.sendQueueNow(queueId)) {
+      return;
+    }
+    void apiSendQueuedMessageNow(botId, queueId)
+      .then((res) =>
+        set((state) => ({
+          queueByBot: { ...state.queueByBot, [botId]: res },
+        })),
+      )
+      .catch(() => {});
   },
 
   reset: () => {
@@ -785,3 +1096,5 @@ export const useBotsStore = create<BotsStore>((set, get) => ({
     set({ ...INITIAL_STATE });
   },
 }));
+
+export { EMPTY_QUEUE, EMPTY_STREAM };

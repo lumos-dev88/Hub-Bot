@@ -31,6 +31,7 @@ interface Props {
   activeView: DesktopView;
   desktopCounts: DesktopSidebarCounts;
   streamStateByBot?: Record<string, BotStreamViewState>;
+  pendingActionsByBot?: Record<string, number>;
   hubVersion: string;
   hubLocked?: boolean;
   onSelectWorkspace: (workspaceId: string) => void;
@@ -51,6 +52,7 @@ export function BotSidebar({
   activeView,
   desktopCounts,
   streamStateByBot = {},
+  pendingActionsByBot = {},
   hubVersion,
   hubLocked = false,
   onSelectWorkspace,
@@ -107,12 +109,28 @@ export function BotSidebar({
     },
   ) {
     const selected = activeView === "chat" && bot.id === selectedBotId;
-    const isRunningTurn = Boolean(streamStateByBot[bot.id]?.isStreaming);
+    const liveStream = streamStateByBot[bot.id];
+    const isRunningTurn = Boolean(liveStream?.isStreaming);
+    const runningTool = liveStream?.tools.findLast((t) => t.status === "running");
+    const pendingActionCount = pendingActionsByBot[bot.id] ?? 0;
+    const queuedCount = bot.queuedCount ?? 0;
     const isError = bot.status === "error";
     const isPaused = bot.status === "paused";
     const managerName = bot.reportsTo ? botNameById.get(bot.reportsTo) : undefined;
     const defaultRole =
       bot.tier === "leader" ? "全局统筹" : bot.tier === "lead" ? "部门负责人" : "专职员工";
+
+    const liveActivityLine = isRunningTurn
+      ? liveStream?.stopping
+        ? "正在停止…"
+        : runningTool
+          ? `调用 ${runningTool.name}`
+          : liveStream?.reasoning && !liveStream?.text
+            ? "思考中…"
+            : liveStream?.text
+              ? "输出回复中…"
+              : "等待响应…"
+      : null;
 
     const subtitleParts: string[] = [];
     if (opts?.memberCount !== undefined && opts.memberCount > 0) {
@@ -203,14 +221,36 @@ export function BotSidebar({
               </span>
             )}
 
+            {pendingActionCount > 0 && (
+              <span
+                title={`${pendingActionCount} 项待你处理`}
+                className="num shrink-0 rounded-full bg-[#FFF4E5] px-1.5 py-0.5 text-[10px] font-medium text-[#B64400]"
+              >
+                {pendingActionCount}
+              </span>
+            )}
+
+            {queuedCount > 0 && (
+              <span
+                title={`${queuedCount} 条消息排队中`}
+                className="num shrink-0 rounded-full bg-[#E8E8ED] px-1.5 py-0.5 text-[10px] font-medium text-[#424245]"
+              >
+                +{queuedCount}
+              </span>
+            )}
+
             {isPaused && !isRunningTurn && (
               <span className="shrink-0 text-[10px] text-[#86868B]">暂停</span>
             )}
           </div>
 
           <div className="mt-0.5 flex items-center gap-1.5">
-            <span className="truncate text-[11px] leading-tight text-[#6E6E73]">
-              {subtitleParts.join(" · ")}
+            <span
+              className={`truncate text-[11px] leading-tight ${
+                liveActivityLine ? "text-[#0066CC]" : "text-[#6E6E73]"
+              }`}
+            >
+              {liveActivityLine ?? subtitleParts.join(" · ")}
             </span>
             {bot.channels.length > 0 && (
               <span className="flex shrink-0 items-center gap-1 text-[#86868B]">

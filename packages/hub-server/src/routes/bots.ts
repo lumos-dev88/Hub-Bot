@@ -196,6 +196,15 @@ const ChatTextBodySchema = z.object({
   text: requiredTrimmedString("消息内容"),
 });
 
+const EnqueueMessageBodySchema = z.object({
+  text: requiredTrimmedString("消息内容"),
+  deliveryMode: nullishToUndefined(
+    z.enum(["queue", "steer"] as const, {
+      error: "不支持的投递模式（仅支持 queue 或 steer）",
+    }),
+  ),
+});
+
 const BindDingTalkBodySchema = z.object({
   clientId: requiredTrimmedString("钉钉 Client ID"),
   clientSecret: requiredTrimmedString("钉钉 Client Secret"),
@@ -587,6 +596,38 @@ export async function handleBotRoutes(
       return apiOk(requestId, { interrupted });
     }
 
+    // Per-Bot Follow-up Message Queue routes: /bots/:botId/queue...
+    if (segments[2] === "queue") {
+      if (!manager.getBotView(botId)) {
+        throw AppError.notFound("BOT_NOT_FOUND", `Bot 不存在: ${botId}`);
+      }
+      if (req.method === "GET" && segments.length === 3) {
+        return apiOk(requestId, manager.getBotQueueState(botId));
+      }
+      if (req.method === "POST" && segments.length === 3) {
+        const body = await parseBodyWithSchema(req, EnqueueMessageBodySchema);
+        const result = manager.enqueueDashboardMessage(
+          botId,
+          body.text,
+          body.deliveryMode ?? "queue",
+          "dashboard-user",
+        );
+        return apiOk(requestId, { ...result, ...manager.getBotQueueState(botId) }, { status: 201 });
+      }
+      if (req.method === "DELETE" && segments.length === 3) {
+        return apiOk(requestId, manager.clearQueuedMessages(botId));
+      }
+      if (req.method === "POST" && segments.length === 4 && segments[3] === "resume") {
+        return apiOk(requestId, manager.resumeQueuedMessages(botId));
+      }
+      if (req.method === "DELETE" && segments.length === 4 && segments[3]) {
+        return apiOk(requestId, manager.cancelQueuedMessage(botId, segments[3]));
+      }
+      if (req.method === "POST" && segments.length === 5 && segments[3] && segments[4] === "send-now") {
+        return apiOk(requestId, await manager.sendQueuedMessageNow(botId, segments[3]));
+      }
+    }
+
     // POST /bots/:botId/chat/stream (SSE streaming for Web console)
     if (req.method === "POST" && segments.length === 4 && segments[2] === "chat" && segments[3] === "stream") {
       const { text } = await parseBodyWithSchema(req, ChatTextBodySchema);
@@ -764,10 +805,14 @@ export function handleBotWsOpen(
     ws.close(1008, "missing botId");
     return;
   }
+  const queueState = manager.getBotQueueState(botId);
   sendWsJson(ws, {
     type: "connected",
     botId,
     activeTurn: manager.getActiveTurnSnapshot(botId),
+    queuedMessages: queueState.items,
+    queuePausedReason: queueState.pausedReason,
+    seq: manager.getStreamSeq(botId),
   });
   ws.data.unsubscribeBot = manager.subscribeEvents(botId, (ev) => {
     sendWsJson(ws, ev);
@@ -781,10 +826,20 @@ export function handleBotWsMessage(
 ): void {
   const botId = ws.data.botId;
   if (!botId) return;
-  let parsed: { type?: string; text?: string };
+  let parsed: {
+    type?: string;
+    text?: string;
+    deliveryMode?: "queue" | "steer";
+    queueId?: string;
+  };
   try {
     const text = typeof rawMsg === "string" ? rawMsg : rawMsg.toString("utf-8");
-    parsed = JSON.parse(text) as { type?: string; text?: string };
+    parsed = JSON.parse(text) as {
+      type?: string;
+      text?: string;
+      deliveryMode?: "queue" | "steer";
+      queueId?: string;
+    };
   } catch {
     sendWsJson(ws, { type: "error", botId, code: "INVALID_JSON", message: "无法解析 WebSocket 消息" });
     return;
@@ -798,18 +853,51 @@ export function handleBotWsMessage(
     void manager.interruptBot(botId).catch(() => {});
     return;
   }
+  if (parsed.type === "queue_cancel" && parsed.queueId) {
+    manager.cancelQueuedMessage(botId, parsed.queueId);
+    return;
+  }
+  if (parsed.type === "queue_clear") {
+    manager.clearQueuedMessages(botId);
+    return;
+  }
+  if (parsed.type === "queue_resume") {
+    try {
+      manager.resumeQueuedMessages(botId);
+    } catch (err) {
+      sendWsJson(ws, {
+        type: "error",
+        botId,
+        code: "BOT_ERROR",
+        message: err instanceof Error ? err.message : String(err),
+      });
+    }
+    return;
+  }
+  if (parsed.type === "queue_send_now" && parsed.queueId) {
+    void manager.sendQueuedMessageNow(botId, parsed.queueId).catch((err) => {
+      sendWsJson(ws, {
+        type: "error",
+        botId,
+        code: "BOT_ERROR",
+        message: err instanceof Error ? err.message : String(err),
+      });
+    });
+    return;
+  }
   if (parsed.type === "send") {
     const text = (parsed.text ?? "").trim();
     if (!text) {
       sendWsJson(ws, { type: "error", botId, code: "EMPTY_MESSAGE", message: "消息内容不能为空" });
       return;
     }
-    void manager.dispatchPrompt(botId, text, "dashboard", "dashboard-user").catch((err) => {
+    const mode = parsed.deliveryMode === "steer" ? "steer" : "queue";
+    try {
+      manager.enqueueDashboardMessage(botId, text, mode, "dashboard-user");
+    } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      if (msg.includes("当前已暂停") || msg.includes("不存在")) {
-        sendWsJson(ws, { type: "error", botId, code: "BOT_ERROR", message: msg });
-      }
-    });
+      sendWsJson(ws, { type: "error", botId, code: "BOT_ERROR", message: msg });
+    }
   }
 }
 

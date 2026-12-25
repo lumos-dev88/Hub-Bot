@@ -340,6 +340,14 @@ export class AcpAdapter implements BotAgentAdapter {
 
       const desiredModel = ctx.config.model?.trim();
       if (desiredModel && this.sessionId && desiredModel !== this.currentModelId) {
+        const listedIds = (this.availableModels ?? []).map((m) => m.modelId);
+        const isListed = listedIds.length === 0 || listedIds.includes(desiredModel);
+        if (!isListed) {
+          const preview = listedIds.slice(0, 6).join(", ");
+          ctx.log(
+            `[acp:${this.framework}] 警告：配置的模型 ${desiredModel} 不在当前可用列表 [${preview}${listedIds.length > 6 ? ", ..." : ""}] 中，将尝试设置并在失败时回退至实际生效模型 ${this.currentModelId ?? "default"}`,
+          );
+        }
         try {
           await this.rpcCall(
             "session/set_model",
@@ -349,7 +357,10 @@ export class AcpAdapter implements BotAgentAdapter {
           this.currentModelId = desiredModel;
           ctx.log(`[acp:${this.framework}] model set to ${desiredModel}`);
         } catch (modelErr) {
-          ctx.log(`[acp:${this.framework}] 设置模型 ${desiredModel} 失败（保留默认）: ${String(modelErr)}`);
+          const fallbackLabel = this.currentModelId || listedIds[0] || "default";
+          ctx.log(
+            `[acp:${this.framework}] 设置模型 ${desiredModel} 失败（已回退至 ${fallbackLabel}，请在 Bot 配置核对模型 ID）: ${String(modelErr)}`,
+          );
         }
       }
 

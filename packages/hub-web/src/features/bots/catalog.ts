@@ -259,6 +259,38 @@ export interface BotBlackboardEntry {
   updatedAt: string;
 }
 
+export type BotTurnVerdict = "completed" | "interrupted" | "failed";
+
+export interface BotTurnMeta {
+  startedAt: number;
+  completedAt: number;
+  durationMs: number;
+  verdict: BotTurnVerdict;
+}
+
+export type BotMessageBlock =
+  | { type: "text"; text: string }
+  | { type: "reasoning"; text: string; startedAt?: number; completedAt?: number }
+  | {
+      type: "tool";
+      toolId: string;
+      name: string;
+      status: "running" | "done" | "error";
+      summary?: string;
+      durationMs?: number;
+    };
+
+export type BotQueuePauseReason = "interrupted" | "failed";
+
+export interface BotQueuedMessage {
+  id: string;
+  text: string;
+  channel: string;
+  sender: string;
+  deliveryMode: "queue" | "steer";
+  queuedAt: string;
+}
+
 export interface BotMessage {
   id: string;
   role: "user" | "bot";
@@ -269,6 +301,8 @@ export interface BotMessage {
   ts?: string;
   meta?: string;
   tools?: BotMessageToolCall[];
+  blocks?: BotMessageBlock[];
+  turnMeta?: BotTurnMeta;
   scopedDirs?: string[];
   collab?: BotCollabSummary;
 }
@@ -307,6 +341,7 @@ export interface BotConfig {
   selectedDirs?: string[];
   lockedWriteDirs?: string[];
   unreadMailCount?: number;
+  queuedCount?: number;
   activeProjectId?: string;
   messages: BotMessage[];
 }

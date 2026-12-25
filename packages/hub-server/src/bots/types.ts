@@ -499,6 +499,7 @@ export interface BotRuntimeView {
     availableModels?: BotModelOption[];
     lockedWriteDirs?: string[];
     unreadMailCount?: number;
+    queuedCount?: number;
   };
   projects: BotProjectRecord[];
   selectedProjectIds: string[];
@@ -647,6 +648,38 @@ export interface BotMessageContext {
   imageCount?: number;
 }
 
+export type BotTurnVerdict = "completed" | "interrupted" | "failed";
+
+export interface BotTurnMeta {
+  startedAt: number;
+  completedAt: number;
+  durationMs: number;
+  verdict: BotTurnVerdict;
+}
+
+export type BotMessageBlock =
+  | { type: "text"; text: string }
+  | { type: "reasoning"; text: string; startedAt?: number; completedAt?: number }
+  | {
+      type: "tool";
+      toolId: string;
+      name: string;
+      status: "running" | "done" | "error";
+      summary?: string;
+      durationMs?: number;
+    };
+
+export type BotQueuePauseReason = "interrupted" | "failed";
+
+export interface BotQueuedMessageRecord {
+  id: string;
+  text: string;
+  channel: string;
+  sender: string;
+  deliveryMode: "queue" | "steer";
+  queuedAt: string;
+}
+
 export interface BotMessageRecord {
   id: string;
   ts: string;
@@ -658,6 +691,8 @@ export interface BotMessageRecord {
   reasoning?: string;
   meta?: string;
   tools?: BotMessageToolCall[];
+  blocks?: BotMessageBlock[];
+  turnMeta?: BotTurnMeta;
   scopedDirs?: string[];
   collab?: BotCollabSummary;
 }
@@ -671,28 +706,42 @@ export interface BotLiveToolState {
 }
 
 export interface BotActiveTurnSnapshot {
+  turnId?: string;
+  startedAt?: number;
   channel: string;
   text: string;
   reasoning?: string;
   tools: BotLiveToolState[];
+  blocks?: BotMessageBlock[];
   internal?: boolean;
   statusLabel?: string;
+  stopping?: boolean;
 }
 
 export type BotStreamEvent =
-  | { type: "connected"; botId: string; activeTurn: BotActiveTurnSnapshot | null }
+  | {
+      type: "connected";
+      botId: string;
+      activeTurn: BotActiveTurnSnapshot | null;
+      queuedMessages?: BotQueuedMessageRecord[];
+      queuePausedReason?: BotQueuePauseReason | null;
+      seq?: number;
+    }
   | {
       type: "turn_start";
       botId: string;
       channel: string;
+      turnId?: string;
+      startedAt?: number;
       userMessage?: BotMessageRecord;
       internal?: boolean;
       statusLabel?: string;
+      seq?: number;
     }
-  | { type: "delta"; botId: string; text: string }
-  | { type: "reasoning_delta"; botId: string; text: string }
-  | { type: "tool_start"; botId: string; toolId: string; name: string }
-  | { type: "tool_update"; botId: string; toolId: string; name: string; summary: string }
+  | { type: "delta"; botId: string; text: string; seq?: number }
+  | { type: "reasoning_delta"; botId: string; text: string; seq?: number }
+  | { type: "tool_start"; botId: string; toolId: string; name: string; seq?: number }
+  | { type: "tool_update"; botId: string; toolId: string; name: string; summary: string; seq?: number }
   | {
       type: "tool_end";
       botId: string;
@@ -701,17 +750,27 @@ export type BotStreamEvent =
       ok: boolean;
       summary?: string;
       durationMs?: number;
+      seq?: number;
     }
-  | { type: "turn_end"; botId: string; botMessage: BotMessageRecord }
+  | { type: "turn_stopping"; botId: string; turnId?: string; seq?: number }
+  | { type: "turn_end"; botId: string; botMessage: BotMessageRecord; seq?: number }
+  | {
+      type: "queue_updated";
+      botId: string;
+      items: BotQueuedMessageRecord[];
+      pausedReason: BotQueuePauseReason | null;
+      seq?: number;
+    }
   | {
       type: "project_switched";
       botId: string;
       activeProjectId: string;
       selectedProjectIds: string[];
       projects: BotProjectRecord[];
+      seq?: number;
     }
-  | { type: "mailbox_updated"; botId: string; unreadMailCount: number }
-  | { type: "error"; botId: string; code: string; message: string }
+  | { type: "mailbox_updated"; botId: string; unreadMailCount: number; seq?: number }
+  | { type: "error"; botId: string; code: string; message: string; seq?: number }
   | { type: "pong" };
 
 export interface HubServerConfig {

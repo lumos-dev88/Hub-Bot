@@ -1,13 +1,15 @@
 import { useEffect, useMemo, useState } from "react";
-import { Check, FolderGit2, Layers, Plus } from "lucide-react";
+import { Check, FolderGit2, Layers, PanelRight, Plus } from "lucide-react";
 import { Avatar } from "@/icons";
 import { ActionsView } from "@/features/desktop/ActionsView";
 import { MyDayView } from "@/features/desktop/MyDayView";
 import { ProjectTablesView } from "@/features/desktop/ProjectTablesView";
 import { useDesktopStore } from "@/features/desktop/useDesktopStore";
+import { BotContextDrawer } from "@/features/native-chat/BotContextDrawer";
+import { HubStatusBar } from "@/features/native-chat/HubStatusBar";
+import { NativeChatView } from "@/features/native-chat/NativeChatView";
 import { apiUpdateBot } from "./api";
 import { BlackboardModal } from "./BlackboardModal";
-import { BotAssistantChat } from "./BotAssistantChat";
 import {
   BotContextMenu,
   BotInspectorModal,
@@ -50,6 +52,7 @@ export function BotsWorkbench({
 }: BotsWorkbenchProps) {
   const [quickPickerOpen, setQuickPickerOpen] = useState(false);
   const [blackboardOpen, setBlackboardOpen] = useState(false);
+  const [contextDrawerOpen, setContextDrawerOpen] = useState(false);
   const [contextMenu, setContextMenu] = useState<AgentContextMenuTarget | null>(null);
   const [inspectorBotId, setInspectorBotId] = useState<string | null>(null);
   const [workspaceModalOpen, setWorkspaceModalOpen] = useState(false);
@@ -62,6 +65,7 @@ export function BotsWorkbench({
   const messagesByBot = useBotsStore((s) => s.messagesByBot);
   const loadingMessagesByBot = useBotsStore((s) => s.loadingMessagesByBot);
   const streamStateByBot = useBotsStore((s) => s.streamStateByBot);
+  const queueByBot = useBotsStore((s) => s.queueByBot);
   const connectionStateByBot = useBotsStore((s) => s.connectionStateByBot);
 
   const selectWorkspace = useBotsStore((s) => s.selectWorkspace);
@@ -85,7 +89,9 @@ export function BotsWorkbench({
   const activeView = useDesktopStore((s) => s.activeView);
   const setActiveView = useDesktopStore((s) => s.setActiveView);
   const desktopCounts = useDesktopStore((s) => s.counts);
+  const actionsPreview = useDesktopStore((s) => s.actionsPreview);
   const selectTable = useDesktopStore((s) => s.selectTable);
+  const openTableRowDetail = useDesktopStore((s) => s.openTableRowDetail);
   const openActionDetail = useDesktopStore((s) => s.openActionDetail);
   const connectWorkspaceEvents = useDesktopStore((s) => s.connectWorkspaceEvents);
 
@@ -129,6 +135,35 @@ export function BotsWorkbench({
     () => bots.reduce((sum, item) => sum + (item.unreadMailCount ?? 0), 0),
     [bots],
   );
+  const pendingActionsByBot = useMemo(() => {
+    const map: Record<string, number> = {};
+    for (const item of actionsPreview) {
+      if (item.archivedAt || !item.fromBotId) continue;
+      map[item.fromBotId] = (map[item.fromBotId] ?? 0) + 1;
+    }
+    return map;
+  }, [actionsPreview]);
+  const workingBotCount = useMemo(
+    () => bots.filter((b) => Boolean(streamStateByBot[b.id]?.isStreaming)).length,
+    [bots, streamStateByBot],
+  );
+  const totalQueuedMessages = useMemo(
+    () =>
+      bots.reduce(
+        (sum, b) => sum + (queueByBot[b.id]?.items.length ?? b.queuedCount ?? 0),
+        0,
+      ),
+    [bots, queueByBot],
+  );
+  const currentBotPendingActions = bot ? (pendingActionsByBot[bot.id] ?? 0) : 0;
+  const activeBotModelLabel = useMemo(() => {
+    if (!bot) return "";
+    return formatModelLabel(
+      bot.framework,
+      bot.frameworkConfig.model || bot.currentModelId,
+      bot.availableModels,
+    );
+  }, [bot]);
 
   const projects = bot?.projects ?? [];
   const selectedProjectIds = useMemo(
@@ -178,17 +213,19 @@ export function BotsWorkbench({
   }
 
   return (
-    <div className="flex h-full w-full overflow-hidden bg-[#FFFFFF]">
-      <BotSidebar
-        workspaces={workspaces}
-        selectedWorkspaceId={effectiveWorkspaceId}
-        bots={bots}
-        selectedBotId={bot?.id ?? null}
-        activeView={activeView}
-        desktopCounts={desktopCounts}
-        streamStateByBot={streamStateByBot}
-        hubVersion={hubVersion}
-        hubLocked={hubLocked}
+    <div className="flex h-full w-full flex-col overflow-hidden bg-[#FFFFFF]">
+      <div className="flex min-h-0 flex-1 overflow-hidden">
+        <BotSidebar
+          workspaces={workspaces}
+          selectedWorkspaceId={effectiveWorkspaceId}
+          bots={bots}
+          selectedBotId={bot?.id ?? null}
+          activeView={activeView}
+          desktopCounts={desktopCounts}
+          streamStateByBot={streamStateByBot}
+          pendingActionsByBot={pendingActionsByBot}
+          hubVersion={hubVersion}
+          hubLocked={hubLocked}
         onSelectWorkspace={selectWorkspace}
         onOpenCreateWorkspace={() => {
           setEditingWorkspace(null);
@@ -333,6 +370,27 @@ export function BotsWorkbench({
                 )}
               </button>
 
+              {/* Right Context Drawer Toggle (Needs You / Roadmap / Context) */}
+              <button
+                type="button"
+                title={contextDrawerOpen ? "收起右侧上下文面板" : "展开右侧上下文面板（待处理 / 规划 / 详情）"}
+                aria-label="切换右侧上下文面板"
+                aria-pressed={contextDrawerOpen}
+                onClick={() => setContextDrawerOpen((v) => !v)}
+                className={`relative inline-flex h-8 items-center gap-1.5 rounded-full px-2.5 text-xs font-medium transition-colors ${
+                  contextDrawerOpen
+                    ? "bg-[#EEF5FE] text-[#0066CC]"
+                    : "bg-[#F5F5F7] text-[#424245] hover:bg-[#E8E8ED] hover:text-[#1D1D1F]"
+                }`}
+              >
+                <PanelRight className="size-3.5" />
+                {currentBotPendingActions > 0 && (
+                  <span className="num rounded-full bg-[#FFF4E5] px-1.5 py-0.2 text-[10px] font-semibold text-[#B64400]">
+                    {currentBotPendingActions}
+                  </span>
+                )}
+              </button>
+
               {/* Top-Right Per-Agent Avatar Trigger (Opens THIS Agent's Menu) */}
               <button
                 type="button"
@@ -351,25 +409,45 @@ export function BotsWorkbench({
               </button>
             </header>
 
-            <div className="min-h-0 flex-1">
-              <BotAssistantChat
-                botName={bot.name}
-                botRoleSubtitle={botSubtitle}
-                messages={bot.messages}
-                projects={projects}
-                selectedProjectIds={selectedProjectIds}
-                isLoading={!(bot.id in messagesByBot) || Boolean(loadingMessagesByBot[bot.id])}
-                isDisabled={bot.status !== "running"}
-                activeStream={streamStateByBot[bot.id]}
-                connectionState={connectionStateByBot[bot.id]}
-                onSend={(text) => sendMessage(bot.id, text)}
-                onInterrupt={() => interruptBot(bot.id)}
-                onRefetch={() => refetchMessages(bot.id)}
-                onToggleProject={(projectId) => void toggleProjectSelection(bot.id, projectId)}
-                onClearProjects={() => void setSelectedProjects(bot.id, [])}
-                onOpenAddFolder={() => setQuickPickerOpen(true)}
-                onOpenBlackboard={() => setBlackboardOpen(true)}
-              />
+            <div className="flex min-h-0 flex-1 overflow-hidden">
+              <div className="min-w-0 flex-1">
+                <NativeChatView
+                  botId={bot.id}
+                  botName={bot.name}
+                  botRoleSubtitle={botSubtitle}
+                  modelLabel={activeBotModelLabel}
+                  messages={bot.messages}
+                  projects={projects}
+                  selectedProjectIds={selectedProjectIds}
+                  teammates={bots.filter((item) => item.id !== bot.id)}
+                  isLoading={!(bot.id in messagesByBot) || Boolean(loadingMessagesByBot[bot.id])}
+                  isDisabled={bot.status !== "running"}
+                  onSend={(text, mode) => sendMessage(bot.id, text, mode)}
+                  onInterrupt={() => interruptBot(bot.id)}
+                  onToggleProject={(projectId) => void toggleProjectSelection(bot.id, projectId)}
+                  onClearProjects={() => void setSelectedProjects(bot.id, [])}
+                  onOpenAddFolder={() => setQuickPickerOpen(true)}
+                />
+              </div>
+
+              {contextDrawerOpen && (
+                <BotContextDrawer
+                  workspaceId={effectiveWorkspaceId}
+                  bot={bot}
+                  channels={channelsByBot[bot.id] ?? []}
+                  onClose={() => setContextDrawerOpen(false)}
+                  onToggleProject={(projectId) => void toggleProjectSelection(bot.id, projectId)}
+                  onOpenAddFolder={() => setQuickPickerOpen(true)}
+                  onOpenBindChannel={(type) => onOpenBindChannel(bot, type)}
+                  onOpenEdit={() => onOpenEdit(bot, 2)}
+                  onNavigateToActions={() => setActiveView("actions")}
+                  onNavigateToTableRow={(tableId, rowId) => {
+                    void selectTable(effectiveWorkspaceId, tableId);
+                    void openTableRowDetail(effectiveWorkspaceId, tableId, rowId);
+                    setActiveView("tables");
+                  }}
+                />
+              )}
             </div>
 
             <FolderPickerModal
@@ -381,6 +459,17 @@ export function BotsWorkbench({
           </>
         )}
       </main>
+      </div>
+
+      <HubStatusBar
+        workspaceName={activeWorkspace?.name ?? "默认项目"}
+        hubVersion={hubVersion}
+        hubLocked={hubLocked}
+        connectionState={bot ? connectionStateByBot[bot.id] : undefined}
+        workingBotCount={workingBotCount}
+        queuedMessageCount={totalQueuedMessages}
+        unreadActionCount={desktopCounts.unreadActionCount}
+      />
 
       <BlackboardModal
         open={blackboardOpen}

@@ -18,11 +18,15 @@ import type {
   BotCollabSummary,
   BotFrameworkConfig,
   BotMailboxMessage,
+  BotMessageBlock,
   BotMessageContext,
   BotMessageToolCall,
   BotModelOption,
   BotProject,
+  BotQueuedMessage,
+  BotQueuePauseReason,
   BotRoleTier,
+  BotTurnMeta,
   MailboxMessageKind,
   SwarmTaskRecord,
   SwarmTaskStatus,
@@ -83,6 +87,7 @@ export interface ServerBotView {
     availableModels?: ServerBotModelOption[];
     lockedWriteDirs?: string[];
     unreadMailCount?: number;
+    queuedCount?: number;
   };
   projects?: ServerBotProject[];
   selectedProjectIds?: string[];
@@ -190,8 +195,15 @@ export interface ServerBotMessage {
   reasoning?: string;
   meta?: string;
   tools?: ServerBotMessageToolCall[];
+  blocks?: BotMessageBlock[];
+  turnMeta?: BotTurnMeta;
   scopedDirs?: string[];
   collab?: BotCollabSummary;
+}
+
+export interface BotQueueStateResponse {
+  items: BotQueuedMessage[];
+  pausedReason: BotQueuePauseReason | null;
 }
 
 export type ServerLogLevel = "debug" | "info" | "warn" | "error";
@@ -619,26 +631,36 @@ export type BotWsEvent =
       type: "connected";
       botId: string;
       activeTurn: null | {
+        turnId?: string;
+        startedAt?: number;
         channel: string;
         text: string;
         reasoning?: string;
         tools: BotWsToolCall[];
+        blocks?: BotMessageBlock[];
         internal?: boolean;
         statusLabel?: string;
+        stopping?: boolean;
       };
+      queuedMessages?: BotQueuedMessage[];
+      queuePausedReason?: BotQueuePauseReason | null;
+      seq?: number;
     }
   | {
       type: "turn_start";
       botId: string;
       channel: string;
+      turnId?: string;
+      startedAt?: number;
       userMessage?: ServerBotMessage;
       internal?: boolean;
       statusLabel?: string;
+      seq?: number;
     }
-  | { type: "delta"; botId: string; text: string }
-  | { type: "reasoning_delta"; botId: string; text: string }
-  | { type: "tool_start"; botId: string; toolId: string; name: string }
-  | { type: "tool_update"; botId: string; toolId: string; name: string; summary: string }
+  | { type: "delta"; botId: string; text: string; seq?: number }
+  | { type: "reasoning_delta"; botId: string; text: string; seq?: number }
+  | { type: "tool_start"; botId: string; toolId: string; name: string; seq?: number }
+  | { type: "tool_update"; botId: string; toolId: string; name: string; summary: string; seq?: number }
   | {
       type: "tool_end";
       botId: string;
@@ -647,17 +669,27 @@ export type BotWsEvent =
       ok: boolean;
       summary?: string;
       durationMs?: number;
+      seq?: number;
     }
-  | { type: "turn_end"; botId: string; botMessage: ServerBotMessage }
+  | { type: "turn_stopping"; botId: string; turnId?: string; seq?: number }
+  | { type: "turn_end"; botId: string; botMessage: ServerBotMessage; seq?: number }
+  | {
+      type: "queue_updated";
+      botId: string;
+      items: BotQueuedMessage[];
+      pausedReason: BotQueuePauseReason | null;
+      seq?: number;
+    }
   | {
       type: "project_switched";
       botId: string;
       activeProjectId: string;
       selectedProjectIds?: string[];
       projects: ServerBotProject[];
+      seq?: number;
     }
-  | { type: "mailbox_updated"; botId: string; unreadMailCount: number }
-  | { type: "error"; botId: string; code: string; message: string }
+  | { type: "mailbox_updated"; botId: string; unreadMailCount: number; seq?: number }
+  | { type: "error"; botId: string; code: string; message: string; seq?: number }
   | { type: "pong" };
 
 export interface BotWsHandlers {
@@ -666,9 +698,47 @@ export interface BotWsHandlers {
 }
 
 export interface BotWsHandle {
-  send: (text: string) => boolean;
+  send: (text: string, deliveryMode?: "queue" | "steer") => boolean;
   interrupt: () => boolean;
+  cancelQueue: (queueId: string) => boolean;
+  clearQueue: () => boolean;
+  resumeQueue: () => boolean;
+  sendQueueNow: (queueId: string) => boolean;
   close: () => void;
+}
+
+export async function apiCancelQueuedMessage(
+  botId: string,
+  queueId: string,
+): Promise<BotQueueStateResponse> {
+  return await botFetch<BotQueueStateResponse>(
+    `/bots/${encodeURIComponent(botId)}/queue/${encodeURIComponent(queueId)}`,
+    { method: "DELETE" },
+  );
+}
+
+export async function apiClearQueuedMessages(botId: string): Promise<BotQueueStateResponse> {
+  return await botFetch<BotQueueStateResponse>(
+    `/bots/${encodeURIComponent(botId)}/queue`,
+    { method: "DELETE" },
+  );
+}
+
+export async function apiResumeQueuedMessages(botId: string): Promise<BotQueueStateResponse> {
+  return await botFetch<BotQueueStateResponse>(
+    `/bots/${encodeURIComponent(botId)}/queue/resume`,
+    { method: "POST" },
+  );
+}
+
+export async function apiSendQueuedMessageNow(
+  botId: string,
+  queueId: string,
+): Promise<BotQueueStateResponse> {
+  return await botFetch<BotQueueStateResponse>(
+    `/bots/${encodeURIComponent(botId)}/queue/${encodeURIComponent(queueId)}/send-now`,
+    { method: "POST" },
+  );
 }
 
 export function connectBotWs(botId: string, handlers: BotWsHandlers): BotWsHandle {
@@ -727,8 +797,13 @@ export function connectBotWs(botId: string, handlers: BotWsHandlers): BotWsHandl
 
   open();
   return {
-    send: (text) => transmit({ type: "send", text }),
+    send: (text, deliveryMode) =>
+      transmit({ type: "send", text, ...(deliveryMode ? { deliveryMode } : {}) }),
     interrupt: () => transmit({ type: "interrupt" }),
+    cancelQueue: (queueId) => transmit({ type: "queue_cancel", queueId }),
+    clearQueue: () => transmit({ type: "queue_clear" }),
+    resumeQueue: () => transmit({ type: "queue_resume" }),
+    sendQueueNow: (queueId) => transmit({ type: "queue_send_now", queueId }),
     close: () => {
       disposed = true;
       clearSocketTimers();

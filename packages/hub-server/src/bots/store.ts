@@ -912,6 +912,8 @@ export class BotStore {
       ...(entry.reasoning ? { reasoning: entry.reasoning } : {}),
       ...(entry.meta ? { meta: entry.meta } : {}),
       ...(entry.tools && entry.tools.length > 0 ? { tools: entry.tools } : {}),
+      ...(entry.blocks && entry.blocks.length > 0 ? { blocks: entry.blocks } : {}),
+      ...(entry.turnMeta ? { turnMeta: entry.turnMeta } : {}),
       ...(entry.scopedDirs && entry.scopedDirs.length > 0 ? { scopedDirs: entry.scopedDirs } : {}),
       ...(entry.collab ? { collab: entry.collab } : {}),
     };

@@ -178,6 +178,12 @@ interface BotRuntimeView {
 | `POST /api/bots/:botId/start` | 无 | `200` → `{ bot: BotRuntimeView }` |
 | `POST /api/bots/:botId/stop` | 无 | `200` → `{ bot: BotRuntimeView }` |
 | `POST /api/bots/:botId/interrupt` | 无 | `200` → `{ interrupted: boolean }` |
+| `GET /api/bots/:botId/queue` | 无 | `200` → `{ items: BotQueuedMessageRecord[], pausedReason: "interrupted" \| "failed" \| null }` |
+| `POST /api/bots/:botId/queue` | `{ text: string, deliveryMode?: "queue" \| "steer" }`（运行中默认入队；`steer` 立即插队并中断当前轮） | `201` → `{ queued: boolean, item?, items, pausedReason }` |
+| `DELETE /api/bots/:botId/queue` | 无（清空待发队列） | `200` → `{ clearedCount: number, items: [], pausedReason: null }` |
+| `DELETE /api/bots/:botId/queue/:queueId` | 无（撤回单条排队消息） | `200` → `{ removed: boolean, items, pausedReason }` |
+| `POST /api/bots/:botId/queue/resume` | 无（恢复因中断/失败暂停的队列） | `200` → `{ items, pausedReason }` |
+| `POST /api/bots/:botId/queue/:queueId/send-now` | 无（将指定排队项提至队首并立即插队发送） | `200` → `{ dispatched: boolean, items, pausedReason }` |
 | `POST /api/bots/:botId/collaborate` | `{ toBotId, goal, mode?: "consult" \| "delegate_edit", scopedDirs?, acceptance? }` | `200` → `{ collaboration: PeerBotCollabResult }` |
 | `GET /api/bots/:botId/messages` | Query: `?limit=200` | `200` → `{ messages: BotMessageRecord[] }`（单 Bot 统一连续时间线） |
 | `GET /api/bots/:botId/logs` | Query: `?level=&module=&limit=100` | `200` → `{ logs: LogRecord[] }` |
@@ -242,8 +248,8 @@ interface BotRuntimeView {
    - 事件帧 `HubGlobalEvent`：`connected`、`action_updated`（`pushed | updated | replied | deleted | snooze_resurfaced`）、`todo_updated`（`created | updated | deleted`）、`timer_updated`（`created | updated | fired | cancelled | deleted | deferred`）、`workspace_updated`（`created | updated | deleted`）。
 3. **Per-Bot WebSocket (`GET /ws?bot=:botId`)**：
    - 握手前校验鉴权与 `botId`（失败返回 401/400/404 `ApiErrorEnvelope`）。
-   - 下行帧：`connected`（含进行中回合 `activeTurn` 恢复快照）、`turn_start`、`reasoning_delta`、`delta`、`tool_start`、`tool_update`、`tool_end`、`turn_end`、`project_switched`、`error`、`pong`。
-   - 上行帧：`{ type: "ping" }`、`{ type: "send", text }`、`{ type: "interrupt" }`。
+   - 下行帧（内置 60ms 后端 delta 合批与单调递增 `seq`）：`connected`（含进行中回合 `activeTurn` 含 `turnId`/`startedAt`/`blocks`/`stopping` 与 `queuedMessages`/`queuePausedReason`/`seq` 恢复快照）、`turn_start`、`reasoning_delta`、`delta`、`tool_start`、`tool_update`、`tool_end`、`turn_stopping`、`turn_end`（`botMessage` 附带向后兼容有序 `blocks[]` 与 `turnMeta`）、`queue_updated`、`project_switched`、`mailbox_updated`、`error`、`pong`。
+   - 上行帧：`{ type: "ping" }`、`{ type: "send", text, deliveryMode?: "queue" | "steer" }`、`{ type: "interrupt" }`、`{ type: "queue_cancel", queueId }`、`{ type: "queue_clear" }`、`{ type: "queue_resume" }`、`{ type: "queue_send_now", queueId }`。
 4. **Per-Bot Streamable HTTP MCP (`POST /mcp/bots/:botId`, 协议版本 `2025-03-26`)**：
    - 鉴权：`Authorization: Bearer <api-token>`。
    - JSON-RPC Notification（无 `id`）返回 `202 Accepted`；标准请求（`initialize` / `ping` / `tools/list` / `tools/call`）返回 `200 application/json`；`DELETE` 返回 `204`；`GET` 返回 `405`。

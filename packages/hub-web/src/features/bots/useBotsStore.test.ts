@@ -129,6 +129,8 @@ describe("useBotsStore", () => {
     expect(state.messagesByBot.b1[0].text).toBe("你好");
     expect(state.streamStateByBot.b1.isStreaming).toBe(true);
     expect(state.streamStateByBot.b1.statusLabel).toBe("思考中…");
+    expect(typeof state.streamStateByBot.b1.startedAt).toBe("number");
+    const startedAt = state.streamStateByBot.b1.startedAt;
 
     store.applyWsEvent("b1", { type: "reasoning_delta", botId: "b1", text: "先检查目录" });
     store.applyWsEvent("b1", { type: "tool_start", botId: "b1", toolId: "t1", name: "ls" });
@@ -150,8 +152,14 @@ describe("useBotsStore", () => {
     store.applyWsEvent("b1", { type: "delta", botId: "b1", text: "目录正常" });
 
     state = useBotsStore.getState();
+    expect(state.streamStateByBot.b1.startedAt).toBe(startedAt);
     expect(state.streamStateByBot.b1.reasoning).toBe("先检查目录");
     expect(state.streamStateByBot.b1.text).toBe("目录正常");
+    expect(state.streamStateByBot.b1.blocks.map((b) => b.type)).toEqual([
+      "reasoning",
+      "tool",
+      "text",
+    ]);
     expect(state.streamStateByBot.b1.tools).toEqual([
       {
         toolId: "t1",
@@ -161,6 +169,28 @@ describe("useBotsStore", () => {
         durationMs: 12,
       },
     ]);
+
+    store.applyWsEvent("b1", { type: "turn_stopping", botId: "b1" });
+    expect(useBotsStore.getState().streamStateByBot.b1.stopping).toBe(true);
+
+    store.applyWsEvent("b1", {
+      type: "queue_updated",
+      botId: "b1",
+      pausedReason: "interrupted",
+      items: [
+        {
+          id: "q-1",
+          text: "后续追问",
+          channel: "dashboard",
+          sender: "dashboard-user",
+          deliveryMode: "queue",
+          queuedAt: "2026-12-24T03:00:01.000Z",
+        },
+      ],
+    });
+    expect(useBotsStore.getState().queueByBot.b1.items).toHaveLength(1);
+    expect(useBotsStore.getState().queueByBot.b1.pausedReason).toBe("interrupted");
+    expect(useBotsStore.getState().serverViews[0].runtime.queuedCount).toBe(1);
 
     store.applyWsEvent("b1", {
       type: "turn_end",

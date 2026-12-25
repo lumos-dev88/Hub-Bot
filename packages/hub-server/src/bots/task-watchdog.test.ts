@@ -49,6 +49,18 @@ describe("task-watchdog pure classifiers & dedup", () => {
     expect(quotaBanner.isError).toBe(true);
     expect(quotaBanner.retryable).toBe(false);
 
+    const modelKeyBanner = classifyUpstreamErrorText(
+      "⚠ failed to construct executor: unknown model key MODEL_PLACEHOLDER_M535: model not found",
+    );
+    expect(modelKeyBanner.isError).toBe(true);
+    expect(modelKeyBanner.retryable).toBe(false);
+
+    const eofBanner = classifyUpstreamErrorText(
+      '⚠ API error (attempt 7): Post "https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse": EOF',
+    );
+    expect(eofBanner.isError).toBe(true);
+    expect(eofBanner.retryable).toBe(true);
+
     // Long normal review report quoting the phrase "network issue" must NOT false-trigger
     const longReview =
       "已完成代码审查与验证：".repeat(45) +
@@ -359,10 +371,59 @@ describe("BotRuntimeManager — closed-loop task interruption, 1x bounded auto-r
     }
   });
 
+  it("marks standalone upstream executor/model error text with meta='error' and clears lastError on recovery", async () => {
+    const hubDir = makeTempDir("hub-wd-soft-err-msg-");
+    const store = new BotStore(hubDir);
+    let callCount = 0;
+
+    const manager = new BotRuntimeManager({
+      store,
+      isHubLocked: () => false,
+      createAdapter: (bot) => ({
+        framework: "custom",
+        start: async () => {},
+        stop: async () => {},
+        interrupt: async () => {},
+        health: () => ({ ok: true, status: "running", sessionId: `sid-${bot.id}` }),
+        sendPrompt: async () => {
+          callCount++;
+          if (callCount === 1) {
+            return {
+              finalText:
+                "⚠ failed to construct executor: unknown model key MODEL_PLACEHOLDER_M535: model not found",
+              sessionId: `sid-${bot.id}`,
+            };
+          }
+          return { finalText: "已恢复正常响应", sessionId: `sid-${bot.id}` };
+        },
+      }),
+      log: () => {},
+      logError: () => {},
+    });
+
+    try {
+      const bot = await manager.createBot({ name: "SoloBot", tier: "leader", framework: "custom" });
+
+      await manager.dispatchPrompt(bot.bot.id, "第一次测试", "dashboard", "human");
+      const msgsAfterFail = store.listMessages(bot.bot.id);
+      const botErrMsg = msgsAfterFail.filter((m) => m.role === "bot").at(-1);
+      expect(botErrMsg?.meta).toBe("error");
+      expect(manager.getBotView(bot.bot.id)?.runtime.lastError).toContain("MODEL_PLACEHOLDER_M535");
+
+      await manager.dispatchPrompt(bot.bot.id, "恢复后测试", "dashboard", "human");
+      const msgsAfterOk = store.listMessages(bot.bot.id);
+      const botOkMsg = msgsAfterOk.filter((m) => m.role === "bot").at(-1);
+      expect(botOkMsg?.meta).toBe("custom · dashboard");
+      expect(manager.getBotView(bot.bot.id)?.runtime.lastError).toBeUndefined();
+    } finally {
+      await manager.stopAll();
+    }
+  });
+
   it("sweeps orphaned post-restart idle tasks, paused assignees, and long-stalled turns with cooldown dedup and HUB_LOCKED guard", async () => {
     const hubDir = makeTempDir("hub-wd-sweep-");
     const store = new BotStore(hubDir);
-    let nowMs = Date.parse("2026-12-25T10:00:00.000Z");
+    let nowMs = Date.now();
     let locked = false;
 
     let releaseStalledTurn!: () => void;

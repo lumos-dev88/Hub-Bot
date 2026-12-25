@@ -43,6 +43,7 @@ import { QuietHoursStore } from "./quiet-hours.js";
 import { ScoutService, ensureSafeScoutReposDir } from "./scout.js";
 import type { ScoutBatchSnapshot } from "./scout-pool.js";
 import type { ScoutFetchLike } from "./scout-runner.js";
+import { BotStreamCoalescer } from "./stream-coalescer.js";
 import {
   buildTaskAutoRetryPrompt,
   buildTaskInterruptionAlertBody,
@@ -70,12 +71,17 @@ import type {
   BotFrameworkConfig,
   BotLiveToolState,
   BotMailboxMessage,
+  BotMessageBlock,
   BotMessageContext,
   BotMessageToolCall,
+  BotQueuedMessageRecord,
+  BotQueuePauseReason,
   BotRecord,
   BotRoleTier,
   BotRuntimeView,
   BotStreamEvent,
+  BotTurnMeta,
+  BotTurnVerdict,
   HubGlobalEvent,
   LinkedTasksRollup,
   MailboxMessageKind,
@@ -347,6 +353,8 @@ interface ActiveChannelTurn {
   sink?: (text: string, messageId?: string) => Promise<void> | void;
   toolReplied: boolean;
   restartRequested?: boolean;
+  stopping?: boolean;
+  interruptedByUser?: boolean;
   internal?: boolean;
   statusLabel?: string;
   callChain: string[];
@@ -361,6 +369,100 @@ interface ActiveChannelTurn {
   reasoningText: string;
   tools: BotMessageToolCall[];
   pendingTools: Map<string, PendingTurnTool>;
+  blocks: BotMessageBlock[];
+}
+
+function closeOpenReasoningBlock(blocks: BotMessageBlock[], nowMs: number): void {
+  const last = blocks.at(-1);
+  if (last && last.type === "reasoning" && last.completedAt === undefined) {
+    last.completedAt = nowMs;
+  }
+}
+
+function appendTextBlock(blocks: BotMessageBlock[], text: string, nowMs: number): void {
+  if (!text) return;
+  closeOpenReasoningBlock(blocks, nowMs);
+  const last = blocks.at(-1);
+  if (last && last.type === "text") {
+    last.text += text;
+  } else {
+    blocks.push({ type: "text", text });
+  }
+}
+
+function appendReasoningBlock(blocks: BotMessageBlock[], text: string, nowMs: number): void {
+  if (!text) return;
+  const last = blocks.at(-1);
+  if (last && last.type === "reasoning" && last.completedAt === undefined) {
+    last.text += text;
+  } else {
+    blocks.push({ type: "reasoning", text, startedAt: nowMs });
+  }
+}
+
+function upsertToolBlock(
+  blocks: BotMessageBlock[],
+  tool: {
+    toolId: string;
+    name: string;
+    status: "running" | "done" | "error";
+    summary?: string;
+    durationMs?: number;
+  },
+  nowMs: number,
+): void {
+  closeOpenReasoningBlock(blocks, nowMs);
+  for (let i = blocks.length - 1; i >= 0; i--) {
+    const b = blocks[i];
+    if (b && b.type === "tool" && b.toolId === tool.toolId) {
+      b.name = tool.name || b.name;
+      b.status = tool.status;
+      if (tool.summary !== undefined) b.summary = tool.summary;
+      if (tool.durationMs !== undefined) b.durationMs = tool.durationMs;
+      return;
+    }
+  }
+  blocks.push({
+    type: "tool",
+    toolId: tool.toolId,
+    name: tool.name,
+    status: tool.status,
+    ...(tool.summary !== undefined ? { summary: tool.summary } : {}),
+    ...(tool.durationMs !== undefined ? { durationMs: tool.durationMs } : {}),
+  });
+}
+
+function finalizeTurnBlocks(
+  blocks: BotMessageBlock[],
+  fallbackStatus: "done" | "error",
+  nowMs: number,
+): BotMessageBlock[] {
+  closeOpenReasoningBlock(blocks, nowMs);
+  return blocks
+    .map((b): BotMessageBlock | null => {
+      if (b.type === "text") {
+        return b.text ? { type: "text", text: b.text } : null;
+      }
+      if (b.type === "reasoning") {
+        return b.text.trim()
+          ? {
+              type: "reasoning",
+              text: b.text.trim(),
+              ...(b.startedAt !== undefined ? { startedAt: b.startedAt } : {}),
+              ...(b.completedAt !== undefined ? { completedAt: b.completedAt } : {}),
+            }
+          : null;
+      }
+      return {
+        type: "tool",
+        toolId: b.toolId,
+        name: b.name,
+        status: b.status === "running" ? fallbackStatus : b.status,
+        ...(b.summary !== undefined ? { summary: b.summary } : {}),
+        ...(b.durationMs !== undefined ? { durationMs: b.durationMs } : {}),
+      };
+    })
+    .filter((b): b is BotMessageBlock => b !== null);
 }
 
 interface TurnSettlementSummary {
@@ -388,6 +490,10 @@ interface BotSlot {
   queue: Promise<unknown>;
   activeTurns: number;
   activeTurn: ActiveChannelTurn | null;
+  queuedMessages: BotQueuedMessageRecord[];
+  queuePausedReason: BotQueuePauseReason | null;
+  steerPending: boolean;
+  drainingQueue: boolean;
   lastError?: string;
 }
 
@@ -452,6 +558,7 @@ export class BotRuntimeManager {
   private readonly mailboxWakePromises = new Set<Promise<void>>();
   private readonly pendingTaskRetryTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly taskWatchdogConfig: ResolvedTaskWatchdogConfig;
+  private readonly streamCoalescer: BotStreamCoalescer;
   private readonly maxAutoWakeHops: number;
   private readonly maxStaffBots: number;
   private readonly createAdapter: AdapterFactory;
@@ -477,6 +584,7 @@ export class BotRuntimeManager {
     taskWatchdogOptions?: TaskWatchdogOptions;
     scoutFetchImpl?: ScoutFetchLike;
     scoutCoalesceMs?: number;
+    streamCoalesceMs?: number;
     scoutDisableRg?: boolean;
     scoutReposDir?: string;
     maxAutoWakeHops?: number;
@@ -494,6 +602,10 @@ export class BotRuntimeManager {
     this.maxAutoWakeHops = Math.max(1, opts?.maxAutoWakeHops ?? DEFAULT_MAX_AUTO_WAKE_HOPS);
     this.maxStaffBots = Math.max(2, opts?.maxStaffBots ?? DEFAULT_MAX_STAFF_BOTS);
     this.taskWatchdogConfig = resolveTaskWatchdogConfig(opts?.taskWatchdogOptions);
+    this.streamCoalescer = new BotStreamCoalescer(
+      (botId, ev) => this.emitBotEventRaw(botId, ev),
+      { coalesceMs: opts?.streamCoalesceMs },
+    );
     this.baseLogger = createLogger({ module: "bots" });
     this.customLog = opts?.log;
     this.customLogError = opts?.logError;
@@ -678,6 +790,10 @@ export class BotRuntimeManager {
         queue: Promise.resolve(),
         activeTurns: 0,
         activeTurn: null,
+        queuedMessages: [],
+        queuePausedReason: null,
+        steerPending: false,
+        drainingQueue: false,
       };
       this.slots.set(botId, slot);
     }
@@ -1019,9 +1135,14 @@ export class BotRuntimeManager {
 
     this.scout.onBotStopped(botId);
     this.cancelPendingTaskRetriesForBot(botId);
+    this.streamCoalescer.disposeBot(botId);
 
     const slot = this.slots.get(botId);
     if (slot) {
+      slot.queuedMessages = [];
+      slot.queuePausedReason = null;
+      slot.steerPending = false;
+      slot.drainingQueue = false;
       slot.wechat?.stop();
       slot.wechat = null;
       if (slot.dingtalk) {
@@ -1049,6 +1170,7 @@ export class BotRuntimeManager {
   async stopAll(): Promise<void> {
     this.shuttingDown = true;
     this.clearAllPendingTaskRetries();
+    this.streamCoalescer.disposeAll();
     this.timers.stop();
     this.scout.stop();
     const ids = [...this.slots.keys()];
@@ -1434,6 +1556,11 @@ export class BotRuntimeManager {
       for (const pending of callerTurn.pendingTools.values()) {
         if (/collaborate_with_bot/i.test(pending.name) && !pending.summary) {
           pending.summary = shortSummary;
+          upsertToolBlock(
+            callerTurn.blocks,
+            { toolId: pending.toolId, name: pending.name, status: "running", summary: shortSummary },
+            this.nowFn().getTime(),
+          );
           this.emitBotEvent(fromBot.id, {
             type: "tool_update",
             botId: fromBot.id,
@@ -1815,6 +1942,11 @@ export class BotRuntimeManager {
         for (const pending of senderTurn.pendingTools.values()) {
           if (/send_message/i.test(pending.name) && !pending.summary) {
             pending.summary = shortSummary;
+            upsertToolBlock(
+              senderTurn.blocks,
+              { toolId: pending.toolId, name: pending.name, status: "running", summary: shortSummary },
+              this.nowFn().getTime(),
+            );
             this.emitBotEvent(input.fromBotId, {
               type: "tool_update",
               botId: input.fromBotId,
@@ -2481,7 +2613,7 @@ export class BotRuntimeManager {
     };
   }
 
-  private emitBotEvent(botId: string, ev: BotStreamEvent): void {
+  private emitBotEventRaw(botId: string, ev: BotStreamEvent): void {
     const set = this.eventListeners.get(botId);
     if (!set || set.size === 0) return;
     for (const listener of [...set]) {
@@ -2491,6 +2623,14 @@ export class BotRuntimeManager {
         // isolate subscriber errors
       }
     }
+  }
+
+  private emitBotEvent(botId: string, ev: BotStreamEvent): void {
+    this.streamCoalescer.emit(botId, ev);
+  }
+
+  getStreamSeq(botId: string): number {
+    return this.streamCoalescer.getSeq(botId);
   }
 
   getActiveTurnSnapshot(botId: string): BotActiveTurnSnapshot | null {
@@ -2506,13 +2646,196 @@ export class BotRuntimeManager {
       })),
     ];
     return {
+      turnId: turn.botMessageId,
+      startedAt: turn.startedAt,
       channel: turn.channel,
       text: turn.streamText,
       ...(turn.reasoningText ? { reasoning: turn.reasoningText } : {}),
       tools: liveTools,
+      ...(turn.blocks.length > 0 ? { blocks: turn.blocks.map((b) => ({ ...b })) } : {}),
       ...(turn.internal ? { internal: true } : {}),
       ...(turn.statusLabel ? { statusLabel: turn.statusLabel } : {}),
+      ...(turn.stopping ? { stopping: true } : {}),
     };
+  }
+
+  // ── Per-Bot Follow-up Message Queue (Orca-style queue & steer) ────────────
+
+  getBotQueueState(botId: string): {
+    items: BotQueuedMessageRecord[];
+    pausedReason: BotQueuePauseReason | null;
+  } {
+    const slot = this.slots.get(botId);
+    if (!slot) return { items: [], pausedReason: null };
+    return {
+      items: slot.queuedMessages.map((item) => ({ ...item })),
+      pausedReason: slot.queuePausedReason,
+    };
+  }
+
+  private emitQueueUpdated(botId: string): void {
+    const state = this.getBotQueueState(botId);
+    this.emitBotEvent(botId, {
+      type: "queue_updated",
+      botId,
+      items: state.items,
+      pausedReason: state.pausedReason,
+    });
+  }
+
+  enqueueDashboardMessage(
+    botId: string,
+    text: string,
+    deliveryMode: "queue" | "steer" = "queue",
+    sender = "dashboard-user",
+  ): { queued: boolean; item?: BotQueuedMessageRecord } {
+    const bot = this.store.getBot(botId);
+    if (!bot) throw AppError.notFound("BOT_NOT_FOUND", `Bot 不存在: ${botId}`);
+    if (!bot.enabled) throw AppError.conflict("BOT_PAUSED", `Bot「${bot.name}」当前已暂停，请先启动`);
+    const trimmed = text.trim();
+    if (!trimmed) throw AppError.badRequest("消息内容不能为空", "VALIDATION_ERROR", { field: "text" });
+
+    const slot = this.getOrCreateSlot(botId);
+    const isBusy = slot.activeTurns > 0 || slot.drainingQueue;
+
+    if (!isBusy && slot.queuedMessages.length === 0 && !slot.queuePausedReason) {
+      void this.dispatchPrompt(botId, trimmed, "dashboard", sender).catch(() => {});
+      return { queued: false };
+    }
+
+    const item: BotQueuedMessageRecord = {
+      id: `q-${Date.now().toString(36)}-${crypto.randomBytes(3).toString("hex")}`,
+      text: trimmed,
+      channel: "dashboard",
+      sender,
+      deliveryMode,
+      queuedAt: this.nowFn().toISOString(),
+    };
+
+    if (deliveryMode === "steer") {
+      slot.queuedMessages.unshift(item);
+      slot.queuePausedReason = null;
+      this.emitQueueUpdated(botId);
+      if (isBusy) {
+        slot.steerPending = true;
+        void this.interruptBot(botId).catch(() => {});
+      } else {
+        this.scheduleQueueDrain(botId);
+      }
+      return { queued: true, item };
+    }
+
+    slot.queuedMessages.push(item);
+    this.emitQueueUpdated(botId);
+    if (!isBusy && !slot.queuePausedReason) {
+      this.scheduleQueueDrain(botId);
+    }
+    return { queued: true, item };
+  }
+
+  cancelQueuedMessage(
+    botId: string,
+    queueId: string,
+  ): { removed: boolean; items: BotQueuedMessageRecord[]; pausedReason: BotQueuePauseReason | null } {
+    const slot = this.slots.get(botId);
+    if (!slot) return { removed: false, items: [], pausedReason: null };
+    const before = slot.queuedMessages.length;
+    slot.queuedMessages = slot.queuedMessages.filter((item) => item.id !== queueId);
+    const removed = slot.queuedMessages.length < before;
+    if (slot.queuedMessages.length === 0) {
+      slot.queuePausedReason = null;
+      slot.steerPending = false;
+    }
+    if (removed) {
+      this.emitQueueUpdated(botId);
+    }
+    return { removed, ...this.getBotQueueState(botId) };
+  }
+
+  clearQueuedMessages(botId: string): {
+    clearedCount: number;
+    items: BotQueuedMessageRecord[];
+    pausedReason: BotQueuePauseReason | null;
+  } {
+    const slot = this.slots.get(botId);
+    if (!slot) return { clearedCount: 0, items: [], pausedReason: null };
+    const clearedCount = slot.queuedMessages.length;
+    slot.queuedMessages = [];
+    slot.queuePausedReason = null;
+    slot.steerPending = false;
+    if (clearedCount > 0) {
+      this.emitQueueUpdated(botId);
+    }
+    return { clearedCount, items: [], pausedReason: null };
+  }
+
+  resumeQueuedMessages(botId: string): {
+    items: BotQueuedMessageRecord[];
+    pausedReason: BotQueuePauseReason | null;
+  } {
+    if (!this.store.getBot(botId)) throw AppError.notFound("BOT_NOT_FOUND", `Bot 不存在: ${botId}`);
+    const slot = this.slots.get(botId);
+    if (!slot) return { items: [], pausedReason: null };
+    slot.queuePausedReason = null;
+    this.emitQueueUpdated(botId);
+    if (slot.activeTurns === 0 && !slot.drainingQueue && slot.queuedMessages.length > 0) {
+      this.scheduleQueueDrain(botId);
+    }
+    return this.getBotQueueState(botId);
+  }
+
+  async sendQueuedMessageNow(
+    botId: string,
+    queueId: string,
+  ): Promise<{ dispatched: boolean; items: BotQueuedMessageRecord[]; pausedReason: BotQueuePauseReason | null }> {
+    if (!this.store.getBot(botId)) throw AppError.notFound("BOT_NOT_FOUND", `Bot 不存在: ${botId}`);
+    const slot = this.slots.get(botId);
+    if (!slot) return { dispatched: false, items: [], pausedReason: null };
+    const idx = slot.queuedMessages.findIndex((item) => item.id === queueId);
+    if (idx < 0) return { dispatched: false, ...this.getBotQueueState(botId) };
+
+    const [target] = slot.queuedMessages.splice(idx, 1);
+    if (!target) return { dispatched: false, ...this.getBotQueueState(botId) };
+    target.deliveryMode = "steer";
+    slot.queuedMessages.unshift(target);
+    slot.queuePausedReason = null;
+    this.emitQueueUpdated(botId);
+
+    if (slot.activeTurns > 0 || slot.drainingQueue) {
+      slot.steerPending = true;
+      await this.interruptBot(botId).catch(() => {});
+    } else {
+      this.scheduleQueueDrain(botId);
+    }
+    return { dispatched: true, ...this.getBotQueueState(botId) };
+  }
+
+  private scheduleQueueDrain(botId: string): void {
+    const slot = this.slots.get(botId);
+    if (!slot || this.shuttingDown) return;
+    if (slot.activeTurns > 0 || slot.drainingQueue) return;
+    if (slot.queuePausedReason || slot.queuedMessages.length === 0) return;
+
+    const bot = this.store.getBot(botId);
+    if (!bot || !bot.enabled) return;
+
+    const next = slot.queuedMessages.shift();
+    if (!next) return;
+    slot.drainingQueue = true;
+    slot.steerPending = false;
+    this.emitQueueUpdated(botId);
+
+    queueMicrotask(() => {
+      if (this.shuttingDown) {
+        slot.drainingQueue = false;
+        return;
+      }
+      void this.dispatchPrompt(botId, next.text, next.channel, next.sender)
+        .catch(() => {})
+        .finally(() => {
+          slot.drainingQueue = false;
+        });
+    });
   }
 
   getActiveTurnChannel(botId: string): string {
@@ -2644,8 +2967,10 @@ export class BotRuntimeManager {
         : await this.acquireDirectoryWriteLeases(botId, editableDirs, callChain);
 
       const turnStartedAt = this.nowFn().getTime();
+      slot.drainingQueue = false;
       slot.activeTurns++;
       const turnId = `m-${Date.now().toString(36)}-${crypto.randomBytes(3).toString("hex")}`;
+      let turnVerdict: BotTurnVerdict = "completed";
       const turn: ActiveChannelTurn = {
         channel,
         botMessageId: turnId,
@@ -2665,6 +2990,7 @@ export class BotRuntimeManager {
         reasoningText: "",
         tools: [],
         pendingTools: new Map(),
+        blocks: [],
       };
       slot.activeTurn = turn;
       if (isInternal) {
@@ -2672,6 +2998,8 @@ export class BotRuntimeManager {
           type: "turn_start",
           botId,
           channel,
+          turnId,
+          startedAt: turnStartedAt,
           internal: true,
           ...(statusLabel ? { statusLabel } : {}),
         });
@@ -2687,28 +3015,43 @@ export class BotRuntimeManager {
           ...(options?.collab ? { collab: options.collab } : {}),
           meta: channel,
         });
-        this.emitBotEvent(botId, { type: "turn_start", botId, channel, userMessage });
+        this.emitBotEvent(botId, {
+          type: "turn_start",
+          botId,
+          channel,
+          turnId,
+          startedAt: turnStartedAt,
+          userMessage,
+        });
       }
 
       const handleEvent = (ev: NormalizedAgentEvent): void => {
+        const eventNow = this.nowFn().getTime();
         if (ev.type === "delta" && ev.text) {
-          turn.lastActivityAt = this.nowFn().getTime();
+          turn.lastActivityAt = eventNow;
           turn.streamText += ev.text;
+          appendTextBlock(turn.blocks, ev.text, eventNow);
           this.emitBotEvent(botId, { type: "delta", botId, text: ev.text });
         } else if (ev.type === "reasoning_delta" && ev.text) {
-          turn.lastActivityAt = this.nowFn().getTime();
+          turn.lastActivityAt = eventNow;
           turn.reasoningText += ev.text;
+          appendReasoningBlock(turn.blocks, ev.text, eventNow);
           this.emitBotEvent(botId, { type: "reasoning_delta", botId, text: ev.text });
         } else if (ev.type === "tool_start") {
-          turn.lastActivityAt = this.nowFn().getTime();
+          turn.lastActivityAt = eventNow;
           turn.pendingTools.set(ev.toolId, {
             toolId: ev.toolId,
             name: ev.name,
             startedAt: Date.now(),
           });
+          upsertToolBlock(
+            turn.blocks,
+            { toolId: ev.toolId, name: ev.name, status: "running" },
+            eventNow,
+          );
           this.emitBotEvent(botId, { type: "tool_start", botId, toolId: ev.toolId, name: ev.name });
         } else if (ev.type === "tool_end") {
-          turn.lastActivityAt = this.nowFn().getTime();
+          turn.lastActivityAt = eventNow;
           const pending = turn.pendingTools.get(ev.toolId);
           turn.pendingTools.delete(ev.toolId);
           const durationMs = ev.durationMs ?? (pending ? Math.max(0, Date.now() - pending.startedAt) : undefined);
@@ -2720,6 +3063,17 @@ export class BotRuntimeManager {
             ...(pending?.summary ? { summary: pending.summary } : {}),
             ...(durationMs !== undefined ? { durationMs } : {}),
           });
+          upsertToolBlock(
+            turn.blocks,
+            {
+              toolId: ev.toolId,
+              name: toolName,
+              status: ev.ok ? "done" : "error",
+              ...(pending?.summary ? { summary: pending.summary } : {}),
+              ...(durationMs !== undefined ? { durationMs } : {}),
+            },
+            eventNow,
+          );
           this.emitBotEvent(botId, {
             type: "tool_end",
             botId,
@@ -2734,14 +3088,27 @@ export class BotRuntimeManager {
       };
 
       const flushPendingTools = (fallbackStatus: "done" | "error"): void => {
+        const flushNow = this.nowFn().getTime();
         for (const pending of turn.pendingTools.values()) {
+          const durationMs = Math.max(0, Date.now() - pending.startedAt);
           turn.tools.push({
             toolId: pending.toolId,
             name: pending.name,
             status: fallbackStatus,
             ...(pending.summary ? { summary: pending.summary } : {}),
-            durationMs: Math.max(0, Date.now() - pending.startedAt),
+            durationMs,
           });
+          upsertToolBlock(
+            turn.blocks,
+            {
+              toolId: pending.toolId,
+              name: pending.name,
+              status: fallbackStatus,
+              ...(pending.summary ? { summary: pending.summary } : {}),
+              durationMs,
+            },
+            flushNow,
+          );
         }
         turn.pendingTools.clear();
       };
@@ -2811,6 +3178,26 @@ export class BotRuntimeManager {
         });
 
         const finalText = res.finalText?.trim() ? res.finalText : turn.tools.length > 0 ? "" : "(空回复)";
+        const upstreamErrorCheck =
+          turn.tools.length === 0 ? classifyUpstreamErrorText(finalText) : { isError: false, retryable: false, summary: "" };
+        const completedAt = this.nowFn().getTime();
+        const isCancelledStop = Boolean(turn.interruptedByUser) || res.stopReason === "cancelled";
+        turnVerdict = isCancelledStop
+          ? "interrupted"
+          : upstreamErrorCheck.isError
+            ? "failed"
+            : "completed";
+        const finalizedBlocks = finalizeTurnBlocks(
+          turn.blocks,
+          turnVerdict === "failed" ? "error" : "done",
+          completedAt,
+        );
+        const turnMeta: BotTurnMeta = {
+          startedAt: turnStartedAt,
+          completedAt,
+          durationMs: Math.max(0, completedAt - turnStartedAt),
+          verdict: turnVerdict,
+        };
         const botMessage = this.store.appendMessage(botId, {
           id: turn.botMessageId,
           role: "bot",
@@ -2818,8 +3205,10 @@ export class BotRuntimeManager {
           sender: bot.name,
           text: finalText,
           ...(turn.reasoningText.trim() ? { reasoning: turn.reasoningText.trim() } : {}),
-          meta: `${bot.framework}${channel ? ` · ${channel}` : ""}`,
+          meta: upstreamErrorCheck.isError ? "error" : `${bot.framework}${channel ? ` · ${channel}` : ""}`,
           ...(turn.tools.length > 0 ? { tools: turn.tools } : {}),
+          ...(finalizedBlocks.length > 0 ? { blocks: finalizedBlocks } : {}),
+          turnMeta,
           ...(editableDirs.length > 0 ? { scopedDirs: editableDirs } : {}),
           ...(options?.collab
             ? {
@@ -2837,12 +3226,12 @@ export class BotRuntimeManager {
             await turn.sink(res.finalText.trim(), botMessage.id);
           }
         }
-        slot.lastError = undefined;
+        slot.lastError = upstreamErrorCheck.isError ? upstreamErrorCheck.summary : undefined;
         this.emitBotEvent(botId, { type: "turn_end", botId, botMessage });
         options?.onTurnSettled?.({
           outcome: "ok",
           finalText,
-          durationMs: Math.max(0, this.nowFn().getTime() - turnStartedAt),
+          durationMs: Math.max(0, completedAt - turnStartedAt),
           toolCount: turn.tools.length,
           sentMailRecipients: new Set(turn.sentMailRecipients),
           sentMailTaskIds: new Set(turn.sentMailTaskIds),
@@ -2856,6 +3245,9 @@ export class BotRuntimeManager {
           (this.shuttingDown || /ACP adapter stopped/i.test(errText));
         if (isExpectedShutdown) {
           flushPendingTools("done");
+          const completedAt = this.nowFn().getTime();
+          turnVerdict = "interrupted";
+          const finalizedBlocks = finalizeTurnBlocks(turn.blocks, "done", completedAt);
           const finalText = turn.streamText.trim() || "Hub 正在重启，重启完成后会自动恢复。";
           const botMessage = this.store.appendMessage(botId, {
             role: "bot",
@@ -2865,13 +3257,20 @@ export class BotRuntimeManager {
             ...(turn.reasoningText.trim() ? { reasoning: turn.reasoningText.trim() } : {}),
             meta: `${bot.framework}${channel ? ` · ${channel}` : ""}`,
             ...(turn.tools.length > 0 ? { tools: turn.tools } : {}),
+            ...(finalizedBlocks.length > 0 ? { blocks: finalizedBlocks } : {}),
+            turnMeta: {
+              startedAt: turnStartedAt,
+              completedAt,
+              durationMs: Math.max(0, completedAt - turnStartedAt),
+              verdict: "interrupted",
+            },
           });
           slot.lastError = undefined;
           this.emitBotEvent(botId, { type: "turn_end", botId, botMessage });
           options?.onTurnSettled?.({
             outcome: "shutdown",
             finalText,
-            durationMs: Math.max(0, this.nowFn().getTime() - turnStartedAt),
+            durationMs: Math.max(0, completedAt - turnStartedAt),
             toolCount: turn.tools.length,
             sentMailRecipients: new Set(turn.sentMailRecipients),
             sentMailTaskIds: new Set(turn.sentMailTaskIds),
@@ -2880,28 +3279,42 @@ export class BotRuntimeManager {
           return { finalText, sessionId: slot.adapter?.health().sessionId };
         }
         flushPendingTools("error");
+        const completedAt = this.nowFn().getTime();
+        const isUserInterrupted =
+          Boolean(turn.interruptedByUser) || /cancelled|canceled|aborted|interrupted/i.test(errText);
+        turnVerdict = isUserInterrupted ? "interrupted" : "failed";
+        const finalizedBlocks = finalizeTurnBlocks(turn.blocks, "error", completedAt);
         slot.lastError = err instanceof Error ? err.message : errText;
         this.logErr(`对话轮次执行失败: ${slot.lastError}`, {
           botId,
           channel,
           turnId,
-          durationMs: Math.max(0, this.nowFn().getTime() - turnStartedAt),
+          durationMs: Math.max(0, completedAt - turnStartedAt),
         });
         this.emitBotEvent(botId, { type: "error", botId, code: "BOT_ERROR", message: slot.lastError });
         const botMessage = this.store.appendMessage(botId, {
           role: "bot",
           channel,
           sender: bot.name,
-          text: `执行失败：${slot.lastError}`,
+          text: isUserInterrupted
+            ? turn.streamText.trim() || "本轮已停止"
+            : `执行失败：${slot.lastError}`,
           ...(turn.reasoningText.trim() ? { reasoning: turn.reasoningText.trim() } : {}),
-          meta: "error",
+          meta: isUserInterrupted ? `${bot.framework}${channel ? ` · ${channel}` : ""}` : "error",
           ...(turn.tools.length > 0 ? { tools: turn.tools } : {}),
+          ...(finalizedBlocks.length > 0 ? { blocks: finalizedBlocks } : {}),
+          turnMeta: {
+            startedAt: turnStartedAt,
+            completedAt,
+            durationMs: Math.max(0, completedAt - turnStartedAt),
+            verdict: turnVerdict,
+          },
           ...(options?.collab
             ? {
                 collab: {
                   ...options.collab,
                   status: "error",
-                  durationMs: Math.max(0, this.nowFn().getTime() - turnStartedAt),
+                  durationMs: Math.max(0, completedAt - turnStartedAt),
                 },
               }
             : {}),
@@ -2911,7 +3324,7 @@ export class BotRuntimeManager {
           outcome: "error",
           finalText: turn.streamText.trim(),
           errorMessage: slot.lastError,
-          durationMs: Math.max(0, this.nowFn().getTime() - turnStartedAt),
+          durationMs: Math.max(0, completedAt - turnStartedAt),
           toolCount: turn.tools.length,
           sentMailRecipients: new Set(turn.sentMailRecipients),
           sentMailTaskIds: new Set(turn.sentMailTaskIds),
@@ -2922,6 +3335,14 @@ export class BotRuntimeManager {
         releaseLeases();
         if (slot.activeTurn === turn) slot.activeTurn = null;
         slot.activeTurns = Math.max(0, slot.activeTurns - 1);
+        if (slot.activeTurns === 0 && slot.queuedMessages.length > 0 && !this.shuttingDown) {
+          if (turnVerdict === "completed" || slot.steerPending) {
+            this.scheduleQueueDrain(botId);
+          } else {
+            slot.queuePausedReason = turnVerdict === "interrupted" ? "interrupted" : "failed";
+            this.emitQueueUpdated(botId);
+          }
+        }
       }
     };
 
@@ -2941,9 +3362,15 @@ export class BotRuntimeManager {
     const turn = slot?.activeTurn;
 
     const recordChannelSendTool = (targetTurn: ActiveChannelTurn): void => {
+      const nowMs = this.nowFn().getTime();
       for (const pending of targetTurn.pendingTools.values()) {
         if (/send_channel_reply/i.test(pending.name) && !pending.summary) {
           pending.summary = text;
+          upsertToolBlock(
+            targetTurn.blocks,
+            { toolId: pending.toolId, name: pending.name, status: "running", summary: text },
+            nowMs,
+          );
           this.emitBotEvent(botId, {
             type: "tool_update",
             botId,
@@ -2961,6 +3388,11 @@ export class BotRuntimeManager {
         status: "done",
         summary: text,
       });
+      upsertToolBlock(
+        targetTurn.blocks,
+        { toolId, name: "send_channel_reply", status: "done", summary: text },
+        nowMs,
+      );
       this.emitBotEvent(botId, {
         type: "tool_update",
         botId,
@@ -3971,6 +4403,15 @@ export class BotRuntimeManager {
     this.cancelPendingTaskRetriesForBot(botId);
 
     const slot = this.slots.get(botId);
+    if (slot?.activeTurn) {
+      slot.activeTurn.stopping = true;
+      slot.activeTurn.interruptedByUser = true;
+      this.emitBotEvent(botId, {
+        type: "turn_stopping",
+        botId,
+        turnId: slot.activeTurn.botMessageId,
+      });
+    }
     if (!slot?.adapter) return false;
     await slot.adapter.interrupt();
     return true;
@@ -4155,6 +4596,7 @@ export class BotRuntimeManager {
         ...(adapterHealth?.availableModels?.length ? { availableModels: adapterHealth.availableModels } : {}),
         ...(lockedWriteDirs.length > 0 ? { lockedWriteDirs } : {}),
         unreadMailCount,
+        ...(slot && slot.queuedMessages.length > 0 ? { queuedCount: slot.queuedMessages.length } : {}),
       },
       projects: projectsState.projects,
       selectedProjectIds: projectsState.selectedProjectIds,

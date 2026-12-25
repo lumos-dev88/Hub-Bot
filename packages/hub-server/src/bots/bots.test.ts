@@ -1077,7 +1077,11 @@ echo '{"type":"item.completed","item":{"type":"agent_message","text":"Hello from
         (e) => e.type === "turn_end" && (e.botMessage as { text?: string })?.text === "你好，收到 dashboard",
       );
       expect(events.some((e) => e.type === "reasoning_delta" && e.text === "先检查文件再回复")).toBe(true);
-      expect(events.some((e) => e.type === "delta" && e.text === "你好，")).toBe(true);
+      const streamedText = events
+        .filter((e) => e.type === "delta")
+        .map((e) => String(e.text ?? ""))
+        .join("");
+      expect(streamedText).toBe("你好，收到 dashboard");
       expect(events.some((e) => e.type === "tool_start" && e.name === "read_file")).toBe(true);
       expect(((end1.botMessage as { tools?: unknown[] }).tools ?? []).length).toBe(1);
       expect((end1.botMessage as { reasoning?: string }).reasoning).toBe("先检查文件再回复");

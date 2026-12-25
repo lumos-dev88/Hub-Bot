@@ -1,0 +1,442 @@
+import { useMemo, useState } from "react";
+import {
+  Check,
+  FolderGit2,
+  Inbox,
+  LayoutList,
+  Plus,
+  Send,
+  Settings2,
+  X,
+} from "lucide-react";
+import { useDesktopStore } from "@/features/desktop/useDesktopStore";
+import type { ServerBotChannel } from "../bots/api";
+import {
+  CHANNEL_CATALOG,
+  formatModelLabel,
+  getFrameworkMeta,
+  type BotChannelType,
+  type BotConfig,
+} from "../bots/catalog";
+import { getChannelIcon } from "../bots/channelIcons";
+
+type DrawerTab = "needs-you" | "roadmap" | "context";
+
+export interface BotContextDrawerProps {
+  workspaceId: string;
+  bot: BotConfig;
+  channels: ServerBotChannel[];
+  onClose: () => void;
+  onToggleProject: (projectId: string) => void;
+  onOpenAddFolder: () => void;
+  onOpenBindChannel: (type: BotChannelType) => void;
+  onOpenEdit: () => void;
+  onNavigateToActions: () => void;
+  onNavigateToTableRow: (tableId: string, rowId: string) => void;
+}
+
+/**
+ * Orca-inspired collapsible right context panel styled strictly in Apple `suzhe-ui` tokens:
+ *   - `#F5F5F7` panel surface with 1px `#E8E8ED` hairline seam (no outer card gap)
+ *   - White cards (`#FFFFFF` + `--sh-card`) on gray surface
+ *   - Inline Needs-You quick replies, linked Roadmap rows, and Directories/Channels controls
+ */
+export function BotContextDrawer({
+  workspaceId,
+  bot,
+  channels,
+  onClose,
+  onToggleProject,
+  onOpenAddFolder,
+  onOpenBindChannel,
+  onOpenEdit,
+  onNavigateToActions,
+  onNavigateToTableRow,
+}: BotContextDrawerProps) {
+  const [tab, setTab] = useState<DrawerTab>("needs-you");
+  const [replyDraftById, setReplyDraftById] = useState<Record<string, string>>({});
+  const [sendingActionId, setSendingActionId] = useState<string | null>(null);
+
+  const actionsPreview = useDesktopStore((s) => s.actionsPreview);
+  const replyToActionItem = useDesktopStore((s) => s.replyToActionItem);
+  const selectedTableId = useDesktopStore((s) => s.selectedTableId);
+  const selectedTableRows = useDesktopStore((s) => s.selectedTableRows);
+
+  const activeActions = useMemo(
+    () => actionsPreview.filter((a) => !a.archivedAt),
+    [actionsPreview],
+  );
+  const botActions = useMemo(
+    () => activeActions.filter((a) => a.fromBotId === bot.id),
+    [activeActions, bot.id],
+  );
+  const displayedActions = botActions.length > 0 ? botActions : activeActions.slice(0, 5);
+
+  const botRows = useMemo(() => {
+    const owned = selectedTableRows.filter((r) => r.ownerBotId === bot.id);
+    return owned.length > 0 ? owned : selectedTableRows.filter((r) => r.statusSemantic !== "done").slice(0, 8);
+  }, [selectedTableRows, bot.id]);
+
+  const selectedDirSet = useMemo(
+    () => new Set(bot.selectedProjectIds ?? []),
+    [bot.selectedProjectIds],
+  );
+  const channelByType = useMemo(
+    () => new Map(channels.map((c) => [c.type, c])),
+    [channels],
+  );
+  const fw = getFrameworkMeta(bot.framework);
+  const modelName = formatModelLabel(
+    bot.framework,
+    bot.frameworkConfig.model || bot.currentModelId,
+    bot.availableModels,
+  );
+
+  async function handleQuickReply(actionId: string, text: string) {
+    const trimmed = text.trim();
+    if (!trimmed || sendingActionId) return;
+    setSendingActionId(actionId);
+    try {
+      await replyToActionItem(workspaceId, actionId, { text: trimmed, archive: true });
+      setReplyDraftById((prev) => ({ ...prev, [actionId]: "" }));
+    } finally {
+      setSendingActionId(null);
+    }
+  }
+
+  return (
+    <aside
+      aria-label={`${bot.name} 上下文面板`}
+      className="flex h-full w-[296px] shrink-0 flex-col border-l border-[#E8E8ED] bg-[#F5F5F7]"
+    >
+      {/* Header + Apple segmented control */}
+      <div className="flex h-12 shrink-0 items-center justify-between border-b border-[#E8E8ED] px-3">
+        <div className="flex items-center rounded-[10px] bg-[#E8E8ED] p-0.5 text-[11.5px] font-medium">
+          {(
+            [
+              { id: "needs-you", label: "待处理", count: botActions.length },
+              { id: "roadmap", label: "规划", count: botRows.length },
+              { id: "context", label: "详情", count: 0 },
+            ] as const
+          ).map((item) => {
+            const active = tab === item.id;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => setTab(item.id)}
+                className={`inline-flex items-center gap-1 rounded-[8px] px-2.5 py-1 transition-all ${
+                  active
+                    ? "bg-white text-[#1D1D1F] shadow-[var(--sh-card)]"
+                    : "text-[#6E6E73] hover:text-[#1D1D1F]"
+                }`}
+              >
+                <span>{item.label}</span>
+                {item.count > 0 && (
+                  <span
+                    className={`tabular-nums text-[10px] ${
+                      item.id === "needs-you" ? "text-[#B64400]" : "text-[#86868B]"
+                    }`}
+                  >
+                    {item.count}
+                  </span>
+                )}
+              </button>
+            );
+          })}
+        </div>
+
+        <button
+          type="button"
+          aria-label="收起上下文面板"
+          title="收起面板"
+          onClick={onClose}
+          className="p-1 text-[#86868B] transition-colors hover:text-[#1D1D1F]"
+        >
+          <X className="size-4" />
+        </button>
+      </div>
+
+      {/* Body */}
+      <div className="min-h-0 flex-1 space-y-3 overflow-y-auto p-3">
+        {tab === "needs-you" && (
+          <>
+            <div className="flex items-center justify-between px-0.5 text-[11px] text-[#6E6E73]">
+              <span>
+                {botActions.length > 0
+                  ? `${bot.name} 待你拍板 / 验收`
+                  : "本项目待处理事项"}
+              </span>
+              <button
+                type="button"
+                onClick={onNavigateToActions}
+                className="text-[#0066CC] hover:underline"
+              >
+                全部 →
+              </button>
+            </div>
+
+            {displayedActions.length === 0 ? (
+              <div className="rounded-[12px] bg-white px-4 py-6 text-center shadow-[var(--sh-card)]">
+                <Inbox className="mx-auto size-5 text-[#86868B]" />
+                <p className="mt-2 text-[12.5px] font-medium text-[#1D1D1F]">暂无待处理项</p>
+                <p className="mt-0.5 text-[11.5px] text-[#6E6E73]">
+                  需要你拍板或验收时会自动浮现于此。
+                </p>
+              </div>
+            ) : (
+              displayedActions.map((item) => {
+                const draft = replyDraftById[item.id] ?? "";
+                const busy = sendingActionId === item.id;
+                const badgeLabel =
+                  item.category === "decision"
+                    ? "待拍板"
+                    : item.category === "review"
+                      ? "待验收"
+                      : "知会";
+                const badgeClass =
+                  item.category === "decision"
+                    ? "bg-[#FFF4E5] text-[#B64400]"
+                    : item.category === "review"
+                      ? "bg-[#EEF5FE] text-[#0066CC]"
+                      : "bg-[#F5F5F7] text-[#6E6E73]";
+
+                return (
+                  <div
+                    key={item.id}
+                    className="rounded-[12px] bg-white p-3 shadow-[var(--sh-card)]"
+                  >
+                    <div className="flex items-center gap-1.5">
+                      <span className={`rounded-full px-2 py-0.5 text-[10px] font-medium ${badgeClass}`}>
+                        {badgeLabel}
+                      </span>
+                      <span className="truncate text-[11px] text-[#86868B]">{item.fromBotName}</span>
+                    </div>
+                    <p className="mt-1.5 text-[13px] font-semibold leading-snug text-[#1D1D1F]">
+                      {item.subject}
+                    </p>
+                    {item.body && (
+                      <p className="mt-1 line-clamp-3 whitespace-pre-wrap text-[12px] leading-relaxed text-[#6E6E73]">
+                        {item.body}
+                      </p>
+                    )}
+
+                    {/* Orca-style one-click quick reply pills */}
+                    {item.quickReplies && item.quickReplies.length > 0 && (
+                      <div className="mt-2.5 flex flex-wrap gap-1.5">
+                        {item.quickReplies.map((reply) => (
+                          <button
+                            key={reply}
+                            type="button"
+                            disabled={busy}
+                            onClick={() => void handleQuickReply(item.id, reply)}
+                            className="rounded-full bg-[#F5F5F7] px-2.5 py-1 text-[11.5px] font-medium text-[#1D1D1F] transition-colors hover:bg-[#0071E3] hover:text-white disabled:opacity-50"
+                          >
+                            {reply}
+                          </button>
+                        ))}
+                      </div>
+                    )}
+
+                    <form
+                      onSubmit={(e) => {
+                        e.preventDefault();
+                        void handleQuickReply(item.id, draft);
+                      }}
+                      className="mt-2 flex items-center gap-1.5"
+                    >
+                      <input
+                        value={draft}
+                        disabled={busy}
+                        onChange={(e) =>
+                          setReplyDraftById((prev) => ({ ...prev, [item.id]: e.target.value }))
+                        }
+                        placeholder="输入回复并归档…"
+                        className="h-7 min-w-0 flex-1 rounded-full bg-[#F5F5F7] px-2.5 text-[11.5px] text-[#1D1D1F] placeholder:text-[#86868B] outline-none focus:ring-2 focus:ring-[#0071E3]"
+                      />
+                      <button
+                        type="submit"
+                        disabled={busy || !draft.trim()}
+                        aria-label="发送回复"
+                        className="grid size-7 shrink-0 place-items-center rounded-full bg-[#0071E3] text-white transition-colors hover:bg-[#0077ED] disabled:bg-[#D2D2D7]"
+                      >
+                        <Send className="size-3" />
+                      </button>
+                    </form>
+                  </div>
+                );
+              })
+            )}
+          </>
+        )}
+
+        {tab === "roadmap" && (
+          <>
+            <div className="px-0.5 text-[11px] text-[#6E6E73]">
+              关联多维规划条目（{botRows.length}）
+            </div>
+            {botRows.length === 0 ? (
+              <div className="rounded-[12px] bg-white px-4 py-6 text-center shadow-[var(--sh-card)]">
+                <LayoutList className="mx-auto size-5 text-[#86868B]" />
+                <p className="mt-2 text-[12.5px] font-medium text-[#1D1D1F]">暂无关联条目</p>
+                <p className="mt-0.5 text-[11.5px] text-[#6E6E73]">
+                  归属该 Agent 或由其承接子单的规划项会显示在这里。
+                </p>
+              </div>
+            ) : (
+              botRows.map((row) => (
+                <button
+                  key={row.id}
+                  type="button"
+                  onClick={() => {
+                    if (selectedTableId) {
+                      onNavigateToTableRow(selectedTableId, row.id);
+                    }
+                  }}
+                  className="block w-full rounded-[12px] bg-white p-3 text-left shadow-[var(--sh-card)] transition-shadow hover:shadow-[var(--sh-card-h)]"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-mono text-[11px] font-medium text-[#86868B]">
+                      {row.code}
+                    </span>
+                    <div className="flex items-center gap-1.5">
+                      {row.linkedTasksSummary.total > 0 && (
+                        <span className="text-[11px] tabular-nums text-[#0066CC]">
+                          {row.linkedTasksSummary.completed}/{row.linkedTasksSummary.total} 子单
+                        </span>
+                      )}
+                      <span className="rounded-full bg-[#F5F5F7] px-1.5 py-0.5 text-[10px] text-[#6E6E73]">
+                        {row.statusLabel}
+                      </span>
+                    </div>
+                  </div>
+                  <p className="mt-1 text-[13px] font-medium leading-snug text-[#1D1D1F]">
+                    {row.title}
+                  </p>
+                </button>
+              ))
+            )}
+          </>
+        )}
+
+        {tab === "context" && (
+          <>
+            {/* Runtime & Model card */}
+            <div className="rounded-[12px] bg-white p-3 shadow-[var(--sh-card)]">
+              <div className="flex items-center justify-between">
+                <span className="text-[11px] font-semibold text-[#86868B]">运行时配置</span>
+                <button
+                  type="button"
+                  onClick={onOpenEdit}
+                  className="inline-flex items-center gap-1 text-[11px] text-[#0066CC] hover:underline"
+                >
+                  <Settings2 className="size-3" />
+                  <span>编辑</span>
+                </button>
+              </div>
+              <div className="mt-2 space-y-1 text-[12px]">
+                <div className="flex justify-between gap-2">
+                  <span className="text-[#6E6E73]">框架</span>
+                  <span className="font-medium text-[#1D1D1F]">{fw.name}</span>
+                </div>
+                <div className="flex justify-between gap-2">
+                  <span className="text-[#6E6E73]">模型</span>
+                  <span className="truncate font-mono text-[11.5px] text-[#1D1D1F]">
+                    {modelName || "默认"}
+                  </span>
+                </div>
+                {bot.frameworkConfig.workingDir && (
+                  <div className="flex justify-between gap-2">
+                    <span className="shrink-0 text-[#6E6E73]">默认目录</span>
+                    <span className="truncate font-mono text-[11px] text-[#424245]">
+                      {bot.frameworkConfig.workingDir}
+                    </span>
+                  </div>
+                )}
+              </div>
+            </div>
+
+            {/* Guided Directories */}
+            <div className="rounded-[12px] bg-white p-3 shadow-[var(--sh-card)]">
+              <div className="flex items-center justify-between">
+                <span className="text-[11px] font-semibold text-[#86868B]">引导目录</span>
+                <button
+                  type="button"
+                  onClick={onOpenAddFolder}
+                  className="inline-flex items-center gap-0.5 text-[11px] text-[#0066CC] hover:underline"
+                >
+                  <Plus className="size-3" />
+                  <span>添加</span>
+                </button>
+              </div>
+              <div className="mt-2 space-y-1">
+                {(bot.projects ?? []).length === 0 ? (
+                  <p className="text-[11.5px] text-[#86868B]">未限定目录（默认全局访问）</p>
+                ) : (
+                  (bot.projects ?? []).map((p) => {
+                    const checked = selectedDirSet.has(p.id);
+                    return (
+                      <button
+                        key={p.id}
+                        type="button"
+                        onClick={() => onToggleProject(p.id)}
+                        className={`flex w-full items-center gap-2 rounded-[8px] px-2 py-1.5 text-left text-[12px] transition-colors ${
+                          checked ? "bg-[#EEF5FE] text-[#0066CC]" : "text-[#424245] hover:bg-[#F5F5F7]"
+                        }`}
+                      >
+                        {checked ? (
+                          <Check className="size-3.5 shrink-0 text-[#0071E3]" />
+                        ) : (
+                          <FolderGit2 className="size-3.5 shrink-0 text-[#86868B]" />
+                        )}
+                        <span className="min-w-0 flex-1 truncate font-mono text-[11.5px]">
+                          {p.name}
+                        </span>
+                      </button>
+                    );
+                  })
+                )}
+              </div>
+            </div>
+
+            {/* Bound Channels */}
+            <div className="rounded-[12px] bg-white p-3 shadow-[var(--sh-card)]">
+              <div className="text-[11px] font-semibold text-[#86868B]">专属渠道</div>
+              <div className="mt-2 space-y-1">
+                {CHANNEL_CATALOG.map((ch) => {
+                  const state = channelByType.get(ch.id);
+                  const Icon = getChannelIcon(ch.id);
+                  const configured = Boolean(state?.configured);
+                  return (
+                    <button
+                      key={ch.id}
+                      type="button"
+                      onClick={() => onOpenBindChannel(ch.id)}
+                      className="flex w-full items-center justify-between gap-2 rounded-[8px] px-2 py-1.5 text-left text-[12px] transition-colors hover:bg-[#F5F5F7]"
+                    >
+                      <span className="flex items-center gap-2 text-[#1D1D1F]">
+                        <Icon size={13} />
+                        <span>{ch.name}</span>
+                      </span>
+                      <span
+                        className={`text-[11px] ${
+                          state?.lastError
+                            ? "text-[#D70015]"
+                            : configured
+                              ? "text-[#0066CC]"
+                              : "text-[#86868B]"
+                        }`}
+                      >
+                        {state?.lastError ? "异常" : configured ? "已绑定" : "配置"}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          </>
+        )}
+      </div>
+    </aside>
+  );
+}

@@ -43,10 +43,10 @@ export function resolveTaskWatchdogConfig(opts?: TaskWatchdogOptions): ResolvedT
 }
 
 const NON_RETRYABLE_ERROR_RE =
-  /(?:insufficient[_\s-]?quota|quota\s+exceeded|credit\s+balance|billing|unauthorized|invalid[_\s-]?api[_\s-]?key|authentication\s+failed|permission\s+denied|forbidden|\b401\b|\b403\b|ENOENT|stopped\s+during\s+startup|not\s+configured|额度耗尽|余额不足|鉴权失败|未授权)/i;
+  /(?:insufficient[_\s-]?quota|quota\s+exceeded|credit\s+balance|billing|unauthorized|invalid[_\s-]?api[_\s-]?key|authentication\s+failed|permission\s+denied|forbidden|\b401\b|\b403\b|ENOENT|stopped\s+during\s+startup|not\s+configured|failed\s+to\s+construct\s+executor|unknown\s+model(?:\s+key|\s+id)?|model\s+not\s+found|invalid\s+model|额度耗尽|余额不足|鉴权失败|未授权|模型不存在|未知模型)/i;
 
 const RETRYABLE_TRANSIENT_RE =
-  /(?:network\s+issue|connecting\s+to\s+the\s+server|please\s+try\s+again|timed?\s*out|timeout|ECONNRESET|ETIMEDOUT|ECONNREFUSED|EPIPE|ENOTFOUND|socket\s+hang\s+up|fetch\s+failed|stream\s+disconnected|connection\s+(?:closed|reset|lost|aborted)|overloaded|service\s+unavailable|bad\s+gateway|gateway\s+timeout|rate[_\s-]?limit|too\s+many\s+requests|internal\s+server\s+error|\b429\b|\b502\b|\b503\b|\b504\b|process\s+exited|网络(?:异常|中断|超时|错误)|连接(?:中断|失败|超时)|请重试)/i;
+  /(?:network\s+issue|connecting\s+to\s+the\s+server|please\s+try\s+again|timed?\s*out|timeout|ECONNRESET|ETIMEDOUT|ECONNREFUSED|EPIPE|ENOTFOUND|socket\s+hang\s+up|fetch\s+failed|stream\s+disconnected|connection\s+(?:closed|reset|lost|aborted)|unexpected\s+EOF|streamGenerateContent.*EOF|\bEOF\b|overloaded|service\s+unavailable|bad\s+gateway|gateway\s+timeout|rate[_\s-]?limit|too\s+many\s+requests|internal\s+server\s+error|\b429\b|\b502\b|\b503\b|\b504\b|process\s+exited|网络(?:异常|中断|超时|错误)|连接(?:中断|失败|超时)|请重试)/i;
 
 const WARNING_BANNER_PREFIX_RE = /^(?:⚠|⚠️|❌|error:|failed:|fatal:)/i;
 
