@@ -92,7 +92,7 @@ export interface ApiErrorEnvelope {
 | `DELETE /api/workspaces/:workspaceId/announcements/:key` | 必需 | 无（锁态 `423 HUB_LOCKED`，不存在返回 `404 ANNOUNCEMENT_NOT_FOUND`） | `200` → `{ deleted: true, workspaceId, key }` |
 | `GET /api/settings/quiet-hours` | 必需 | 无 | `200` → `{ quietHours: { enabled, startHour, endHour, timezoneOffsetMinutes } }` |
 | `PUT /api/settings/quiet-hours` | 必需 | `{ enabled: boolean, startHour: 0..23, endHour: 0..23, timezoneOffsetMinutes?: -720..840 }` | `200` → `{ quietHours: QuietHoursConfig }` |
-| `GET /api/settings/scout` | 必需 | Query: `?probe=true`（可选主动探活各 Provider `/models`） | `200` → `{ scout: RedactedScoutConfig, status: ScoutStatusView }`（严禁返回明文 `apiKey`） |
+| `GET /api/settings/scout` | 必需 | Query: `?probe=true`（可选主动探活各 Provider `/models`） | `200` → `{ scout: RedactedScoutConfig, status: ScoutStatusView }`（含 `status.reposDir` 外部开源调研专用白名单目录，默认 `/tmp/hub-scout-repos`，严禁返回明文 `apiKey`） |
 | `PUT /api/settings/scout` | 必需 | `Partial<ScoutConfig>`（省略或传 `"***"` 保留旧 `apiKey`，保存后热更新信号量与租约池上限） | `200` → `{ scout: RedactedScoutConfig, status: ScoutStatusView }` |
 
 ### 3.2 `BotRuntimeView` 脱敏视图结构

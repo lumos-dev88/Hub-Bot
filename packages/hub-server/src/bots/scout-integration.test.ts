@@ -603,4 +603,208 @@ describe("hub-scout end-to-end integration — conditional MCP, REST settings, a
       await manager.stopAll();
     }
   });
+
+  it("allows read-only scouting inside dedicated scoutReposDir (0700) while blocking sibling tmp dirs and symlink escapes", async () => {
+    const hubDir = makeTempDir("hub-scout-repos-hub-");
+    const botRepoDir = makeTempDir("hub-scout-repos-proj-");
+    const tmpSandboxParent = makeTempDir("hub-scout-tmp-parent-");
+    const dedicatedReposDir = path.join(tmpSandboxParent, "hub-scout-repos");
+    const siblingSecretDir = path.join(tmpSandboxParent, "other-tmp-secret");
+
+    fs.writeFileSync(path.join(botRepoDir, "app.ts"), "export const APP_TAG = 'bot-own-project';\n", "utf-8");
+    fs.mkdirSync(siblingSecretDir, { recursive: true });
+    fs.writeFileSync(path.join(siblingSecretDir, "secret.txt"), "TOP_SECRET_SIBLING\n", "utf-8");
+
+    const store = new BotStore(hubDir);
+    let readCallSeen = false;
+    const mockFetch: ScoutFetchLike = async (_url, init) => {
+      const payload = JSON.parse(String(init?.body ?? "{}")) as {
+        messages?: Array<{ role: string; content?: string }>;
+      };
+      const toolReply = payload.messages?.find((m) => m.role === "tool");
+      if (!toolReply) {
+        readCallSeen = true;
+        return Response.json({
+          choices: [
+            {
+              message: {
+                role: "assistant",
+                content: null,
+                tool_calls: [
+                  {
+                    id: "tc-read-oss",
+                    type: "function",
+                    function: {
+                      name: "read_slice",
+                      arguments: JSON.stringify({ path: "index.ts", start_line: 1, end_line: 10 }),
+                    },
+                  },
+                ],
+              },
+            },
+          ],
+          usage: { prompt_tokens: 80, completion_tokens: 18 },
+        });
+      }
+      return Response.json({
+        choices: [
+          {
+            message: {
+              role: "assistant",
+              content: null,
+              tool_calls: [
+                {
+                  id: "tc-fin-oss",
+                  type: "function",
+                  function: {
+                    name: "finish",
+                    arguments: JSON.stringify({
+                      summary: `已读取外部开源文件: ${String(toolReply.content ?? "").slice(0, 80)}`,
+                    }),
+                  },
+                },
+              ],
+            },
+          },
+        ],
+        usage: { prompt_tokens: 120, completion_tokens: 24 },
+      });
+    };
+    const manager = new BotRuntimeManager({
+      store,
+      scoutReposDir: dedicatedReposDir,
+      scoutFetchImpl: mockFetch,
+      scoutDisableRg: true,
+      log: () => {},
+      logError: () => {},
+    });
+
+    try {
+      manager.scout.saveConfig({
+        enabled: true,
+        defaultProvider: "local-mock",
+        maxConcurrency: 4,
+        providers: [
+          {
+            name: "local-mock",
+            baseUrl: "http://127.0.0.1:9999/v1",
+            defaultModel: "mock-scout",
+            models: [{ id: "mock-scout" }],
+            localOnly: true,
+          },
+        ],
+      });
+
+      const bot = store.createBot({
+        workspaceId: store.defaultWorkspaceId(),
+        name: "OssScoutBot",
+        tier: "worker",
+        framework: "custom",
+        frameworkConfig: { workingDir: botRepoDir },
+      });
+
+      // 1) Resolve allowed roots: botRepoDir stays FIRST (default "."), dedicatedReposDir auto-created 0700 at tail
+      const roots = manager.resolveBotAllowedScoutRoots(bot.id);
+      expect(roots[0]).toBe(fs.realpathSync(botRepoDir));
+      expect(roots.at(-1)).toBe(path.resolve(dedicatedReposDir));
+      const stat = fs.statSync(dedicatedReposDir);
+      expect(stat.isDirectory()).toBe(true);
+      if (process.platform !== "win32") {
+        expect(stat.mode & 0o777).toBe(0o700);
+      }
+
+      // 2) MCP instructions & prompt hint advertise dedicatedReposDir
+      const init = await mcpPost(manager, bot.id, { jsonrpc: "2.0", id: 10, method: "initialize" });
+      expect(String((init.result as Record<string, unknown>).instructions ?? "")).toContain(dedicatedReposDir);
+
+      // 3) Simulated external OSS repo cloned into dedicatedReposDir -> scout_run succeeds
+      const clonedOssDir = path.join(dedicatedReposDir, "awesome-oss");
+      fs.mkdirSync(clonedOssDir, { recursive: true });
+      fs.writeFileSync(path.join(clonedOssDir, "index.ts"), "export const OSS_MARKER = 42;\n", "utf-8");
+
+      const okRes = await mcpPost(manager, bot.id, {
+        jsonrpc: "2.0",
+        id: 11,
+        method: "tools/call",
+        params: {
+          name: "scout_run",
+          arguments: {
+            dir: clonedOssDir,
+            task: "分析外部开源仓库 index.ts",
+            waitMs: 3000,
+          },
+        },
+      });
+      const okPayload = okRes.result as { isError?: boolean; content: Array<{ text: string }> };
+      expect(okPayload.isError).toBeUndefined();
+      const batch = JSON.parse(okPayload.content[0]!.text) as {
+        status: string;
+        items: Array<{ status: string; summary?: string }>;
+      };
+      expect(batch.status).toBe("completed");
+      expect(batch.items[0]?.status).toBe("ok");
+      expect(readCallSeen).toBe(true);
+      expect(batch.items[0]?.summary).toContain("OSS_MARKER = 42");
+
+      // 4) Sibling directory outside dedicatedReposDir (e.g. /tmp/other-tmp-secret) -> 403 FORBIDDEN
+      const siblingBlocked = await mcpPost(manager, bot.id, {
+        jsonrpc: "2.0",
+        id: 12,
+        method: "tools/call",
+        params: {
+          name: "scout_run",
+          arguments: { dir: siblingSecretDir, task: "越界读取兄弟目录", waitMs: 3000 },
+        },
+      });
+      expect((siblingBlocked.result as { isError?: boolean }).isError).toBe(true);
+      expect((siblingBlocked.result as { content: Array<{ text: string }> }).content[0]!.text).toContain("403");
+
+      // 5) Parent /tmp root itself -> 403 FORBIDDEN
+      const parentBlocked = await mcpPost(manager, bot.id, {
+        jsonrpc: "2.0",
+        id: 13,
+        method: "tools/call",
+        params: {
+          name: "scout_run",
+          arguments: { dir: tmpSandboxParent, task: "越界读取父级 tmp 目录", waitMs: 3000 },
+        },
+      });
+      expect((parentBlocked.result as { isError?: boolean }).isError).toBe(true);
+
+      // 6) Symlink inside dedicatedReposDir escaping to siblingSecretDir -> 403 FORBIDDEN
+      const escapeLink = path.join(dedicatedReposDir, "escape-link");
+      fs.symlinkSync(siblingSecretDir, escapeLink);
+      const escapeBlocked = await mcpPost(manager, bot.id, {
+        jsonrpc: "2.0",
+        id: 14,
+        method: "tools/call",
+        params: {
+          name: "scout_run",
+          arguments: { dir: escapeLink, task: "尝试符号链接逃逸", waitMs: 3000 },
+        },
+      });
+      expect((escapeBlocked.result as { isError?: boolean }).isError).toBe(true);
+      expect((escapeBlocked.result as { content: Array<{ text: string }> }).content[0]!.text).toContain("403");
+
+      // 7) Pre-planted symlink AS dedicatedReposDir itself is refused by ensureSafeScoutReposDir
+      const plantedLink = path.join(tmpSandboxParent, "planted-repos-link");
+      fs.symlinkSync(siblingSecretDir, plantedLink);
+      const plantedMgr = new BotRuntimeManager({
+        store,
+        scoutReposDir: plantedLink,
+        scoutFetchImpl: mockFetch,
+        log: () => {},
+        logError: () => {},
+      });
+      try {
+        const safeRoots = plantedMgr.resolveBotAllowedScoutRoots(bot.id);
+        expect(safeRoots).not.toContain(plantedLink);
+        expect(safeRoots).not.toContain(fs.realpathSync(siblingSecretDir));
+      } finally {
+        await plantedMgr.stopAll();
+      }
+    } finally {
+      await manager.stopAll();
+    }
+  });
 });

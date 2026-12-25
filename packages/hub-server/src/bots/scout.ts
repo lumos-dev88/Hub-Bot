@@ -12,6 +12,9 @@
  */
 
 import crypto from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { isLocked } from "../core/config.js";
 import { AppError } from "../core/http.js";
 import { createLogger } from "../core/logger.js";
@@ -66,10 +69,100 @@ export interface ScoutRunRequest {
   waitMs?: number;
 }
 
+export const DEFAULT_POSIX_SCOUT_REPOS_DIR = "/tmp/hub-scout-repos";
+
+export function resolveDefaultScoutReposDir(): string {
+  const fromEnv = process.env.HUB_BOT_SCOUT_REPOS_DIR?.trim();
+  if (fromEnv) return path.resolve(fromEnv);
+  if (process.platform === "win32") {
+    return path.join(os.tmpdir(), "hub-scout-repos");
+  }
+  return DEFAULT_POSIX_SCOUT_REPOS_DIR;
+}
+
+/**
+ * Ensures the dedicated external OSS research directory (e.g. `/tmp/hub-scout-repos`)
+ * exists with strict `0700` permissions, is NOT a pre-planted symlink, is owned by the
+ * current user on POSIX, and never overlaps `<HUB_DIR>`.
+ * Returns the lexical resolved path (preserving `/tmp/...` on macOS so both `/tmp/...`
+ * and `/private/tmp/...` match `resolveScoutPath`'s lexical+realpath dual check).
+ */
+export function ensureSafeScoutReposDir(rawDir: string, hubDir: string): string | null {
+  const trimmed = rawDir.trim();
+  if (!trimmed) return null;
+  const lexicalDir = path.resolve(trimmed);
+
+  const realHubDir = (() => {
+    try {
+      return fs.realpathSync(path.resolve(hubDir));
+    } catch {
+      return path.resolve(hubDir);
+    }
+  })();
+
+  const isInsideHub = (candidate: string) =>
+    candidate === realHubDir || candidate.startsWith(`${realHubDir}${path.sep}`);
+
+  if (isInsideHub(lexicalDir)) {
+    scoutLogger.warn("拒绝将 HUB_DIR 内路径作为外部调研白名单目录", { dir: lexicalDir });
+    return null;
+  }
+
+  try {
+    let exists = false;
+    try {
+      const lst = fs.lstatSync(lexicalDir);
+      exists = true;
+      if (lst.isSymbolicLink()) {
+        scoutLogger.warn("外部调研白名单目录为符号链接，已拒绝放行", { dir: lexicalDir });
+        return null;
+      }
+      if (!lst.isDirectory()) {
+        scoutLogger.warn("外部调研白名单路径不是目录，已拒绝放行", { dir: lexicalDir });
+        return null;
+      }
+      if (typeof process.getuid === "function" && lst.uid !== process.getuid()) {
+        scoutLogger.warn("外部调研白名单目录不属于当前用户，已拒绝放行", {
+          dir: lexicalDir,
+          ownerUid: lst.uid,
+        });
+        return null;
+      }
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") {
+        throw err;
+      }
+    }
+
+    if (!exists) {
+      fs.mkdirSync(lexicalDir, { recursive: true, mode: 0o700 });
+    }
+    try {
+      fs.chmodSync(lexicalDir, 0o700);
+    } catch {
+      // ignore chmod errors on filesystems without POSIX modes
+    }
+
+    const realDir = fs.realpathSync(lexicalDir);
+    if (isInsideHub(realDir)) {
+      scoutLogger.warn("外部调研白名单目录真实路径落入 HUB_DIR，已拒绝放行", { dir: lexicalDir });
+      return null;
+    }
+    return lexicalDir;
+  } catch (err) {
+    scoutLogger.warn("初始化外部调研白名单目录失败", {
+      dir: lexicalDir,
+      error: err instanceof Error ? err.message : String(err),
+    });
+    return null;
+  }
+}
+
 export interface ScoutStatusView {
   enabled: boolean;
   configured: boolean;
   defaultProvider?: string;
+  reposDir: string;
   providers: Array<{
     name: string;
     baseUrl: string;
@@ -92,6 +185,7 @@ export interface ScoutStatusView {
 
 export interface ScoutServiceOptions {
   hubDir: string;
+  scoutReposDir?: string;
   isLocked?: () => boolean;
   fetchImpl?: ScoutFetchLike;
   retryBaseDelayMs?: number;
@@ -113,6 +207,7 @@ interface PreparedTask {
 
 export class ScoutService {
   readonly hubDir: string;
+  readonly reposDir: string;
   readonly configStore: ScoutConfigStore;
   readonly gates: ScoutGateRegistry;
   readonly leases: ScoutLeasePool;
@@ -123,6 +218,7 @@ export class ScoutService {
 
   constructor(opts: ScoutServiceOptions) {
     this.hubDir = opts.hubDir;
+    this.reposDir = path.resolve(opts.scoutReposDir?.trim() || resolveDefaultScoutReposDir());
     this.isLockedFn = opts.isLocked ?? isLocked;
     this.fetchImpl = opts.fetchImpl ?? fetch;
     this.configStore = new ScoutConfigStore(opts.hubDir);
@@ -201,6 +297,7 @@ export class ScoutService {
       `Hub-Bot 内置并发只读代码快筛引擎 hub-scout 已就绪（默认 ${info.defaultLabel}，全局共享 ${info.cfg.maxConcurrency} 槽）。` +
       `面对陌生项目梳理、跨目录检索、调用链追踪或改动前影响面排查时，请主动优先调用 scout_run(tasks: [...]) 并行扇出定位` +
       `（大范围梳理可传 waitMs: 0 后台运行，整批完成后自动回调唤醒，无需轮询；已知路径的单文件小改无需调用）。` +
+      `如需调研外部开源项目，请统一先 git clone --depth=1 到专用调研目录 ${this.reposDir}/<repo>（已有同名目录可直接复用），再对该路径调用 scout_run 并行快筛。` +
       `快筛结果仅作定位线索，动手改代码前请用本地读文件工具核对关键行。`
     );
   }
@@ -211,14 +308,15 @@ export class ScoutService {
     return (
       `【内置并发代码快筛可用 (hub-scout)】默认 ${info.defaultLabel} · 共享 ${info.cfg.maxConcurrency} 槽：` +
       `做陌生目录梳理、多文件定位、调用链追踪或影响面排查时，请主动优先调用 hub-bot 的 scout_run(tasks:[...]) 并行只读快筛` +
-      `（比逐文件串行翻找更快；大扫描可传 waitMs: 0 后台跑完自动唤醒），单文件已知路径小改无需调用。`
+      `（比逐文件串行翻找更快；大扫描可传 waitMs: 0 后台跑完自动唤醒；调研外部开源项目统一 git clone --depth=1 到 ${this.reposDir}/<repo> 再快筛），单文件已知路径小改无需调用。`
     );
   }
 
   buildScoutRunDescription(workspaceId: string): string {
     const base =
       "【主动优先使用】调用 Hub-Bot 内置并发只读代码快筛引擎，用于陌生项目梳理、多目录定位、调用链追踪与改动前影响面排查。" +
-      "支持单路（task）或批量并行扇出（tasks[]）及 waitMs 混合快等（默认 15000ms，传 0 立刻转后台并在整批完成时通过 <scout_results> 自动唤醒，无需轮询）。";
+      "支持单路（task）或批量并行扇出（tasks[]）及 waitMs 混合快等（默认 15000ms，传 0 立刻转后台并在整批完成时通过 <scout_results> 自动唤醒，无需轮询）。" +
+      `调研外部开源项目请先浅克隆至专用白名单目录 ${this.reposDir}/<repo>（复用缓存），再传入该 dir 快筛。`;
     const info = this.resolveWorkspaceDefaultSummary(workspaceId);
     if (!info) return base;
     const catalog = info.allowed
@@ -530,6 +628,7 @@ export class ScoutService {
       enabled: redacted.enabled,
       configured: this.isConfigured(),
       ...(redacted.defaultProvider ? { defaultProvider: redacted.defaultProvider } : {}),
+      reposDir: this.reposDir,
       providers: redacted.providers.map((p) => ({
         name: p.name,
         baseUrl: p.baseUrl,

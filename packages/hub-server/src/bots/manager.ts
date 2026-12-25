@@ -40,7 +40,7 @@ import {
 } from "./project-tables.js";
 import { BotStore, type ActivePairCode } from "./store.js";
 import { QuietHoursStore } from "./quiet-hours.js";
-import { ScoutService } from "./scout.js";
+import { ScoutService, ensureSafeScoutReposDir } from "./scout.js";
 import type { ScoutBatchSnapshot } from "./scout-pool.js";
 import type { ScoutFetchLike } from "./scout-runner.js";
 import {
@@ -478,6 +478,7 @@ export class BotRuntimeManager {
     scoutFetchImpl?: ScoutFetchLike;
     scoutCoalesceMs?: number;
     scoutDisableRg?: boolean;
+    scoutReposDir?: string;
     maxAutoWakeHops?: number;
     maxStaffBots?: number;
     log?: (msg: string) => void;
@@ -520,6 +521,7 @@ export class BotRuntimeManager {
     });
     this.scout = new ScoutService({
       hubDir: this.store.hubDir,
+      scoutReposDir: opts?.scoutReposDir,
       isLocked: () => this.isHubLockedFn(),
       fetchImpl: opts?.scoutFetchImpl,
       coalesceWindowMs: opts?.scoutCoalesceMs,
@@ -3177,6 +3179,24 @@ export class BotRuntimeManager {
       if (seen.has(realPath)) continue;
       seen.add(realPath);
       out.push(realPath);
+    }
+
+    // Append dedicated OSS research directory (`/tmp/hub-scout-repos`) LAST so default `dir="."`
+    // always stays anchored to the Bot's own project root, while explicit scans under reposDir work safely.
+    const safeReposDir = ensureSafeScoutReposDir(this.scout.reposDir, this.store.hubDir);
+    if (safeReposDir) {
+      let realReposDir = safeReposDir;
+      try {
+        realReposDir = fs.realpathSync(safeReposDir);
+      } catch {
+        // keep lexical
+      }
+      if (!seen.has(realReposDir)) {
+        seen.add(realReposDir);
+        // Preserve lexical path (e.g. `/tmp/hub-scout-repos`) so macOS `/tmp` -> `/private/tmp`
+        // passes both lexical and realpath checks in `resolveScoutPath`.
+        out.push(safeReposDir);
+      }
     }
     return out;
   }
