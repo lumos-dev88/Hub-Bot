@@ -246,6 +246,55 @@ describe("restart_hub MCP tool & watchdog", () => {
     expect(blocked.message).toContain("冷却中");
   });
 
+  it("syncs into staged 3-package runtime (<hubDir>/package/packages/hub-server) without dumping stray root src/", async () => {
+    const hubDir = makeTempDir("hub-restart-staged-hub-");
+    const sourceDir = makeTempDir("hub-restart-staged-src-");
+    const port = await getFreePort();
+
+    const stagedEntry = path.join(hubDir, "package", "packages", "hub-server", "src", "index.ts");
+    const srcEntry = path.join(sourceDir, "packages", "hub-server", "src", "index.ts");
+    writeMockHubScript(stagedEntry, "staged-v1");
+    writeMockHubScript(srcEntry, "staged-v2");
+
+    const child = spawn(process.execPath, [stagedEntry], {
+      cwd: path.join(hubDir, "package"),
+      env: { ...process.env, HUB_BOT_DIR: hubDir, FORGE_HUB_DIR: hubDir, FORGE_HUB_PORT: String(port) },
+      detached: true,
+      stdio: "ignore",
+    });
+    child.unref();
+    expect(child.pid).toBeTruthy();
+    spawnedPids.add(child.pid!);
+
+    const before = await waitForHealthJson(port);
+    expect(before.version).toBe("staged-v1");
+
+    const accepted = requestHubRestart({
+      confirm: true,
+      reason: "sync staged 3-package layout",
+      sync: true,
+      sourceDir,
+      hubDir,
+      port,
+      targetPid: child.pid!,
+      delayMs: 50,
+      healthTimeoutMs: 5_000,
+      cooldownMs: 0,
+      useLaunchd: false,
+      enableWechatFallbackScript: false,
+    });
+    expect(accepted.accepted).toBe(true);
+
+    const record = await waitForLastRestart(hubDir, accepted.jobId!);
+    if (record.newPid) spawnedPids.add(record.newPid);
+    expect(record.status).toBe("restarted");
+
+    const after = await waitForHealthJson(port);
+    spawnedPids.add(after.pid);
+    expect(after.version).toBe("staged-v2");
+    expect(fs.existsSync(path.join(hubDir, "src"))).toBe(false);
+  });
+
   it("automatically rolls back to backed-up v1 when new Hub crashes on startup", async () => {
     const hubDir = makeTempDir("forge-restart-rb-hub-");
     const sourceDir = makeTempDir("forge-restart-rb-src-");

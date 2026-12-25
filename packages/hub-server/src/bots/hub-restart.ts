@@ -257,6 +257,7 @@ function isPidAlive(pid: number): boolean {
 
 function findServerEntrypoint(rootDir: string): string | null {
   const candidates = [
+    path.join(rootDir, "package", "packages", "hub-server", "src", "index.ts"),
     path.join(rootDir, "packages", "hub-server", "src", "index.ts"),
     path.join(rootDir, "src", "index.ts"),
     path.join(rootDir, "hub-server", "hub.ts"),
@@ -266,6 +267,36 @@ function findServerEntrypoint(rootDir: string): string | null {
     if (fs.existsSync(candidate)) return candidate;
   }
   return null;
+}
+
+interface RuntimeSyncTargets {
+  staged: boolean;
+  serverDir: string;
+  webDistDir: string;
+  cliDir: string | null;
+  spawnCwd: string;
+}
+
+function resolveRuntimeSyncTargets(hubDir: string): RuntimeSyncTargets {
+  const stagedPackageRoot = path.join(hubDir, "package");
+  const stagedServerDir = path.join(stagedPackageRoot, "packages", "hub-server");
+  if (fs.existsSync(stagedServerDir)) {
+    return {
+      staged: true,
+      serverDir: stagedServerDir,
+      webDistDir: path.join(stagedPackageRoot, "packages", "hub-web", "dist"),
+      cliDir: path.join(stagedPackageRoot, "packages", "hub-cli"),
+      spawnCwd: stagedPackageRoot,
+    };
+  }
+  const legacyDashDist = path.join(hubDir, "hub-dashboard", "dist");
+  return {
+    staged: false,
+    serverDir: hubDir,
+    webDistDir: fs.existsSync(legacyDashDist) ? legacyDashDist : path.join(hubDir, "hub-web", "dist"),
+    cliDir: null,
+    spawnCwd: hubDir,
+  };
 }
 
 function resolveSourceDir(hubDir: string, explicit?: string): string | null {
@@ -344,24 +375,33 @@ function copyFilteredServerTree(srcRoot: string, dstRoot: string): void {
 }
 
 function backupRuntimeFiles(hubDir: string, backupDir: string): void {
+  const targets = resolveRuntimeSyncTargets(hubDir);
   fs.rmSync(backupDir, { recursive: true, force: true });
   fs.mkdirSync(backupDir, { recursive: true, mode: 0o700 });
-  copyFilteredServerTree(hubDir, path.join(backupDir, "server"));
+  copyFilteredServerTree(targets.serverDir, path.join(backupDir, "server"));
 
-  const dashDist = path.join(hubDir, "hub-dashboard", "dist");
-  if (fs.existsSync(dashDist)) {
-    fs.cpSync(dashDist, path.join(backupDir, "dashboard-dist"), { recursive: true });
+  if (targets.cliDir && fs.existsSync(targets.cliDir)) {
+    copyFilteredServerTree(targets.cliDir, path.join(backupDir, "cli"));
+  }
+
+  if (fs.existsSync(targets.webDistDir)) {
+    fs.cpSync(targets.webDistDir, path.join(backupDir, "dashboard-dist"), { recursive: true });
   }
 }
 
 function restoreRuntimeBackup(backupDir: string, hubDir: string): void {
+  const targets = resolveRuntimeSyncTargets(hubDir);
   const serverBak = path.join(backupDir, "server");
   if (fs.existsSync(serverBak)) {
-    copyFilteredServerTree(serverBak, hubDir);
+    copyFilteredServerTree(serverBak, targets.serverDir);
+  }
+  const cliBak = path.join(backupDir, "cli");
+  if (targets.cliDir && fs.existsSync(cliBak)) {
+    copyFilteredServerTree(cliBak, targets.cliDir);
   }
   const dashBak = path.join(backupDir, "dashboard-dist");
   if (fs.existsSync(dashBak)) {
-    const dst = path.join(hubDir, "hub-dashboard", "dist");
+    const dst = targets.webDistDir;
     const tmp = `${dst}.restore.${Date.now()}`;
     fs.mkdirSync(path.dirname(dst), { recursive: true });
     fs.cpSync(dashBak, tmp, { recursive: true });
@@ -371,12 +411,18 @@ function restoreRuntimeBackup(backupDir: string, hubDir: string): void {
 }
 
 function syncSourceIntoRuntime(sourceDir: string, hubDir: string): void {
+  const targets = resolveRuntimeSyncTargets(hubDir);
   const newServerSrc = path.join(sourceDir, "packages", "hub-server");
   const legacyServerSrc = path.join(sourceDir, "hub-server");
   if (fs.existsSync(newServerSrc)) {
-    copyFilteredServerTree(newServerSrc, hubDir);
+    copyFilteredServerTree(newServerSrc, targets.serverDir);
   } else if (fs.existsSync(legacyServerSrc)) {
-    copyFilteredServerTree(legacyServerSrc, hubDir);
+    copyFilteredServerTree(legacyServerSrc, targets.serverDir);
+  }
+
+  const cliSrc = path.join(sourceDir, "packages", "hub-cli");
+  if (targets.cliDir && fs.existsSync(cliSrc)) {
+    copyFilteredServerTree(cliSrc, targets.cliDir);
   }
 
   const webDistCandidates = [
@@ -385,7 +431,7 @@ function syncSourceIntoRuntime(sourceDir: string, hubDir: string): void {
   ];
   for (const dashDistSrc of webDistCandidates) {
     if (fs.existsSync(path.join(dashDistSrc, "index.html"))) {
-      const dst = path.join(hubDir, "hub-web", "dist");
+      const dst = targets.webDistDir;
       const tmp = `${dst}.sync.${Date.now()}`;
       fs.mkdirSync(path.dirname(dst), { recursive: true });
       fs.cpSync(dashDistSrc, tmp, { recursive: true });
@@ -464,6 +510,7 @@ function startHubProcess(job: WatchdogJobSpec): number | undefined {
     }
   }
 
+  const targets = resolveRuntimeSyncTargets(job.hubDir);
   const runtimeEntry = findServerEntrypoint(job.hubDir) || path.join(job.hubDir, "src", "index.ts");
   const cmd = job.startCommand?.length ? job.startCommand : [job.bunPath, runtimeEntry];
   fs.mkdirSync(job.hubDir, { recursive: true });
@@ -471,7 +518,7 @@ function startHubProcess(job: WatchdogJobSpec): number | undefined {
   const errFd = fs.openSync(path.join(job.hubDir, "hub-stderr.log"), "a");
   try {
     const child = spawn(cmd[0], cmd.slice(1), {
-      cwd: job.hubDir,
+      cwd: targets.spawnCwd,
       env: {
         ...process.env,
         HUB_BOT_DIR: job.hubDir,
