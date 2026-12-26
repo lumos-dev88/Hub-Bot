@@ -1077,4 +1077,90 @@ describe("Desktop control-plane REST API client", () => {
     expect(posted.channelId).toBe("dept:bot-l1");
     expect(calls[2]?.body).toEqual({ channelId: "dept:bot-l1", text: "部门进度" });
   });
+
+  test("8) HUB-46: apiFetchWorkspaceAnnouncements & apiPutWorkspaceAnnouncement serialize scope & ownerLeaderBotId", async () => {
+    const seen: Array<{ method: string; url: string; body?: unknown }> = [];
+
+    mockFetch((url, init) => {
+      const method = init?.method ?? "GET";
+      const body = typeof init?.body === "string" ? JSON.parse(init.body) : undefined;
+      seen.push({ method, url, body });
+
+      if (
+        url ===
+          "/api/workspaces/ws-hub/announcements?includeExpired=true&scope=dept&ownerLeaderBotId=bot-l1" &&
+        method === "GET"
+      ) {
+        return envelopeOk({
+          workspaceId: "ws-hub",
+          announcements: [
+            {
+              ...sampleAnnouncement("dept/eng-rules"),
+              scope: "dept",
+              ownerLeaderBotId: "bot-l1",
+              ownerLeaderName: "项目架构师",
+            },
+          ],
+        });
+      }
+
+      if (url === "/api/workspaces/ws-hub/announcements" && method === "GET") {
+        return envelopeOk({
+          workspaceId: "ws-hub",
+          announcements: [sampleAnnouncement("onboarding/hub-bot-rules")],
+        });
+      }
+
+      if (
+        url === "/api/workspaces/ws-hub/announcements/dept/eng-rules" &&
+        method === "PUT"
+      ) {
+        return envelopeOk(
+          {
+            announcement: {
+              ...sampleAnnouncement("dept/eng-rules"),
+              scope: "dept",
+              ownerLeaderBotId: "bot-l1",
+              ownerLeaderName: "项目架构师",
+            },
+            wokenBotIds: ["bot-fe"],
+            skippedBotIds: [],
+          },
+          200,
+        );
+      }
+
+      throw new Error(`Unexpected request: ${method} ${url}`);
+    });
+
+    const deptList = await apiFetchWorkspaceAnnouncements("ws-hub", {
+      includeExpired: true,
+      scope: "dept",
+      ownerLeaderBotId: "bot-l1",
+    });
+    expect(deptList.announcements[0]?.scope).toBe("dept");
+    expect(deptList.announcements[0]?.ownerLeaderBotId).toBe("bot-l1");
+
+    const defaultList = await apiFetchWorkspaceAnnouncements("ws-hub");
+    expect(defaultList.announcements).toHaveLength(1);
+
+    const published = await apiPutWorkspaceAnnouncement("ws-hub", "dept/eng-rules", {
+      title: "研发部规范",
+      body: "部门内测试隔离要求",
+      scope: "dept",
+      ownerLeaderBotId: "bot-l1",
+      pinnedForNewBots: true,
+      autoWake: true,
+    });
+    expect(published.announcement.scope).toBe("dept");
+    expect(published.announcement.ownerLeaderName).toBe("项目架构师");
+    expect(seen[2]?.body).toEqual({
+      title: "研发部规范",
+      body: "部门内测试隔离要求",
+      scope: "dept",
+      ownerLeaderBotId: "bot-l1",
+      pinnedForNewBots: true,
+      autoWake: true,
+    });
+  });
 });

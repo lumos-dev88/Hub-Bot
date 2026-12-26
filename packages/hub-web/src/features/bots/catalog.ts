@@ -396,6 +396,9 @@ export interface BotBlackboardEntry {
   content: string;
   authorBotId: string;
   authorBotName: string;
+  ownerLeaderBotId?: string;
+  ownerLeaderName?: string;
+  ownerCleared?: boolean;
   scopedDirs?: string[];
   updatedAt: string;
 }

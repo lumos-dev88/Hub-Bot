@@ -333,11 +333,16 @@ export interface UpdateQuietHoursInput {
 
 // ── Workspace Announcements (`/api/workspaces/:wsId/announcements`) ─────────
 
+export type WorkspaceAnnouncementScope = "global" | "dept";
+
 export interface WorkspaceAnnouncementRecord {
   key: string;
   workspaceId: string;
   title: string;
   body: string;
+  scope?: WorkspaceAnnouncementScope;
+  ownerLeaderBotId?: string;
+  ownerLeaderName?: string;
   pinnedForNewBots: boolean;
   blackboardRefs?: string[];
   createdByBotId: string;
@@ -352,6 +357,8 @@ export interface WorkspaceAnnouncementRecord {
 export interface UpsertWorkspaceAnnouncementInput {
   title: string;
   body: string;
+  scope?: WorkspaceAnnouncementScope;
+  ownerLeaderBotId?: string;
   pinnedForNewBots?: boolean;
   blackboardRefs?: string[];
   expiresAt?: string | null;
@@ -1222,9 +1229,17 @@ export async function apiUpdateQuietHours(
 
 export async function apiFetchWorkspaceAnnouncements(
   workspaceId: string,
-  opts?: { includeExpired?: boolean },
+  opts?: {
+    includeExpired?: boolean;
+    scope?: WorkspaceAnnouncementScope;
+    ownerLeaderBotId?: string;
+  },
 ): Promise<{ workspaceId: string; announcements: WorkspaceAnnouncementRecord[] }> {
-  const qs = buildQuery({ includeExpired: opts?.includeExpired });
+  const qs = buildQuery({
+    includeExpired: opts?.includeExpired,
+    scope: opts?.scope,
+    ownerLeaderBotId: opts?.ownerLeaderBotId,
+  });
   const res = await fetch(
     apiUrl(`/workspaces/${encodeURIComponent(workspaceId)}/announcements${qs}`),
     {
