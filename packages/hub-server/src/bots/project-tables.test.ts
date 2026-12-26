@@ -1568,6 +1568,96 @@ describe("BotRuntimeManager, MCP hub-tables, Action Queue & swarm-tasks integrat
       const task2AfterTableDel = store.getSwarmTask(task2.id);
       expect(task2AfterTableDel).not.toBeNull();
       expect(task2AfterTableDel?.tableRef).toBeUndefined();
+
+      // ── BUG-16 wake guard: replying to a dangling review card whose table/row was deleted skips L1 wake ──
+      const danglingReview = manager.actions.pushAction({
+        workspaceId: ws.id,
+        category: "review",
+        fromBotId: leader.id,
+        fromBotName: leader.name,
+        fromTier: "leader",
+        subject: "[待验收 HUB-999] 已删表悬空卡",
+        body: "测试悬空阻断",
+        tableRef: { tableId: "roadmap", rowId: "row-deleted-xyz", code: "HUB-999" },
+      });
+      const danglingReply = manager.actions.replyToAction(
+        danglingReview.id,
+        { text: "退回修改：测试", archive: true, channel: "desktop" },
+        { workspaceId: ws.id, strictWorkspace: true },
+      );
+      expect(danglingReply.wakeDispatched).toBe(false);
+      expect(danglingReply.wakeSkippedReason).toBe("table_row_deleted");
+
+      // ── BUG-18: defineTableSchema removing one multi_select option preserves remaining valid subset ──
+      manager.defineProjectTableSchema(
+        ws.id,
+        {
+          id: "tags-test",
+          name: "标签演进表",
+          codePrefix: "TAG",
+          columns: [
+            {
+              key: "tags",
+              label: "标签",
+              type: "multi_select",
+              options: [
+                { id: "tagA", label: "A" },
+                { id: "tagB", label: "B" },
+                { id: "tagC", label: "C" },
+              ],
+            },
+          ],
+        },
+        leader.id,
+      );
+      const tagRow1 = manager.upsertProjectTableRow(
+        ws.id,
+        "tags-test",
+        { title: "含 A+B", cells: { tags: ["tagA", "tagB"] } },
+        leader.id,
+      );
+      const tagRow2 = manager.upsertProjectTableRow(
+        ws.id,
+        "tags-test",
+        { title: "仅含 B", cells: { tags: ["tagB"] } },
+        leader.id,
+      );
+      // Remove tagB while keeping tagA & tagC
+      manager.defineProjectTableSchema(
+        ws.id,
+        {
+          id: "tags-test",
+          name: "标签演进表",
+          columns: [
+            {
+              key: "tags",
+              label: "标签",
+              type: "multi_select",
+              options: [
+                { id: "tagA", label: "A" },
+                { id: "tagC", label: "C" },
+              ],
+            },
+          ],
+        },
+        leader.id,
+      );
+      const afterTagRow1 = manager.getProjectTableRowDetail(ws.id, "tags-test", tagRow1.row.id);
+      const afterTagRow2 = manager.getProjectTableRowDetail(ws.id, "tags-test", tagRow2.row.id);
+      expect(afterTagRow1.row.cells.tags).toEqual(["tagA"]);
+      expect(afterTagRow2.row.cells.tags).toBeUndefined();
+
+      // ── BUG-19: queryRows semantic="todo" matches legacy orphan statusId consistently with listTables ──
+      const tablesJsonPath = path.join(store.hubDir, "state", "workspaces", ws.id, "tables.json");
+      const rawTables = JSON.parse(fs.readFileSync(tablesJsonPath, "utf-8")) as {
+        tables: Record<string, { rows: Array<{ id: string; statusId: string }> }>;
+      };
+      const targetRaw = rawTables.tables["tags-test"]!.rows.find((r) => r.id === tagRow2.row.id)!;
+      targetRaw.statusId = "legacy_deleted_status";
+      fs.writeFileSync(tablesJsonPath, JSON.stringify(rawTables, null, 2), "utf-8");
+
+      const todoQuery = manager.queryProjectTableRows(ws.id, "tags-test", { semantic: "todo" });
+      expect(todoQuery.rows.map((r) => r.id)).toContain(tagRow2.row.id);
     } finally {
       await manager.stopAll();
     }

@@ -832,7 +832,18 @@ export class ProjectTableStore {
       for (const [k, v] of Object.entries(row.cells ?? {})) {
         const col = colMap.get(k);
         if (!col) continue;
-        const checked = validateCellValueForColumn(col, v);
+        let candidateValue: unknown = v;
+        // BUG-18: Removing one option from a multi_select column must keep still-valid option IDs
+        // on historical rows rather than dropping the entire cell.
+        if (col.type === "multi_select" && Array.isArray(v) && col.options) {
+          const validOptionIds = new Set(col.options.map((opt) => opt.id));
+          const remaining = v.filter(
+            (item): item is string => typeof item === "string" && validOptionIds.has(item),
+          );
+          if (remaining.length === 0) continue;
+          candidateValue = remaining;
+        }
+        const checked = validateCellValueForColumn(col, candidateValue);
         if (checked.ok && checked.value !== null) {
           nextCells[k] = checked.value;
         }
@@ -1225,7 +1236,7 @@ export class ProjectTableStore {
       .filter((row) => {
         if (opts.statusId && row.statusId !== opts.statusId) return false;
         if (opts.semantic) {
-          const sem = statusMap.get(row.statusId)?.semantic;
+          const sem = statusMap.get(row.statusId)?.semantic ?? "todo";
           if (sem !== opts.semantic) return false;
         }
         if (filterKey && filterValue !== undefined && filterValue !== "") {

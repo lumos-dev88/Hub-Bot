@@ -826,10 +826,13 @@ export class WorkspaceOpsCoordinator {
     return { deleted: true, workspaceId, tableId, rowId };
   }
 
-  syncTableRowFromActionReply(item: ActionItemRecord, reply: ActionItemReply): void {
-    if (reply.from !== "human" || item.category !== "review" || !item.tableRef) return;
+  syncTableRowFromActionReply(
+    item: ActionItemRecord,
+    reply: ActionItemReply,
+  ): { targetMissing?: boolean } {
+    if (reply.from !== "human" || item.category !== "review" || !item.tableRef) return {};
     const text = reply.text.trim();
-    if (!text) return;
+    if (!text) return {};
     const isExactAccept = text === "通过验收";
     const isExactReject =
       text === "退回修改" || text.startsWith("退回修改：") || text.startsWith("退回修改:");
@@ -850,15 +853,15 @@ export class WorkspaceOpsCoordinator {
           `【待我处理 · 批复】${text}`,
           humanCaller,
         );
-        return;
+        return {};
       }
 
       const currentSemantic = table.statusOptions.find((o) => o.id === row.statusId)?.semantic;
-      if (currentSemantic !== "review") return;
+      if (currentSemantic !== "review") return {};
 
       const targetSemantic: ProjectStatusSemantic = isExactAccept ? "done" : "active";
       const targetOpt = table.statusOptions.find((o) => o.semantic === targetSemantic);
-      if (!targetOpt) return;
+      if (!targetOpt) return {};
 
       this.host.tables.upsertRow(
         item.workspaceId,
@@ -881,12 +884,20 @@ export class WorkspaceOpsCoordinator {
         excludeActionId: item.id,
         note: `已在待我处理同步处理（${row.code}）：${text}`,
       });
+      return {};
     } catch (err) {
       this.host.logErr(`同步 Action 回复至项目多维表失败: ${String(err)}`, {
         module: "tables",
         workspaceId: item.workspaceId,
         actionId: item.id,
       });
+      if (
+        err instanceof AppError &&
+        (err.code === "TABLE_NOT_FOUND" || err.code === "TABLE_ROW_NOT_FOUND")
+      ) {
+        return { targetMissing: true };
+      }
+      return {};
     }
   }
 
@@ -1096,7 +1107,10 @@ export class WorkspaceOpsCoordinator {
     if (reply.from !== "human") {
       return { wakeDispatched: false, wakeSkippedReason: "reply_not_from_human" };
     }
-    this.syncTableRowFromActionReply(item, reply);
+    const syncRes = this.syncTableRowFromActionReply(item, reply);
+    if (syncRes.targetMissing) {
+      return { wakeDispatched: false, wakeSkippedReason: "table_row_deleted" };
+    }
 
     if (this.host.isShuttingDown() || this.host.isHubLocked()) {
       return { wakeDispatched: false, wakeSkippedReason: "hub_shutting_down_or_locked" };
