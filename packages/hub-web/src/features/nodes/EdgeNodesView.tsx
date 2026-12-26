@@ -61,7 +61,6 @@ import {
   type UpdateRemoteBotInput,
 } from "./api";
 import { PairNodeModal } from "./PairNodeModal";
-import { RemoteBotChatPanel } from "./RemoteBotChatPanel";
 import { RemoteBotModal } from "./RemoteBotModal";
 import { useNodesStore } from "./useNodesStore";
 
@@ -74,7 +73,11 @@ const SystemDoctorModal = lazy(() =>
 
 export interface EdgeNodesViewProps {
   hubLocked?: boolean;
-  onOpenEmployeeChat?: (centerBotId: string, workspaceId: string) => void;
+  onOpenEmployeeChat?: (
+    centerBotId: string,
+    workspaceId: string,
+    initialDraft?: string,
+  ) => void;
 }
 
 const LOG_LEVEL_ALL = "__all__";
@@ -351,7 +354,6 @@ export function EdgeNodesView({
   const nodes = useNodesStore((s) => s.nodes);
   const expectedEdgeVersion = useNodesStore((s) => s.expectedEdgeVersion);
   const loadingNodes = useNodesStore((s) => s.loadingNodes);
-  const activeRemoteBot = useNodesStore((s) => s.activeRemoteBot);
   const logsByNode = useNodesStore((s) => s.logsByNode);
   const loadingLogsByNode = useNodesStore((s) => s.loadingLogsByNode);
   const lastError = useNodesStore((s) => s.lastError);
@@ -370,9 +372,6 @@ export function EdgeNodesView({
   const restartRemoteBot = useNodesStore((s) => s.restartRemoteBot);
   const adoptRemoteBot = useNodesStore((s) => s.adoptRemoteBot);
   const fetchNodeLogs = useNodesStore((s) => s.fetchNodeLogs);
-  const openRemoteBotChat = useNodesStore((s) => s.openRemoteBotChat);
-  const openRemoteBotChatWithDraft = useNodesStore((s) => s.openRemoteBotChatWithDraft);
-  const closeRemoteBotChat = useNodesStore((s) => s.closeRemoteBotChat);
   const clearError = useNodesStore((s) => s.clearError);
   const activeWorkspaceId = useDesktopStore((s) => s.activeWorkspaceId) || "ws-default";
 
@@ -426,15 +425,6 @@ export function EdgeNodesView({
     );
     return { onlineNodes, totalNodes: nodes.length, totalBots, runningBots };
   }, [nodes]);
-
-  const activeChatContext = useMemo(() => {
-    if (!activeRemoteBot) return null;
-    const node = nodes.find((n) => n.id === activeRemoteBot.nodeId);
-    if (!node) return null;
-    const botView = node.bots.find((b) => b.bot.id === activeRemoteBot.botId);
-    if (!botView) return null;
-    return { node, botView };
-  }, [activeRemoteBot, nodes]);
 
   const activeChangesContext = useMemo(() => {
     if (!changesModalTarget) return null;
@@ -613,7 +603,6 @@ export function EdgeNodesView({
           ) : (
             <div className="mx-auto max-w-4xl space-y-4">
               {nodes.map((node) => {
-                const isNodeChatActive = activeChatContext?.node.id === node.id;
                 const availableFrameworks = (node.detectedFrameworks ?? []).filter(
                   (f) => f.available && f.id !== "custom",
                 );
@@ -627,9 +616,7 @@ export function EdgeNodesView({
                 return (
                   <article
                     key={node.id}
-                    className={`rounded-[16px] bg-[#F5F5F7] p-4 transition-all ${
-                      isNodeChatActive ? "ring-1 ring-[#0071E3]/40" : ""
-                    }`}
+                    className="rounded-[16px] bg-[#F5F5F7] p-4 transition-all"
                   >
                     {/* Node Card Header */}
                     <div className="flex flex-wrap items-start justify-between gap-3">
@@ -810,19 +797,13 @@ export function EdgeNodesView({
                             node.adoptedBindings ?? []
                           ).find((b) => b.remoteBotId === bot.id);
                           const statusMeta = formatBotStatusLabel(runtime.status);
-                          const isSelectedChat =
-                            !adopted &&
-                            activeChatContext?.node.id === node.id &&
-                            activeChatContext?.botView.bot.id === bot.id;
                           const isBusy = busyBotKey === `${node.id}::${bot.id}`;
                           const isRunning = runtime.status === "running" || runtime.status === "starting";
 
                           return (
                             <div
                               key={bot.id}
-                              className={`flex flex-wrap items-center justify-between gap-3 rounded-[12px] bg-[#FFFFFF] px-3.5 py-2.5 shadow-[var(--sh-card)] transition-all ${
-                                isSelectedChat ? "ring-1 ring-[#0071E3]" : ""
-                              }`}
+                              className="flex flex-wrap items-center justify-between gap-3 rounded-[12px] bg-[#FFFFFF] px-3.5 py-2.5 shadow-[var(--sh-card)] transition-all"
                             >
                               <div className="min-w-0 flex-1">
                                 <div className="flex flex-wrap items-center gap-2">
@@ -895,7 +876,6 @@ export function EdgeNodesView({
                                   <button
                                     type="button"
                                     onClick={() => {
-                                      closeRemoteBotChat();
                                       onOpenEmployeeChat?.(
                                         adopted.centerBotId,
                                         adopted.workspaceId,
@@ -907,35 +887,20 @@ export function EdgeNodesView({
                                     <span>打开员工对话</span>
                                   </button>
                                 ) : (
-                                  <>
-                                    <button
-                                      type="button"
-                                      disabled={hubLocked || !node.online}
-                                      title={
-                                        !node.online
-                                          ? "设备离线，无法纳编"
-                                          : "一键纳编为项目正式员工，融入主工作台与蜂群协作"
-                                      }
-                                      onClick={() => setAdoptTarget({ node, botView })}
-                                      className="inline-flex h-7 items-center gap-1 rounded-full bg-[#0071E3] px-3 text-[11.5px] font-medium text-white transition-colors hover:bg-[#0077ED] disabled:opacity-45"
-                                    >
-                                      <UserPlus className="size-3" />
-                                      <span>纳编为员工</span>
-                                    </button>
-                                    <button
-                                      type="button"
-                                      title="临时原始调试对话（未入编）"
-                                      onClick={() => openRemoteBotChat(node.id, bot.id)}
-                                      className={`inline-flex h-7 items-center gap-1 rounded-full px-2.5 text-[11.5px] font-medium transition-colors ${
-                                        isSelectedChat
-                                          ? "bg-[#1D1D1F] text-white"
-                                          : "bg-[#F5F5F7] text-[#424245] hover:bg-[#E8E8ED]"
-                                      }`}
-                                    >
-                                      <MessageSquare className="size-3" />
-                                      <span>调试</span>
-                                    </button>
-                                  </>
+                                  <button
+                                    type="button"
+                                    disabled={hubLocked || !node.online}
+                                    title={
+                                      !node.online
+                                        ? "设备离线，无法纳编"
+                                        : "一键纳编为项目正式员工，融入主工作台与蜂群协作"
+                                    }
+                                    onClick={() => setAdoptTarget({ node, botView })}
+                                    className="inline-flex h-7 items-center gap-1 rounded-full bg-[#0071E3] px-3 text-[11.5px] font-medium text-white transition-colors hover:bg-[#0077ED] disabled:opacity-45"
+                                  >
+                                    <UserPlus className="size-3" />
+                                    <span>纳编为员工</span>
+                                  </button>
                                 )}
 
                                 {node.online && (
@@ -1036,16 +1001,6 @@ export function EdgeNodesView({
             </div>
           )}
         </div>
-
-        {/* Contextual Remote Streaming Chat Panel */}
-        {activeChatContext && (
-          <RemoteBotChatPanel
-            node={activeChatContext.node}
-            botView={activeChatContext.botView}
-            hubLocked={hubLocked}
-            onClose={closeRemoteBotChat}
-          />
-        )}
       </div>
 
       {/* Pair New Edge Node Wizard Modal */}
@@ -1074,19 +1029,23 @@ export function EdgeNodesView({
             botView={activeChangesContext.botView}
             hubLocked={hubLocked}
             onClose={() => setChangesModalTarget(null)}
-            onFollowUpInChat={(nodeId, botId, filePath) => {
+            onFollowUpInChat={(_nodeId, botId, filePath) => {
               const adopted = (activeChangesContext.node.adoptedBindings ?? []).find(
                 (b) => b.remoteBotId === botId,
               );
               if (adopted && onOpenEmployeeChat) {
-                onOpenEmployeeChat(adopted.centerBotId, adopted.workspaceId);
+                onOpenEmployeeChat(
+                  adopted.centerBotId,
+                  adopted.workspaceId,
+                  `请说明 \`${filePath}\` 的变更原因与影响范围：`,
+                );
                 return;
               }
-              openRemoteBotChatWithDraft(
-                nodeId,
-                botId,
-                `请说明 \`${filePath}\` 的变更原因与影响范围：`,
-              );
+              setChangesModalTarget(null);
+              setAdoptTarget({
+                node: activeChangesContext.node,
+                botView: activeChangesContext.botView,
+              });
             }}
           />
         </Suspense>

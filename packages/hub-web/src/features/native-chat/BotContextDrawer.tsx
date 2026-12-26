@@ -7,6 +7,8 @@ import {
   Plus,
   Send,
   Settings2,
+  Trash2,
+  Unlink,
   X,
 } from "lucide-react";
 import { useDesktopStore } from "@/features/desktop/useDesktopStore";
@@ -21,16 +23,20 @@ import {
 import { getChannelIcon } from "../bots/channelIcons";
 import { BotMemoryTab } from "./BotMemoryTab";
 
-type DrawerTab = "needs-you" | "roadmap" | "memory" | "context";
+export type BotContextDrawerTab = "needs-you" | "roadmap" | "memory" | "context";
 
 export interface BotContextDrawerProps {
   workspaceId: string;
   bot: BotConfig;
   channels: ServerBotChannel[];
+  requestedTab?: { tab: BotContextDrawerTab; seq: number } | null;
   onClose: () => void;
   onToggleProject: (projectId: string) => void;
+  onDeleteProject?: (projectId: string) => void;
+  onSetSelectedProjects?: (ids: string[]) => void;
   onOpenAddFolder: () => void;
   onOpenBindChannel: (type: BotChannelType) => void;
+  onUnbindChannel?: (type: BotChannelType) => void;
   onOpenEdit: () => void;
   onNavigateToActions: () => void;
   onNavigateToTableRow: (tableId: string, rowId: string) => void;
@@ -46,15 +52,25 @@ export function BotContextDrawer({
   workspaceId,
   bot,
   channels,
+  requestedTab = null,
   onClose,
   onToggleProject,
+  onDeleteProject,
+  onSetSelectedProjects,
   onOpenAddFolder,
   onOpenBindChannel,
+  onUnbindChannel,
   onOpenEdit,
   onNavigateToActions,
   onNavigateToTableRow,
 }: BotContextDrawerProps) {
-  const [tab, setTab] = useState<DrawerTab>("needs-you");
+  const [manualTab, setManualTab] = useState<{
+    tab: BotContextDrawerTab;
+    reqSeq: number;
+  }>({ tab: "needs-you", reqSeq: 0 });
+  const reqSeq = requestedTab?.seq ?? 0;
+  const tab: BotContextDrawerTab =
+    requestedTab && reqSeq > manualTab.reqSeq ? requestedTab.tab : manualTab.tab;
   const [replyDraftById, setReplyDraftById] = useState<Record<string, string>>({});
   const [sendingActionId, setSendingActionId] = useState<string | null>(null);
 
@@ -126,7 +142,7 @@ export function BotContextDrawer({
               <button
                 key={item.id}
                 type="button"
-                onClick={() => setTab(item.id)}
+                onClick={() => setManualTab({ tab: item.id, reqSeq })}
                 className={`inline-flex shrink-0 items-center justify-center gap-1 whitespace-nowrap rounded-[8px] px-2 py-1 transition-all ${
                   active
                     ? "bg-white text-[#1D1D1F] shadow-[var(--sh-card)]"
@@ -362,16 +378,28 @@ export function BotContextDrawer({
 
             {/* Guided Directories */}
             <div className="rounded-[12px] bg-white p-3 shadow-[var(--sh-card)]">
-              <div className="flex items-center justify-between">
+              <div className="flex items-center justify-between gap-2">
                 <span className="text-[11px] font-semibold text-[#86868B]">引导目录</span>
-                <button
-                  type="button"
-                  onClick={onOpenAddFolder}
-                  className="inline-flex items-center gap-0.5 text-[11px] text-[#0066CC] hover:underline"
-                >
-                  <Plus className="size-3" />
-                  <span>添加</span>
-                </button>
+                <div className="flex items-center gap-2.5">
+                  {selectedDirSet.size > 0 && onSetSelectedProjects && (
+                    <button
+                      type="button"
+                      title="清空已勾选目录并切回全局访问"
+                      onClick={() => onSetSelectedProjects([])}
+                      className="text-[11px] text-[#6E6E73] transition-colors hover:text-[#1D1D1F]"
+                    >
+                      清空
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={onOpenAddFolder}
+                    className="inline-flex items-center gap-0.5 text-[11px] text-[#0066CC] hover:underline"
+                  >
+                    <Plus className="size-3" />
+                    <span>添加</span>
+                  </button>
+                </div>
               </div>
               <div className="mt-2 space-y-1">
                 {(bot.projects ?? []).length === 0 ? (
@@ -379,24 +407,46 @@ export function BotContextDrawer({
                 ) : (
                   (bot.projects ?? []).map((p) => {
                     const checked = selectedDirSet.has(p.id);
+                    const canRemoveBookmark =
+                      (bot.projects ?? []).length > 1 && Boolean(onDeleteProject);
                     return (
-                      <button
+                      <div
                         key={p.id}
-                        type="button"
-                        onClick={() => onToggleProject(p.id)}
-                        className={`flex w-full items-center gap-2 rounded-[8px] px-2 py-1.5 text-left text-[12px] transition-colors ${
-                          checked ? "bg-[#EEF5FE] text-[#0066CC]" : "text-[#424245] hover:bg-[#F5F5F7]"
+                        className={`flex items-center gap-1 rounded-[8px] transition-colors ${
+                          checked ? "bg-[#EEF5FE]" : "hover:bg-[#F5F5F7]"
                         }`}
                       >
-                        {checked ? (
-                          <Check className="size-3.5 shrink-0 text-[#0071E3]" />
-                        ) : (
-                          <FolderGit2 className="size-3.5 shrink-0 text-[#86868B]" />
+                        <button
+                          type="button"
+                          onClick={() => onToggleProject(p.id)}
+                          className={`flex min-w-0 flex-1 items-center gap-2 px-2 py-1.5 text-left text-[12px] ${
+                            checked ? "text-[#0066CC]" : "text-[#424245]"
+                          }`}
+                        >
+                          {checked ? (
+                            <Check className="size-3.5 shrink-0 text-[#0071E3]" />
+                          ) : (
+                            <FolderGit2 className="size-3.5 shrink-0 text-[#86868B]" />
+                          )}
+                          <span className="min-w-0 flex-1 truncate font-mono text-[11.5px]">
+                            {p.name}
+                          </span>
+                        </button>
+                        {canRemoveBookmark && (
+                          <button
+                            type="button"
+                            aria-label={`移除目录 ${p.name}`}
+                            title={`移除书签 ${p.name}`}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onDeleteProject?.(p.id);
+                            }}
+                            className="mr-1 grid size-6 shrink-0 place-items-center rounded-md text-[#86868B] transition-colors hover:bg-black/[0.06] hover:text-[#D70015]"
+                          >
+                            <Trash2 className="size-3" />
+                          </button>
                         )}
-                        <span className="min-w-0 flex-1 truncate font-mono text-[11.5px]">
-                          {p.name}
-                        </span>
-                      </button>
+                      </div>
                     );
                   })
                 )}
@@ -412,28 +462,46 @@ export function BotContextDrawer({
                   const Icon = getChannelIcon(ch.id);
                   const configured = Boolean(state?.configured);
                   return (
-                    <button
+                    <div
                       key={ch.id}
-                      type="button"
-                      onClick={() => onOpenBindChannel(ch.id)}
-                      className="flex w-full items-center justify-between gap-2 rounded-[8px] px-2 py-1.5 text-left text-[12px] transition-colors hover:bg-[#F5F5F7]"
+                      className="flex items-center gap-1 rounded-[8px] transition-colors hover:bg-[#F5F5F7]"
                     >
-                      <span className="flex items-center gap-2 text-[#1D1D1F]">
-                        <Icon size={13} />
-                        <span>{ch.name}</span>
-                      </span>
-                      <span
-                        className={`text-[11px] ${
-                          state?.lastError
-                            ? "text-[#D70015]"
-                            : configured
-                              ? "text-[#0066CC]"
-                              : "text-[#86868B]"
-                        }`}
+                      <button
+                        type="button"
+                        onClick={() => onOpenBindChannel(ch.id)}
+                        className="flex min-w-0 flex-1 items-center justify-between gap-2 px-2 py-1.5 text-left text-[12px]"
                       >
-                        {state?.lastError ? "异常" : configured ? "已绑定" : "配置"}
-                      </span>
-                    </button>
+                        <span className="flex items-center gap-2 text-[#1D1D1F]">
+                          <Icon size={13} />
+                          <span>{ch.name}</span>
+                        </span>
+                        <span
+                          className={`text-[11px] ${
+                            state?.lastError
+                              ? "text-[#D70015]"
+                              : configured
+                                ? "text-[#0066CC]"
+                                : "text-[#86868B]"
+                          }`}
+                        >
+                          {state?.lastError ? "异常" : configured ? "已绑定" : "配置"}
+                        </span>
+                      </button>
+                      {configured && onUnbindChannel && (
+                        <button
+                          type="button"
+                          aria-label={`解绑 ${ch.name}`}
+                          title={`解绑 ${ch.name}`}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onUnbindChannel(ch.id);
+                          }}
+                          className="mr-1 grid size-6 shrink-0 place-items-center rounded-md text-[#86868B] transition-colors hover:bg-[#FFF0F1] hover:text-[#D70015]"
+                        >
+                          <Unlink className="size-3" />
+                        </button>
+                      )}
+                    </div>
                   );
                 })}
               </div>

@@ -12,11 +12,10 @@ import {
   credentialsMode,
   unwrapApiResponse,
 } from "@/lib/auth-api";
-import {
-  hubWs,
-  type HubWsNodeBotSubscriptionHandle,
-  type HubWsNodeBotSubscriptionOptions,
-  type NodeBotStreamEvent,
+import type {
+  HubWsNodeBotSubscriptionHandle,
+  HubWsNodeBotSubscriptionOptions,
+  NodeBotStreamEvent,
 } from "@/lib/hub-ws";
 import type { ServerBotView } from "@/features/bots/api";
 import type { BotRoleTier } from "@/features/bots/catalog";
@@ -1154,14 +1153,4 @@ export async function apiAdoptRemoteBot(
     },
   );
   return unwrapApiResponse<{ bot: ServerBotView }>(res);
-}
-
-// ── Multiplexed Remote Bot Streaming over shared singleton `/ws` ────────────
-
-export function connectRemoteNodeBotWs(
-  nodeId: string,
-  botId: string,
-  options: HubWsNodeBotSubscriptionOptions,
-): HubWsNodeBotSubscriptionHandle {
-  return hubWs.subscribeNodeBot(nodeId, botId, options);
 }

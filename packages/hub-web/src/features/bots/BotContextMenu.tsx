@@ -11,10 +11,8 @@ import {
   Play,
   SlidersHorizontal,
   Trash2,
-  X,
 } from "lucide-react";
 import type { ServerBotChannel } from "./api";
-import { BotConfigPanel } from "./BotConfigPanel";
 import {
   BOT_CHANNEL_TYPES,
   BOT_ROLE_TIERS,
@@ -390,86 +388,6 @@ function BotContextMenuBody({
           <Trash2 className="size-3.5" />
           <span>删除 Agent</span>
         </button>
-      </div>
-    </div>
-  );
-}
-
-interface BotInspectorModalProps {
-  open: boolean;
-  bot: BotConfig | null;
-  channels: ServerBotChannel[];
-  onClose: () => void;
-  onEdit: () => void;
-  onDelete: () => void;
-  onToggleStatus: () => void;
-  onBind: (type: BotChannelType) => void;
-  onUnbind: (type: BotChannelType) => void;
-  onAddProject: (proj: { name: string; workingDir: string; activate: boolean }) => Promise<void>;
-  onDeleteProject: (projectId: string) => Promise<void>;
-  onToggleProject: (projectId: string) => Promise<void>;
-  onSetSelectedProjects: (ids: string[]) => Promise<void>;
-}
-
-export function BotInspectorModal({
-  open,
-  bot,
-  channels,
-  onClose,
-  onEdit,
-  onDelete,
-  onToggleStatus,
-  onBind,
-  onUnbind,
-  onAddProject,
-  onDeleteProject,
-  onToggleProject,
-  onSetSelectedProjects,
-}: BotInspectorModalProps) {
-  if (!open || !bot) return null;
-  return (
-    <div
-      onClick={onClose}
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/25 p-4 backdrop-blur-sm"
-    >
-      <div
-        onClick={(e) => e.stopPropagation()}
-        className="flex max-h-[86vh] w-full max-w-3xl flex-col overflow-hidden rounded-[22px] bg-white text-[#1D1D1F] shadow-[var(--sh-modal)]"
-      >
-        <div className="flex items-center justify-between border-b border-border px-6 py-4">
-          <div>
-            <div className="text-base font-semibold">{bot.name} · 专属配置与独立渠道</div>
-            <div className="mt-0.5 text-xs text-muted-foreground">
-              当前面板所有渠道凭证（微信 / 钉钉 / 飞书 / DevTailor）与引导目录仅归属「{bot.name}」单独生效。
-            </div>
-          </div>
-          <button
-            type="button"
-            onClick={onClose}
-            aria-label="关闭"
-            className="p-1.5 text-muted-foreground transition-colors hover:text-foreground"
-          >
-            <X className="size-4" />
-          </button>
-        </div>
-        <div className="min-h-0 flex-1 overflow-y-auto">
-          <BotConfigPanel
-            bot={bot}
-            channels={channels}
-            onEdit={onEdit}
-            onDelete={() => {
-              onDelete();
-              onClose();
-            }}
-            onToggleStatus={onToggleStatus}
-            onBind={onBind}
-            onUnbind={onUnbind}
-            onAddProject={onAddProject}
-            onDeleteProject={onDeleteProject}
-            onToggleProject={onToggleProject}
-            onSetSelectedProjects={onSetSelectedProjects}
-          />
-        </div>
       </div>
     </div>
   );

@@ -1,7 +1,6 @@
 import { Suspense, lazy, useCallback, useEffect, useMemo, useState } from "react";
 import {
   Check,
-  FileDiff,
   FolderGit2,
   GitPullRequest,
   Layers,
@@ -19,7 +18,10 @@ import {
   EMPTY_INTERNAL_GIT_REPOS,
   useNodesStore,
 } from "@/features/nodes/useNodesStore";
-import { BotContextDrawer } from "@/features/native-chat/BotContextDrawer";
+import {
+  BotContextDrawer,
+  type BotContextDrawerTab,
+} from "@/features/native-chat/BotContextDrawer";
 import { HubStatusBar } from "@/features/native-chat/HubStatusBar";
 import { NativeChatView } from "@/features/native-chat/NativeChatView";
 import { WsReconnectBanner } from "@/features/native-chat/WsReconnectBanner";
@@ -28,7 +30,6 @@ import { hubWs } from "@/lib/hub-ws";
 import { apiUpdateBot } from "./api";
 import {
   BotContextMenu,
-  BotInspectorModal,
   type AgentContextMenuTarget,
 } from "./BotContextMenu";
 import { BotSidebar } from "./BotSidebar";
@@ -124,12 +125,14 @@ export function BotsWorkbench({
   const [ttsSettingsOpen, setTtsSettingsOpen] = useState(false);
   const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
   const [contextDrawerOpen, setContextDrawerOpen] = useState(false);
+  const [drawerRequestedTab, setDrawerRequestedTab] = useState<{
+    tab: BotContextDrawerTab;
+    seq: number;
+  } | null>(null);
   const [contextMenu, setContextMenu] = useState<AgentContextMenuTarget | null>(null);
-  const [inspectorBotId, setInspectorBotId] = useState<string | null>(null);
   const [workspaceModalOpen, setWorkspaceModalOpen] = useState(false);
   const [editingWorkspace, setEditingWorkspace] = useState<WorkspaceRecord | null>(null);
-  const [edgeChangesOpen, setEdgeChangesOpen] = useState(false);
-  const [workspacePrOpen, setWorkspacePrOpen] = useState(false);
+  const [changesReviewOpen, setChangesReviewOpen] = useState(false);
   const [composerInject, setComposerInject] = useState<{
     botId: string;
     id: number;
@@ -160,7 +163,6 @@ export function BotsWorkbench({
   const interruptBot = useBotsStore((s) => s.interruptBot);
   const resetBotContext = useBotsStore((s) => s.resetBotContext);
   const compactBotContext = useBotsStore((s) => s.compactBotContext);
-  const refetchMessages = useBotsStore((s) => s.refetchMessages);
   const refreshBots = useBotsStore((s) => s.refreshBots);
   const addProject = useBotsStore((s) => s.addProject);
   const deleteProject = useBotsStore((s) => s.deleteProject);
@@ -268,14 +270,6 @@ export function BotsWorkbench({
   );
 
   const bot = bots.find((item) => item.id === effectiveBotId) ?? bots[0] ?? null;
-  const inspectorBot = useMemo(
-    () => (inspectorBotId ? allBots.find((b) => b.id === inspectorBotId) ?? null : null),
-    [allBots, inspectorBotId],
-  );
-  const totalUnreadMails = useMemo(
-    () => bots.reduce((sum, item) => sum + (item.unreadMailCount ?? 0), 0),
-    [bots],
-  );
   const pendingActionsByBot = useMemo(() => {
     const map: Record<string, number> = {};
     for (const item of actionsPreview) {
@@ -529,12 +523,19 @@ export function BotsWorkbench({
           <Suspense fallback={<ViewLoadingFallback />}>
             <EdgeNodesView
               hubLocked={hubLocked}
-              onOpenEmployeeChat={(centerBotId, workspaceId) => {
+              onOpenEmployeeChat={(centerBotId, workspaceId, initialDraft) => {
                 if (workspaceId && workspaceId !== effectiveWorkspaceId) {
                   selectWorkspace(workspaceId);
                 }
                 selectBot(centerBotId);
                 setActiveView("chat");
+                if (initialDraft) {
+                  setComposerInject({
+                    botId: centerBotId,
+                    id: Date.now(),
+                    text: initialDraft,
+                  });
+                }
               }}
             />
           </Suspense>
@@ -643,40 +644,34 @@ export function BotsWorkbench({
 
               <div className="flex-1" />
 
-              {activeEdgeChangesTarget && (
-                <button
-                  type="button"
-                  disabled={!activeEdgeChangesTarget.node.online}
-                  title={
-                    activeEdgeChangesTarget.node.online
-                      ? "只读审查边缘设备工作区变更并推送内部 Git 分支"
-                      : "边缘设备离线，暂不可拉取远程变更"
-                  }
-                  onClick={() => setEdgeChangesOpen(true)}
-                  className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-full bg-[#F5F5F7] px-3 text-xs font-medium text-[#424245] transition-colors hover:bg-[#E8E8ED] hover:text-[#1D1D1F] disabled:opacity-45"
-                >
-                  <FileDiff className="size-3.5 text-[#6E6E73]" />
-                  <span>变更</span>
-                </button>
-              )}
-
-              {showWorkspacePrTrigger && (
-                <button
-                  type="button"
-                  title="审阅本项目内部 Git 分支 PR 与管理隔离工作树"
-                  aria-label="打开分支 PR 与隔离工作树管理"
-                  onClick={() => setWorkspacePrOpen(true)}
-                  className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-full bg-[#F5F5F7] px-3 text-xs font-medium text-[#424245] transition-colors hover:bg-[#E8E8ED] hover:text-[#1D1D1F]"
-                >
-                  <GitPullRequest className="size-3.5 text-[#0071E3]" />
-                  <span>分支 PR</span>
-                  {workspacePrBadgeCount > 0 && (
-                    <span className="num rounded-full bg-[#EEF5FE] px-1.5 py-0.2 text-[10px] font-semibold text-[#0071E3]">
-                      {workspacePrBadgeCount}
-                    </span>
-                  )}
-                </button>
-              )}
+              {(activeEdgeChangesTarget || showWorkspacePrTrigger) && (() => {
+                const canInspectEdgeChanges = Boolean(activeEdgeChangesTarget?.node.online);
+                const canOpenChangesReview = canInspectEdgeChanges || showWorkspacePrTrigger;
+                const buttonLabel = canInspectEdgeChanges ? "变更 & PR" : "分支 PR";
+                const buttonTitle = canInspectEdgeChanges
+                  ? "审查边缘设备工作区变更、内部 Git 分支 PR 与隔离工作树"
+                  : showWorkspacePrTrigger
+                    ? "审阅本项目内部 Git 分支 PR 与管理隔离工作树"
+                    : "边缘设备离线，暂不可拉取远程变更";
+                return (
+                  <button
+                    type="button"
+                    disabled={!canOpenChangesReview}
+                    title={buttonTitle}
+                    aria-label={buttonTitle}
+                    onClick={() => setChangesReviewOpen(true)}
+                    className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-full bg-[#F5F5F7] px-3 text-xs font-medium text-[#424245] transition-colors hover:bg-[#E8E8ED] hover:text-[#1D1D1F] disabled:opacity-45"
+                  >
+                    <GitPullRequest className="size-3.5 text-[#0071E3]" />
+                    <span>{buttonLabel}</span>
+                    {workspacePrBadgeCount > 0 && (
+                      <span className="num rounded-full bg-[#EEF5FE] px-1.5 py-0.2 text-[10px] font-semibold text-[#0071E3]">
+                        {workspacePrBadgeCount}
+                      </span>
+                    )}
+                  </button>
+                );
+              })()}
 
               {/* Voice / TTS Settings Quick Trigger */}
               <button
@@ -689,19 +684,19 @@ export function BotsWorkbench({
                 <Volume2 className="size-3.5" />
               </button>
 
-              {/* Blackboard & Swarm Inbox Quick Trigger */}
+              {/* Shared Blackboard Quick Trigger */}
               <button
                 type="button"
-                title="共享黑板、公告与蜂群邮箱"
-                aria-label="打开共享黑板与蜂群邮箱"
+                title="共享黑板与目录写租约"
+                aria-label="打开共享黑板"
                 onClick={() => setBlackboardOpen(true)}
                 className="relative inline-flex h-8 items-center gap-1.5 rounded-full bg-[#F5F5F7] px-3 text-xs font-medium text-[#424245] transition-colors hover:bg-[#E8E8ED] hover:text-[#1D1D1F]"
               >
                 <Layers className="size-3.5 text-[#6E6E73]" />
                 <span>黑板</span>
-                {(totalUnreadMails > 0 || desktopCounts.announcementCount > 0) && (
+                {desktopCounts.announcementCount > 0 && (
                   <span className="num rounded-full bg-[#EEF5FE] px-1.5 py-0.2 text-[10px] font-semibold text-[#0071E3]">
-                    {totalUnreadMails > 0 ? totalUnreadMails : desktopCounts.announcementCount}
+                    {desktopCounts.announcementCount}
                   </span>
                 )}
               </button>
@@ -793,10 +788,14 @@ export function BotsWorkbench({
                   workspaceId={effectiveWorkspaceId}
                   bot={bot}
                   channels={channelsByBot[bot.id] ?? []}
+                  requestedTab={drawerRequestedTab}
                   onClose={() => setContextDrawerOpen(false)}
                   onToggleProject={(projectId) => void toggleProjectSelection(bot.id, projectId)}
+                  onDeleteProject={(projectId) => void deleteProject(bot.id, projectId)}
+                  onSetSelectedProjects={(ids) => void setSelectedProjects(bot.id, ids)}
                   onOpenAddFolder={() => setQuickPickerOpen(true)}
                   onOpenBindChannel={(type) => onOpenBindChannel(bot, type)}
+                  onUnbindChannel={(type) => void unbindChannel(bot.id, type)}
                   onOpenEdit={() => onOpenEdit(bot, 2)}
                   onNavigateToActions={() => setActiveView("actions")}
                   onNavigateToTableRow={(tableId, rowId) => {
@@ -815,26 +814,6 @@ export function BotsWorkbench({
                   initialPath={bot.frameworkConfig.workingDir || "~/代码"}
                   onClose={() => setQuickPickerOpen(false)}
                   onConfirm={(proj) => addProject(bot.id, proj)}
-                />
-              </Suspense>
-            )}
-
-            {edgeChangesOpen && activeEdgeChangesTarget && (
-              <Suspense fallback={null}>
-                <RemoteChangesModal
-                  open
-                  workspaceId={effectiveWorkspaceId}
-                  node={activeEdgeChangesTarget.node}
-                  botView={activeEdgeChangesTarget.botView}
-                  hubLocked={hubLocked}
-                  onClose={() => setEdgeChangesOpen(false)}
-                  onFollowUpInChat={(_nodeId, _remoteBotId, filePath) => {
-                    setComposerInject({
-                      botId: bot.id,
-                      id: Date.now(),
-                      text: `请说明 \`${filePath}\` 的变更原因与影响范围：`,
-                    });
-                  }}
                 />
               </Suspense>
             )}
@@ -880,15 +859,34 @@ export function BotsWorkbench({
         </Suspense>
       )}
 
-      {workspacePrOpen && (
+      {changesReviewOpen && (
         <Suspense fallback={null}>
-          <RemoteChangesModal
-            open={workspacePrOpen}
-            workspaceId={effectiveWorkspaceId}
-            initialTab="pr"
-            hubLocked={hubLocked}
-            onClose={() => setWorkspacePrOpen(false)}
-          />
+          {activeEdgeChangesTarget?.node.online && bot ? (
+            <RemoteChangesModal
+              open
+              workspaceId={effectiveWorkspaceId}
+              node={activeEdgeChangesTarget.node}
+              botView={activeEdgeChangesTarget.botView}
+              initialTab="changes"
+              hubLocked={hubLocked}
+              onClose={() => setChangesReviewOpen(false)}
+              onFollowUpInChat={(_nodeId, _remoteBotId, filePath) => {
+                setComposerInject({
+                  botId: bot.id,
+                  id: Date.now(),
+                  text: `请说明 \`${filePath}\` 的变更原因与影响范围：`,
+                });
+              }}
+            />
+          ) : (
+            <RemoteChangesModal
+              open
+              workspaceId={effectiveWorkspaceId}
+              initialTab="pr"
+              hubLocked={hubLocked}
+              onClose={() => setChangesReviewOpen(false)}
+            />
+          )}
         </Suspense>
       )}
 
@@ -906,15 +904,8 @@ export function BotsWorkbench({
           <BlackboardModal
             open={blackboardOpen}
             workspaceId={effectiveWorkspaceId}
-            currentBot={bot}
             allBots={bots}
             onClose={() => setBlackboardOpen(false)}
-            onAfterCollab={async () => {
-              await refreshBots();
-              if (bot) {
-                await refetchMessages(bot.id);
-              }
-            }}
           />
         </Suspense>
       )}
@@ -935,48 +926,18 @@ export function BotsWorkbench({
         onRenameOrIdentity={(targetBot) => onOpenEdit(targetBot, 1)}
         onEditFramework={(targetBot) => onOpenEdit(targetBot, 2)}
         onOpenChannelBind={(targetBot, type) => onOpenBindChannel(targetBot, type)}
-        onOpenFullDetails={(targetBot) => setInspectorBotId(targetBot.id)}
+        onOpenFullDetails={(targetBot) => {
+          if (targetBot.id !== bot?.id) {
+            selectBot(targetBot.id);
+          }
+          setActiveView("chat");
+          setContextDrawerOpen(true);
+          setDrawerRequestedTab({ tab: "context", seq: Date.now() });
+        }}
         onMoveTierOrManager={handleMoveTierOrManager}
         onMoveToWorkspace={handleMoveToWorkspace}
         onToggleStatus={(targetBot) => void toggleBotStatus(targetBot.id)}
         onDelete={(targetBot) => void deleteBot(targetBot.id)}
-      />
-
-      <BotInspectorModal
-        open={Boolean(inspectorBot)}
-        bot={inspectorBot}
-        channels={inspectorBot ? (channelsByBot[inspectorBot.id] ?? []) : []}
-        onClose={() => setInspectorBotId(null)}
-        onEdit={() => {
-          if (inspectorBot) {
-            setInspectorBotId(null);
-            onOpenEdit(inspectorBot, 1);
-          }
-        }}
-        onDelete={() => {
-          if (inspectorBot) void deleteBot(inspectorBot.id);
-        }}
-        onToggleStatus={() => {
-          if (inspectorBot) void toggleBotStatus(inspectorBot.id);
-        }}
-        onBind={(type) => {
-          if (inspectorBot) onOpenBindChannel(inspectorBot, type);
-        }}
-        onUnbind={(type) => {
-          if (inspectorBot) void unbindChannel(inspectorBot.id, type);
-        }}
-        onAddProject={(proj) =>
-          inspectorBot ? addProject(inspectorBot.id, proj) : Promise.resolve()
-        }
-        onDeleteProject={(projectId) =>
-          inspectorBot ? deleteProject(inspectorBot.id, projectId) : Promise.resolve()
-        }
-        onToggleProject={(projectId) =>
-          inspectorBot ? toggleProjectSelection(inspectorBot.id, projectId) : Promise.resolve()
-        }
-        onSetSelectedProjects={(ids) =>
-          inspectorBot ? setSelectedProjects(inspectorBot.id, ids) : Promise.resolve()
-        }
       />
     </div>
   );

@@ -58,9 +58,7 @@ import {
 import {
   EMPTY_GIT_WORKTREES,
   EMPTY_INTERNAL_GIT_REPOS,
-  EMPTY_REMOTE_STREAM,
-  reduceRemoteStreamEvent,
-  remoteBotKey,
+  EMPTY_NODE_LOGS,
   useNodesStore,
 } from "./useNodesStore";
 
@@ -446,25 +444,7 @@ describe("HUB-25 — Edge Nodes REST API, single-WS subscribeNodeBot multiplexin
     expect(ws3.closeCalls).toBe(1);
   });
 
-  test("3) reduceRemoteStreamEvent & useNodesStore handle full turn lifecycle and edge_node_updated syncs sidebar onlineNodeCount", async () => {
-    // Pure reducer verification
-    let stream = EMPTY_REMOTE_STREAM;
-    stream = reduceRemoteStreamEvent(stream, { type: "turn_start", turnId: "t1" }).nextStream;
-    expect(stream.isStreaming).toBe(true);
-    stream = reduceRemoteStreamEvent(stream, { type: "reasoning_delta", text: "检查状态" }).nextStream;
-    stream = reduceRemoteStreamEvent(stream, { type: "tool_start", toolId: "c1", toolName: "shell" }).nextStream;
-    stream = reduceRemoteStreamEvent(stream, { type: "tool_end", toolId: "c1", ok: true }).nextStream;
-    stream = reduceRemoteStreamEvent(stream, { type: "delta", text: "一切正常" }).nextStream;
-    const endRes = reduceRemoteStreamEvent(stream, {
-      type: "turn_end",
-      turnId: "t1",
-      ts: "2026-12-26T05:31:00.000Z",
-    });
-    expect(endRes.nextStream.isStreaming).toBe(false);
-    expect(endRes.finalizedMessage?.text).toBe("一切正常");
-    expect(endRes.finalizedMessage?.reasoning).toBe("检查状态");
-    expect(endRes.finalizedMessage?.tools).toEqual([{ id: "c1", name: "shell", status: "done" }]);
-
+  test("3) HUB-40: useNodesStore syncs edge_node_updated sidebar onlineNodeCount & manages node lifecycle without legacy debug chat state", async () => {
     // Store + edge_node_updated global event integration
     const onlineNode = sampleNode("pair-1", true);
     const offlineNode = sampleNode("pair-2", false, []);
@@ -476,17 +456,16 @@ describe("HUB-25 — Edge Nodes REST API, single-WS subscribeNodeBot multiplexin
         nodesFetches += 1;
         return envelopeOk({ nodes: [onlineNode, offlineNode] });
       }
-      if (url.startsWith("/api/nodes/pair-1/bots/nbot-1/messages")) {
+      if (url.startsWith("/api/nodes/pair-1/logs")) {
         return envelopeOk({
-          botId: "nbot-1",
-          messages: [
+          nodeId: "pair-1",
+          entries: [
             {
-              id: "m1",
-              botId: "nbot-1",
-              role: "user",
-              text: "你好",
-              status: "done",
+              id: "log-1",
               ts: "2026-12-26T05:30:00.000Z",
+              level: "info",
+              module: "uplink",
+              message: "connected",
             },
           ],
         });
@@ -518,33 +497,20 @@ describe("HUB-25 — Edge Nodes REST API, single-WS subscribeNodeBot multiplexin
     // Sidebar onlineNodeCount automatically stays in sync!
     expect(useDesktopStore.getState().counts.onlineNodeCount).toBe(1);
 
-    // Connect remote bot via store and stream a live turn
-    const cleanup = useNodesStore.getState().connectRemoteBot("pair-1", "nbot-1");
-    const ws = MockWebSocket.instances[0]!;
-    ws.open();
-    await new Promise((r) => setTimeout(r, 10));
-
-    await useNodesStore.getState().sendRemotePrompt("pair-1", "nbot-1", "检查磁盘");
-    expect(ws.sent.map((s) => JSON.parse(s))).toContainEqual({
-      type: "node_bot_send",
-      nodeId: "pair-1",
-      botId: "nbot-1",
-      text: "检查磁盘",
-    });
-
-    ws.receive({
-      type: "node_bot_event",
-      nodeId: "pair-1",
-      botId: "nbot-1",
-      event: { type: "delta", text: "剩余 120GB" },
-    });
-    expect(useNodesStore.getState().streamByKey[remoteBotKey("pair-1", "nbot-1")]?.text).toBe(
-      "剩余 120GB",
+    // Stable empty log ref + remote logs fetch still intact after A2 slim-down
+    expect(useNodesStore.getState().logsByNode["pair-missing"] ?? EMPTY_NODE_LOGS).toBe(
+      EMPTY_NODE_LOGS,
     );
+    const logs = await useNodesStore.getState().fetchNodeLogs("pair-1");
+    expect(logs).toHaveLength(1);
+    expect(logs[0]?.module).toBe("uplink");
 
-    cleanup();
-    await Promise.resolve();
-    expect(ws.closeCalls).toBe(1);
+    // Verify legacy RemoteBotChatPanel debug-chat fields/methods are removed
+    const stateRecord = useNodesStore.getState() as unknown as Record<string, unknown>;
+    expect("activeRemoteBot" in stateRecord).toBe(false);
+    expect("openRemoteBotChat" in stateRecord).toBe(false);
+    expect("openRemoteBotChatWithDraft" in stateRecord).toBe(false);
+    expect("chatDraftByKey" in stateRecord).toBe(false);
   });
 
   test("4) CommandPalette includes 边缘设备 (nodes) view with Chinese & English search", () => {
@@ -813,17 +779,10 @@ describe("HUB-25 — Edge Nodes REST API, single-WS subscribeNodeBot multiplexin
     });
     expect(pushRes.pushed).toBe(true);
 
-    // Follow-up in chat opens target remote bot and prefills draft
-    store.openRemoteBotChatWithDraft("pair-1", "nbot-1", "请说明 `src/app.ts` 的改动原因：");
-    const nextState = useNodesStore.getState();
-    expect(nextState.activeRemoteBot).toEqual({ nodeId: "pair-1", botId: "nbot-1" });
-    expect(nextState.chatDraftByKey[remoteBotKey("pair-1", "nbot-1")]).toBe(
-      "请说明 `src/app.ts` 的改动原因：",
-    );
-    expect(nextState.draftFocusSeq).toBe(1);
-
-    store.setRemoteChatDraft("pair-1", "nbot-1", "");
-    expect(useNodesStore.getState().chatDraftByKey[remoteBotKey("pair-1", "nbot-1")]).toBe("");
+    // Stable empty worktree ref guard remains intact
+    expect(
+      useNodesStore.getState().worktreesByWorkspace["ws-missing"] ?? EMPTY_GIT_WORKTREES,
+    ).toBe(EMPTY_GIT_WORKTREES);
   });
 
   test("7) HUB-27: opencode framework, executionHost/edgeHost derivation, apiAdoptRemoteBot & dual store sync + nodeKey creation", async () => {
