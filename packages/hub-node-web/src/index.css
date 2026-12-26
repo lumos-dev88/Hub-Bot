@@ -1,0 +1,271 @@
+@import "tailwindcss";
+@import "tw-animate-css";
+
+@theme inline {
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-card: var(--card);
+  --color-card-foreground: var(--card-foreground);
+  --color-popover: var(--popover);
+  --color-popover-foreground: var(--popover-foreground);
+  --color-primary: var(--primary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-secondary: var(--secondary);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-muted: var(--muted);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-accent: var(--accent);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-destructive: var(--destructive);
+  --color-destructive-foreground: var(--destructive-foreground);
+  --color-border: var(--border);
+  --color-input: var(--input);
+  --color-ring: var(--ring);
+  --font-sans: var(--f-text);
+  --font-mono: var(--f-mono);
+  --radius-sm: calc(var(--radius) - 4px);
+  --radius-md: calc(var(--radius) - 2px);
+  --radius-lg: var(--radius);
+  --radius-xl: calc(var(--radius) + 4px);
+}
+
+:root {
+  color-scheme: light;
+
+  /* ── suzhe-ui Apple Skeleton Typography ─────────────────────────────── */
+  --f-text: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "PingFang SC", "Hiragino Sans GB", "Noto Sans CJK SC", "Noto Sans SC", "Microsoft YaHei", sans-serif;
+  --f-display: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Inter", "PingFang SC", "Hiragino Sans GB", "Noto Sans CJK SC", "Noto Sans SC", "Microsoft YaHei", sans-serif;
+  --f-mono: ui-monospace, "SF Mono", SFMono-Regular, "JetBrains Mono", Menlo, Consolas, monospace;
+  --f-serif: "Source Serif 4", "Noto Serif SC", "Source Han Serif SC", "Songti SC", Georgia, serif;
+
+  /* ── Three-Surface Light Palette (#FFFFFF / #F5F5F7 / #E8E8ED) ──────── */
+  --bg: #ffffff;
+  --bg-2: #f5f5f7;
+  --bg-3: #e8e8ed;
+  --bg-hover: #ebebf0;
+
+  /* Pure Grayscale Text */
+  --ink: #1d1d1f;
+  --ink-2: #6e6e73;
+  --ink-3: #86868b;
+  --ink-4: #424245;
+  --line: #d2d2d7;
+  --line-2: #e8e8ed;
+
+  /* Unique Accent Blue (#007AFF / Apple Blue) */
+  --blue: #007aff;
+  --blue-h: #0071e3;
+  --link: #0066cc;
+  --eyebrow: #b64400;
+
+  /* Semantic Status (status only, never decorative) */
+  --ok: #1d7d38;
+  --warn: #b64400;
+  --err: #d70015;
+  --ok-bg: #eaf6ed;
+  --warn-bg: #fff4e5;
+  --err-bg: #fff0f1;
+  --live-bg: rgba(0, 122, 255, 0.09);
+  --live-ink: #0058b0;
+
+  /* Radii */
+  --radius: 0.75rem;
+  --r-sm: 9px;
+  --r-md: 12px;
+  --r-lg: 18px;
+  --r-modal: 22px;
+  --pill: 980px;
+
+  /* Shadows (white cards on #F5F5F7 get soft shadow; #F5F5F7 cards on #FFFFFF get NO shadow) */
+  --sh-card: 0 1px 2px rgba(0, 0, 0, 0.04), 0 6px 18px rgba(0, 0, 0, 0.05);
+  --sh-popover: 0 12px 36px rgba(0, 0, 0, 0.12), 0 0 0 0.5px rgba(0, 0, 0, 0.08);
+  --sh-modal: 0 32px 84px rgba(0, 0, 0, 0.2), 0 0 0 0.5px rgba(0, 0, 0, 0.08);
+
+  /* Apple Easing Curves */
+  --ease: cubic-bezier(0.28, 0.11, 0.32, 1);
+  --ease-out: cubic-bezier(0, 0, 0.5, 1);
+  --spring: cubic-bezier(0.2, 0.9, 0.25, 1.02);
+  --ease-apple: cubic-bezier(0.32, 0.72, 0, 1);
+  --ease-glide: cubic-bezier(0.16, 1, 0.3, 1);
+
+  /* Semantic shadcn/Tailwind tokens */
+  --background: #ffffff;
+  --foreground: #1d1d1f;
+  --card: #ffffff;
+  --card-foreground: #1d1d1f;
+  --popover: #ffffff;
+  --popover-foreground: #1d1d1f;
+  --primary: #007aff;
+  --primary-foreground: #ffffff;
+  --secondary: #f5f5f7;
+  --secondary-foreground: #1d1d1f;
+  --muted: #f5f5f7;
+  --muted-foreground: #6e6e73;
+  --accent: #f5f5f7;
+  --accent-foreground: #1d1d1f;
+  --destructive: #d70015;
+  --destructive-foreground: #ffffff;
+  --border: #e8e8ed;
+  --input: #d2d2d7;
+  --ring: #007aff;
+}
+
+/* Disable contextual alternates globally so Inter never rewrites "5x5" into "5×5" */
+html *,
+html *::before,
+html *::after {
+  font-feature-settings: "calt" 0 !important;
+}
+
+@layer base {
+  * {
+    @apply border-border outline-ring/50;
+  }
+
+  html,
+  body,
+  #root {
+    height: 100%;
+    overflow: hidden;
+  }
+
+  html {
+    background: var(--bg-2);
+    -webkit-text-size-adjust: 100%;
+  }
+
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--ink);
+    font-family: var(--f-text);
+    font-size: 14px;
+    line-height: 1.43;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+
+  /* CJK zero letter-spacing rule */
+  html[lang^="zh"] body,
+  html[lang^="zh"] h1,
+  html[lang^="zh"] h2,
+  html[lang^="zh"] h3 {
+    letter-spacing: 0;
+  }
+
+  h1,
+  h2,
+  h3 {
+    word-break: keep-all;
+    overflow-wrap: anywhere;
+    text-wrap: balance;
+  }
+
+  ::selection {
+    background: rgba(0, 122, 255, 0.16);
+    color: var(--ink);
+  }
+
+  ::-webkit-scrollbar {
+    width: 6px;
+    height: 6px;
+  }
+  ::-webkit-scrollbar-track {
+    background: transparent;
+  }
+  ::-webkit-scrollbar-thumb {
+    background: rgba(0, 0, 0, 0.14);
+    border-radius: 999px;
+  }
+  ::-webkit-scrollbar-thumb:hover {
+    background: rgba(0, 0, 0, 0.24);
+  }
+
+  :focus-visible {
+    outline: 2px solid var(--blue);
+    outline-offset: 2px;
+  }
+
+  #root {
+    display: flex;
+    flex-direction: column;
+  }
+}
+
+.num {
+  font-variant-numeric: tabular-nums;
+}
+
+.t-soft {
+  color: var(--ink-2);
+}
+
+.node-inline-code {
+  box-shadow: inset 0 0 0 1px #e8e8ed;
+  border-radius: 4px;
+  background: #f5f5f7;
+  padding: 1px 5px;
+  font-family: var(--f-mono);
+  font-size: 0.9em;
+}
+
+/* Editorial identity tone (optional local Bearer Token unlock) */
+.editorial {
+  --ed-bg: #faf9f5;
+  --ed-surface: #f0eee6;
+  --ed-field: #ffffff;
+  --ed-ink: #1f1e1d;
+  --ed-ink-2: #5c5850;
+  --ed-ink-3: #6f6a62;
+  --ed-line: rgba(31, 30, 29, 0.15);
+  --ed-primary: #1f1e1d;
+  --ed-primary-ink: #faf9f5;
+  background: var(--ed-bg);
+  color: var(--ed-ink);
+}
+
+.editorial-display {
+  font-family: var(--f-serif);
+  font-weight: 500;
+  letter-spacing: 0;
+  line-height: 1.2;
+}
+
+/* Dynamic-island-style collapsible smooth height transition */
+.island-collapse {
+  display: grid;
+  grid-template-rows: 0fr;
+  transition: grid-template-rows 260ms var(--ease-apple);
+}
+.island-collapse[data-open="true"] {
+  grid-template-rows: 1fr;
+}
+.island-collapse > div {
+  overflow: hidden;
+}
+
+@keyframes livePulse {
+  0%,
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.42;
+    transform: scale(0.86);
+  }
+}
+
+.live-dot {
+  animation: livePulse 1.6s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}
