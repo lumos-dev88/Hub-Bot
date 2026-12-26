@@ -52,6 +52,7 @@ import {
   type MailboxMessageKind,
   type SwarmTaskRecord,
   type SwarmTaskStatus,
+  type SwarmTaskWorktreeRecord,
   type TableRowRef,
   type TaskInterruptionReason,
   type WechatBotAccount,
@@ -1462,6 +1463,7 @@ export class BotStore {
   }
 
   createSwarmTask(input: {
+    id?: string;
     workspaceId?: string;
     title: string;
     description?: string;
@@ -1475,6 +1477,7 @@ export class BotStore {
     blockedBy?: string[];
     initialStatus?: SwarmTaskStatus;
     guidedDirs?: string[];
+    worktree?: SwarmTaskWorktreeRecord;
   }): SwarmTaskRecord {
     const title = input.title.trim();
     if (!title) {
@@ -1486,7 +1489,8 @@ export class BotStore {
       this.getBot(input.creatorBotId)?.workspaceId ||
       this.defaultWorkspaceId();
     const existingAll = this.listSwarmTasks();
-    const taskId = `task-${Date.now().toString(36)}-${crypto.randomBytes(3).toString("hex")}`;
+    const taskId =
+      input.id?.trim() || `task-${Date.now().toString(36)}-${crypto.randomBytes(3).toString("hex")}`;
     const validatedBlockedBy =
       input.blockedBy && input.blockedBy.length > 0
         ? this.validateSwarmTaskBlockedBy(wsId, taskId, input.blockedBy, existingAll)
@@ -1515,6 +1519,7 @@ export class BotStore {
       ...(input.parentTaskId?.trim() ? { parentTaskId: input.parentTaskId.trim() } : {}),
       ...(validatedBlockedBy.length > 0 ? { blockedBy: validatedBlockedBy } : {}),
       ...(input.guidedDirs && input.guidedDirs.length > 0 ? { guidedDirs: input.guidedDirs } : {}),
+      ...(input.worktree ? { worktree: input.worktree } : {}),
       wakeHopsUsed: 0,
       createdAt: now,
       updatedAt: now,
@@ -1534,6 +1539,7 @@ export class BotStore {
       acceptance?: string;
       blockedBy?: string[];
       guidedDirs?: string[];
+      worktree?: SwarmTaskWorktreeRecord;
       autoRetryCount?: number;
       lastFailureReason?: TaskInterruptionReason | null;
       lastFailureMessage?: string | null;
@@ -1570,6 +1576,7 @@ export class BotStore {
       ...(patch.resultSummary !== undefined ? { resultSummary: patch.resultSummary.trim() } : {}),
       ...(patch.acceptance !== undefined ? { acceptance: patch.acceptance.trim() } : {}),
       ...(patch.guidedDirs !== undefined ? { guidedDirs: patch.guidedDirs } : {}),
+      ...(patch.worktree !== undefined ? { worktree: patch.worktree } : {}),
       ...(patch.autoRetryCount !== undefined ? { autoRetryCount: Math.max(0, patch.autoRetryCount) } : {}),
       updatedAt: new Date().toISOString(),
     };

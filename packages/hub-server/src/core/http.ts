@@ -48,6 +48,7 @@ export type ApiErrorCode =
   | "ROUTE_NOT_FOUND"
   | "CONFLICT"
   | "MERGE_CONFLICT"
+  | "HEAD_MISMATCH"
   | "HUB_LOCKED"
   | "BOT_PAUSED"
   | "TTS_NOT_CONFIGURED"
@@ -128,7 +129,7 @@ export class AppError extends Error {
   }
 
   static conflict(
-    code: "CONFLICT" | "BOT_PAUSED" | "LEASE_EVICTED" | "MERGE_CONFLICT",
+    code: "CONFLICT" | "BOT_PAUSED" | "LEASE_EVICTED" | "MERGE_CONFLICT" | "HEAD_MISMATCH",
     message: string,
     details?: unknown,
   ): AppError {

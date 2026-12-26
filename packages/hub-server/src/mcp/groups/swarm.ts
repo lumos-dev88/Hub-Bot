@@ -115,6 +115,20 @@ const CREATE_TEAM_TASK_ZOD = defineZodMcpTool({
       .describe("可选：前置依赖任务 ID 列表（同项目 DAG，存在未完成前置时新任务自动置 blocked，前置全部 completed 后自动解锁并派单唤醒）"),
     guidedDirs: z.array(z.string()).optional().describe("可选：引导聚焦的文件夹列表"),
     notifyAssignee: z.boolean().optional().describe("可选：是否同步发邮件唤醒执行人（默认 true）"),
+    isolation: z
+      .enum(["shared", "worktree"])
+      .optional()
+      .describe(
+        "可选：代码隔离模式（shared=默认共享目录；worktree=自动为本机员工创建独立 git worktree 与 bot/* 分支并置入 guidedDirs 首位；边缘员工则在派单邮件中建议对应 bot/* 分支）",
+      ),
+    branchName: z
+      .string()
+      .optional()
+      .describe("可选：worktree 隔离模式下的目标分支短名（自动规范化并补齐 bot/ 前缀）"),
+    baseBranch: z
+      .string()
+      .optional()
+      .describe("可选：worktree 隔离模式下的基准分支名（缺省取主仓默认分支，如 main）"),
   }),
 });
 
@@ -389,7 +403,7 @@ export const HUB_SWARM_MAILBOX_GROUP: BotToolGroup = {
       const parsed = CREATE_TEAM_TASK_ZOD.parseArgs(args);
       if (!parsed.ok) return parsed.error;
       try {
-        const res = ctx.manager.createTeamTask(ctx.botId, {
+        const res = await ctx.manager.createTeamTaskAsync(ctx.botId, {
           title: parsed.data.title,
           description: parsed.data.description,
           acceptance: parsed.data.acceptance,
@@ -399,6 +413,9 @@ export const HUB_SWARM_MAILBOX_GROUP: BotToolGroup = {
           blockedBy: parsed.data.blockedBy,
           guidedDirs: cleanDirList(parsed.data.guidedDirs),
           notifyAssignee: parsed.data.notifyAssignee ?? true,
+          isolation: parsed.data.isolation,
+          branchName: parsed.data.branchName,
+          baseBranch: parsed.data.baseBranch,
         });
         return { content: [{ type: "text", text: JSON.stringify(res, null, 2) }] };
       } catch (err) {

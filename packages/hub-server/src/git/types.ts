@@ -39,6 +39,8 @@ export interface InternalGitDiffResult {
   name: string;
   base: string;
   head: string;
+  baseCommit?: string;
+  headCommit?: string;
   files: InternalGitDiffFile[];
   diff: string;
   truncated: boolean;
@@ -61,10 +63,16 @@ export interface InternalGitMergeInput {
   name: string;
   sourceBranch: string;
   targetBranch?: string;
+  expectedHeadSha?: string;
   strategy?: InternalGitMergeStrategy;
   commitMessage?: string;
   deleteSourceBranch?: boolean;
   syncBackToLocalDir?: string;
+}
+
+export interface InternalGitWorktreeCleanupWarning {
+  taskId: string;
+  reason: string;
 }
 
 export interface InternalGitMergeResult {
@@ -79,6 +87,30 @@ export interface InternalGitMergeResult {
   deletedSourceBranch: boolean;
   localSyncStatus: InternalGitLocalSyncStatus;
   localSyncMessage?: string;
+  cleanedWorktreeTaskIds?: string[];
+  worktreeCleanupWarnings?: InternalGitWorktreeCleanupWarning[];
+}
+
+export interface GitWorktreeView {
+  taskId: string;
+  title: string;
+  taskStatus: string;
+  assigneeBotId: string;
+  assigneeBotName: string;
+  repoName: string;
+  branch: string;
+  baseBranch: string;
+  baseCommit: string;
+  pushedCommit?: string;
+  mergedCommit?: string;
+  status: "active" | "merged" | "cleaned";
+  worktreePath: string;
+  exists: boolean;
+  dirtyCount: number;
+  aheadCount: number;
+  createdAt: string;
+  pushedAt?: string;
+  cleanedAt?: string;
 }
 
 export interface GitReceivePackRefUpdate {

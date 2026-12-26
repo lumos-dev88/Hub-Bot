@@ -35,6 +35,7 @@ const SyncWorkspaceGitBodySchema = z.object({
 const MergeGitBranchBodySchema = z.object({
   sourceBranch: requiredTrimmedString("缺少待合入分支 sourceBranch"),
   targetBranch: nullishToUndefined(z.string({ error: "字段 targetBranch 必须是字符串" })),
+  expectedHeadSha: nullishToUndefined(z.string({ error: "字段 expectedHeadSha 必须是字符串" })),
   strategy: nullishToUndefined(
     z.enum(["merge", "squash", "ff-only"], {
       error: "字段 strategy 必须是 merge、squash 或 ff-only",
@@ -51,7 +52,10 @@ export async function handleGitManagementRoutes(
   manager: BotRuntimeManager = getBotManager(),
   requestId: string = resolveRequestId(req),
 ): Promise<Response | null> {
-  if (routePath !== "/git/repos" && !routePath.startsWith("/git/repos/")) {
+  const isRepoRoute = routePath === "/git/repos" || routePath.startsWith("/git/repos/");
+  const isWorktreeRoute =
+    routePath === "/git/worktrees" || routePath.startsWith("/git/worktrees/");
+  if (!isRepoRoute && !isWorktreeRoute) {
     return null;
   }
 
@@ -59,6 +63,25 @@ export async function handleGitManagementRoutes(
   const url = new URL(req.url);
 
   try {
+    // GET /api/git/worktrees?workspaceId= (pure read-only, zero disk writes)
+    if (method === "GET" && routePath === "/git/worktrees") {
+      const workspaceId = url.searchParams.get("workspaceId")?.trim() || undefined;
+      const result = await manager.listGitWorktrees(workspaceId);
+      return apiOk(requestId, result);
+    }
+
+    // DELETE /api/git/worktrees/:taskId?force=true|false
+    const worktreeItemMatch = /^\/git\/worktrees\/([^/]+)$/.exec(routePath);
+    if (worktreeItemMatch && method === "DELETE") {
+      if (manager.isHubLocked()) {
+        throw AppError.locked("Hub 当前处于紧急锁定状态，禁止清理隔离 worktree");
+      }
+      const taskId = decodeURIComponent(worktreeItemMatch[1]!);
+      const force = url.searchParams.get("force")?.trim().toLowerCase() === "true";
+      const result = await manager.cleanupTaskWorktree(taskId, { force });
+      return apiOk(requestId, result);
+    }
+
     // GET /api/git/repos?workspaceId=
     if (method === "GET" && routePath === "/git/repos") {
       const workspaceId = url.searchParams.get("workspaceId")?.trim() || undefined;
@@ -187,12 +210,30 @@ export async function handleGitManagementRoutes(
         name: repo,
         sourceBranch: body.sourceBranch,
         targetBranch: body.targetBranch,
+        expectedHeadSha: body.expectedHeadSha,
         strategy: body.strategy,
         commitMessage: body.commitMessage,
         deleteSourceBranch: body.deleteSourceBranch,
         syncBackToLocalDir,
       });
-      return apiOk(requestId, result);
+
+      const reconciliation = await manager.reconcileWorktreesAfterMerge({
+        workspaceId,
+        repoName: result.name,
+        sourceBranch: result.sourceBranch,
+        sourceCommit: result.sourceCommit,
+        mergedCommit: result.mergedCommit,
+      });
+
+      return apiOk(requestId, {
+        ...result,
+        ...(reconciliation.cleanedWorktreeTaskIds.length > 0
+          ? { cleanedWorktreeTaskIds: reconciliation.cleanedWorktreeTaskIds }
+          : {}),
+        ...(reconciliation.worktreeCleanupWarnings.length > 0
+          ? { worktreeCleanupWarnings: reconciliation.worktreeCleanupWarnings }
+          : {}),
+      });
     }
 
     // DELETE /api/git/repos/:workspaceId/:repo/branch?name=bot/...

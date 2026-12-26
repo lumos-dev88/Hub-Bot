@@ -59,10 +59,22 @@ import { QuietHoursStore } from "./quiet-hours.js";
 import { ProjectTableStore } from "./project-tables.js";
 import {
   InternalGitStore,
+  normalizeEdgePushBranch,
   normalizeGitRepoNameFromDir,
   resolveGitTopLevel,
 } from "../git/store.js";
-import type { InternalGitRepoInfo } from "../git/types.js";
+import type {
+  GitWorktreeView,
+  InternalGitRepoInfo,
+  InternalGitWorktreeCleanupWarning,
+} from "../git/types.js";
+import {
+  cleanupLocalTaskWorktree,
+  createLocalTaskWorktree,
+  inspectLocalWorktreeStatus,
+  pushLocalTaskWorktree,
+  type PushLocalTaskWorktreeResult,
+} from "../git/worktree.js";
 import {
   McpGatewayManager,
   type McpGatewayFetchLike,
@@ -187,8 +199,10 @@ import type {
   ProjectTableSchema,
   PromptResult,
   ScheduledTimerRecord,
+  SwarmTaskIsolationMode,
   SwarmTaskRecord,
   SwarmTaskStatus,
+  SwarmTaskWorktreeRecord,
   TableRowRef,
   TaskInterruptionReason,
   WorkspaceAnnouncementRecord,
@@ -302,6 +316,9 @@ export interface CreateTeamTaskInput {
   blockedBy?: string[];
   guidedDirs?: string[];
   notifyAssignee?: boolean;
+  isolation?: SwarmTaskIsolationMode;
+  branchName?: string;
+  baseBranch?: string;
 }
 
 export type {
@@ -4553,6 +4570,446 @@ export class BotRuntimeManager {
     return { task, ...(mailResult ? { mailResult } : {}) };
   }
 
+  async createTeamTaskAsync(
+    callerBotId: string,
+    input: CreateTeamTaskInput,
+  ): Promise<{ task: SwarmTaskRecord; mailResult?: SendMailboxResult }> {
+    if (input.isolation !== "worktree") {
+      return this.createTeamTask(callerBotId, input);
+    }
+
+    if (this.isHubLockedFn()) {
+      throw AppError.locked("Hub 当前处于紧急锁定状态，禁止派发蜂群任务");
+    }
+
+    let creatorName = "管理员";
+    let callerWorkspaceId = input.workspaceId?.trim() || undefined;
+    let callerBot: BotRecord | null = null;
+    if (callerBotId !== "human") {
+      callerBot = this.store.getBot(callerBotId);
+      if (!callerBot) throw AppError.notFound("BOT_NOT_FOUND", `发起方 Bot 不存在: ${callerBotId}`);
+      if (callerBot.tier === "worker") {
+        throw AppError.forbidden(
+          "专职员工（worker）不能向下创建派单任务，请通过 send_message 向直属负责人请求协调",
+        );
+      }
+      callerWorkspaceId = callerBot.workspaceId;
+      creatorName = callerBot.name;
+    }
+
+    const assignee = callerWorkspaceId
+      ? this.resolveBotInWorkspaceOrThrow(input.assignee, callerWorkspaceId, "任务接收方 Bot")
+      : this.store.findBotByIdOrName(input.assignee);
+    if (!assignee) {
+      throw AppError.notFound("BOT_NOT_FOUND", `未找到任务接收方 Bot: ${input.assignee}`);
+    }
+    if (callerBot && callerBot.tier === "lead" && assignee.id !== callerBot.id && assignee.reportsTo !== callerBot.id) {
+      throw AppError.forbidden(
+        `负责人「${callerBot.name}」仅可向本组直属员工派单（目标「${assignee.name}」不在你的汇报线下，请发信联系对方负责人或上报领导人）`,
+      );
+    }
+
+    let validatedTableRef: TableRowRef | undefined;
+    if (input.tableRef) {
+      const { row } = this.tables.getRow(
+        assignee.workspaceId,
+        input.tableRef.tableId,
+        input.tableRef.rowId,
+      );
+      validatedTableRef = {
+        tableId: row.tableId,
+        rowId: row.id,
+        code: row.code,
+      };
+    }
+
+    const blockedBy = [...new Set((input.blockedBy ?? []).map((id) => id.trim()).filter(Boolean))];
+    const hasIncompleteDeps =
+      blockedBy.length > 0 &&
+      blockedBy.some((depId) => {
+        const dep = this.store.getSwarmTask(depId, assignee.workspaceId);
+        return !dep || dep.status !== "completed";
+      });
+
+    const rawGuidedDirs = (input.guidedDirs ?? []).map((d) => d.trim()).filter(Boolean);
+    const taskId = `task-${Date.now().toString(36)}-${crypto.randomBytes(3).toString("hex")}`;
+
+    let worktreeRecord: SwarmTaskWorktreeRecord | undefined;
+    let effectiveGuidedDirs = rawGuidedDirs;
+    let edgeSuggestedBranch: string | undefined;
+
+    if (assignee.executionHost?.kind === "edge") {
+      edgeSuggestedBranch = normalizeEdgePushBranch(
+        input.branchName?.trim() || taskId,
+        assignee.executionHost.remoteBotId,
+      );
+    } else {
+      let localRepoCandidate: string | undefined;
+      let repoName: string | undefined;
+      let defaultBaseBranch = input.baseBranch?.trim() || undefined;
+
+      try {
+        const source = await this.resolveWorkspaceGitSource(assignee.workspaceId, {
+          branch: defaultBaseBranch,
+        });
+        if (source.mode === "internal") {
+          repoName = source.repoName;
+          if (source.localDir) {
+            localRepoCandidate = source.localDir;
+          }
+          if (!defaultBaseBranch && source.defaultBranch) {
+            defaultBaseBranch = source.defaultBranch;
+          }
+        }
+      } catch {
+        // Fallback to assignee / guidedDirs git top-level below
+      }
+
+      if (!localRepoCandidate) {
+        const fallbackDirs = [
+          ...rawGuidedDirs,
+          ...this.store.getSelectedDirs(assignee.id),
+          ...(assignee.frameworkConfig.workingDir ? [assignee.frameworkConfig.workingDir] : []),
+        ];
+        for (const dir of fallbackDirs) {
+          const top = await resolveGitTopLevel(dir);
+          if (top) {
+            localRepoCandidate = top;
+            break;
+          }
+        }
+      }
+
+      if (!localRepoCandidate) {
+        throw AppError.badRequest(
+          "当前项目未定位到有效的本机 Git 仓库目录，无法以 worktree 隔离模式创建任务",
+          "VALIDATION_ERROR",
+          { field: "isolation" },
+        );
+      }
+
+      worktreeRecord = await createLocalTaskWorktree({
+        hubDir: this.store.hubDir,
+        workspaceId: assignee.workspaceId,
+        repoRoot: localRepoCandidate,
+        repoName,
+        taskId,
+        assigneeBotId: assignee.id,
+        branchName: input.branchName,
+        baseBranch: defaultBaseBranch,
+      });
+
+      const realRepoRoot = (() => {
+        try {
+          return fs.realpathSync(path.resolve(worktreeRecord.repoRoot));
+        } catch {
+          return path.resolve(worktreeRecord.repoRoot);
+        }
+      })();
+      const isInsideSharedRepo = (dir: string): boolean => {
+        let resolved: string;
+        try {
+          resolved = fs.realpathSync(path.resolve(dir));
+        } catch {
+          resolved = path.resolve(dir);
+        }
+        return resolved === realRepoRoot || resolved.startsWith(`${realRepoRoot}${path.sep}`);
+      };
+      const nonSharedDirs = rawGuidedDirs.filter(
+        (d) =>
+          !isInsideSharedRepo(d) &&
+          path.resolve(d) !== path.resolve(worktreeRecord!.worktreePath),
+      );
+      effectiveGuidedDirs = [worktreeRecord.worktreePath, ...nonSharedDirs];
+    }
+
+    let task: SwarmTaskRecord;
+    try {
+      task = this.store.createSwarmTask({
+        id: taskId,
+        workspaceId: assignee.workspaceId,
+        title: input.title,
+        description: input.description,
+        acceptance: input.acceptance,
+        ...(validatedTableRef ? { tableRef: validatedTableRef } : {}),
+        creatorBotId: callerBotId,
+        creatorBotName: creatorName,
+        assigneeBotId: assignee.id,
+        assigneeBotName: assignee.name,
+        parentTaskId: input.parentTaskId,
+        ...(blockedBy.length > 0 ? { blockedBy } : {}),
+        initialStatus: hasIncompleteDeps ? "blocked" : "pending",
+        guidedDirs: effectiveGuidedDirs,
+        ...(worktreeRecord ? { worktree: worktreeRecord } : {}),
+      });
+    } catch (err) {
+      if (worktreeRecord) {
+        await cleanupLocalTaskWorktree({
+          hubDir: this.store.hubDir,
+          workspaceId: assignee.workspaceId,
+          worktree: worktreeRecord,
+          force: true,
+          deleteLocalBranch: true,
+        }).catch(() => {});
+      }
+      throw err;
+    }
+
+    if (callerBotId !== "human" && input.parentTaskId?.trim()) {
+      this.slots.get(callerBotId)?.activeTurn?.delegatedParentTaskIds.add(input.parentTaskId.trim());
+    }
+
+    let mailResult: SendMailboxResult | undefined;
+    if (!hasIncompleteDeps && input.notifyAssignee !== false && assignee.id !== callerBotId) {
+      const isolationGuidance = worktreeRecord
+        ? [
+            "【隔离 Worktree 开发规范】",
+            `- 专属工作树路径: ${worktreeRecord.worktreePath}（严禁修改共享主仓 ${worktreeRecord.repoRoot}）`,
+            `- 隔离分支: ${worktreeRecord.branch}（基线 ${worktreeRecord.baseBranch}@${worktreeRecord.baseCommit.slice(0, 8)}）`,
+            `- 完工提审步骤: 在专属工作树完成验证后，调用 push_workspace_branch({ taskId: "${task.id}", commitMessage: "..." }) 推送分支至中心内部裸仓，随后调用 update_task_status({ taskId: "${task.id}", status: "review", resultSummary: "..." }) 并通过 send_message 向派单人汇报分支与验证结论。`,
+          ].join("\n")
+        : edgeSuggestedBranch
+          ? [
+              "【边缘分支隔离建议】",
+              `- 建议任务分支: ${edgeSuggestedBranch}`,
+              `- 同步与提审步骤: 先调用 sync_workspace_repo({ checkoutBranch: "${edgeSuggestedBranch}" }) 切出隔离分支开发，完工后调用 push_workspace_branch({ branch: "${edgeSuggestedBranch}", commitMessage: "..." }) 推送至中心内部裸仓并提审。`,
+            ].join("\n")
+          : "";
+
+      const bodyLines = [
+        `任务单 ID: ${task.id}`,
+        `任务标题: ${task.title}`,
+        ...(isolationGuidance ? [isolationGuidance] : []),
+        ...(task.description ? [`任务说明:\n${task.description}`] : []),
+        ...(task.acceptance ? [`验收标准:\n${task.acceptance}`] : []),
+      ];
+      mailResult = this.sendMailboxMessage({
+        fromBotId: callerBotId,
+        to: assignee.id,
+        kind: "assign",
+        subject: `[任务派单 ${task.id}] ${task.title}`,
+        body: bodyLines.join("\n\n"),
+        taskId: task.id,
+        guidedDirs: effectiveGuidedDirs,
+      });
+    }
+
+    return { task, ...(mailResult ? { mailResult } : {}) };
+  }
+
+  async listGitWorktrees(
+    workspaceId?: string,
+  ): Promise<{ workspaceId: string; worktrees: GitWorktreeView[] }> {
+    const targetWsId = workspaceId?.trim() || this.store.defaultWorkspaceId();
+    this.store.resolveWorkspaceOrThrow(targetWsId);
+    const tasks = this.store.listSwarmTasks({ workspaceId: targetWsId });
+    const withWorktree = tasks.filter((t) => Boolean(t.worktree));
+
+    const views = await Promise.all(
+      withWorktree.map(async (task): Promise<GitWorktreeView> => {
+        const wt = task.worktree!;
+        const status = await inspectLocalWorktreeStatus(wt);
+        return {
+          taskId: task.id,
+          title: task.title,
+          taskStatus: task.status,
+          assigneeBotId: task.assigneeBotId,
+          assigneeBotName: task.assigneeBotName,
+          repoName: wt.repoName,
+          branch: wt.branch,
+          baseBranch: wt.baseBranch,
+          baseCommit: wt.baseCommit,
+          ...(wt.pushedCommit ? { pushedCommit: wt.pushedCommit } : {}),
+          ...(wt.mergedCommit ? { mergedCommit: wt.mergedCommit } : {}),
+          status: wt.status,
+          worktreePath: wt.worktreePath,
+          exists: status.exists,
+          dirtyCount: status.dirtyCount,
+          aheadCount: status.aheadCount,
+          createdAt: wt.createdAt,
+          ...(wt.pushedAt ? { pushedAt: wt.pushedAt } : {}),
+          ...(wt.cleanedAt ? { cleanedAt: wt.cleanedAt } : {}),
+        };
+      }),
+    );
+
+    return { workspaceId: targetWsId, worktrees: views };
+  }
+
+  async cleanupTaskWorktree(
+    taskId: string,
+    opts?: { force?: boolean; deleteLocalBranch?: boolean; acceptedHeadCommit?: string },
+  ): Promise<{ cleaned: true; taskId: string; branch: string; deletedLocalBranch: boolean }> {
+    const task = this.store.getSwarmTask(taskId);
+    if (!task) {
+      throw AppError.notFound("TASK_NOT_FOUND", `蜂群任务不存在: ${taskId}`);
+    }
+    if (!task.worktree) {
+      throw AppError.badRequest(`任务 ${task.id} 未关联本机隔离 worktree`, "VALIDATION_ERROR", {
+        field: "taskId",
+      });
+    }
+
+    const res = await cleanupLocalTaskWorktree({
+      hubDir: this.store.hubDir,
+      workspaceId: task.workspaceId,
+      worktree: task.worktree,
+      gitRepos: this.gitRepos,
+      force: opts?.force,
+      deleteLocalBranch: opts?.deleteLocalBranch,
+      isBotBusy: () => this.hasActiveTurn(task.assigneeBotId),
+      acceptedHeadCommit: opts?.acceptedHeadCommit,
+    });
+
+    this.store.updateSwarmTask(
+      task.id,
+      {
+        worktree: {
+          ...task.worktree,
+          status: "cleaned",
+          cleanedAt: new Date().toISOString(),
+        },
+      },
+      task.workspaceId,
+    );
+
+    return {
+      cleaned: true,
+      taskId: task.id,
+      branch: task.worktree.branch,
+      deletedLocalBranch: res.deletedLocalBranch,
+    };
+  }
+
+  async reconcileWorktreesAfterMerge(input: {
+    workspaceId: string;
+    repoName: string;
+    sourceBranch: string;
+    sourceCommit: string;
+    mergedCommit: string;
+  }): Promise<{
+    cleanedWorktreeTaskIds: string[];
+    worktreeCleanupWarnings: InternalGitWorktreeCleanupWarning[];
+  }> {
+    const cleanedWorktreeTaskIds: string[] = [];
+    const worktreeCleanupWarnings: InternalGitWorktreeCleanupWarning[] = [];
+
+    const tasks = this.store.listSwarmTasks({ workspaceId: input.workspaceId });
+    const matching = tasks.filter(
+      (t) =>
+        t.worktree?.status === "active" &&
+        t.worktree.branch === input.sourceBranch &&
+        (!t.worktree.repoName || t.worktree.repoName === input.repoName),
+    );
+
+    for (const task of matching) {
+      const wt = task.worktree!;
+      this.store.updateSwarmTask(
+        task.id,
+        {
+          worktree: {
+            ...wt,
+            status: "merged",
+            mergedCommit: input.mergedCommit,
+          },
+        },
+        task.workspaceId,
+      );
+
+      try {
+        await this.cleanupTaskWorktree(task.id, {
+          force: false,
+          deleteLocalBranch: true,
+          acceptedHeadCommit: input.sourceCommit,
+        });
+        cleanedWorktreeTaskIds.push(task.id);
+      } catch (err) {
+        worktreeCleanupWarnings.push({
+          taskId: task.id,
+          reason: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+
+    return { cleanedWorktreeTaskIds, worktreeCleanupWarnings };
+  }
+
+  async pushLocalWorktreeBranchForBot(
+    botId: string,
+    opts?: { taskId?: string; commitMessage?: string },
+  ): Promise<PushLocalTaskWorktreeResult> {
+    const self = this.store.getBot(botId);
+    if (!self) {
+      throw AppError.notFound("BOT_NOT_FOUND", `员工 Bot 不存在: ${botId}`);
+    }
+
+    let task: SwarmTaskRecord | null = null;
+    if (opts?.taskId?.trim()) {
+      task = this.store.getSwarmTask(opts.taskId.trim(), self.workspaceId);
+      if (!task) {
+        throw AppError.notFound("TASK_NOT_FOUND", `任务不存在: ${opts.taskId.trim()}`);
+      }
+      if (task.assigneeBotId !== botId) {
+        throw AppError.forbidden(
+          `越权操作：任务 ${task.id} 归属于「${task.assigneeBotName}」，仅执行人本人可推送该隔离 worktree`,
+        );
+      }
+      if (!task.worktree || task.worktree.status !== "active") {
+        throw AppError.badRequest(
+          `任务 ${task.id} 当前不存在活跃的本机隔离 worktree（状态: ${task.worktree?.status ?? "无"}）`,
+          "VALIDATION_ERROR",
+          { field: "taskId" },
+        );
+      }
+    } else {
+      const candidates = this.store
+        .listSwarmTasks({ workspaceId: self.workspaceId, assigneeBotId: botId })
+        .filter((t) => t.worktree?.status === "active");
+      if (candidates.length === 0) {
+        throw AppError.forbidden(
+          "当前本机员工没有活跃的隔离 worktree 任务，无法调用 push_workspace_branch",
+        );
+      }
+      if (candidates.length > 1) {
+        const listText = candidates
+          .map((c) => `${c.id} (${c.worktree?.branch ?? "unknown"})`)
+          .join("、");
+        throw AppError.badRequest(
+          `当前员工同时拥有 ${candidates.length} 个活跃隔离 worktree 任务，请显式传入 taskId：${listText}`,
+          "VALIDATION_ERROR",
+          { field: "taskId", candidateTaskIds: candidates.map((c) => c.id) },
+        );
+      }
+      task = candidates[0]!;
+    }
+
+    const result = await pushLocalTaskWorktree({
+      hubDir: this.store.hubDir,
+      workspaceId: task.workspaceId,
+      taskId: task.id,
+      taskTitle: task.title,
+      worktree: task.worktree!,
+      gitRepos: this.gitRepos,
+      commitMessage: opts?.commitMessage,
+    });
+
+    if (result.pushed && result.commitHash) {
+      this.store.updateSwarmTask(
+        task.id,
+        {
+          worktree: {
+            ...task.worktree!,
+            pushedCommit: result.commitHash,
+            pushedAt: new Date().toISOString(),
+          },
+        },
+        task.workspaceId,
+      );
+    }
+
+    return result;
+  }
+
   updateTeamTask(
     taskId: string,
     patch: {
@@ -4587,10 +5044,19 @@ export class BotRuntimeManager {
 
         if (!this.shuttingDown && !this.isHubLockedFn()) {
           try {
+            const wtNotice = unlocked.worktree
+              ? [
+                  "【隔离 Worktree 开发规范】",
+                  `- 专属工作树路径: ${unlocked.worktree.worktreePath}（严禁修改共享主仓 ${unlocked.worktree.repoRoot}）`,
+                  `- 隔离分支: ${unlocked.worktree.branch}（基线 ${unlocked.worktree.baseBranch}@${unlocked.worktree.baseCommit.slice(0, 8)}）`,
+                  `- 完工后请调用 push_workspace_branch({ taskId: "${unlocked.id}", commitMessage: "..." }) 推送分支并提审。`,
+                ].join("\n")
+              : "";
             const bodyLines = [
               `任务单 ID: ${unlocked.id}`,
               `任务标题: ${unlocked.title}`,
               `前置依赖已全部完成（触发解锁任务: ${updated.id}），请开始执行：`,
+              ...(wtNotice ? [wtNotice] : []),
               ...(unlocked.description ? [`任务说明:\n${unlocked.description}`] : []),
               ...(unlocked.acceptance ? [`验收标准:\n${unlocked.acceptance}`] : []),
             ];

@@ -6,12 +6,19 @@
  * on single-host setups and zero regression on existing tool-group contracts.
  */
 
+import fs from "node:fs";
+import path from "node:path";
 import { isLocked } from "../../core/config.js";
 import { AppError } from "../../core/http.js";
 import { redactSensitiveText } from "../../core/logger.js";
 import { defineZodMcpTool, requiredTrimmedString, z } from "../../core/schema.js";
 import { normalizeEdgePushBranch } from "../../git/store.js";
-import { MCP_LOCKED_ERROR_TEXT, type BotMcpToolDefinition, type BotToolGroup } from "../types.js";
+import {
+  MCP_LOCKED_ERROR_TEXT,
+  type BotMcpToolDefinition,
+  type BotToolContext,
+  type BotToolGroup,
+} from "../types.js";
 
 const NODE_REVIEW_RPC_TIMEOUT_MS = 15_000;
 const NODE_GIT_RPC_TIMEOUT_MS = 60_000;
@@ -77,12 +84,16 @@ const SYNC_WORKSPACE_REPO_ZOD = defineZodMcpTool({
 const PUSH_WORKSPACE_BRANCH_ZOD = defineZodMcpTool({
   name: "push_workspace_branch",
   description:
-    "【边缘员工专属】将本机边缘工作区改动自动提交并免凭证推送至中心内部安全裸仓的 bot/* 分支（默认远端名 hub-internal，自动补齐 bot/ 前缀，缺省 bot/<remoteBotId>），便于中心团队直接 diff 审查。",
+    "【边缘员工 / 本机隔离 worktree 员工】将当前隔离工作区改动自动提交（自动跳过敏感文件）并免凭证推送至中心内部安全裸仓的 bot/* 分支，便于中心 L1 直接 diff 审查与串行合流。",
   schema: z.object({
-    branch: z.string().optional().describe("可选：推送分支名（未带 bot/ 前缀将自动补齐为 bot/<branch>，缺省 bot/<remoteBotId>）"),
+    taskId: z
+      .string()
+      .optional()
+      .describe("可选（本机隔离 worktree 员工使用）：指定推送的蜂群任务单 ID；仅有一条活跃隔离任务时可省略"),
+    branch: z.string().optional().describe("可选（边缘员工使用）：推送分支名（未带 bot/ 前缀将自动补齐为 bot/<branch>，缺省 bot/<remoteBotId>）"),
     commitMessage: z.string().optional().describe("可选：本次自动提交的说明文字"),
-    remoteName: z.string().optional().describe("可选：远端名称（默认 hub-internal，不覆写用户原 origin）"),
-    repoName: z.string().optional().describe("可选：显式指定中心内部裸仓名称"),
+    remoteName: z.string().optional().describe("可选（边缘员工使用）：远端名称（默认 hub-internal，不覆写用户原 origin）"),
+    repoName: z.string().optional().describe("可选（边缘员工使用）：显式指定中心内部裸仓名称"),
   }),
 });
 
@@ -101,11 +112,15 @@ const GIT_REVIEW_BRANCH_ZOD = defineZodMcpTool({
 const GIT_MERGE_BRANCH_ZOD = defineZodMcpTool({
   name: "git_merge_branch",
   description:
-    "【仅本机 L1 领导人】在中心内部裸仓中串行将 bot/* 分支合入目标主分支（支持 merge / squash / ff-only）；合流前自动对齐本地主仓基线，合流后默认删除源分支并在本地主仓干净时安全 fast-forward 回写，发生冲突时绝不污染裸仓并返回结构化冲突文件清单。",
+    "【仅本机 L1 领导人】在中心内部裸仓中串行将 bot/* 分支合入目标主分支（支持 merge / squash / ff-only 及 expectedHeadSha 防漂移围栏）；合流前自动对齐本地主仓基线，合流后默认删除源分支、自动清理干净空闲的隔离 worktree 并在本地主仓干净时安全 fast-forward 回写，发生冲突或头指针变化时绝不污染裸仓并返回结构化错误详情。",
   schema: z.object({
     repoName: z.string().optional().describe("可选：显式指定中心内部裸仓名称（缺省自动定位当前项目仓库）"),
     sourceBranch: requiredTrimmedString("sourceBranch").describe("待合入的 bot/* 分支名"),
     targetBranch: z.string().optional().describe("可选：目标主分支名（缺省为裸仓默认分支，通常为 main）"),
+    expectedHeadSha: z
+      .string()
+      .optional()
+      .describe("可选：审阅时锁定的源分支 headCommit（7..40 位十六进制 SHA），若合流时远端头指针已漂移则返回 409 HEAD_MISMATCH 拒绝误合"),
     strategy: z
       .enum(["merge", "squash", "ff-only"])
       .optional()
@@ -144,21 +159,67 @@ function formatRpcError(err: unknown): { isError: true; content: Array<{ type: s
   };
 }
 
+function hasInternalGitRepoInWorkspace(ctx: BotToolContext, workspaceId: string | undefined): boolean {
+  if (!workspaceId) return false;
+  const wsDir = path.join(ctx.manager.gitRepos.gitRoot, workspaceId);
+  try {
+    if (!fs.existsSync(wsDir)) return false;
+    const entries = fs.readdirSync(wsDir, { withFileTypes: true });
+    return entries.some((entry) => entry.isDirectory() && entry.name.endsWith(".git"));
+  } catch {
+    return false;
+  }
+}
+
+function hasWorktreeTasksInWorkspace(ctx: BotToolContext, workspaceId: string | undefined): boolean {
+  if (!workspaceId) return false;
+  return ctx.manager.store
+    .listSwarmTasks({ workspaceId })
+    .some((task) => Boolean(task.worktree));
+}
+
+function hasActiveWorktreeTaskForBot(
+  ctx: BotToolContext,
+  workspaceId: string | undefined,
+  botId: string,
+): boolean {
+  if (!workspaceId) return false;
+  return ctx.manager.store
+    .listSwarmTasks({ workspaceId, assigneeBotId: botId })
+    .some((task) => task.worktree?.status === "active");
+}
+
 export const HUB_NODES_REVIEW_GROUP: BotToolGroup = {
   id: "hub-nodes",
   label: "边缘节点代码审查与 Git 同步",
-  isEnabled: (ctx) => ctx.manager.edgeNodes.listNodes().length > 0,
+  isEnabled: (ctx) => {
+    if (ctx.manager.edgeNodes.listNodes().length > 0) return true;
+    const self = ctx.manager.store.getBot(ctx.botId);
+    return (
+      hasWorktreeTasksInWorkspace(ctx, self?.workspaceId) ||
+      hasInternalGitRepoInWorkspace(ctx, self?.workspaceId)
+    );
+  },
   listTools: (ctx) => {
-    const tools: BotMcpToolDefinition[] = [
-      NODE_INSPECT_CHANGES_TOOL,
-      NODE_READ_FILE_TOOL,
-      NODE_GREP_FILES_TOOL,
-    ];
+    const hasEdgeNodes = ctx.manager.edgeNodes.listNodes().length > 0;
+    const tools: BotMcpToolDefinition[] = hasEdgeNodes
+      ? [NODE_INSPECT_CHANGES_TOOL, NODE_READ_FILE_TOOL, NODE_GREP_FILES_TOOL]
+      : [];
     const self = ctx.manager.store.getBot(ctx.botId);
     if (self?.executionHost?.kind === "edge") {
       tools.push(SYNC_WORKSPACE_REPO_TOOL, PUSH_WORKSPACE_BRANCH_TOOL);
-    } else if (self?.tier === "leader") {
-      tools.push(GIT_REVIEW_BRANCH_TOOL, GIT_MERGE_BRANCH_TOOL);
+    } else if (self) {
+      if (hasActiveWorktreeTaskForBot(ctx, self.workspaceId, self.id)) {
+        tools.push(PUSH_WORKSPACE_BRANCH_TOOL);
+      }
+      if (
+        self.tier === "leader" &&
+        (hasEdgeNodes ||
+          hasWorktreeTasksInWorkspace(ctx, self.workspaceId) ||
+          hasInternalGitRepoInWorkspace(ctx, self.workspaceId))
+      ) {
+        tools.push(GIT_REVIEW_BRANCH_TOOL, GIT_MERGE_BRANCH_TOOL);
+      }
     }
     return tools;
   },
@@ -285,15 +346,42 @@ export const HUB_NODES_REVIEW_GROUP: BotToolGroup = {
           name: source.repoName,
           sourceBranch: parsed.data.sourceBranch,
           targetBranch: parsed.data.targetBranch,
+          expectedHeadSha: parsed.data.expectedHeadSha,
           strategy: parsed.data.strategy,
           commitMessage: parsed.data.commitMessage,
           deleteSourceBranch: parsed.data.deleteSourceBranch,
           syncBackToLocalDir,
         });
 
-        return { content: [{ type: "text", text: formatSafeJsonResult(result) }] };
+        const reconciliation = await ctx.manager.reconcileWorktreesAfterMerge({
+          workspaceId: source.workspaceId,
+          repoName: result.name,
+          sourceBranch: result.sourceBranch,
+          sourceCommit: result.sourceCommit,
+          mergedCommit: result.mergedCommit,
+        });
+
+        return {
+          content: [
+            {
+              type: "text",
+              text: formatSafeJsonResult({
+                ...result,
+                ...(reconciliation.cleanedWorktreeTaskIds.length > 0
+                  ? { cleanedWorktreeTaskIds: reconciliation.cleanedWorktreeTaskIds }
+                  : {}),
+                ...(reconciliation.worktreeCleanupWarnings.length > 0
+                  ? { worktreeCleanupWarnings: reconciliation.worktreeCleanupWarnings }
+                  : {}),
+              }),
+            },
+          ],
+        };
       } catch (err) {
-        if (err instanceof AppError && err.code === "MERGE_CONFLICT") {
+        if (
+          err instanceof AppError &&
+          (err.code === "MERGE_CONFLICT" || err.code === "HEAD_MISMATCH")
+        ) {
           return {
             isError: true,
             content: [
@@ -452,11 +540,37 @@ export const HUB_NODES_REVIEW_GROUP: BotToolGroup = {
       if (!parsed.ok) return parsed.error;
 
       const self = ctx.manager.store.getBot(ctx.botId);
-      if (!self || self.executionHost?.kind !== "edge") {
+      if (!self) {
         return {
           isError: true,
-          content: [{ type: "text", text: "推送分支失败: [403 FORBIDDEN] 仅边缘设备员工可调用 push_workspace_branch" }],
+          content: [{ type: "text", text: "推送分支失败: [403 FORBIDDEN] 当前员工不存在" }],
         };
+      }
+
+      // Local bot with active isolated worktree task
+      if (self.executionHost?.kind !== "edge") {
+        try {
+          const pushRes = await ctx.manager.pushLocalWorktreeBranchForBot(ctx.botId, {
+            taskId: parsed.data.taskId,
+            commitMessage: parsed.data.commitMessage,
+          });
+          return {
+            content: [{ type: "text", text: formatSafeJsonResult(pushRes) }],
+          };
+        } catch (err) {
+          if (err instanceof AppError) {
+            return {
+              isError: true,
+              content: [
+                {
+                  type: "text",
+                  text: `推送分支失败: [${err.status} ${err.code}] ${redactSensitiveText(err.message, 400)}`,
+                },
+              ],
+            };
+          }
+          return formatRpcError(err);
+        }
       }
 
       const { nodeId, remoteBotId } = self.executionHost;

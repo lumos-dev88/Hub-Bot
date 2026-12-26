@@ -31,6 +31,7 @@ import type {
   ProjectTableSchema,
   SwarmTaskRecord,
   SwarmTaskStatus,
+  SwarmTaskWorktreeRecord,
   WorkspaceAnnouncementRecord,
 } from "./types.js";
 
@@ -185,6 +186,7 @@ export class WorkspaceOpsCoordinator {
       assigneeBotId: string;
       assigneeBotName: string;
       updatedAt: string;
+      worktree?: SwarmTaskWorktreeRecord;
     }>;
   } {
     const { table, row } = this.host.tables.getRow(workspaceId, tableId, rowId);
@@ -202,6 +204,7 @@ export class WorkspaceOpsCoordinator {
         assigneeBotId: t.assigneeBotId,
         assigneeBotName: t.assigneeBotName,
         updatedAt: t.updatedAt,
+        ...(t.worktree ? { worktree: t.worktree } : {}),
       })),
     };
   }

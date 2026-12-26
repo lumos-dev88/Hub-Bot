@@ -1197,6 +1197,28 @@ export class InternalGitStore {
       }
       const sourceCommit = srcRevRes.stdout.trim();
 
+      if (input.expectedHeadSha !== undefined && input.expectedHeadSha.trim() !== "") {
+        const expected = input.expectedHeadSha.trim();
+        if (!/^[0-9a-f]{7,40}$/i.test(expected)) {
+          throw AppError.badRequest(
+            `非法的 expectedHeadSha: ${expected}（必须为 7..40 位十六进制 Git commit SHA）`,
+            "VALIDATION_ERROR",
+            { field: "expectedHeadSha" },
+          );
+        }
+        if (!sourceCommit.toLowerCase().startsWith(expected.toLowerCase())) {
+          throw AppError.conflict(
+            "HEAD_MISMATCH",
+            `分支 ${sourceBranch} 头指针已变化（审阅版本 ${expected.slice(0, 12)} ≠ 最新版本 ${sourceCommit.slice(0, 12)}），请刷新 Diff 重新审阅后再合流`,
+            {
+              expectedHeadSha: expected,
+              actualHeadSha: sourceCommit,
+              sourceBranch,
+            },
+          );
+        }
+      }
+
       const tmpWork = fs.mkdtempSync(path.join(os.tmpdir(), "hub-git-merge-"));
       let mergedCommit = baseCommit;
       let deletedSourceBranch = false;
@@ -1374,10 +1396,12 @@ export class InternalGitStore {
     if (verifyBase.code !== 0) {
       throw AppError.badRequest(`基准分支或提交不存在: ${base}`, "VALIDATION_ERROR", { field: "base" });
     }
+    const baseCommit = verifyBase.stdout.trim() || undefined;
     const verifyHead = await runGitCommand(["--git-dir", dirPath, "rev-parse", "--verify", `${head}^{commit}`]);
     if (verifyHead.code !== 0) {
       throw AppError.badRequest(`目标分支或提交不存在: ${head}`, "VALIDATION_ERROR", { field: "head" });
     }
+    const headCommit = verifyHead.stdout.trim() || undefined;
 
     // Use Git's standard 3-dot PR diff (`base...head`, i.e. merge-base(base, head)..head)
     // whenever a common ancestor exists, so commits added to `base` after branching never
@@ -1501,6 +1525,8 @@ export class InternalGitStore {
         name: cleanName,
         base,
         head,
+        ...(baseCommit ? { baseCommit } : {}),
+        ...(headCommit ? { headCommit } : {}),
         files,
         diff: text,
         truncated,

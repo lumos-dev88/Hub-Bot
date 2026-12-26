@@ -151,6 +151,13 @@ const CreateTaskBodySchema = z.object({
   blockedBy: optStringArray("blockedBy"),
   guidedDirs: optStringArray("guidedDirs"),
   notifyAssignee: optBoolean("notifyAssignee"),
+  isolation: nullishToUndefined(
+    z.enum(["shared", "worktree"] as const, {
+      error: "isolation 仅支持 shared 或 worktree",
+    }),
+  ),
+  branchName: optString("branchName"),
+  baseBranch: optString("baseBranch"),
 });
 
 const UpdateTaskBodySchema = z.object({
@@ -418,7 +425,8 @@ export async function handleBotRoutes(
   if (
     routePath !== "/bots" &&
     !routePath.startsWith("/bots/") &&
-    routePath !== "/swarm/recruit"
+    routePath !== "/swarm/recruit" &&
+    routePath !== "/swarm/tasks"
   ) {
     return null;
   }
@@ -469,9 +477,13 @@ export async function handleBotRoutes(
       return apiOk(requestId, { bot: recruited }, { status: 201 });
     }
 
-    // Shared Swarm Task Board routes: /bots/tasks...
-    if (routePath === "/bots/tasks" || routePath.startsWith("/bots/tasks/")) {
-      if (req.method === "GET" && routePath === "/bots/tasks") {
+    // Shared Swarm Task Board routes: /bots/tasks... (and /swarm/tasks alias)
+    if (
+      routePath === "/bots/tasks" ||
+      routePath.startsWith("/bots/tasks/") ||
+      routePath === "/swarm/tasks"
+    ) {
+      if (req.method === "GET" && (routePath === "/bots/tasks" || routePath === "/swarm/tasks")) {
         const url = new URL(req.url);
         const workspaceId = url.searchParams.get("workspaceId")?.trim() || undefined;
         const assigneeBotId = url.searchParams.get("assigneeBotId")?.trim() || undefined;
@@ -484,9 +496,9 @@ export async function handleBotRoutes(
           tasks: manager.store.listSwarmTasks({ workspaceId, assigneeBotId, status }),
         });
       }
-      if (req.method === "POST" && routePath === "/bots/tasks") {
+      if (req.method === "POST" && (routePath === "/bots/tasks" || routePath === "/swarm/tasks")) {
         const body = await parseBodyWithSchema(req, CreateTaskBodySchema);
-        const created = manager.createTeamTask(body.callerBotId ?? "human", {
+        const created = await manager.createTeamTaskAsync(body.callerBotId ?? "human", {
           workspaceId: body.workspaceId,
           title: body.title,
           description: body.description,
@@ -497,6 +509,9 @@ export async function handleBotRoutes(
           blockedBy: body.blockedBy,
           guidedDirs: body.guidedDirs,
           notifyAssignee: body.notifyAssignee,
+          isolation: body.isolation,
+          branchName: body.branchName,
+          baseBranch: body.baseBranch,
         });
         return apiOk(requestId, created, { status: 201 });
       }
