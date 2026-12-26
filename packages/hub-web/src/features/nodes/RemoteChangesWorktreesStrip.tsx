@@ -6,7 +6,11 @@ import {
   CollapsibleContent,
   CollapsibleTrigger,
 } from "@/components/ui/collapsible";
-import { formatWorktreeStatusMeta, type GitWorktreeView } from "./api";
+import {
+  countActiveLiveWorktrees,
+  formatWorktreeStatusMeta,
+  type GitWorktreeView,
+} from "./api";
 
 export interface RemoteChangesWorktreesStripProps {
   worktrees: GitWorktreeView[];
@@ -53,8 +57,7 @@ export function RemoteChangesWorktreesStrip({
             <FolderGit2 className="size-3.5 text-[#0071E3]" />
             <span>隔离 Worktrees</span>
             <Badge variant="secondary" className="num text-[10.5px]">
-              {worktrees.filter((w) => w.status === "active").length} 活跃 /{" "}
-              {worktrees.length} 条
+              {countActiveLiveWorktrees(worktrees)} 活跃 / {worktrees.length} 条
             </Badge>
           </div>
           <span className="text-[11px] text-[#86868B]">

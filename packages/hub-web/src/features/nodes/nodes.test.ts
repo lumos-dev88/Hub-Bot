@@ -43,6 +43,7 @@ import {
   apiUpdateRemoteBot,
   buildEdgeNodeUpgradeGuide,
   buildHubNodeWsUrl,
+  countActiveLiveWorktrees,
   extractHeadMismatchDetails,
   extractMergeConflictFiles,
   fetchEdgeNodes,
@@ -1451,5 +1452,24 @@ describe("HUB-25 — Edge Nodes REST API, single-WS subscribeNodeBot multiplexin
     expect(formatWorktreeStatusMeta("active", { exists: false, taskStatus: "in_progress" }).label).toBe("目录已移除");
     expect(formatWorktreeStatusMeta("merged").label).toBe("已合入");
     expect(formatWorktreeStatusMeta("cleaned").label).toBe("已清理");
+
+    // 6. HUB-48 BUG-15: countActiveLiveWorktrees excludes ghost (exists === false) & non-active worktrees
+    expect(
+      countActiveLiveWorktrees([
+        { status: "active", exists: true },
+        { status: "active", exists: false },
+        { status: "active", exists: true },
+        { status: "merged", exists: true },
+        { status: "cleaned", exists: false },
+      ]),
+    ).toBe(2);
+    expect(
+      countActiveLiveWorktrees([
+        { status: "active", exists: false },
+        { status: "merged", exists: false },
+        { status: "cleaned", exists: false },
+      ]),
+    ).toBe(0);
+    expect(countActiveLiveWorktrees([])).toBe(0);
   });
 });

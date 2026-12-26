@@ -78,21 +78,6 @@ export function deriveActiveTurnLine(
 
   const hasAnyOutput =
     Boolean(stream.text) || Boolean(stream.reasoning) || stream.tools.length > 0;
-  const isWaitingDirLease = Boolean(
-    stream.statusLabel && stream.statusLabel.startsWith("等待目录写锁"),
-  );
-
-  if (!hasAnyOutput && isWaitingDirLease && stream.statusLabel) {
-    return {
-      label:
-        waitingFirstByteSeconds >= 15
-          ? `${stream.statusLabel}（已等待 ${waitingFirstByteSeconds}s）`
-          : stream.statusLabel,
-      tone: waitingFirstByteSeconds >= 30 ? "warn" : "blue",
-      showStopButton: true,
-      isPulse: true,
-    };
-  }
 
   if (!hasAnyOutput && waitingFirstByteSeconds >= 30) {
     return {
