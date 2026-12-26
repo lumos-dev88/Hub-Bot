@@ -45,6 +45,7 @@ import {
   resolveScoutPath,
   type ScoutFetchLike,
   type ScoutProviderProbeResult,
+  type ScoutToolBackend,
 } from "./scout-runner.js";
 
 const scoutLogger = createLogger({ module: "scout" });
@@ -83,6 +84,7 @@ export interface ScoutRunRequest {
   callerBotId: string;
   workspaceId: string;
   allowedRoots: string[];
+  createTaskBackend?: (dir?: string) => ScoutToolBackend;
   originChannel?: string;
   task?: string;
   tasks?: ScoutTaskInput[];
@@ -229,6 +231,7 @@ interface PreparedTask {
   task: string;
   label?: string;
   resolvedDir: string;
+  toolBackend?: ScoutToolBackend;
   target: ResolvedScoutTarget;
   laneId: string;
   lease?: ScoutLeaseEntry;
@@ -539,33 +542,42 @@ export class ScoutService {
     };
   }
 
-  buildMcpInstructions(workspaceId: string): string | undefined {
+  buildMcpInstructions(workspaceId: string, opts?: { isEdgeBot?: boolean }): string | undefined {
     const info = this.resolveWorkspaceDefaultSummary(workspaceId);
     if (!info) return undefined;
+    const scopeGuidance = opts?.isEdgeBot
+      ? `你的 scout_run 已自动桥接到当前边缘设备工作目录，dir 留空表示根目录或传相对子路径即可直接并发只读快筛。`
+      : `如需调研外部开源项目，请统一先 git clone --depth=1 到专用调研目录 ${this.reposDir}/<repo>（已有同名目录可直接复用），再对该路径调用 scout_run 并行快筛。`;
     return (
       `Hub-Bot 内置并发只读代码快筛引擎 hub-scout 已就绪（默认 ${info.defaultLabel}，全局共享 ${info.cfg.maxConcurrency} 槽）。` +
       `面对陌生项目梳理、跨目录检索、调用链追踪或改动前影响面排查时，请主动优先调用 scout_run(tasks: [...]) 并行扇出定位` +
       `（大范围梳理可传 waitMs: 0 后台运行，整批完成后自动回调唤醒，无需轮询；已知路径的单文件小改无需调用）。` +
-      `如需调研外部开源项目，请统一先 git clone --depth=1 到专用调研目录 ${this.reposDir}/<repo>（已有同名目录可直接复用），再对该路径调用 scout_run 并行快筛。` +
+      scopeGuidance +
       `快筛结果仅作定位线索，动手改代码前请用本地读文件工具核对关键行。`
     );
   }
 
-  buildPromptHint(workspaceId: string): string | undefined {
+  buildPromptHint(workspaceId: string, opts?: { isEdgeBot?: boolean }): string | undefined {
     const info = this.resolveWorkspaceDefaultSummary(workspaceId);
     if (!info) return undefined;
+    const scopeHint = opts?.isEdgeBot
+      ? `；直接快筛当前边缘设备工作目录，dir 传相对子路径或留空即可`
+      : `；调研外部开源项目统一 git clone --depth=1 到 ${this.reposDir}/<repo> 再快筛`;
     return (
       `【内置并发代码快筛可用 (hub-scout)】默认 ${info.defaultLabel} · 共享 ${info.cfg.maxConcurrency} 槽：` +
       `做陌生目录梳理、多文件定位、调用链追踪或影响面排查时，请主动优先调用 hub-bot 的 scout_run(tasks:[...]) 并行只读快筛` +
-      `（比逐文件串行翻找更快；大扫描可传 waitMs: 0 后台跑完自动唤醒；调研外部开源项目统一 git clone --depth=1 到 ${this.reposDir}/<repo> 再快筛），单文件已知路径小改无需调用。`
+      `（比逐文件串行翻找更快；大扫描可传 waitMs: 0 后台跑完自动唤醒${scopeHint}），单文件已知路径小改无需调用。`
     );
   }
 
-  buildScoutRunDescription(workspaceId: string): string {
+  buildScoutRunDescription(workspaceId: string, opts?: { isEdgeBot?: boolean }): string {
+    const scopeTail = opts?.isEdgeBot
+      ? "直接快筛当前边缘设备工作目录，dir 留空或传相对子路径即可。"
+      : `调研外部开源项目请先浅克隆至专用白名单目录 ${this.reposDir}/<repo>（复用缓存），再传入该 dir 快筛；本机 Bot 亦可传 nodeKey + remoteBotId 跨设备快筛指定边缘节点 Bot。`;
     const base =
       "【主动优先使用】调用 Hub-Bot 内置并发只读代码快筛引擎，用于陌生项目梳理、多目录定位、调用链追踪与改动前影响面排查。" +
       "支持单路（task）或批量并行扇出（tasks[]）及 waitMs 混合快等（默认 15000ms，传 0 立刻转后台并在整批完成时通过 <scout_results> 自动唤醒，无需轮询）。" +
-      `调研外部开源项目请先浅克隆至专用白名单目录 ${this.reposDir}/<repo>（复用缓存），再传入该 dir 快筛。`;
+      scopeTail;
     const info = this.resolveWorkspaceDefaultSummary(workspaceId);
     if (!info) return base;
     const catalog = info.allowed
@@ -640,6 +652,7 @@ export class ScoutService {
       task: string;
       label?: string;
       resolvedDir: string;
+      toolBackend?: ScoutToolBackend;
       target: ResolvedScoutTarget;
       leaseId?: string;
       keepAlive: boolean;
@@ -676,13 +689,21 @@ export class ScoutService {
         leaseId,
       });
 
-      const resolvedDir = resolveScoutPath(req.allowedRoots, dirSpec ?? ".", [this.hubDir]);
+      let resolvedDir: string;
+      let toolBackend: ScoutToolBackend | undefined;
+      if (req.createTaskBackend) {
+        toolBackend = req.createTaskBackend(dirSpec);
+        resolvedDir = toolBackend.rootLabel;
+      } else {
+        resolvedDir = resolveScoutPath(req.allowedRoots, dirSpec ?? ".", [this.hubDir]);
+      }
 
       validated.push({
         index: i,
         task: taskText,
         label: item.label?.trim() || undefined,
         resolvedDir,
+        ...(toolBackend ? { toolBackend } : {}),
         target,
         leaseId,
         keepAlive,
@@ -708,6 +729,7 @@ export class ScoutService {
             task: item.task,
             label: item.label,
             resolvedDir: item.resolvedDir,
+            ...(item.toolBackend ? { toolBackend: item.toolBackend } : {}),
             target: item.target,
             laneId: lease.laneId,
             lease,
@@ -729,6 +751,7 @@ export class ScoutService {
             task: item.task,
             label: item.label,
             resolvedDir: item.resolvedDir,
+            ...(item.toolBackend ? { toolBackend: item.toolBackend } : {}),
             target: item.target,
             laneId: lease.laneId,
             lease,
@@ -741,6 +764,7 @@ export class ScoutService {
             task: item.task,
             label: item.label,
             resolvedDir: item.resolvedDir,
+            ...(item.toolBackend ? { toolBackend: item.toolBackend } : {}),
             target: item.target,
             laneId: ephemeralLane,
             leaseCreated: false,
@@ -794,6 +818,7 @@ export class ScoutService {
               laneId: item.laneId,
               allowedRoots: [item.resolvedDir],
               forbiddenRoots: [this.hubDir],
+              ...(item.toolBackend ? { toolBackend: item.toolBackend } : {}),
               history: item.lease?.messages,
               maxSteps: cfg.maxSteps,
               maxRepeat: cfg.maxRepeat,

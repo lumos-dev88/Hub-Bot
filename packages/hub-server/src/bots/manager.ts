@@ -4793,7 +4793,9 @@ export class BotRuntimeManager {
       const readOnlyScope = Boolean(options?.readOnlyScope);
       const scoutHint =
         !isInternal && channel !== "scout" && channel !== "announcement"
-          ? this.scout.buildPromptHint(bot.workspaceId)
+          ? this.scout.buildPromptHint(bot.workspaceId, {
+              isEdgeBot: bot.executionHost?.kind === "edge",
+            })
           : undefined;
       const scopeBlock = buildWorkspaceScopeBlock(editableDirs, readOnlyScope, scoutHint);
 
@@ -4868,7 +4870,11 @@ export class BotRuntimeManager {
               workspace,
               reportsToName: reportsToBot?.name,
               blackboardEntries: blackboardEntries.map((e) => ({ key: e.key, title: e.title })),
-              scoutConfigured: Boolean(this.scout.buildPromptHint(latestBot.workspaceId)),
+              scoutConfigured: Boolean(
+                this.scout.buildPromptHint(latestBot.workspaceId, {
+                  isEdgeBot: latestBot.executionHost?.kind === "edge",
+                }),
+              ),
             });
           }
         }

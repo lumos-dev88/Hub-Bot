@@ -5,6 +5,8 @@
 import { isLocked } from "../../core/config.js";
 import { AppError } from "../../core/http.js";
 import { defineZodMcpTool, requiredTrimmedString, z } from "../../core/schema.js";
+import { createEdgeNodeScoutBackend } from "../../bots/scout-edge-backend.js";
+import type { ScoutToolBackend } from "../../bots/scout-runner.js";
 import type { BotRoleTier } from "../../bots/types.js";
 import type { BotMcpToolCallResult, BotMcpToolDefinition, BotToolGroup } from "../types.js";
 
@@ -30,6 +32,14 @@ const SCOUT_RUN_ZOD = defineZodMcpTool({
     model: z.string().optional().describe("可选：默认模型 ID"),
     leaseId: z.string().optional().describe("可选：单路任务续用的热会话租约 ID"),
     keepAlive: z.boolean().optional().describe("可选：是否保留热会话租约（默认 false）"),
+    nodeKey: z
+      .string()
+      .optional()
+      .describe("可选（本机 Bot 跨设备快筛）：目标边缘节点 pairingId / nodeId，须与 remoteBotId 同时传入"),
+    remoteBotId: z
+      .string()
+      .optional()
+      .describe("可选（本机 Bot 跨设备快筛）：目标边缘节点上的远端 Bot ID（nbot-...），须与 nodeKey 同时传入"),
     waitMs: z
       .number()
       .finite()
@@ -275,9 +285,10 @@ export const HUB_SCOUT_GROUP: BotToolGroup = {
     if (!ctx.manager.scout.isConfigured()) return [];
     const self = ctx.manager.store.getBot(ctx.botId);
     const workspaceId = self?.workspaceId ?? ctx.manager.store.defaultWorkspaceId();
+    const isEdgeBot = self?.executionHost?.kind === "edge";
     const dynamicRunTool: BotMcpToolDefinition = {
       ...SCOUT_RUN_TOOL,
-      description: ctx.manager.scout.buildScoutRunDescription(workspaceId),
+      description: ctx.manager.scout.buildScoutRunDescription(workspaceId, { isEdgeBot }),
     };
     return [dynamicRunTool, SCOUT_STATUS_TOOL, SCOUT_RELEASE_TOOL, SCOUT_RESULT_TOOL];
   },
@@ -305,14 +316,79 @@ export const HUB_SCOUT_GROUP: BotToolGroup = {
       const parsed = SCOUT_RUN_ZOD.parseArgs(args);
       if (!parsed.ok) return parsed.error;
       try {
-        const allowedRoots = ctx.manager.resolveBotAllowedScoutRoots(ctx.botId);
+        const { nodeKey, remoteBotId, ...scoutArgs } = parsed.data;
         const originChannel = ctx.manager.getActiveTurnChannel(ctx.botId);
+        let allowedRoots: string[] = [];
+        let createTaskBackend: ((dir?: string) => ScoutToolBackend) | undefined;
+
+        if (self?.executionHost?.kind === "edge") {
+          const ownNodeId = self.executionHost.nodeId;
+          const ownRemoteBotId = self.executionHost.remoteBotId;
+          const reqNode = nodeKey?.trim();
+          const reqRemote = remoteBotId?.trim();
+          if (reqNode || reqRemote) {
+            const resolvedTarget = reqNode ? ctx.manager.edgeNodes.resolveNode(reqNode) : null;
+            const nodeMismatch = Boolean(reqNode && resolvedTarget?.pairingId !== ownNodeId);
+            const botMismatch = Boolean(reqRemote && reqRemote !== ownRemoteBotId);
+            if (nodeMismatch || botMismatch) {
+              throw AppError.forbidden("边缘员工仅允许快筛自身绑定的边缘工作目录，禁止跨节点指定其他边缘目标");
+            }
+          }
+          createTaskBackend = (dir?: string) =>
+            createEdgeNodeScoutBackend({
+              edgeNodes: ctx.manager.edgeNodes,
+              nodeKey: ownNodeId,
+              remoteBotId: ownRemoteBotId,
+              workingDir: self.frameworkConfig.workingDir,
+              baseSubDir: dir,
+            });
+        } else if (nodeKey?.trim() || remoteBotId?.trim()) {
+          const cleanNodeKey = nodeKey?.trim() || "";
+          const cleanRemoteBotId = remoteBotId?.trim() || "";
+          if (!cleanNodeKey || !cleanRemoteBotId) {
+            throw AppError.badRequest(
+              "跨设备快筛必须同时提供 nodeKey 与 remoteBotId",
+              "VALIDATION_ERROR",
+              { field: !cleanNodeKey ? "nodeKey" : "remoteBotId" },
+            );
+          }
+          const nodeView = ctx.manager.edgeNodes.getNodeView(cleanNodeKey);
+          if (!nodeView) {
+            throw AppError.notFound("NODE_NOT_FOUND", `边缘节点不存在: ${cleanNodeKey}`);
+          }
+          if (!nodeView.online) {
+            throw new AppError(
+              503,
+              "NODE_OFFLINE",
+              `边缘节点「${nodeView.name || nodeView.label}」当前不在线，无法执行跨设备快筛`,
+            );
+          }
+          const matchedRemote = nodeView.bots.find((b) => b.bot?.id === cleanRemoteBotId);
+          if (!matchedRemote) {
+            throw AppError.notFound(
+              "BOT_NOT_FOUND",
+              `边缘节点「${nodeView.name || nodeView.label}」上未找到远端 Bot: ${cleanRemoteBotId}`,
+            );
+          }
+          createTaskBackend = (dir?: string) =>
+            createEdgeNodeScoutBackend({
+              edgeNodes: ctx.manager.edgeNodes,
+              nodeKey: nodeView.pairingId,
+              remoteBotId: matchedRemote.bot.id,
+              workingDir: matchedRemote.bot.workingDir,
+              baseSubDir: dir,
+            });
+        } else {
+          allowedRoots = ctx.manager.resolveBotAllowedScoutRoots(ctx.botId);
+        }
+
         const snapshot = await ctx.manager.scout.runScout({
           callerBotId: ctx.botId,
           workspaceId,
           allowedRoots,
+          ...(createTaskBackend ? { createTaskBackend } : {}),
           originChannel,
-          ...parsed.data,
+          ...scoutArgs,
         });
         return { content: [{ type: "text", text: JSON.stringify(snapshot, null, 2) }] };
       } catch (err) {

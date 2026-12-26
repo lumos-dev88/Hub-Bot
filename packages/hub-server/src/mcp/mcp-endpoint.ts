@@ -69,7 +69,9 @@ export async function handleBotMcpRequest(
       const workspaceBotCount = manager.store.listBots(workspaceId).length;
       const orgInstructions = manager.buildOrgMcpInstructions(botId);
       const collabInstructions = bot ? buildCollabChannelInstructions(bot.tier, workspaceBotCount) : undefined;
-      const scoutInstructions = manager.scout.buildMcpInstructions(workspaceId);
+      const scoutInstructions = manager.scout.buildMcpInstructions(workspaceId, {
+        isEdgeBot: bot?.executionHost?.kind === "edge",
+      });
       const externalMcpInstructions = bot
         ? manager.mcpGateway.buildMcpInstructionsForBot(bot)
         : undefined;

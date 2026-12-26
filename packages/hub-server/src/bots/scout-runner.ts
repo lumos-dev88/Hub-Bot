@@ -143,6 +143,23 @@ interface ScoutSandboxContext {
   disableRg?: boolean;
 }
 
+export interface ScoutToolBackend {
+  readonly rootLabel: string;
+  listTree(args: { path?: string; max_depth?: number }): Promise<string>;
+  findFiles(args: { pattern: string; path?: string }): Promise<string>;
+  grepCode(args: {
+    pattern: string;
+    path?: string;
+    glob?: string;
+    max_matches?: number;
+  }): Promise<string>;
+  readSlice(args: {
+    path: string;
+    start_line?: number;
+    end_line?: number;
+  }): Promise<string>;
+}
+
 function isEntryBlocked(entryPath: string, ctx: ScoutSandboxContext): boolean {
   try {
     resolveScoutPath(ctx.allowedRoots, entryPath, ctx.forbiddenRoots);
@@ -152,7 +169,7 @@ function isEntryBlocked(entryPath: string, ctx: ScoutSandboxContext): boolean {
   }
 }
 
-function globToRegExp(pattern: string): RegExp {
+export function globToRegExp(pattern: string): RegExp {
   let out = "^";
   let i = 0;
   while (i < pattern.length) {
@@ -940,6 +957,7 @@ export interface ScoutRunTaskInput {
   laneId: string;
   allowedRoots: string[];
   forbiddenRoots?: string[];
+  toolBackend?: ScoutToolBackend;
   history?: ScoutChatMessage[];
   maxSteps?: number;
   maxRepeat?: number;
@@ -1186,6 +1204,7 @@ export class ScoutRunner {
     call: ScoutToolCallMessage,
     sandbox: ScoutSandboxContext,
     toolResultCap: number,
+    toolBackend?: ScoutToolBackend,
   ): Promise<{ output: string; finishSummary?: string }> {
     const name = call.function?.name ?? "";
     let args: Record<string, unknown> = {};
@@ -1198,49 +1217,43 @@ export class ScoutRunner {
 
     try {
       switch (name) {
-        case "list_tree":
-          return {
-            output: truncateText(
-              toolListTree(sandbox, {
-                path: typeof args.path === "string" ? args.path : undefined,
-                max_depth: typeof args.max_depth === "number" ? args.max_depth : undefined,
-              }),
-              toolResultCap,
-            ),
+        case "list_tree": {
+          const params = {
+            path: typeof args.path === "string" ? args.path : undefined,
+            max_depth: typeof args.max_depth === "number" ? args.max_depth : undefined,
           };
-        case "find_files":
-          return {
-            output: truncateText(
-              toolFindFiles(sandbox, {
-                pattern: typeof args.pattern === "string" ? args.pattern : "",
-                path: typeof args.path === "string" ? args.path : undefined,
-              }),
-              toolResultCap,
-            ),
+          const result = toolBackend ? await toolBackend.listTree(params) : toolListTree(sandbox, params);
+          return { output: truncateText(result, toolResultCap) };
+        }
+        case "find_files": {
+          const params = {
+            pattern: typeof args.pattern === "string" ? args.pattern : "",
+            path: typeof args.path === "string" ? args.path : undefined,
           };
-        case "grep_code":
-          return {
-            output: truncateText(
-              await toolGrepCode(sandbox, {
-                pattern: typeof args.pattern === "string" ? args.pattern : "",
-                path: typeof args.path === "string" ? args.path : undefined,
-                glob: typeof args.glob === "string" ? args.glob : undefined,
-                max_matches: typeof args.max_matches === "number" ? args.max_matches : undefined,
-              }),
-              toolResultCap,
-            ),
+          const result = toolBackend ? await toolBackend.findFiles(params) : toolFindFiles(sandbox, params);
+          return { output: truncateText(result, toolResultCap) };
+        }
+        case "grep_code": {
+          const params = {
+            pattern: typeof args.pattern === "string" ? args.pattern : "",
+            path: typeof args.path === "string" ? args.path : undefined,
+            glob: typeof args.glob === "string" ? args.glob : undefined,
+            max_matches: typeof args.max_matches === "number" ? args.max_matches : undefined,
           };
-        case "read_slice":
-          return {
-            output: truncateText(
-              toolReadSlice(sandbox, {
-                path: typeof args.path === "string" ? args.path : "",
-                start_line: typeof args.start_line === "number" ? args.start_line : undefined,
-                end_line: typeof args.end_line === "number" ? args.end_line : undefined,
-              }),
-              toolResultCap,
-            ),
+          const result = toolBackend
+            ? await toolBackend.grepCode(params)
+            : await toolGrepCode(sandbox, params);
+          return { output: truncateText(result, toolResultCap) };
+        }
+        case "read_slice": {
+          const params = {
+            path: typeof args.path === "string" ? args.path : "",
+            start_line: typeof args.start_line === "number" ? args.start_line : undefined,
+            end_line: typeof args.end_line === "number" ? args.end_line : undefined,
           };
+          const result = toolBackend ? await toolBackend.readSlice(params) : toolReadSlice(sandbox, params);
+          return { output: truncateText(result, toolResultCap) };
+        }
         case "finish": {
           const summary = typeof args.summary === "string" ? args.summary.trim() : "";
           return {
@@ -1268,8 +1281,10 @@ export class ScoutRunner {
         ? Math.max(10, Math.floor(input.requestTimeoutMs))
         : Math.max(10, Math.floor((input.requestTimeoutSeconds ?? 60) * 1000));
 
-    // Validate sandbox roots upfront
-    resolveScoutPath(input.allowedRoots, ".", input.forbiddenRoots ?? []);
+    // Validate local sandbox roots upfront ONLY when using the default local FS backend
+    if (!input.toolBackend) {
+      resolveScoutPath(input.allowedRoots, ".", input.forbiddenRoots ?? []);
+    }
 
     const sandbox: ScoutSandboxContext = {
       allowedRoots: input.allowedRoots,
@@ -1383,7 +1398,7 @@ export class ScoutRunner {
 
       // Parallel execution of all tool calls in this turn
       const outcomes = await Promise.all(
-        toolCalls.map((call) => this.executeToolCall(call, sandbox, toolResultCap)),
+        toolCalls.map((call) => this.executeToolCall(call, sandbox, toolResultCap, input.toolBackend)),
       );
 
       const repeatReminder =
