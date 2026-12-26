@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type { Server } from "bun";
-import { requestHubRestart } from "../bots/hub-restart.js";
+import { requestHubRestart, syncSourceIntoRuntime } from "../bots/hub-restart.js";
 import { BotRuntimeManager } from "../bots/manager.js";
 import { BotStore } from "../bots/store.js";
 import type { WsBotSocketData } from "../bots/types.js";
@@ -14,6 +14,7 @@ import { closeAllBotWebSockets } from "../routes/bots.js";
 import {
   isEdgeVersionOutdated,
   resetExpectedEdgeVersionCacheForTests,
+  resolveExpectedEdgeVersion,
   runHubDoctor,
   type HubDoctorFixResult,
   type HubDoctorReport,
@@ -422,5 +423,120 @@ describe("HUB-35 — Center 8-Point Doctor, Safe Auto-Fix, Edge Version Outdated
     expect(syncPayload.behindCount).toBe(2);
     expect(syncPayload.suggestedCheckoutBranch).toBe("bot/nbot-dirty-35-wip");
     expect(syncPayload.suggestion).toContain("bot/nbot-dirty-35-wip");
+  });
+
+  it("scopes expectedEdgeVersion to packages/hub-node* commits, prioritizes .hub-edge-git-version over .hub-git-version, and falls back cleanly", async () => {
+    // 1. Marker precedence: HUB_NODE_EXPECTED_VERSION > .hub-edge-git-version > .hub-git-version
+    const markerDir = makeTempDir("hub35-edge-markers-");
+    fs.writeFileSync(path.join(markerDir, ".hub-git-version"), "aaaa111\n", "utf-8");
+    expect(
+      resolveExpectedEdgeVersion({ repoDir: markerDir, env: {}, bypassCache: true }),
+    ).toBe("aaaa111");
+
+    fs.writeFileSync(path.join(markerDir, ".hub-edge-git-version"), "bbbb222\n", "utf-8");
+    expect(
+      resolveExpectedEdgeVersion({ repoDir: markerDir, env: {}, bypassCache: true }),
+    ).toBe("bbbb222");
+
+    expect(
+      resolveExpectedEdgeVersion({
+        repoDir: markerDir,
+        env: { HUB_NODE_EXPECTED_VERSION: "cccc333" },
+        bypassCache: true,
+      }),
+    ).toBe("cccc333");
+
+    // 2. Temporary Git repo: commit 1 touches packages/hub-node/a.go, commit 2 touches packages/hub-server/b.ts
+    //    -> expectedEdgeVersion MUST stay pinned to commit 1 (no drift on pure center changes!)
+    const scopedRepo = makeTempDir("hub35-edge-scoped-git-");
+    try {
+      await execGit(["init", "--initial-branch=main", scopedRepo]);
+    } catch {
+      await execGit(["init", scopedRepo]);
+      await execGit(["checkout", "-b", "main"], scopedRepo);
+    }
+    await execGit(["config", "user.name", "Test"], scopedRepo);
+    await execGit(["config", "user.email", "test@local"], scopedRepo);
+
+    fs.mkdirSync(path.join(scopedRepo, "packages", "hub-node"), { recursive: true });
+    fs.writeFileSync(path.join(scopedRepo, "packages", "hub-node", "a.go"), "package main\n", "utf-8");
+    await execGit(["add", "-A"], scopedRepo);
+    await execGit(["commit", "-m", "feat(hub-node): edge change"], scopedRepo);
+    const edgeCommit1 = await execGit(["rev-parse", "--short=7", "HEAD"], scopedRepo);
+
+    fs.mkdirSync(path.join(scopedRepo, "packages", "hub-server", "src"), { recursive: true });
+    fs.writeFileSync(
+      path.join(scopedRepo, "packages", "hub-server", "src", "b.ts"),
+      "export const centerOnly = true;\n",
+      "utf-8",
+    );
+    await execGit(["add", "-A"], scopedRepo);
+    await execGit(["commit", "-m", "chore(hub-server): center-only change"], scopedRepo);
+    const centerCommit2 = await execGit(["rev-parse", "--short=7", "HEAD"], scopedRepo);
+    expect(centerCommit2).not.toBe(edgeCommit1);
+
+    expect(
+      resolveExpectedEdgeVersion({ repoDir: scopedRepo, env: {}, bypassCache: true }),
+    ).toBe(edgeCommit1);
+
+    // syncSourceIntoRuntime writes BOTH .hub-git-version (HEAD) and .hub-edge-git-version (edgeCommit1)
+    const stagedHubDir = makeTempDir("hub35-staged-runtime-");
+    const stagedPkgRoot = path.join(stagedHubDir, "package");
+    fs.mkdirSync(path.join(stagedPkgRoot, "packages", "hub-server"), { recursive: true });
+    syncSourceIntoRuntime(scopedRepo, stagedHubDir);
+    expect(fs.readFileSync(path.join(stagedPkgRoot, ".hub-git-version"), "utf-8").trim()).toBe(
+      centerCommit2,
+    );
+    expect(fs.readFileSync(path.join(stagedPkgRoot, ".hub-edge-git-version"), "utf-8").trim()).toBe(
+      edgeCommit1,
+    );
+    expect(
+      resolveExpectedEdgeVersion({ repoDir: stagedPkgRoot, env: {}, bypassCache: true }),
+    ).toBe(edgeCommit1);
+
+    // Commit 3 touches packages/hub-node-web -> expectedEdgeVersion advances to commit 3
+    fs.mkdirSync(path.join(scopedRepo, "packages", "hub-node-web", "src"), { recursive: true });
+    fs.writeFileSync(
+      path.join(scopedRepo, "packages", "hub-node-web", "src", "App.tsx"),
+      "export const App = () => null;\n",
+      "utf-8",
+    );
+    await execGit(["add", "-A"], scopedRepo);
+    await execGit(["commit", "-m", "feat(hub-node-web): edge web change"], scopedRepo);
+    const edgeWebCommit3 = await execGit(["rev-parse", "--short=7", "HEAD"], scopedRepo);
+    expect(
+      resolveExpectedEdgeVersion({ repoDir: scopedRepo, env: {}, bypassCache: true }),
+    ).toBe(edgeWebCommit3);
+
+    // 3. Fallback: git repo without packages/hub-node* falls back to HEAD short hash
+    const noEdgeRepo = makeTempDir("hub35-no-edge-git-");
+    try {
+      await execGit(["init", "--initial-branch=main", noEdgeRepo]);
+    } catch {
+      await execGit(["init", noEdgeRepo]);
+      await execGit(["checkout", "-b", "main"], noEdgeRepo);
+    }
+    await execGit(["config", "user.name", "Test"], noEdgeRepo);
+    await execGit(["config", "user.email", "test@local"], noEdgeRepo);
+    fs.mkdirSync(path.join(noEdgeRepo, "packages", "hub-server", "src"), { recursive: true });
+    fs.writeFileSync(path.join(noEdgeRepo, "packages", "hub-server", "src", "index.ts"), "// only center\n", "utf-8");
+    await execGit(["add", "-A"], noEdgeRepo);
+    await execGit(["commit", "-m", "init without edge dirs"], noEdgeRepo);
+    const noEdgeHead = await execGit(["rev-parse", "--short=7", "HEAD"], noEdgeRepo);
+
+    expect(
+      resolveExpectedEdgeVersion({ repoDir: noEdgeRepo, env: {}, bypassCache: true }),
+    ).toBe(noEdgeHead);
+
+    const noEdgeHubDir = makeTempDir("hub35-no-edge-staged-");
+    const noEdgePkgRoot = path.join(noEdgeHubDir, "package");
+    fs.mkdirSync(path.join(noEdgePkgRoot, "packages", "hub-server"), { recursive: true });
+    syncSourceIntoRuntime(noEdgeRepo, noEdgeHubDir);
+    expect(fs.readFileSync(path.join(noEdgePkgRoot, ".hub-git-version"), "utf-8").trim()).toBe(
+      noEdgeHead,
+    );
+    expect(fs.readFileSync(path.join(noEdgePkgRoot, ".hub-edge-git-version"), "utf-8").trim()).toBe(
+      noEdgeHead,
+    );
   });
 });

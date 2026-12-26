@@ -420,7 +420,7 @@ function restoreRuntimeBackup(backupDir: string, hubDir: string): void {
   }
 }
 
-function syncSourceIntoRuntime(sourceDir: string, hubDir: string): void {
+export function syncSourceIntoRuntime(sourceDir: string, hubDir: string): void {
   const targets = resolveRuntimeSyncTargets(hubDir);
   const newServerSrc = path.join(sourceDir, "packages", "hub-server");
   const legacyServerSrc = path.join(sourceDir, "hub-server");
@@ -451,20 +451,49 @@ function syncSourceIntoRuntime(sourceDir: string, hubDir: string): void {
     }
   }
 
-  // Persist short Git commit hash for staged runtime (since `.git` is excluded from sync)
+  // Persist short Git commit hashes for staged runtime (since `.git` is excluded from sync):
+  // - `.hub-git-version`: full repository HEAD
+  // - `.hub-edge-git-version`: latest commit touching `packages/hub-node` or `packages/hub-node-web` (fallback HEAD)
   try {
+    const gitEnv = { ...process.env, GIT_TERMINAL_PROMPT: "0" };
     const rev = Bun.spawnSync(["git", "-C", sourceDir, "rev-parse", "--short=7", "HEAD"], {
       stdout: "pipe",
       stderr: "pipe",
-      env: { ...process.env, GIT_TERMINAL_PROMPT: "0" },
+      env: gitEnv,
     });
-    if (rev.exitCode === 0) {
-      const hash = rev.stdout.toString("utf-8").trim();
-      if (/^[0-9a-f]{7,40}$/i.test(hash)) {
-        const pkgRoot = path.resolve(targets.serverDir, "../..");
-        if (fs.existsSync(pkgRoot)) {
-          fs.writeFileSync(path.join(pkgRoot, ".hub-git-version"), `${hash}\n`, "utf-8");
-        }
+    const headHash = rev.exitCode === 0 ? rev.stdout.toString("utf-8").trim() : "";
+    const validHead = /^[0-9a-f]{7,40}$/i.test(headHash) ? headHash : "";
+
+    const edgeRev = Bun.spawnSync(
+      [
+        "git",
+        "-C",
+        sourceDir,
+        "log",
+        "-n",
+        "1",
+        "--abbrev=7",
+        "--format=%h",
+        "--",
+        "packages/hub-node",
+        "packages/hub-node-web",
+      ],
+      {
+        stdout: "pipe",
+        stderr: "pipe",
+        env: gitEnv,
+      },
+    );
+    const edgeHashRaw = edgeRev.exitCode === 0 ? edgeRev.stdout.toString("utf-8").trim() : "";
+    const validEdge = /^[0-9a-f]{7,40}$/i.test(edgeHashRaw) ? edgeHashRaw : validHead;
+
+    const pkgRoot = path.resolve(targets.serverDir, "../..");
+    if (fs.existsSync(pkgRoot)) {
+      if (validHead) {
+        fs.writeFileSync(path.join(pkgRoot, ".hub-git-version"), `${validHead}\n`, "utf-8");
+      }
+      if (validEdge) {
+        fs.writeFileSync(path.join(pkgRoot, ".hub-edge-git-version"), `${validEdge}\n`, "utf-8");
       }
     }
   } catch {

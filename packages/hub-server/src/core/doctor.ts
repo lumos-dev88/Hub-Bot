@@ -87,8 +87,12 @@ export function resetExpectedEdgeVersionCacheForTests(): void {
 /**
  * Resolves the expected edge `hub-node` version for version-outdated detection:
  *   1. Explicit `process.env.HUB_NODE_EXPECTED_VERSION`
- *   2. Cached short Git commit hash of the center Hub-Bot source repository
- *   3. `null` when neither is available
+ *   2. Per candidate dir:
+ *      a) Staged runtime `.hub-edge-git-version` marker (edge-scoped commit)
+ *      b) Live git latest commit touching `packages/hub-node` or `packages/hub-node-web`
+ *      c) Legacy staged runtime `.hub-git-version` marker
+ *      d) Live git repository `HEAD` short hash (fallback for repos without edge dirs)
+ *   3. `null` when none are available
  */
 export function resolveExpectedEdgeVersion(opts?: {
   env?: NodeJS.ProcessEnv;
@@ -114,27 +118,69 @@ export function resolveExpectedEdgeVersion(opts?: {
         process.cwd(),
       ];
 
+  const gitEnv = { ...process.env, GIT_TERMINAL_PROMPT: "0" };
   let resolved: string | null = null;
   for (const dir of candidateDirs) {
     try {
       if (!fs.existsSync(dir)) continue;
-      // 1) Check staged runtime `.hub-git-version` marker (persisted during syncSourceIntoRuntime)
-      const versionMarker = path.join(dir, ".hub-git-version");
-      if (fs.existsSync(versionMarker)) {
-        const raw = fs.readFileSync(versionMarker, "utf-8").trim();
+
+      // 1) Staged runtime `.hub-edge-git-version` marker (edge-scoped, highest file priority)
+      const edgeMarker = path.join(dir, ".hub-edge-git-version");
+      if (fs.existsSync(edgeMarker)) {
+        const raw = fs.readFileSync(edgeMarker, "utf-8").trim();
         if (/^[0-9a-f]{7,40}$/i.test(raw)) {
           resolved = raw;
           break;
         }
       }
-      // 2) Fallback to live git repository HEAD when running directly from source tree
-      const res = Bun.spawnSync(["git", "-C", dir, "rev-parse", "--short=7", "HEAD"], {
+
+      // 2) Live git repo latest commit touching edge directories (`packages/hub-node*`)
+      const edgeGit = Bun.spawnSync(
+        [
+          "git",
+          "-C",
+          dir,
+          "log",
+          "-n",
+          "1",
+          "--abbrev=7",
+          "--format=%h",
+          "--",
+          "packages/hub-node",
+          "packages/hub-node-web",
+        ],
+        {
+          stdout: "pipe",
+          stderr: "pipe",
+          env: gitEnv,
+        },
+      );
+      if (edgeGit.exitCode === 0) {
+        const edgeHash = edgeGit.stdout.toString("utf-8").trim();
+        if (/^[0-9a-f]{7,40}$/i.test(edgeHash)) {
+          resolved = edgeHash;
+          break;
+        }
+      }
+
+      // 3) Legacy staged runtime `.hub-git-version` marker (backward compatibility)
+      const legacyMarker = path.join(dir, ".hub-git-version");
+      if (fs.existsSync(legacyMarker)) {
+        const raw = fs.readFileSync(legacyMarker, "utf-8").trim();
+        if (/^[0-9a-f]{7,40}$/i.test(raw)) {
+          resolved = raw;
+          break;
+        }
+      }
+
+      // 4) Fallback to live git repository HEAD (e.g. test repos without edge directories)
+      const headGit = Bun.spawnSync(["git", "-C", dir, "rev-parse", "--short=7", "HEAD"], {
         stdout: "pipe",
         stderr: "pipe",
-        env: { ...process.env, GIT_TERMINAL_PROMPT: "0" },
+        env: gitEnv,
       });
-      if (res.exitCode === 0) {
-        const hash = res.stdout.toString("utf-8").trim();
+      if (headGit.exitCode === 0) {
+        const hash = headGit.stdout.toString("utf-8").trim();
         if (/^[0-9a-f]{7,40}$/i.test(hash)) {
           resolved = hash;
           break;
