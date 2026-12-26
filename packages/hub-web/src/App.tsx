@@ -6,6 +6,7 @@ import {
   setDashboardBearerToken,
   type HubHealthInfo,
 } from "@/lib/auth-api";
+import { isDynamicImportError, tryRecoverChunkError } from "@/lib/chunk-recovery";
 import { BotsWorkbench } from "@/features/bots/BotsWorkbench";
 import type { BotChannelType, BotConfig } from "@/features/bots/catalog";
 import { useMcpStore } from "@/features/mcp/useMcpStore";
@@ -24,20 +25,91 @@ import {
   useBotsStore,
 } from "@/features/bots/useBotsStore";
 
-class ErrorBoundary extends Component<React.PropsWithChildren, { error: Error | null }> {
-  state: { error: Error | null } = { error: null };
+class ErrorBoundary extends Component<
+  React.PropsWithChildren,
+  { error: Error | null; recovering: boolean }
+> {
+  state: { error: Error | null; recovering: boolean } = {
+    error: null,
+    recovering: false,
+  };
+
   static getDerivedStateFromError(error: Error) {
-    return { error };
+    return { error, recovering: false };
   }
+
+  componentDidCatch(error: Error) {
+    if (isDynamicImportError(error) && tryRecoverChunkError()) {
+      this.setState({ recovering: true });
+    }
+  }
+
+  private handleReload = () => {
+    window.location.reload();
+  };
+
+  private handleReset = () => {
+    this.setState({ error: null, recovering: false });
+  };
+
   render() {
     if (!this.state.error) return this.props.children;
+    const isChunkDrift = isDynamicImportError(this.state.error);
+    const title = isChunkDrift ? "控制台已更新" : "界面遇到意外错误";
+    const description = isChunkDrift
+      ? this.state.recovering
+        ? "检测到新版本前端资源，正在重新加载页面以同步最新界面…"
+        : "检测到新版本前端资源，需要重新加载页面以同步最新界面。"
+      : "当前视图渲染时出现异常，请重新加载页面或尝试恢复当前视图。";
+
     return (
-      <div className="h-full bg-[#F5F5F7] p-10 font-mono text-xs text-[#D70015]">
-        <div className="mb-3 font-sans text-base font-semibold text-[#1D1D1F]">
-          Hub-Bot 渲染错误
+      <div className="flex h-full min-h-screen items-center justify-center bg-[#F5F5F7] p-6 text-[#1D1D1F]">
+        <div className="w-full max-w-[440px] rounded-[22px] border border-[#E8E8ED] bg-[#FFFFFF] p-7 shadow-[0_1px_3px_rgba(0,0,0,0.04),0_8px_24px_rgba(0,0,0,0.06)]">
+          <div className="text-[11px] font-medium uppercase tracking-[0.06em] text-[#86868B]">
+            Hub-Bot
+          </div>
+          <h1 className="mt-2 text-[20px] font-semibold leading-snug tracking-normal text-[#1D1D1F]">
+            {title}
+          </h1>
+          <p className="mt-2 text-[14px] leading-relaxed tracking-normal text-[#6E6E73]">
+            {description}
+          </p>
+
+          <div className="mt-6 flex flex-wrap items-center gap-2.5">
+            <button
+              type="button"
+              onClick={this.handleReload}
+              className="inline-flex h-10 items-center justify-center rounded-full bg-[#0071E3] px-5 text-[13px] font-medium tracking-normal text-white transition-colors hover:bg-[#0077ED] active:scale-[0.985]"
+            >
+              重新加载页面
+            </button>
+            {!isChunkDrift && (
+              <button
+                type="button"
+                onClick={this.handleReset}
+                className="inline-flex h-10 items-center justify-center rounded-full bg-[#E8E8ED] px-4 text-[13px] font-medium tracking-normal text-[#1D1D1F] transition-colors hover:bg-[#DCDCE2]"
+              >
+                重试恢复
+              </button>
+            )}
+          </div>
+
+          <details className="mt-5 border-t border-[#EBEBF0] pt-3.5">
+            <summary className="cursor-pointer select-none text-[12px] font-medium tracking-normal text-[#86868B] transition-colors hover:text-[#1D1D1F]">
+              查看技术详情
+            </summary>
+            <div className="mt-2.5 max-h-48 overflow-auto rounded-[12px] bg-[#F5F5F7] p-3 font-mono text-[11px] leading-relaxed text-[#6E6E73]">
+              <div className="break-words text-[#1D1D1F]">
+                {this.state.error.message || String(this.state.error)}
+              </div>
+              {this.state.error.stack && (
+                <pre className="mt-2 whitespace-pre-wrap break-words text-[10.5px] text-[#6E6E73]">
+                  {this.state.error.stack}
+                </pre>
+              )}
+            </div>
+          </details>
         </div>
-        <pre className="whitespace-pre-wrap">{String(this.state.error)}</pre>
-        <pre className="mt-2 whitespace-pre-wrap text-[#6E6E73]">{this.state.error.stack}</pre>
       </div>
     );
   }

@@ -9,6 +9,7 @@ import type { WsBotSocketData } from "./bots/types.js";
 import { isLocked, setLocked, setUnlocked } from "./core/config.js";
 import { IDEMPOTENCY_KEY_HEADER, IDEMPOTENT_REPLAY_HEADER } from "./core/idempotency.js";
 import { startHttpServer } from "./http-server.js";
+import { resolveDashboardCacheControl } from "./routes/dashboard.js";
 
 const tempDirs: string[] = [];
 const activeServers: Array<Server<WsBotSocketData>> = [];
@@ -285,5 +286,26 @@ describe("HTTP Server — Gateway 423 HUB_LOCKED guard & X-Idempotency-Key", () 
     expect(malformedKeyRes.status).toBe(201);
     expect(malformedKeyRes.headers.get(IDEMPOTENT_REPLAY_HEADER)).toBeNull();
     expect(store.listWorkspaces().length).toBe(initialCount + 2);
+  });
+
+  it("sets no-cache/no-store on dashboard index.html & SPA shells and immutable on hashed /assets/* (HUB-32)", async () => {
+    expect(resolveDashboardCacheControl("/", ".html")).toBe("no-cache, no-store, must-revalidate");
+    expect(resolveDashboardCacheControl("/index.html", ".html")).toBe("no-cache, no-store, must-revalidate");
+    expect(resolveDashboardCacheControl("/assets/ActionsView-BIjSNPFv.js", ".js")).toBe(
+      "public, max-age=31536000, immutable",
+    );
+    expect(resolveDashboardCacheControl("/favicon.ico", ".ico")).toBe("no-cache");
+
+    const { baseUrl } = setupIsolatedServer();
+    const indexRes = await fetch(`${baseUrl}/`);
+    if (indexRes.status === 200) {
+      expect(indexRes.headers.get("Cache-Control")).toBe("no-cache, no-store, must-revalidate");
+      expect(indexRes.headers.get("Content-Type")).toContain("text/html");
+    }
+    const spaRes = await fetch(`${baseUrl}/app/dashboard-view`);
+    if (spaRes.status === 200) {
+      expect(spaRes.headers.get("Cache-Control")).toBe("no-cache, no-store, must-revalidate");
+      expect(spaRes.headers.get("Content-Type")).toContain("text/html");
+    }
   });
 });

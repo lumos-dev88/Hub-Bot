@@ -134,12 +134,27 @@ export function isDashboardStaticRequest(req: Request, url: URL): boolean {
   return req.method === "GET" && resolveDashboardStaticFile(url.pathname) !== null;
 }
 
+export function resolveDashboardCacheControl(pathname: string, ext: string): string {
+  if (ext === ".html" || pathname === "/" || pathname === "/index.html") {
+    return "no-cache, no-store, must-revalidate";
+  }
+  if (pathname.startsWith("/assets/")) {
+    return "public, max-age=31536000, immutable";
+  }
+  return "no-cache";
+}
+
 export function serveDashboardStaticOrSpa(url: URL): Response | null {
   const exactFile = resolveDashboardStaticFile(url.pathname);
   if (exactFile) {
     const ext = path.extname(exactFile).toLowerCase();
+    const baseType = DASHBOARD_MIME_TYPES[ext] ?? "application/octet-stream";
+    const contentType = ext === ".html" ? "text/html; charset=utf-8" : baseType;
     return new Response(Bun.file(exactFile), {
-      headers: { "Content-Type": DASHBOARD_MIME_TYPES[ext] ?? "application/octet-stream" },
+      headers: {
+        "Content-Type": contentType,
+        "Cache-Control": resolveDashboardCacheControl(url.pathname, ext),
+      },
     });
   }
   const wantsSpaShell = !path.extname(url.pathname) && !url.pathname.startsWith("/api/");
@@ -147,7 +162,10 @@ export function serveDashboardStaticOrSpa(url: URL): Response | null {
     const indexFile = resolveDashboardStaticFile("/");
     if (indexFile) {
       return new Response(Bun.file(indexFile), {
-        headers: { "Content-Type": "text/html" },
+        headers: {
+          "Content-Type": "text/html; charset=utf-8",
+          "Cache-Control": "no-cache, no-store, must-revalidate",
+        },
       });
     }
   }
