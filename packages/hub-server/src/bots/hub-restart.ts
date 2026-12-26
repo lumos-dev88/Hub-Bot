@@ -391,7 +391,61 @@ export function preflightCheckHubSource(sourceDir: string, bunPath = process.exe
   }
 }
 
-function copyFilteredServerTree(srcRoot: string, dstRoot: string): void {
+function shouldSyncSourceFile(fileName: string): boolean {
+  const ext = path.extname(fileName);
+  return SYNC_EXTENSIONS.has(ext) && !fileName.endsWith(".test.ts");
+}
+
+function isExistingDir(filePath: string): boolean {
+  try {
+    return fs.statSync(filePath).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+function isExistingFile(filePath: string): boolean {
+  try {
+    return fs.statSync(filePath).isFile();
+  } catch {
+    return false;
+  }
+}
+
+function pruneStaleSyncedTree(srcDir: string, dstDir: string): void {
+  const prune = (srcCur: string | null, dstCur: string) => {
+    for (const entry of fs.readdirSync(dstCur, { withFileTypes: true })) {
+      if (entry.name === "node_modules" || entry.name === ".git" || entry.name.startsWith(".restart-")) {
+        continue;
+      }
+      if (entry.isSymbolicLink()) continue;
+      const dstPath = path.join(dstCur, entry.name);
+      const srcPath = srcCur ? path.join(srcCur, entry.name) : null;
+      if (entry.isDirectory()) {
+        const srcHasDir = Boolean(srcPath && isExistingDir(srcPath));
+        prune(srcHasDir ? srcPath : null, dstPath);
+        if (!srcHasDir) {
+          try {
+            if (fs.readdirSync(dstPath).length === 0) {
+              fs.rmdirSync(dstPath);
+            }
+          } catch {
+            // ignore non-empty or concurrent removal
+          }
+        }
+      } else if (entry.isFile()) {
+        if (!shouldSyncSourceFile(entry.name)) continue;
+        const srcHasFile = Boolean(srcPath && isExistingFile(srcPath));
+        if (!srcHasFile) {
+          fs.unlinkSync(dstPath);
+        }
+      }
+    }
+  };
+  prune(srcDir, dstDir);
+}
+
+function copyFilteredServerTree(srcRoot: string, dstRoot: string, opts?: { pruneSrc?: boolean }): void {
   const walk = (srcDir: string, dstDir: string, isTopLevel: boolean) => {
     fs.mkdirSync(dstDir, { recursive: true });
     for (const entry of fs.readdirSync(srcDir, { withFileTypes: true })) {
@@ -404,14 +458,20 @@ function copyFilteredServerTree(srcRoot: string, dstRoot: string): void {
         walk(srcPath, dstPath, false);
       } else if (entry.isFile()) {
         if (isTopLevel && SYNC_SKIP_NAMES.has(entry.name)) continue;
-        const ext = path.extname(entry.name);
-        if (!SYNC_EXTENSIONS.has(ext)) continue;
-        if (entry.name.endsWith(".test.ts")) continue;
+        if (!shouldSyncSourceFile(entry.name)) continue;
         fs.copyFileSync(srcPath, dstPath);
       }
     }
   };
   walk(srcRoot, dstRoot, true);
+
+  if (opts?.pruneSrc) {
+    const srcSubdir = path.join(srcRoot, "src");
+    const dstSubdir = path.join(dstRoot, "src");
+    if (isExistingDir(srcSubdir) && isExistingDir(dstSubdir)) {
+      pruneStaleSyncedTree(srcSubdir, dstSubdir);
+    }
+  }
 }
 
 function backupRuntimeFiles(hubDir: string, backupDir: string): void {
@@ -433,11 +493,11 @@ function restoreRuntimeBackup(backupDir: string, hubDir: string): void {
   const targets = resolveRuntimeSyncTargets(hubDir);
   const serverBak = path.join(backupDir, "server");
   if (fs.existsSync(serverBak)) {
-    copyFilteredServerTree(serverBak, targets.serverDir);
+    copyFilteredServerTree(serverBak, targets.serverDir, { pruneSrc: true });
   }
   const cliBak = path.join(backupDir, "cli");
   if (targets.cliDir && fs.existsSync(cliBak)) {
-    copyFilteredServerTree(cliBak, targets.cliDir);
+    copyFilteredServerTree(cliBak, targets.cliDir, { pruneSrc: true });
   }
   const dashBak = path.join(backupDir, "dashboard-dist");
   if (fs.existsSync(dashBak)) {
@@ -455,14 +515,14 @@ export function syncSourceIntoRuntime(sourceDir: string, hubDir: string): void {
   const newServerSrc = path.join(sourceDir, "packages", "hub-server");
   const legacyServerSrc = path.join(sourceDir, "hub-server");
   if (fs.existsSync(newServerSrc)) {
-    copyFilteredServerTree(newServerSrc, targets.serverDir);
+    copyFilteredServerTree(newServerSrc, targets.serverDir, { pruneSrc: true });
   } else if (fs.existsSync(legacyServerSrc)) {
-    copyFilteredServerTree(legacyServerSrc, targets.serverDir);
+    copyFilteredServerTree(legacyServerSrc, targets.serverDir, { pruneSrc: true });
   }
 
   const cliSrc = path.join(sourceDir, "packages", "hub-cli");
   if (targets.cliDir && fs.existsSync(cliSrc)) {
-    copyFilteredServerTree(cliSrc, targets.cliDir);
+    copyFilteredServerTree(cliSrc, targets.cliDir, { pruneSrc: true });
   }
 
   const webDistCandidates = [
