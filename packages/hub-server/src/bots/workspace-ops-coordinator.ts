@@ -17,6 +17,7 @@ import type {
   UpsertTableRowInput,
 } from "./project-tables.js";
 import { buildWorkspaceAnnouncementsBlock } from "./prompt-builders.js";
+import { resolveDepartmentLeaderId as resolveDepartmentLeaderIdFromStore } from "./org-hierarchy.js";
 import type { BotStore } from "./store.js";
 import type {
   ActionItemRecord,
@@ -104,21 +105,7 @@ export class WorkspaceOpsCoordinator {
   // ── Workspace Built-In AI-Definable Multi-Dimensional Tables ─────────────
 
   resolveDepartmentLeaderId(workspaceId: string, botId: string): string | undefined {
-    const cleanId = botId?.trim();
-    if (!cleanId) return undefined;
-    const visited = new Set<string>();
-    let curId: string | undefined = cleanId;
-    for (let depth = 0; depth < 16 && curId; depth++) {
-      if (visited.has(curId)) return undefined;
-      visited.add(curId);
-      const bot = this.host.store.getBot(curId);
-      if (!bot || bot.workspaceId !== workspaceId) return undefined;
-      if (bot.tier === "leader") return bot.id;
-      const nextId = bot.reportsTo?.trim();
-      if (!nextId) return undefined;
-      curId = nextId;
-    }
-    return undefined;
+    return resolveDepartmentLeaderIdFromStore(this.host.store, workspaceId, botId);
   }
 
   resolveEffectiveTableOwner(

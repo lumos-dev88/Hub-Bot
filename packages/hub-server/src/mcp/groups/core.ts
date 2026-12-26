@@ -73,8 +73,12 @@ const BLACKBOARD_WRITE_ZOD = defineZodMcpTool({
 const POST_GROUP_MESSAGE_ZOD = defineZodMcpTool({
   name: "post_group_message",
   description:
-    "向当前项目的「# 项目同步群」发送全员可见的简短进展同步、拍板结论、上线通告、每日汇总、公开提问或圆桌讨论意见（≤2000 字，长文档请写共享黑板并通过 blackboardRefs 贴指针）。默认全员闭麦零消耗，仅正文中 @Bot名 或 mentions 指定的同项目 Bot 会被唤醒开麦；仅老板（L0）与 L1 领导人可用 @全员 广播及发起圆桌讨论（kind=\"discussion\" / followUp=true），L2/L3 写 @全员 将自动降级为普通文本防雪崩。不替代 1v1 派单、提交代码 review 或向直属上级上报（请用 send_message），同一事项严禁群聊与私信双发。",
+    "向当前项目的两级群聊频道发送简短进展同步、拍板结论、上线通告、公开提问或圆桌讨论意见（≤2000 字，长文档请写共享黑板并通过 blackboardRefs 贴指针）。支持 channelId=\"global\"（# 项目大群）、\"dept:<leaderBotId>\"（# 部门群）或便捷别名 \"my_dept\"（自动解析为自己所属部门群）；在群聊唤醒回合内省略 channelId 将自动回填当前回合频道防误发大群。部门群仅归属部门成员与老板可发言（跨部门 403 只读），且 @Bot/@全员 仅限本部门成员；大群存在多个 L1 时 L1 @全员 仅唤醒同级 L1 防雪崩。",
   schema: z.object({
+    channelId: z
+      .string()
+      .optional()
+      .describe("可选：目标频道 ID（\"global\"=项目大群，\"dept:<leaderBotId>\"=指定部门群，\"my_dept\"=自动解析为自身部门群；群聊唤醒回合内省略自动回填原频道）"),
     text: requiredTrimmedString("text").describe("简短发言正文（≤2000 字；可内联 @Bot名 点名开麦，L1/老板可用 @全员）"),
     kind: GroupMessageKindSchema.optional().describe(
       "可选：发言类型（update=进展默认、decision=拍板/收口、question=提问、notice=公告、discussion=圆桌讨论）",
@@ -82,7 +86,7 @@ const POST_GROUP_MESSAGE_ZOD = defineZodMcpTool({
     mentions: z
       .array(z.string())
       .optional()
-      .describe("可选：额外显式点名开麦的同项目 Bot ID 或精确名称列表（普通上限 5，授权 @全员 展开上限 12）"),
+      .describe("可选：额外显式点名开麦的频道内 Bot ID 或精确名称列表（普通上限 5，授权 @全员 展开上限 12）"),
     blackboardRefs: z
       .array(z.string())
       .optional()
@@ -109,11 +113,15 @@ const POST_GROUP_MESSAGE_ZOD = defineZodMcpTool({
 const READ_GROUP_MESSAGES_ZOD = defineZodMcpTool({
   name: "read_group_messages",
   description:
-    "只读拉取当前项目「# 项目同步群」的历史或未读消息（不修改游标，锁定态可用）。适合需要回溯更早群讨论时按需调用。",
+    "只读拉取当前项目「# 项目大群」或指定「# 部门群」的历史/未读消息及全部可用频道摘要 channels（不修改游标，锁定态可用）。支持 channelId=\"global\"、\"dept:<leaderBotId>\" 或 \"my_dept\"。",
   schema: z.object({
+    channelId: z
+      .string()
+      .optional()
+      .describe("可选：目标频道 ID（默认 \"global\"；支持 \"dept:<leaderBotId>\" 或 \"my_dept\"）"),
     sinceSeq: z.number().int().min(0).optional().describe("可选：仅拉取 seq 大于该值的增量消息"),
     limit: z.number().int().min(1).max(100).optional().describe("可选：返回条数（1..100，默认 30）"),
-    unreadOnly: z.boolean().optional().describe("可选：为 true 时仅返回当前 Bot 未读的群消息"),
+    unreadOnly: z.boolean().optional().describe("可选：为 true 时仅返回当前 Bot 在该频道的未读消息"),
   }),
 });
 
@@ -387,6 +395,7 @@ export const HUB_COLLAB_GROUP: BotToolGroup = {
       try {
         const res = ctx.manager.postWorkspaceGroupMessage({
           workspaceId: author.workspaceId,
+          channelId: parsed.data.channelId,
           senderType: "bot",
           senderId: author.id,
           senderName: author.name,
@@ -401,6 +410,12 @@ export const HUB_COLLAB_GROUP: BotToolGroup = {
         });
         return { content: [{ type: "text", text: JSON.stringify(res, null, 2) }] };
       } catch (err) {
+        if (err instanceof AppError) {
+          return {
+            isError: true,
+            content: [{ type: "text", text: `向群聊频道发言失败: [${err.status} ${err.code}] ${err.message}` }],
+          };
+        }
         return {
           isError: true,
           content: [{ type: "text", text: `向项目同步群发言失败: ${err instanceof Error ? err.message : String(err)}` }],
@@ -413,12 +428,19 @@ export const HUB_COLLAB_GROUP: BotToolGroup = {
       if (!parsed.ok) return parsed.error;
       try {
         const res = ctx.manager.readBotGroupMessages(ctx.botId, {
+          channelId: parsed.data.channelId,
           sinceSeq: parsed.data.sinceSeq,
           limit: parsed.data.limit,
           unreadOnly: parsed.data.unreadOnly,
         });
         return { content: [{ type: "text", text: JSON.stringify(res, null, 2) }] };
       } catch (err) {
+        if (err instanceof AppError) {
+          return {
+            isError: true,
+            content: [{ type: "text", text: `读取群聊消息失败: [${err.status} ${err.code}] ${err.message}` }],
+          };
+        }
         return {
           isError: true,
           content: [{ type: "text", text: `读取项目同步群失败: ${err instanceof Error ? err.message : String(err)}` }],

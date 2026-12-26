@@ -53,6 +53,7 @@ const UpsertAnnouncementBodySchema = z.object({
 });
 
 const PostGroupMessageBodySchema = z.object({
+  channelId: nullishToUndefined(z.string({ error: "字段 channelId 必须是字符串" })),
   text: requiredTrimmedString("群消息内容"),
   kind: GroupMessageKindSchema.optional(),
   mentions: z.array(z.string({ error: "字段 mentions 必须是字符串数组" })).optional(),
@@ -71,6 +72,33 @@ const PostGroupMessageBodySchema = z.object({
       .max(2, "maxRounds 不能大于 2"),
   ),
 });
+
+const TopicActionBodySchema = z.object({
+  channelId: nullishToUndefined(z.string({ error: "字段 channelId 必须是字符串" })),
+});
+
+async function extractOptionalChannelIdFromTopicReq(req: Request): Promise<string | undefined> {
+  const url = new URL(req.url);
+  const queryChannelId = url.searchParams.get("channelId")?.trim();
+  if (queryChannelId) return queryChannelId;
+
+  const rawText = await req.text();
+  if (!rawText.trim()) return undefined;
+  let parsedJson: unknown;
+  try {
+    parsedJson = JSON.parse(rawText);
+  } catch {
+    throw new AppError(400, "INVALID_JSON", "请求体不是合法的 JSON");
+  }
+  const checked = TopicActionBodySchema.safeParse(parsedJson);
+  if (!checked.success) {
+    throw AppError.badRequest(
+      checked.error.issues[0]?.message || "请求参数不合法",
+      "VALIDATION_ERROR",
+    );
+  }
+  return checked.data.channelId?.trim() || undefined;
+}
 
 function safeDecodeSegment(raw: string, field: string): string {
   try {
@@ -111,9 +139,16 @@ export async function handleWorkspaceRoutes(
       throw AppError.badRequest("缺少 workspaceId", "VALIDATION_ERROR", { field: "workspaceId" });
     }
 
+    // GET /workspaces/:workspaceId/group/channels
+    if (req.method === "GET" && segments.length === 4 && segments[2] === "group" && segments[3] === "channels") {
+      const channels = manager.listWorkspaceGroupChannels(workspaceId);
+      return apiOk(requestId, { workspaceId, channels });
+    }
+
     // GET /workspaces/:workspaceId/group/messages
     if (req.method === "GET" && segments.length === 4 && segments[2] === "group" && segments[3] === "messages") {
       const url = new URL(req.url);
+      const channelId = url.searchParams.get("channelId")?.trim() || undefined;
       const sinceSeqRaw = url.searchParams.get("sinceSeq");
       const limitRaw = url.searchParams.get("limit");
       const sinceSeq =
@@ -124,7 +159,7 @@ export async function handleWorkspaceRoutes(
         limitRaw !== null && limitRaw.trim() !== "" && Number.isFinite(Number(limitRaw))
           ? Math.min(200, Math.max(1, Math.floor(Number(limitRaw))))
           : undefined;
-      const result = manager.listWorkspaceGroupMessages(workspaceId, { sinceSeq, limit });
+      const result = manager.listWorkspaceGroupMessages(workspaceId, { channelId, sinceSeq, limit });
       return apiOk(requestId, result);
     }
 
@@ -133,6 +168,7 @@ export async function handleWorkspaceRoutes(
       const body = await parseBodyWithSchema(req, PostGroupMessageBodySchema);
       const result = manager.postWorkspaceGroupMessage({
         workspaceId,
+        channelId: body.channelId,
         senderType: "human",
         senderId: "human",
         senderName: body.senderName?.trim() || "老板",
@@ -157,7 +193,8 @@ export async function handleWorkspaceRoutes(
       segments[5] === "summarize"
     ) {
       const topicId = safeDecodeSegment(segments[4]!, "topicId");
-      const result = manager.summarizeWorkspaceGroupTopic(workspaceId, topicId);
+      const channelId = await extractOptionalChannelIdFromTopicReq(req);
+      const result = manager.summarizeWorkspaceGroupTopic(workspaceId, topicId, channelId);
       return apiOk(requestId, result);
     }
 
@@ -170,7 +207,8 @@ export async function handleWorkspaceRoutes(
       segments[5] === "close"
     ) {
       const topicId = safeDecodeSegment(segments[4]!, "topicId");
-      const result = manager.closeWorkspaceGroupTopic(workspaceId, topicId);
+      const channelId = await extractOptionalChannelIdFromTopicReq(req);
+      const result = manager.closeWorkspaceGroupTopic(workspaceId, topicId, channelId);
       return apiOk(requestId, result);
     }
 

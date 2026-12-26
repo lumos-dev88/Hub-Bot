@@ -1,30 +1,46 @@
 /**
- * Hub-Bot — Workspace Project Sync Group & Roundtable Discussion Coordinator (HUB-18 & HUB-20)
+ * Hub-Bot — Workspace Two-Tier Project Group Channels & Roundtable Coordinator (HUB-18, HUB-20, HUB-45)
  *
  * Extracted from `BotRuntimeManager` via explicit host dependency injection
  * (ZERO imports of `manager.ts` — strictly acyclic).
  *
- * Responsibilities:
- *   - Per-workspace staggered concurrency gate (`maxConcurrentGroupWakes`, default 3)
- *   - Roundtable discussion deadline timers & restart recovery (`restoreOpenDiscussionTimers`)
- *   - Controlled `@全员`/`@all` & speaker/listener wakeup coalescing (`pendingGroupMentionWakes`)
- *   - Moderator summary wakeup (`<project_group_discussion_summary>`) & round-2 follow-up lifecycle
+ * Two-tier channels per isolated workspace:
+ *   - `global` (`# 项目大群`): project-wide channel; multi-L1 `@全员` by L1 only wakes peer enabled L1s
+ *   - `dept:<leaderBotId>` (`# <L1名称> · 部门群`): per-L1 reporting-tree department channel;
+ *     cross-dept read-only (posting returns 403), `@Bot` / `@全员` strictly scoped to department members.
  */
 
 import crypto from "node:crypto";
 import { AppError } from "../core/http.js";
 import type { LogContext } from "../core/logger.js";
 import {
+  GLOBAL_GROUP_CHANNEL_ID,
   MAX_DISCUSSION_ROUNDS,
+  assertValidGroupChannelId,
+  makeDepartmentChannelId,
+  parseDepartmentChannelLeaderId,
   resolveGroupMentions,
   type GroupBotCursorStatus,
+  type GroupChannelScope,
+  type GroupChannelSummary,
   type GroupDiscussionTopic,
   type GroupMessageKind,
   type GroupMessageRecord,
   type WorkspaceGroupChatStore,
 } from "./group-chat.js";
+import { listDepartmentMembers, resolveDepartmentLeaderId } from "./org-hierarchy.js";
 import type { BotStore } from "./store.js";
 import type { BotRecord, BotRoleTier, HubGlobalEvent } from "./types.js";
+
+export const MY_DEPT_CHANNEL_ALIAS = "my_dept" as const;
+
+export interface ResolvedGroupChannelContext {
+  channelId: string;
+  channelScope: GroupChannelScope;
+  channelName: string;
+  leaderBot: BotRecord | null;
+  members: BotRecord[];
+}
 
 export interface GroupChatCoordinatorHost {
   readonly store: BotStore;
@@ -39,6 +55,7 @@ export interface GroupChatCoordinatorHost {
     mailHopCount?: number;
     discussionTopicId?: string;
     discussionRound?: number;
+    groupChannelId?: string;
   } | null;
   getOrCreateSlotQueue(botId: string): Promise<unknown>;
   trackWakePromise(promise: Promise<void>): void;
@@ -55,6 +72,7 @@ export interface GroupChatCoordinatorHost {
       threadTaskId?: string;
       discussionTopicId?: string;
       discussionRound?: number;
+      groupChannelId?: string;
       sourceMeta: {
         fromBotId: string;
         fromBotName: string;
@@ -72,7 +90,7 @@ export class GroupChatCoordinator {
   private readonly host: GroupChatCoordinatorHost;
   private readonly pendingGroupMentionWakes = new Map<
     string,
-    { workspaceId: string; triggers: GroupMessageRecord[] }
+    { workspaceId: string; channelId: string; botId: string; triggers: GroupMessageRecord[] }
   >();
   private readonly groupWakeGates = new Map<
     string,
@@ -80,7 +98,7 @@ export class GroupChatCoordinator {
   >();
   private readonly discussionTimers = new Map<
     string,
-    { workspaceId: string; timer: ReturnType<typeof setTimeout> }
+    { workspaceId: string; channelId: string; timer: ReturnType<typeof setTimeout> }
   >();
 
   constructor(host: GroupChatCoordinatorHost) {
@@ -88,20 +106,162 @@ export class GroupChatCoordinator {
   }
 
   hasPendingGroupMentionWake(botId: string): boolean {
-    return this.pendingGroupMentionWakes.has(botId);
+    const prefix = `${botId}::`;
+    for (const key of this.pendingGroupMentionWakes.keys()) {
+      if (key.startsWith(prefix)) return true;
+    }
+    return false;
+  }
+
+  private collectAllWorkspaceChannelIds(workspaceId: string): string[] {
+    const ids = new Set<string>([GLOBAL_GROUP_CHANNEL_ID]);
+    for (const chId of this.host.groupChat.listExistingChannelIds(workspaceId)) {
+      ids.add(chId);
+    }
+    for (const bot of this.host.store.listBots(workspaceId)) {
+      if (bot.tier === "leader") {
+        ids.add(makeDepartmentChannelId(bot.id));
+      }
+    }
+    return [...ids];
   }
 
   getDiscussionDiagnostics(): { openCount: number; summarizingCount: number } {
     let openCount = 0;
     let summarizingCount = 0;
     for (const ws of this.host.store.listWorkspaces()) {
-      const topics = this.host.groupChat.listActiveAndRecentTopics(ws.id, 0);
-      for (const topic of topics) {
-        if (topic.status === "open") openCount++;
-        else if (topic.status === "summarizing") summarizingCount++;
+      for (const chId of this.collectAllWorkspaceChannelIds(ws.id)) {
+        const topics = this.host.groupChat.listActiveAndRecentTopics(ws.id, 0, chId);
+        for (const topic of topics) {
+          if (topic.status === "open") openCount++;
+          else if (topic.status === "summarizing") summarizingCount++;
+        }
       }
     }
     return { openCount, summarizingCount };
+  }
+
+  listWorkspaceGroupChannels(workspaceId: string): GroupChannelSummary[] {
+    const cleanWsId = workspaceId.trim();
+    if (!this.host.store.getWorkspace(cleanWsId)) {
+      throw AppError.notFound("WORKSPACE_NOT_FOUND", `顶层项目不存在: ${cleanWsId}`);
+    }
+
+    const allBots = this.host.store.listBots(cleanWsId);
+    const globalTopics = this.host.groupChat.listActiveAndRecentTopics(
+      cleanWsId,
+      0,
+      GLOBAL_GROUP_CHANNEL_ID,
+    );
+    const channels: GroupChannelSummary[] = [
+      {
+        id: GLOBAL_GROUP_CHANNEL_ID,
+        scope: "global",
+        name: "项目大群",
+        description: "项目公共里程碑、上线通告、日报与跨部门 L1 圆桌",
+        memberCount: allBots.length,
+        latestSeq: this.host.groupChat.getLatestSeq(cleanWsId, GLOBAL_GROUP_CHANNEL_ID),
+        activeTopicCount: globalTopics.filter(
+          (t) => t.status === "open" || t.status === "summarizing",
+        ).length,
+      },
+    ];
+
+    const leaders = allBots
+      .filter((b) => b.tier === "leader")
+      .sort((a, b) => {
+        const enabledDiff = Number(b.enabled) - Number(a.enabled);
+        if (enabledDiff !== 0) return enabledDiff;
+        return a.createdAt.localeCompare(b.createdAt);
+      });
+
+    for (const leader of leaders) {
+      const chId = makeDepartmentChannelId(leader.id);
+      const members = listDepartmentMembers(this.host.store, cleanWsId, leader.id, allBots);
+      const topics = this.host.groupChat.listActiveAndRecentTopics(cleanWsId, 0, chId);
+      channels.push({
+        id: chId,
+        scope: "department",
+        name: `${leader.name} · 部门群`,
+        description: `${leader.name} 汇报树专属协作群（本部门可写，跨部门只读）`,
+        leaderBotId: leader.id,
+        leaderName: leader.name,
+        memberCount: members.length,
+        latestSeq: this.host.groupChat.getLatestSeq(cleanWsId, chId),
+        activeTopicCount: topics.filter(
+          (t) => t.status === "open" || t.status === "summarizing",
+        ).length,
+      });
+    }
+
+    return channels;
+  }
+
+  resolveChannelContext(
+    workspaceId: string,
+    rawChannelId?: string,
+    opts?: { callerBotId?: string; allowMyDeptAlias?: boolean },
+  ): ResolvedGroupChannelContext {
+    const cleanWsId = workspaceId.trim();
+    const trimmedRaw = rawChannelId?.trim();
+    let effectiveRaw = trimmedRaw;
+
+    if (trimmedRaw === MY_DEPT_CHANNEL_ALIAS) {
+      if (!opts?.allowMyDeptAlias || !opts.callerBotId) {
+        throw AppError.badRequest(
+          `频道别名 "my_dept" 仅支持 Bot MCP 调用时解析`,
+          "VALIDATION_ERROR",
+          { field: "channelId" },
+        );
+      }
+      const deptLeaderId = resolveDepartmentLeaderId(this.host.store, cleanWsId, opts.callerBotId);
+      if (!deptLeaderId) {
+        throw AppError.badRequest(
+          "当前 Bot 未归属任何部门 L1 汇报链，无法定位 my_dept 部门群",
+          "VALIDATION_ERROR",
+          { field: "channelId" },
+        );
+      }
+      effectiveRaw = makeDepartmentChannelId(deptLeaderId);
+    }
+
+    const channelId = assertValidGroupChannelId(effectiveRaw);
+    const allBots = this.host.store.listBots(cleanWsId);
+
+    if (channelId === GLOBAL_GROUP_CHANNEL_ID) {
+      return {
+        channelId: GLOBAL_GROUP_CHANNEL_ID,
+        channelScope: "global",
+        channelName: "项目大群",
+        leaderBot: null,
+        members: allBots,
+      };
+    }
+
+    const leaderId = parseDepartmentChannelLeaderId(channelId);
+    const leaderBot = leaderId ? this.host.store.getBot(leaderId) : null;
+    if (!leaderBot || leaderBot.workspaceId !== cleanWsId || leaderBot.tier !== "leader") {
+      throw AppError.notFound("BOT_NOT_FOUND", `部门群不存在或归属 L1 无效: ${channelId}`);
+    }
+
+    const members = listDepartmentMembers(this.host.store, cleanWsId, leaderBot.id, allBots);
+    return {
+      channelId,
+      channelScope: "department",
+      channelName: `${leaderBot.name} · 部门群`,
+      leaderBot,
+      members,
+    };
+  }
+
+  private resolveChannelNameSafe(workspaceId: string, channelId: string): string {
+    if (channelId === GLOBAL_GROUP_CHANNEL_ID) return "项目大群";
+    const leaderId = parseDepartmentChannelLeaderId(channelId);
+    const leader = leaderId ? this.host.store.getBot(leaderId) : null;
+    if (leader && leader.workspaceId === workspaceId) {
+      return `${leader.name} · 部门群`;
+    }
+    return `部门群 (${leaderId ?? channelId})`;
   }
 
   private async withWorkspaceGroupWakeSlot<T>(
@@ -177,13 +337,34 @@ export class GroupChatCoordinator {
       type: "group_topic_updated",
       ts: this.host.now().toISOString(),
       workspaceId: topic.workspaceId,
+      channelId: topic.channelId || GLOBAL_GROUP_CHANNEL_ID,
       topicId: topic.id,
       status: topic.status,
       round: topic.round,
     });
   }
 
-  private findWorkspaceModerator(workspaceId: string): BotRecord | null {
+  private findChannelModerator(
+    workspaceId: string,
+    channelId: string,
+    preferredInitiatorLeader?: BotRecord | null,
+  ): BotRecord | null {
+    if (channelId !== GLOBAL_GROUP_CHANNEL_ID) {
+      const leaderId = parseDepartmentChannelLeaderId(channelId);
+      if (!leaderId) return null;
+      const leader = this.host.store.getBot(leaderId);
+      return leader && leader.enabled && leader.workspaceId === workspaceId && leader.tier === "leader"
+        ? leader
+        : null;
+    }
+    if (
+      preferredInitiatorLeader &&
+      preferredInitiatorLeader.enabled &&
+      preferredInitiatorLeader.workspaceId === workspaceId &&
+      preferredInitiatorLeader.tier === "leader"
+    ) {
+      return preferredInitiatorLeader;
+    }
     const bots = this.host.store.listBots(workspaceId);
     return bots.find((b) => b.tier === "leader" && b.enabled) ?? null;
   }
@@ -197,24 +378,26 @@ export class GroupChatCoordinator {
     let expiredTriggered = 0;
 
     for (const ws of this.host.store.listWorkspaces()) {
-      const topics = this.host.groupChat.listActiveAndRecentTopics(ws.id, 0);
-      for (const topic of topics) {
-        if (topic.status !== "open") continue;
-        const deadlineMs = Date.parse(topic.deadlineAt);
-        if (Number.isFinite(deadlineMs) && deadlineMs > nowMs) {
-          this.scheduleDiscussionDeadlineTimer(ws.id, topic);
-          restored++;
-        } else {
-          this.clearDiscussionTimer(topic.id);
-          const timer = setTimeout(() => {
-            this.discussionTimers.delete(topic.id);
-            this.handleDiscussionDeadlineTimeout(ws.id, topic.id);
-          }, 200);
-          if (typeof timer.unref === "function") {
-            timer.unref();
+      for (const chId of this.collectAllWorkspaceChannelIds(ws.id)) {
+        const topics = this.host.groupChat.listActiveAndRecentTopics(ws.id, 0, chId);
+        for (const topic of topics) {
+          if (topic.status !== "open") continue;
+          const deadlineMs = Date.parse(topic.deadlineAt);
+          if (Number.isFinite(deadlineMs) && deadlineMs > nowMs) {
+            this.scheduleDiscussionDeadlineTimer(ws.id, chId, topic);
+            restored++;
+          } else {
+            this.clearDiscussionTimer(topic.id);
+            const timer = setTimeout(() => {
+              this.discussionTimers.delete(topic.id);
+              this.handleDiscussionDeadlineTimeout(ws.id, chId, topic.id);
+            }, 200);
+            if (typeof timer.unref === "function") {
+              timer.unref();
+            }
+            this.discussionTimers.set(topic.id, { workspaceId: ws.id, channelId: chId, timer });
+            expiredTriggered++;
           }
-          this.discussionTimers.set(topic.id, { workspaceId: ws.id, timer });
-          expiredTriggered++;
         }
       }
     }
@@ -229,7 +412,11 @@ export class GroupChatCoordinator {
     return { restored, expiredTriggered };
   }
 
-  private scheduleDiscussionDeadlineTimer(workspaceId: string, topic: GroupDiscussionTopic): void {
+  private scheduleDiscussionDeadlineTimer(
+    workspaceId: string,
+    channelId: string,
+    topic: GroupDiscussionTopic,
+  ): void {
     this.clearDiscussionTimer(topic.id);
     if (this.host.isShuttingDown() || topic.status !== "open") return;
 
@@ -240,112 +427,173 @@ export class GroupChatCoordinator {
 
     const timer = setTimeout(() => {
       this.discussionTimers.delete(topic.id);
-      this.handleDiscussionDeadlineTimeout(workspaceId, topic.id);
+      this.handleDiscussionDeadlineTimeout(workspaceId, channelId, topic.id);
     }, delayMs);
     if (typeof timer.unref === "function") {
       timer.unref();
     }
-    this.discussionTimers.set(topic.id, { workspaceId, timer });
+    this.discussionTimers.set(topic.id, { workspaceId, channelId, timer });
   }
 
-  private handleDiscussionDeadlineTimeout(workspaceId: string, topicId: string): void {
+  private handleDiscussionDeadlineTimeout(
+    workspaceId: string,
+    channelId: string,
+    topicId: string,
+  ): void {
     if (this.host.isShuttingDown() || this.host.isHubLocked()) return;
 
-    const existing = this.host.groupChat.getTopic(workspaceId, topicId);
+    const existing = this.host.groupChat.getTopic(workspaceId, topicId, channelId);
     if (!existing || existing.status !== "open") return;
 
     const moderator =
       (existing.moderatorBotId ? this.host.store.getBot(existing.moderatorBotId) : null) ??
-      this.findWorkspaceModerator(workspaceId);
-    const activeModerator = moderator && moderator.enabled && moderator.workspaceId === workspaceId ? moderator : null;
+      this.findChannelModerator(workspaceId, channelId);
+    const activeModerator =
+      moderator && moderator.enabled && moderator.workspaceId === workspaceId ? moderator : null;
 
     if (!activeModerator) {
       return;
     }
 
-    const flipped = this.host.groupChat.transitionTopicToSummarizing(workspaceId, topicId, {
-      botId: activeModerator.id,
-      botName: activeModerator.name,
-    });
+    const flipped = this.host.groupChat.transitionTopicToSummarizing(
+      workspaceId,
+      topicId,
+      {
+        botId: activeModerator.id,
+        botName: activeModerator.name,
+      },
+      channelId,
+    );
     if (!flipped || !flipped.transitioned) return;
 
     this.emitGroupTopicUpdated(flipped.topic);
-    this.scheduleDiscussionSummaryWakeup(workspaceId, flipped.topic, "timeout");
+    this.scheduleDiscussionSummaryWakeup(workspaceId, channelId, flipped.topic, "timeout");
+  }
+
+  private locateTopicChannel(
+    workspaceId: string,
+    topicId: string,
+    explicitChannelId?: string,
+  ): { channelId: string; topic: GroupDiscussionTopic } | null {
+    if (explicitChannelId?.trim()) {
+      const chId = assertValidGroupChannelId(explicitChannelId);
+      const found = this.host.groupChat.getTopic(workspaceId, topicId, chId);
+      return found ? { channelId: chId, topic: found } : null;
+    }
+    for (const chId of this.collectAllWorkspaceChannelIds(workspaceId)) {
+      const found = this.host.groupChat.getTopic(workspaceId, topicId, chId);
+      if (found) return { channelId: chId, topic: found };
+    }
+    return null;
   }
 
   listWorkspaceGroupMessages(
     workspaceId: string,
-    opts?: { sinceSeq?: number; limit?: number },
+    opts?: { channelId?: string; sinceSeq?: number; limit?: number },
   ): {
     workspaceId: string;
+    channelId: string;
+    channelName: string;
+    channelScope: GroupChannelScope;
+    leaderBotId?: string;
     latestSeq: number;
     messages: GroupMessageRecord[];
     members: GroupBotCursorStatus[];
     activeTopics: GroupDiscussionTopic[];
+    channels: GroupChannelSummary[];
   } {
     const cleanWsId = workspaceId.trim();
     if (!this.host.store.getWorkspace(cleanWsId)) {
       throw AppError.notFound("WORKSPACE_NOT_FOUND", `顶层项目不存在: ${cleanWsId}`);
     }
-    const listed = this.host.groupChat.listMessages(cleanWsId, opts);
-    const members = this.host.groupChat.listCursorStatuses(cleanWsId, this.host.store.listBots(cleanWsId));
-    const activeTopics = this.host.groupChat.listActiveAndRecentTopics(cleanWsId, 5);
+    const chCtx = this.resolveChannelContext(cleanWsId, opts?.channelId);
+    const listed = this.host.groupChat.listMessages(cleanWsId, {
+      channelId: chCtx.channelId,
+      sinceSeq: opts?.sinceSeq,
+      limit: opts?.limit,
+    });
+    const members = this.host.groupChat.listCursorStatuses(cleanWsId, chCtx.members, chCtx.channelId);
+    const activeTopics = this.host.groupChat.listActiveAndRecentTopics(cleanWsId, 5, chCtx.channelId);
+    const channels = this.listWorkspaceGroupChannels(cleanWsId);
+
     return {
       workspaceId: listed.workspaceId,
+      channelId: chCtx.channelId,
+      channelName: chCtx.channelName,
+      channelScope: chCtx.channelScope,
+      ...(chCtx.leaderBot ? { leaderBotId: chCtx.leaderBot.id } : {}),
       latestSeq: listed.latestSeq,
       messages: listed.messages,
       members,
       activeTopics,
+      channels,
     };
   }
 
   readBotGroupMessages(
     botId: string,
-    opts?: { sinceSeq?: number; limit?: number; unreadOnly?: boolean },
+    opts?: { channelId?: string; sinceSeq?: number; limit?: number; unreadOnly?: boolean },
   ): {
     workspaceId: string;
+    channelId: string;
+    channelName: string;
     latestSeq: number;
     myLastReadSeq: number;
     unreadCount: number;
     messages: GroupMessageRecord[];
+    channels: GroupChannelSummary[];
   } {
     const bot = this.host.store.getBot(botId);
     if (!bot) {
       throw AppError.notFound("BOT_NOT_FOUND", `Bot 不存在: ${botId}`);
     }
     const workspaceId = bot.workspaceId;
-    const myLastReadSeq = this.host.groupChat.getBotCursor(workspaceId, bot.id);
+    const chCtx = this.resolveChannelContext(workspaceId, opts?.channelId, {
+      callerBotId: bot.id,
+      allowMyDeptAlias: true,
+    });
+    const myLastReadSeq = this.host.groupChat.getBotCursor(workspaceId, bot.id, chCtx.channelId);
     const unreadInfo = this.host.groupChat.peekUnreadForBot(workspaceId, bot.id, {
+      channelId: chCtx.channelId,
       botCreatedAt: bot.createdAt,
       maxMessages: Math.min(200, Math.max(1, opts?.limit ?? 30)),
     });
+    const channels = this.listWorkspaceGroupChannels(workspaceId);
 
     if (opts?.unreadOnly) {
       return {
         workspaceId,
+        channelId: chCtx.channelId,
+        channelName: chCtx.channelName,
         latestSeq: unreadInfo.latestSeq,
         myLastReadSeq,
         unreadCount: unreadInfo.totalUnread,
         messages: unreadInfo.messages,
+        channels,
       };
     }
 
     const listed = this.host.groupChat.listMessages(workspaceId, {
+      channelId: chCtx.channelId,
       sinceSeq: opts?.sinceSeq,
       limit: Math.min(100, Math.max(1, opts?.limit ?? 30)),
     });
     return {
       workspaceId,
+      channelId: chCtx.channelId,
+      channelName: chCtx.channelName,
       latestSeq: listed.latestSeq,
       myLastReadSeq,
       unreadCount: unreadInfo.totalUnread,
       messages: listed.messages,
+      channels,
     };
   }
 
   summarizeWorkspaceGroupTopic(
     workspaceId: string,
     topicId: string,
+    channelId?: string,
   ): { topic: GroupDiscussionTopic; triggered: boolean } {
     if (this.host.isHubLocked()) {
       throw AppError.locked("Hub 当前处于紧急锁定状态，禁止触发圆桌总结");
@@ -355,10 +603,11 @@ export class GroupChatCoordinator {
       throw AppError.notFound("WORKSPACE_NOT_FOUND", `顶层项目不存在: ${cleanWsId}`);
     }
     const cleanTopicId = topicId.trim();
-    const existing = this.host.groupChat.getTopic(cleanWsId, cleanTopicId);
-    if (!existing) {
+    const located = this.locateTopicChannel(cleanWsId, cleanTopicId, channelId);
+    if (!located) {
       throw AppError.notFound("TOPIC_NOT_FOUND", `讨论议题不存在: ${cleanTopicId}`);
     }
+    const { channelId: resolvedChannelId, topic: existing } = located;
     if (existing.status !== "open") {
       return { topic: existing, triggered: false };
     }
@@ -367,32 +616,38 @@ export class GroupChatCoordinator {
     const moderator =
       preferredMod && preferredMod.enabled && preferredMod.workspaceId === cleanWsId
         ? preferredMod
-        : this.findWorkspaceModerator(cleanWsId);
+        : this.findChannelModerator(cleanWsId, resolvedChannelId);
     if (!moderator) {
       throw AppError.badRequest(
-        "当前项目无可用的已启用 L1 主持人，无法触发总结",
+        "当前频道无可用的已启用 L1 主持人，无法触发总结",
         "NO_MODERATOR_AVAILABLE",
-        { workspaceId: cleanWsId, topicId: cleanTopicId },
+        { workspaceId: cleanWsId, channelId: resolvedChannelId, topicId: cleanTopicId },
       );
     }
 
-    const flipped = this.host.groupChat.transitionTopicToSummarizing(cleanWsId, cleanTopicId, {
-      botId: moderator.id,
-      botName: moderator.name,
-    });
+    const flipped = this.host.groupChat.transitionTopicToSummarizing(
+      cleanWsId,
+      cleanTopicId,
+      {
+        botId: moderator.id,
+        botName: moderator.name,
+      },
+      resolvedChannelId,
+    );
     if (!flipped || !flipped.transitioned) {
       return { topic: flipped?.topic ?? existing, triggered: false };
     }
 
     this.clearDiscussionTimer(cleanTopicId);
     this.emitGroupTopicUpdated(flipped.topic);
-    this.scheduleDiscussionSummaryWakeup(cleanWsId, flipped.topic, "manual");
+    this.scheduleDiscussionSummaryWakeup(cleanWsId, resolvedChannelId, flipped.topic, "manual");
     return { topic: flipped.topic, triggered: true };
   }
 
   closeWorkspaceGroupTopic(
     workspaceId: string,
     topicId: string,
+    channelId?: string,
   ): { topic: GroupDiscussionTopic } {
     if (this.host.isHubLocked()) {
       throw AppError.locked("Hub 当前处于紧急锁定状态，禁止结束圆桌议题");
@@ -402,13 +657,13 @@ export class GroupChatCoordinator {
       throw AppError.notFound("WORKSPACE_NOT_FOUND", `顶层项目不存在: ${cleanWsId}`);
     }
     const cleanTopicId = topicId.trim();
-    const existing = this.host.groupChat.getTopic(cleanWsId, cleanTopicId);
-    if (!existing) {
+    const located = this.locateTopicChannel(cleanWsId, cleanTopicId, channelId);
+    if (!located) {
       throw AppError.notFound("TOPIC_NOT_FOUND", `讨论议题不存在: ${cleanTopicId}`);
     }
 
     this.clearDiscussionTimer(cleanTopicId);
-    const closed = this.host.groupChat.closeTopic(cleanWsId, cleanTopicId);
+    const closed = this.host.groupChat.closeTopic(cleanWsId, cleanTopicId, undefined, located.channelId);
     if (!closed) {
       throw AppError.notFound("TOPIC_NOT_FOUND", `讨论议题不存在: ${cleanTopicId}`);
     }
@@ -420,6 +675,7 @@ export class GroupChatCoordinator {
 
   postWorkspaceGroupMessage(input: {
     workspaceId: string;
+    channelId?: string;
     senderType: "human" | "bot" | "system";
     senderId: string;
     senderName?: string;
@@ -433,6 +689,8 @@ export class GroupChatCoordinator {
     maxRounds?: number;
   }): {
     message: GroupMessageRecord;
+    channelId: string;
+    channelName: string;
     latestSeq: number;
     wokenBotIds: string[];
     wakeSkipped: Array<{ botId: string; reason: string }>;
@@ -440,7 +698,7 @@ export class GroupChatCoordinator {
     mentionAllIgnored?: boolean;
   } {
     if (this.host.isHubLocked()) {
-      throw AppError.locked("Hub 当前处于紧急锁定状态，禁止向项目同步群发言");
+      throw AppError.locked("Hub 当前处于紧急锁定状态，禁止向项目群聊发言");
     }
 
     const cleanWsId = input.workspaceId.trim();
@@ -450,18 +708,20 @@ export class GroupChatCoordinator {
 
     let senderName = input.senderName?.trim() || "老板";
     let senderTier: BotRoleTier | "human" = "human";
+    let senderBot: BotRecord | null = null;
     let hopCount = 1;
     let excludeBotId: string | undefined;
     let activeTurnTopicId: string | undefined;
     let activeTurnRound: number | undefined;
+    let activeTurnChannelId: string | undefined;
 
     if (input.senderType === "bot") {
-      const senderBot = this.host.store.getBot(input.senderId);
+      senderBot = this.host.store.getBot(input.senderId) ?? null;
       if (!senderBot) {
         throw AppError.notFound("BOT_NOT_FOUND", `发言方 Bot 不存在: ${input.senderId}`);
       }
       if (senderBot.workspaceId !== cleanWsId) {
-        throw AppError.forbidden("禁止跨项目向其他项目的同步群发言");
+        throw AppError.forbidden("禁止跨项目向其他项目的群聊发言");
       }
       senderName = senderBot.name;
       senderTier = senderBot.tier;
@@ -471,13 +731,38 @@ export class GroupChatCoordinator {
       excludeBotId = senderBot.id;
       activeTurnTopicId = activeTurn?.discussionTopicId;
       activeTurnRound = activeTurn?.discussionRound;
+      activeTurnChannelId = activeTurn?.groupChannelId;
     } else if (input.senderType === "system") {
       senderName = input.senderName?.trim() || "系统";
       senderTier = "human";
     }
 
+    // Channel resolution: explicit channelId > active group wake turn channelId > global
+    const rawChannelInput = input.channelId?.trim() || activeTurnChannelId || GLOBAL_GROUP_CHANNEL_ID;
+    const chCtx = this.resolveChannelContext(cleanWsId, rawChannelInput, {
+      callerBotId: senderBot?.id,
+      allowMyDeptAlias: input.senderType === "bot",
+    });
+
+    // Department channel write ACL: ONLY L0 human/system or members of that department may post
+    if (chCtx.channelScope === "department" && input.senderType === "bot" && senderBot) {
+      const senderDeptLeaderId = resolveDepartmentLeaderId(
+        this.host.store,
+        cleanWsId,
+        senderBot.id,
+      );
+      if (senderDeptLeaderId !== chCtx.leaderBot!.id) {
+        throw AppError.forbidden(
+          `跨部门群聊仅支持只读：当前 Bot 不属于「${chCtx.channelName}」，无权在该部门群发言`,
+        );
+      }
+    }
+
     const allowMentionAll =
-      input.senderType === "human" || (input.senderType === "bot" && senderTier === "leader");
+      chCtx.channelScope === "department"
+        ? input.senderType === "human" ||
+          (input.senderType === "bot" && senderBot?.id === chCtx.leaderBot!.id)
+        : input.senderType === "human" || (input.senderType === "bot" && senderTier === "leader");
     const canManageDiscussion = allowMentionAll;
 
     const requestedKind: GroupMessageKind = input.kind ?? "update";
@@ -486,7 +771,7 @@ export class GroupChatCoordinator {
 
     if (isFollowUp) {
       if (!canManageDiscussion) {
-        throw AppError.forbidden("仅老板或 L1 领导人可对圆桌议题发起追问");
+        throw AppError.forbidden("仅老板或归属 L1 领导人可对圆桌议题发起追问");
       }
       if (!explicitTopicId) {
         throw AppError.badRequest("followUp=true 时必须提供 topicId", "VALIDATION_ERROR", {
@@ -495,10 +780,14 @@ export class GroupChatCoordinator {
       }
     }
 
-    // Backfill topicId automatically from activeTurn if participant/moderator omitted it
-    const effectiveTopicId = explicitTopicId ?? activeTurnTopicId;
+    // Only backfill topicId from activeTurn when posting to the same channel
+    const effectiveTopicId =
+      explicitTopicId ??
+      (activeTurnTopicId && (!activeTurnChannelId || activeTurnChannelId === chCtx.channelId)
+        ? activeTurnTopicId
+        : undefined);
     const existingTopic = effectiveTopicId
-      ? this.host.groupChat.getTopic(cleanWsId, effectiveTopicId)
+      ? this.host.groupChat.getTopic(cleanWsId, effectiveTopicId, chCtx.channelId)
       : null;
 
     if (isFollowUp && !existingTopic) {
@@ -512,8 +801,6 @@ export class GroupChatCoordinator {
       );
     }
 
-    // A closing summary/decision on an existing topic (without followUp=true) concludes
-    // the roundtable — never trigger fresh @全员/@member wakeups when prose quotes them.
     const isClosingTopicPost =
       !isFollowUp &&
       Boolean(existingTopic) &&
@@ -525,22 +812,41 @@ export class GroupChatCoordinator {
           (input.senderType === "human" ||
             (input.senderType === "bot" && input.senderId === existingTopic!.moderatorBotId))));
 
-    const workspaceBots = this.host.store.listBots(cleanWsId);
-    const botMap = new Map(workspaceBots.map((b) => [b.id, b]));
+    // Scoped mention & anti-avalanche `@全员` candidate pools
+    const mentionPool = chCtx.members;
+    let mentionAllPool: readonly BotRecord[] = chCtx.members;
+    if (chCtx.channelScope === "global" && input.senderType === "bot" && senderTier === "leader") {
+      const enabledLeaders = chCtx.members.filter((b) => b.tier === "leader" && b.enabled);
+      if (enabledLeaders.length >= 2) {
+        // Multi-L1 anti-avalanche: L1 `@全员` in global channel wakes ONLY peer enabled L1 leaders
+        mentionAllPool = enabledLeaders;
+      }
+    }
+
+    const botMap = new Map(mentionPool.map((b) => [b.id, b]));
     const resolved = isClosingTopicPost
-      ? { mentions: [] as string[], mentionNames: [] as string[], mentionAll: false, mentionAllIgnored: false }
+      ? {
+          mentions: [] as string[],
+          mentionNames: [] as string[],
+          mentionAll: false,
+          mentionAllIgnored: false,
+        }
       : resolveGroupMentions({
           text: input.text,
           explicitMentions: input.mentions,
-          workspaceBots,
+          workspaceBots: mentionPool,
+          mentionAllEligibleBots: mentionAllPool,
           workspaceId: cleanWsId,
           excludeBotId,
           allowMentionAll,
         });
 
-    const moderator = this.findWorkspaceModerator(cleanWsId);
+    const moderator = this.findChannelModerator(
+      cleanWsId,
+      chCtx.channelId,
+      input.senderType === "bot" && senderTier === "leader" ? senderBot : null,
+    );
 
-    // Pre-determine if this post opens a new roundtable discussion or reopens round 2
     const enabledMentionTargets = resolved.mentions.filter((id) => {
       const b = botMap.get(id);
       return Boolean(b && b.enabled);
@@ -552,7 +858,6 @@ export class GroupChatCoordinator {
       canManageDiscussion &&
       enabledMentionTargets.length > 0;
 
-    // Avoid double-waking L1 moderator when non-moderator participants exist in round 1
     let newTopicParticipants: string[] = [];
     let shouldCreateTopic = false;
     if (opensNewTopic) {
@@ -565,7 +870,6 @@ export class GroupChatCoordinator {
       }
     }
 
-    // For follow-up round 2: determine round-2 participants
     let followUpParticipants: string[] = [];
     if (isFollowUp && existingTopic) {
       const candidateIds =
@@ -594,6 +898,7 @@ export class GroupChatCoordinator {
     const effectiveKind: GroupMessageKind = isFollowUp ? "discussion" : requestedKind;
 
     const message = this.host.groupChat.appendMessage(cleanWsId, {
+      channelId: chCtx.channelId,
       senderType: input.senderType,
       senderId: input.senderId,
       senderName,
@@ -614,6 +919,7 @@ export class GroupChatCoordinator {
       type: "group_message_created",
       ts: message.ts,
       workspaceId: message.workspaceId,
+      channelId: chCtx.channelId,
       messageId: message.id,
       seq: message.seq,
       senderName: message.senderName,
@@ -629,6 +935,7 @@ export class GroupChatCoordinator {
         this.host.now().getTime() + this.host.discussionGraceTimeoutMs,
       ).toISOString();
       const createdTopic = this.host.groupChat.createTopic(cleanWsId, {
+        channelId: chCtx.channelId,
         id: preAllocatedTopicId,
         openingText: message.text,
         openingMessageId: message.id,
@@ -644,11 +951,9 @@ export class GroupChatCoordinator {
         deadlineAt,
       });
       activeTopicResult = createdTopic;
-      this.scheduleDiscussionDeadlineTimer(cleanWsId, createdTopic);
+      this.scheduleDiscussionDeadlineTimer(cleanWsId, chCtx.channelId, createdTopic);
       this.emitGroupTopicUpdated(createdTopic);
 
-      // Only wake non-moderator participants in round 1 (moderator wakes at summary time);
-      // still record any paused mentions in wakeSkipped for observability.
       const participantSet = new Set(newTopicParticipants);
       for (const mId of message.mentions) {
         const b = botMap.get(mId);
@@ -663,15 +968,20 @@ export class GroupChatCoordinator {
       const deadlineAt = new Date(
         this.host.now().getTime() + this.host.discussionGraceTimeoutMs,
       ).toISOString();
-      const reopened = this.host.groupChat.reopenTopicForFollowUp(cleanWsId, existingTopic.id, {
-        participantBotIds: followUpParticipants,
-        participantNames: followUpParticipants.map((id) => botMap.get(id)?.name ?? id),
-        moderatorBotId: moderator?.id ?? existingTopic.moderatorBotId,
-        moderatorBotName: moderator?.name ?? existingTopic.moderatorBotName,
-        deadlineAt,
-      });
+      const reopened = this.host.groupChat.reopenTopicForFollowUp(
+        cleanWsId,
+        existingTopic.id,
+        {
+          participantBotIds: followUpParticipants,
+          participantNames: followUpParticipants.map((id) => botMap.get(id)?.name ?? id),
+          moderatorBotId: moderator?.id ?? existingTopic.moderatorBotId,
+          moderatorBotName: moderator?.name ?? existingTopic.moderatorBotName,
+          deadlineAt,
+        },
+        chCtx.channelId,
+      );
       activeTopicResult = reopened;
-      this.scheduleDiscussionDeadlineTimer(cleanWsId, reopened);
+      this.scheduleDiscussionDeadlineTimer(cleanWsId, chCtx.channelId, reopened);
       this.emitGroupTopicUpdated(reopened);
 
       const participantSet = new Set(followUpParticipants);
@@ -687,10 +997,12 @@ export class GroupChatCoordinator {
     } else if (existingTopic) {
       if (isClosingTopicPost) {
         this.clearDiscussionTimer(existingTopic.id);
-        const closed = this.host.groupChat.closeTopic(cleanWsId, existingTopic.id, {
-          messageId: message.id,
-          seq: message.seq,
-        });
+        const closed = this.host.groupChat.closeTopic(
+          cleanWsId,
+          existingTopic.id,
+          { messageId: message.id, seq: message.seq },
+          chCtx.channelId,
+        );
         if (closed) {
           activeTopicResult = closed.topic;
           if (closed.changed) {
@@ -707,6 +1019,7 @@ export class GroupChatCoordinator {
           cleanWsId,
           existingTopic.id,
           input.senderId,
+          chCtx.channelId,
         );
         if (recorded) {
           activeTopicResult = recorded.topic;
@@ -715,14 +1028,17 @@ export class GroupChatCoordinator {
           }
           if (recorded.transitionedToSummarizing) {
             this.clearDiscussionTimer(existingTopic.id);
-            this.scheduleDiscussionSummaryWakeup(cleanWsId, recorded.topic, "all_responded");
+            this.scheduleDiscussionSummaryWakeup(
+              cleanWsId,
+              chCtx.channelId,
+              recorded.topic,
+              "all_responded",
+            );
           }
         }
       }
     }
 
-    // Speaker/Listener policy: unmentioned listeners stay muted (zero tokens);
-    // ONLY target Bots within hop budget are woken to speak.
     const wokenBotIds: string[] = [];
     const alreadySkippedIds = new Set(wakeSkipped.map((s) => s.botId));
 
@@ -740,19 +1056,27 @@ export class GroupChatCoordinator {
       }
       if (hopCount > this.host.maxAutoWakeHops) {
         this.host.logInfo(
-          `项目同步群 @点名 触达防乒乓跳数预算 (hop=${hopCount}/${this.host.maxAutoWakeHops})，消息已入群但暂停自动开麦唤醒`,
-          { module: "group-chat", workspaceId: cleanWsId, botId: targetBotId, seq: message.seq },
+          `项目群聊 @点名 触达防乒乓跳数预算 (hop=${hopCount}/${this.host.maxAutoWakeHops})，消息已入群但暂停自动开麦唤醒`,
+          {
+            module: "group-chat",
+            workspaceId: cleanWsId,
+            channelId: chCtx.channelId,
+            botId: targetBotId,
+            seq: message.seq,
+          },
         );
         wakeSkipped.push({ botId: targetBotId, reason: "hop_budget_exceeded" });
         continue;
       }
 
-      this.scheduleGroupMentionWakeup(cleanWsId, targetBotId, message);
+      this.scheduleGroupMentionWakeup(cleanWsId, chCtx.channelId, chCtx.channelName, targetBotId, message);
       wokenBotIds.push(targetBotId);
     }
 
     return {
       message,
+      channelId: chCtx.channelId,
+      channelName: chCtx.channelName,
       latestSeq: message.seq,
       wokenBotIds,
       wakeSkipped,
@@ -763,18 +1087,26 @@ export class GroupChatCoordinator {
 
   private scheduleGroupMentionWakeup(
     workspaceId: string,
+    channelId: string,
+    channelName: string,
     botId: string,
     trigger: GroupMessageRecord,
   ): void {
     if (this.host.isShuttingDown() || this.host.isHubLocked()) return;
 
-    const existing = this.pendingGroupMentionWakes.get(botId);
+    const wakeKey = `${botId}::${channelId}`;
+    const existing = this.pendingGroupMentionWakes.get(wakeKey);
     if (existing) {
       existing.triggers.push(trigger);
       return;
     }
 
-    this.pendingGroupMentionWakes.set(botId, { workspaceId, triggers: [trigger] });
+    this.pendingGroupMentionWakes.set(wakeKey, {
+      workspaceId,
+      channelId,
+      botId,
+      triggers: [trigger],
+    });
 
     const task = (async () => {
       let cleared = false;
@@ -782,8 +1114,8 @@ export class GroupChatCoordinator {
         await Promise.resolve();
         await this.host.getOrCreateSlotQueue(botId).catch(() => {});
 
-        const entry = this.pendingGroupMentionWakes.get(botId);
-        this.pendingGroupMentionWakes.delete(botId);
+        const entry = this.pendingGroupMentionWakes.get(wakeKey);
+        this.pendingGroupMentionWakes.delete(wakeKey);
         cleared = true;
         if (!entry || entry.triggers.length === 0) return;
 
@@ -803,13 +1135,19 @@ export class GroupChatCoordinator {
           const maxHop = triggers.reduce((acc, m) => Math.max(acc, m.hopCount || 1), 1);
           const workspace = this.host.store.getWorkspace(entry.workspaceId);
           const workspaceName = workspace?.name || entry.workspaceId;
+          const resolvedChannelName =
+            channelName || this.resolveChannelNameSafe(entry.workspaceId, entry.channelId);
 
           const unread = this.host.groupChat.peekUnreadForBot(entry.workspaceId, botId, {
+            channelId: entry.channelId,
             botCreatedAt: refreshedBot.createdAt,
           });
           const syncContextBlock =
             unread.messages.length > 0
-              ? this.host.groupChat.buildSyncPromptBlock(workspaceName, unread)
+              ? this.host.groupChat.buildSyncPromptBlock(workspaceName, unread, {
+                  channelId: entry.channelId,
+                  channelName: resolvedChannelName,
+                })
               : "";
 
           const triggerLines = triggers.map((m) => {
@@ -834,12 +1172,14 @@ export class GroupChatCoordinator {
           if (discussionTrigger?.topicId) {
             const roundNum = discussionTrigger.round ?? 1;
             disciplineLines.push(
-              `本次为圆桌讨论（topicId=${discussionTrigger.topicId}，第 ${roundNum} 轮），请调用 post_group_message(kind="discussion", topicId=${JSON.stringify(discussionTrigger.topicId)}, text="...") 从你的领域简短发表观点，严禁连环 @ 其他人；全员发言完毕后系统将自动唤醒主持人总结。`,
+              `本次为圆桌讨论（频道=${resolvedChannelName} / ${entry.channelId}，topicId=${discussionTrigger.topicId}，第 ${roundNum} 轮），请调用 post_group_message(channelId=${JSON.stringify(entry.channelId)}, kind="discussion", topicId=${JSON.stringify(discussionTrigger.topicId)}, text="...") 从你的领域简短发表观点，严禁连环 @ 其他人；全员发言完毕后系统将自动唤醒主持人总结。`,
             );
           }
 
           const mentionAttrs = [
             `workspace=${JSON.stringify(workspaceName)}`,
+            `channel=${JSON.stringify(entry.channelId)}`,
+            `channel_name=${JSON.stringify(resolvedChannelName)}`,
             `trigger_seq=${JSON.stringify(String(latestTrigger.seq))}`,
             `from=${JSON.stringify(latestTrigger.senderName)}`,
             ...(hasMentionAll ? [`mention_all="true"`] : []),
@@ -854,10 +1194,10 @@ export class GroupChatCoordinator {
           const wakePrompt = [
             syncContextBlock,
             `<project_group_mention ${mentionAttrs}>`,
-            `你在项目同步群中被 @ 点名开麦：`,
+            `你在「# ${resolvedChannelName}」（channelId=${entry.channelId}）中被 @ 点名开麦：`,
             ...triggerLines,
             ...disciplineLines,
-            `（系统提示：你在本回合的普通文本输出不会自动发送到项目同步群；如需向群里公开回复同步进展或点名下一位成员，请调用 post_group_message，无需公开回复时直接结束回合。）`,
+            `（系统提示：你在本回合的普通文本输出不会自动发送到群聊；如需公开回复请调用 post_group_message（默认自动保持同频道 channelId=${JSON.stringify(entry.channelId)}），无需公开回复时直接结束回合。）`,
             `</project_group_mention>`,
           ]
             .filter(Boolean)
@@ -866,8 +1206,8 @@ export class GroupChatCoordinator {
           const summaryText = latestTrigger.text.replace(/\s+/g, " ").trim().slice(0, 60);
           const displaySummary =
             triggers.length === 1
-              ? `@ [项目同步群 · ${latestTrigger.senderName}] ${summaryText}`
-              : `@ [项目同步群 · ${triggers.length} 次点名] 最新来自 ${latestTrigger.senderName}: ${summaryText}`;
+              ? `@ [${resolvedChannelName} · ${latestTrigger.senderName}] ${summaryText}`
+              : `@ [${resolvedChannelName} · ${triggers.length} 次点名] 最新来自 ${latestTrigger.senderName}: ${summaryText}`;
 
           await this.host.dispatchGroupPrompt(
             botId,
@@ -876,10 +1216,11 @@ export class GroupChatCoordinator {
             {
               displayText: displaySummary,
               statusLabel: discussionTrigger?.topicId
-                ? `项目同步群圆桌讨论「${latestTrigger.senderName}」邀请你表态…`
-                : `项目同步群「${latestTrigger.senderName}」点名你开麦…`,
+                ? `${resolvedChannelName}圆桌讨论「${latestTrigger.senderName}」邀请你表态…`
+                : `${resolvedChannelName}「${latestTrigger.senderName}」点名你开麦…`,
               eventKind: "relay",
               wakeSource: "group-mention",
+              groupChannelId: entry.channelId,
               ...(latestTrigger.taskId ? { threadTaskId: latestTrigger.taskId } : {}),
               ...(discussionTrigger?.topicId
                 ? {
@@ -898,16 +1239,22 @@ export class GroupChatCoordinator {
           );
 
           const advanceToSeq = Math.max(unread.latestSeq, latestTrigger.seq);
-          this.host.groupChat.advanceBotCursor(entry.workspaceId, botId, advanceToSeq);
+          this.host.groupChat.advanceBotCursor(
+            entry.workspaceId,
+            botId,
+            advanceToSeq,
+            entry.channelId,
+          );
         });
       } catch (err) {
-        this.host.logErr(`Bot ${botId} 项目同步群 @点名 唤醒执行失败: ${String(err)}`, {
+        this.host.logErr(`Bot ${botId} 群聊频道 ${channelId} @点名 唤醒执行失败: ${String(err)}`, {
           module: "group-chat",
           botId,
+          channelId,
         });
       } finally {
         if (!cleared) {
-          this.pendingGroupMentionWakes.delete(botId);
+          this.pendingGroupMentionWakes.delete(wakeKey);
         }
       }
     })();
@@ -917,6 +1264,7 @@ export class GroupChatCoordinator {
 
   private scheduleDiscussionSummaryWakeup(
     workspaceId: string,
+    channelId: string,
     topic: GroupDiscussionTopic,
     reason: "all_responded" | "timeout" | "manual",
   ): void {
@@ -934,12 +1282,17 @@ export class GroupChatCoordinator {
 
         await this.withWorkspaceGroupWakeSlot(workspaceId, async () => {
           if (this.host.isShuttingDown() || this.host.isHubLocked()) return;
-          const latestTopic = this.host.groupChat.getTopic(workspaceId, topic.id);
+          const latestTopic = this.host.groupChat.getTopic(workspaceId, topic.id, channelId);
           if (!latestTopic || latestTopic.status !== "summarizing") return;
 
           const workspace = this.host.store.getWorkspace(workspaceId);
           const workspaceName = workspace?.name || workspaceId;
-          const topicMsgs = this.host.groupChat.listMessagesByTopic(workspaceId, latestTopic.id);
+          const channelName = this.resolveChannelNameSafe(workspaceId, channelId);
+          const topicMsgs = this.host.groupChat.listMessagesByTopic(
+            workspaceId,
+            latestTopic.id,
+            channelId,
+          );
           const respondedSet = new Set(latestTopic.respondedBotIds);
           const missingNames = latestTopic.participantBotIds
             .map((id, idx) => ({ id, name: latestTopic.participantNames[idx] ?? id }))
@@ -959,14 +1312,14 @@ export class GroupChatCoordinator {
                 : "老板手动触发总结";
 
           const wakePrompt = [
-            `<project_group_discussion_summary workspace=${JSON.stringify(workspaceName)} topic_id=${JSON.stringify(latestTopic.id)} round=${JSON.stringify(String(latestTopic.round))} reason=${JSON.stringify(reason)}>`,
-            `你是本项目同步群圆桌讨论的 L1 主持人（触发原因：${reasonLabel}）。`,
+            `<project_group_discussion_summary workspace=${JSON.stringify(workspaceName)} channel=${JSON.stringify(channelId)} channel_name=${JSON.stringify(channelName)} topic_id=${JSON.stringify(latestTopic.id)} round=${JSON.stringify(String(latestTopic.round))} reason=${JSON.stringify(reason)}>`,
+            `你是「# ${channelName}」（channelId=${channelId}）圆桌讨论的 L1 主持人（触发原因：${reasonLabel}）。`,
             `议题：${latestTopic.title}（第 ${latestTopic.round}/${latestTopic.maxRounds} 轮）`,
             `已发言进度：${latestTopic.respondedBotIds.length}/${latestTopic.participantBotIds.length}`,
             ...(missingNames.length > 0 ? [`超时未发言成员：${missingNames.join("、")}`] : []),
             `本议题全部发言记录：`,
             ...(opinionLines.length > 0 ? opinionLines : ["（暂无发言记录）"]),
-            `请综合各方观点，调用 post_group_message(kind="decision", topicId=${JSON.stringify(latestTopic.id)}, text="...") 发布清晰结论以自动闭环本议题；如确需第 2 轮补充讨论（仅当 round < 2），可带 followUp=true 追问。`,
+            `请综合各方观点，调用 post_group_message(channelId=${JSON.stringify(channelId)}, kind="decision", topicId=${JSON.stringify(latestTopic.id)}, text="...") 发布清晰结论以自动闭环本议题；如确需第 2 轮补充讨论（仅当 round < 2），可带 followUp=true 追问。`,
             `</project_group_discussion_summary>`,
           ].join("\n");
 
@@ -975,10 +1328,11 @@ export class GroupChatCoordinator {
             wakePrompt,
             "system:discussion",
             {
-              displayText: `[圆桌总结 · ${latestTopic.title}] ${reasonLabel}（已发言 ${latestTopic.respondedBotIds.length}/${latestTopic.participantBotIds.length}）`,
-              statusLabel: `圆桌讨论「${latestTopic.title}」待你作为主持人总结…`,
+              displayText: `[圆桌总结 · ${channelName} · ${latestTopic.title}] ${reasonLabel}（已发言 ${latestTopic.respondedBotIds.length}/${latestTopic.participantBotIds.length}）`,
+              statusLabel: `${channelName}圆桌讨论「${latestTopic.title}」待你作为主持人总结…`,
               eventKind: "relay",
               wakeSource: "group-mention",
+              groupChannelId: channelId,
               discussionTopicId: latestTopic.id,
               discussionRound: latestTopic.round,
               sourceMeta: {
@@ -990,15 +1344,16 @@ export class GroupChatCoordinator {
             },
           );
 
-          const latestSeq = this.host.groupChat.getLatestSeq(workspaceId);
+          const latestSeq = this.host.groupChat.getLatestSeq(workspaceId, channelId);
           if (latestSeq > 0) {
-            this.host.groupChat.advanceBotCursor(workspaceId, moderatorBotId, latestSeq);
+            this.host.groupChat.advanceBotCursor(workspaceId, moderatorBotId, latestSeq, channelId);
           }
         });
       } catch (err) {
-        this.host.logErr(`Bot ${moderatorBotId} 圆桌主持人总结唤醒失败: ${String(err)}`, {
+        this.host.logErr(`Bot ${moderatorBotId} 频道 ${channelId} 圆桌主持人总结唤醒失败: ${String(err)}`, {
           module: "group-chat",
           botId: moderatorBotId,
+          channelId,
           topicId: topic.id,
         });
       }

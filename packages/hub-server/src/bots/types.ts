@@ -304,6 +304,7 @@ export type HubGlobalEvent =
       type: "group_message_created";
       ts: string;
       workspaceId: string;
+      channelId: string;
       messageId: string;
       seq: number;
       senderName: string;
@@ -313,6 +314,7 @@ export type HubGlobalEvent =
       type: "group_topic_updated";
       ts: string;
       workspaceId: string;
+      channelId: string;
       topicId: string;
       status: GroupDiscussionStatus;
       round: number;
@@ -1213,12 +1215,15 @@ export interface WsBotSocketData {
 
 import type { GroupDiscussionStatus } from "./group-chat.js";
 
-export type {
-  GroupBotCursorStatus,
-  GroupDiscussionStatus,
-  GroupDiscussionTopic,
-  GroupMessageKind,
-  GroupMessageRecord,
-  GroupMessageSenderType,
-  WorkspaceGroupStateFile,
+export {
+  GLOBAL_GROUP_CHANNEL_ID,
+  type GroupBotCursorStatus,
+  type GroupChannelScope,
+  type GroupChannelSummary,
+  type GroupDiscussionStatus,
+  type GroupDiscussionTopic,
+  type GroupMessageKind,
+  type GroupMessageRecord,
+  type GroupMessageSenderType,
+  type WorkspaceGroupStateFile,
 } from "./group-chat.js";

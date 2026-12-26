@@ -36,8 +36,12 @@ import { ActionQueueStore } from "./action-queue.js";
 import { WorkspaceAnnouncementStore } from "./announcements.js";
 import {
   DEFAULT_DISCUSSION_GRACE_TIMEOUT_MS,
+  GLOBAL_GROUP_CHANNEL_ID,
+  MAX_GROUP_SYNC_CHARS,
   WorkspaceGroupChatStore,
+  makeDepartmentChannelId,
 } from "./group-chat.js";
+import { resolveDepartmentLeaderId } from "./org-hierarchy.js";
 import { GroupChatCoordinator } from "./group-chat-coordinator.js";
 import { MemoryHandoffCoordinator } from "./memory-handoff-coordinator.js";
 import {
@@ -398,6 +402,7 @@ interface ActiveChannelTurn {
   mailHopCount: number;
   discussionTopicId?: string;
   discussionRound?: number;
+  groupChannelId?: string;
   startedAt: number;
   lastActivityAt: number;
   trackedTaskIds: Set<string>;
@@ -989,6 +994,7 @@ export class BotRuntimeManager {
           mailHopCount: turn.mailHopCount,
           discussionTopicId: turn.discussionTopicId,
           discussionRound: turn.discussionRound,
+          groupChannelId: turn.groupChannelId,
         };
       },
       getOrCreateSlotQueue: (botId) => this.getOrCreateSlot(botId).queue,
@@ -5701,6 +5707,7 @@ export class BotRuntimeManager {
       mailHopCount?: number;
       discussionTopicId?: string;
       discussionRound?: number;
+      groupChannelId?: string;
       trackedTaskIds?: string[];
       trackInflight?: boolean;
       onTurnSettled?: (summary: TurnSettlementSummary) => void;
@@ -5794,7 +5801,7 @@ export class BotRuntimeManager {
       let passiveMailboxBlock = "";
       let pendingSilentAnnouncements: { workspaceId: string; items: Array<{ key: string; version: number }> } | null =
         null;
-      let pendingGroupCursorAdvance: { workspaceId: string; seq: number } | null = null;
+      let pendingGroupCursorAdvances: Array<{ workspaceId: string; channelId: string; seq: number }> = [];
       if (!isInternal && channel !== "scout" && channel !== "announcement") {
         const memInjection = this.memory.buildPromptInjection(botId);
         if (!memInjection.empty) {
@@ -5869,22 +5876,57 @@ export class BotRuntimeManager {
           passiveMailboxBlock = buildPassiveMailboxUpdatesBlock(passiveMails);
         }
 
-        // HUB-18 Project Sync Group listener piggyback: inject incremental unread group updates
-        // on any normal turn (skip `group` channel since group-mention wake builds its own prompt).
+        // HUB-18 / HUB-45 Two-Tier Group Sync listener piggyback:
+        // Inject incremental unread messages ONLY from:
+        //   1) `# 项目大群` (`global`)
+        //   2) This Bot's OWN department channel (`dept:<ownLeaderId>`), NEVER other departments!
         if (channel !== "group") {
-          const unreadGroup = this.groupChat.peekUnreadForBot(latestBot.workspaceId, botId, {
-            botCreatedAt: latestBot.createdAt,
-          });
-          if (unreadGroup.messages.length > 0) {
-            groupSyncBlock = this.groupChat.buildSyncPromptBlock(
-              workspace?.name || latestBot.workspaceId,
-              unreadGroup,
-            );
-            pendingGroupCursorAdvance = {
-              workspaceId: latestBot.workspaceId,
-              seq: unreadGroup.latestSeq,
-            };
+          const syncBlocks: string[] = [];
+          const wsName = workspace?.name || latestBot.workspaceId;
+          const ownDeptLeaderId = resolveDepartmentLeaderId(
+            this.store,
+            latestBot.workspaceId,
+            botId,
+          );
+          const channelsToSync: Array<{ channelId: string; channelName: string }> = [
+            { channelId: GLOBAL_GROUP_CHANNEL_ID, channelName: "项目大群" },
+          ];
+          if (ownDeptLeaderId) {
+            const deptLeader = this.store.getBot(ownDeptLeaderId);
+            channelsToSync.push({
+              channelId: makeDepartmentChannelId(ownDeptLeaderId),
+              channelName: deptLeader ? `${deptLeader.name} · 部门群` : "部门群",
+            });
           }
+
+          let remainingBudget = MAX_GROUP_SYNC_CHARS;
+          for (let i = 0; i < channelsToSync.length && remainingBudget >= 120; i++) {
+            const ch = channelsToSync[i]!;
+            const unreadGroup = this.groupChat.peekUnreadForBot(latestBot.workspaceId, botId, {
+              channelId: ch.channelId,
+              botCreatedAt: latestBot.createdAt,
+            });
+            if (unreadGroup.messages.length === 0) continue;
+            const blockBudget =
+              channelsToSync.length > 1 && i === 0
+                ? Math.max(400, Math.floor(remainingBudget * 0.6))
+                : remainingBudget;
+            const block = this.groupChat.buildSyncPromptBlock(wsName, unreadGroup, {
+              maxChars: blockBudget,
+              channelId: ch.channelId,
+              channelName: ch.channelName,
+            });
+            if (block) {
+              syncBlocks.push(block);
+              remainingBudget = Math.max(0, remainingBudget - block.length - 2);
+              pendingGroupCursorAdvances.push({
+                workspaceId: latestBot.workspaceId,
+                channelId: ch.channelId,
+                seq: unreadGroup.latestSeq,
+              });
+            }
+          }
+          groupSyncBlock = syncBlocks.join("\n\n");
         }
       }
 
@@ -5954,6 +5996,7 @@ export class BotRuntimeManager {
           ...(options?.discussionRound !== undefined
             ? { discussionRound: options.discussionRound }
             : {}),
+          ...(options?.groupChannelId ? { groupChannelId: options.groupChannelId } : {}),
           startedAt: turnStartedAt,
           lastActivityAt: turnStartedAt,
           trackedTaskIds: new Set(options?.trackedTaskIds ?? []),
@@ -6224,11 +6267,12 @@ export class BotRuntimeManager {
             pendingSilentAnnouncements.items,
           );
         }
-        if (pendingGroupCursorAdvance) {
+        for (const item of pendingGroupCursorAdvances) {
           this.groupChat.advanceBotCursor(
-            pendingGroupCursorAdvance.workspaceId,
+            item.workspaceId,
             botId,
-            pendingGroupCursorAdvance.seq,
+            item.seq,
+            item.channelId,
           );
         }
         if (res.sessionId) this.store.saveSessionId(bot.id, res.sessionId, primaryWorkingDir);
@@ -7103,6 +7147,9 @@ export class BotRuntimeManager {
   }
   restoreOpenDiscussionTimers() {
     return this.groupChatCoordinator.restoreOpenDiscussionTimers();
+  }
+  listWorkspaceGroupChannels(...args: Parameters<GroupChatCoordinator["listWorkspaceGroupChannels"]>) {
+    return this.groupChatCoordinator.listWorkspaceGroupChannels(...args);
   }
   listWorkspaceGroupMessages(...args: Parameters<GroupChatCoordinator["listWorkspaceGroupMessages"]>) {
     return this.groupChatCoordinator.listWorkspaceGroupMessages(...args);

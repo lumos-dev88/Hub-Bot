@@ -94,6 +94,7 @@ describe("HUB-18 — WorkspaceGroupChatStore persistence, self-healing, truncati
     expect(store.getBotCursor("ws-empty", "bot-1")).toBe(0);
     expect(store.listMessages("ws-empty")).toEqual({
       workspaceId: "ws-empty",
+      channelId: "global",
       latestSeq: 0,
       messages: [],
     });
@@ -252,6 +253,7 @@ describe("HUB-18 — WorkspaceGroupChatStore persistence, self-healing, truncati
         id: `grp-seed-${seq}`,
         seq,
         workspaceId: "ws-cap",
+        channelId: "global",
         senderType: "human",
         senderId: "human",
         senderName: "老板",

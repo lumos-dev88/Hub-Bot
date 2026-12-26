@@ -32,6 +32,57 @@ export type GroupMessageSenderType = "human" | "bot" | "system";
 export type GroupMessageKind = "update" | "decision" | "question" | "notice" | "discussion";
 export type GroupDiscussionStatus = "open" | "summarizing" | "closed";
 
+export const GLOBAL_GROUP_CHANNEL_ID = "global" as const;
+export type GroupChannelScope = "global" | "department";
+export const VALID_DEPT_GROUP_CHANNEL_RE = /^dept:([a-zA-Z0-9_-]{1,64})$/;
+
+export interface GroupChannelSummary {
+  id: string; // "global" | "dept:<leaderBotId>"
+  scope: GroupChannelScope;
+  name: string; // "项目大群" | "<L1名称> · 部门群"
+  description: string;
+  leaderBotId?: string;
+  leaderName?: string;
+  memberCount: number;
+  latestSeq: number;
+  activeTopicCount: number;
+}
+
+export function makeDepartmentChannelId(leaderBotId: string): string {
+  return `dept:${leaderBotId.trim()}`;
+}
+
+export function parseDepartmentChannelLeaderId(channelId: string): string | null {
+  const m = VALID_DEPT_GROUP_CHANNEL_RE.exec(channelId.trim());
+  return m?.[1] ?? null;
+}
+
+export function assertValidGroupChannelId(raw?: string): string {
+  if (raw === undefined || raw === null) return GLOBAL_GROUP_CHANNEL_ID;
+  if (typeof raw !== "string") {
+    throw AppError.badRequest("群聊频道 ID 必须是字符串", "VALIDATION_ERROR", {
+      field: "channelId",
+    });
+  }
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed === GLOBAL_GROUP_CHANNEL_ID) {
+    return GLOBAL_GROUP_CHANNEL_ID;
+  }
+  if (
+    trimmed.includes("..") ||
+    trimmed.includes("/") ||
+    trimmed.includes("\\") ||
+    !VALID_DEPT_GROUP_CHANNEL_RE.test(trimmed)
+  ) {
+    throw AppError.badRequest(
+      `非法的群聊频道 ID: ${trimmed}（仅允许 "global" 或 "dept:<leaderBotId>"）`,
+      "VALIDATION_ERROR",
+      { field: "channelId" },
+    );
+  }
+  return trimmed;
+}
+
 export const VALID_GROUP_WORKSPACE_ID_RE = /^[a-zA-Z0-9_-]{1,64}$/;
 export const MAX_GROUP_MESSAGE_LEN = 2000;
 export const MAX_GROUP_MENTIONS = 5;
@@ -81,6 +132,7 @@ export interface GroupMessageRecord {
   id: string;
   seq: number;
   workspaceId: string;
+  channelId: string;
   senderType: GroupMessageSenderType;
   senderId: string;
   senderName: string;
@@ -101,6 +153,7 @@ export interface GroupMessageRecord {
 export interface GroupDiscussionTopic {
   id: string;
   workspaceId: string;
+  channelId: string;
   title: string;
   openingMessageId: string;
   openingSeq: number;
@@ -152,6 +205,8 @@ export interface ResolveGroupMentionsInput {
   text: string;
   explicitMentions?: string[];
   workspaceBots: readonly GroupMentionBotRef[];
+  /** Optional restricted pool used ONLY when expanding authorized `@全员` (e.g. peer L1s in multi-L1 global channel). */
+  mentionAllEligibleBots?: readonly GroupMentionBotRef[];
   workspaceId?: string;
   excludeBotId?: string;
   allowMentionAll?: boolean;
@@ -165,6 +220,7 @@ export interface ResolveGroupMentionsResult {
 }
 
 export interface AppendGroupMessageInput {
+  channelId?: string;
   senderType: GroupMessageSenderType;
   senderId: string;
   senderName: string;
@@ -182,6 +238,7 @@ export interface AppendGroupMessageInput {
 }
 
 export interface CreateGroupDiscussionTopicInput {
+  channelId?: string;
   id?: string;
   title?: string;
   openingText?: string;
@@ -207,17 +264,20 @@ export interface ReopenGroupDiscussionTopicInput {
 }
 
 export interface ListGroupMessagesOptions {
+  channelId?: string;
   sinceSeq?: number;
   limit?: number;
 }
 
 export interface ListGroupMessagesResult {
   workspaceId: string;
+  channelId: string;
   latestSeq: number;
   messages: GroupMessageRecord[];
 }
 
 export interface PeekUnreadGroupOptions {
+  channelId?: string;
   botCreatedAt?: string;
   maxMessages?: number;
 }
@@ -321,10 +381,17 @@ export function resolveGroupMentions(input: ResolveGroupMentionsInput): ResolveG
   const excludeId = input.excludeBotId?.trim();
 
   if (hasMentionAll && input.allowMentionAll === true) {
+    const allPool = (input.mentionAllEligibleBots ?? eligibleBots).filter((bot) => {
+      if (!bot || typeof bot.id !== "string" || !bot.id.trim()) return false;
+      if (input.workspaceId && bot.workspaceId !== undefined && bot.workspaceId !== input.workspaceId) {
+        return false;
+      }
+      return true;
+    });
     const mentions: string[] = [];
     const mentionNames: string[] = [];
     const seenBotIds = new Set<string>();
-    for (const bot of eligibleBots) {
+    for (const bot of allPool) {
       if (mentions.length >= MAX_GROUP_ALL_MENTIONS) break;
       if (bot.enabled === false) continue;
       if (excludeId && bot.id === excludeId) continue;
@@ -393,7 +460,11 @@ export function extractDiscussionTitle(text: string): string {
 
 // ── Internal Validation & Helpers ───────────────────────────────────────────
 
-function normalizeTopicRecord(raw: unknown, fallbackWorkspaceId: string): GroupDiscussionTopic | null {
+function normalizeTopicRecord(
+  raw: unknown,
+  fallbackWorkspaceId: string,
+  fallbackChannelId: string = GLOBAL_GROUP_CHANNEL_ID,
+): GroupDiscussionTopic | null {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
   const obj = raw as Partial<GroupDiscussionTopic>;
   if (typeof obj.id !== "string" || !obj.id.trim()) return null;
@@ -433,6 +504,10 @@ function normalizeTopicRecord(raw: unknown, fallbackWorkspaceId: string): GroupD
       typeof obj.workspaceId === "string" && obj.workspaceId.trim()
         ? obj.workspaceId.trim()
         : fallbackWorkspaceId,
+    channelId:
+      typeof obj.channelId === "string" && obj.channelId.trim()
+        ? obj.channelId.trim()
+        : fallbackChannelId,
     title: typeof obj.title === "string" && obj.title.trim() ? obj.title.trim() : "项目圆桌讨论",
     openingMessageId: obj.openingMessageId.trim(),
     openingSeq: obj.openingSeq,
@@ -509,7 +584,11 @@ function isValidStateFile(parsed: unknown): boolean {
   return true;
 }
 
-function normalizeMessageRecord(raw: unknown, fallbackWorkspaceId: string): GroupMessageRecord | null {
+function normalizeMessageRecord(
+  raw: unknown,
+  fallbackWorkspaceId: string,
+  fallbackChannelId: string = GLOBAL_GROUP_CHANNEL_ID,
+): GroupMessageRecord | null {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
   const obj = raw as Partial<GroupMessageRecord>;
   if (typeof obj.id !== "string" || !obj.id.trim()) return null;
@@ -541,6 +620,10 @@ function normalizeMessageRecord(raw: unknown, fallbackWorkspaceId: string): Grou
     id: obj.id,
     seq: obj.seq,
     workspaceId: typeof obj.workspaceId === "string" && obj.workspaceId ? obj.workspaceId : fallbackWorkspaceId,
+    channelId:
+      typeof obj.channelId === "string" && obj.channelId.trim()
+        ? obj.channelId.trim()
+        : fallbackChannelId,
     senderType,
     senderId: typeof obj.senderId === "string" ? obj.senderId : "system",
     senderName: typeof obj.senderName === "string" ? obj.senderName : "System",
@@ -686,19 +769,70 @@ export class WorkspaceGroupChatStore {
     return target;
   }
 
-  messagesFilePath(workspaceId: string): string {
-    return path.join(this.workspaceDirPath(workspaceId), "group-messages.jsonl");
+  private channelDirPath(workspaceId: string, channelId: string = GLOBAL_GROUP_CHANNEL_ID): string {
+    const cleanChannelId = assertValidGroupChannelId(channelId);
+    const wsDir = this.workspaceDirPath(workspaceId);
+    if (cleanChannelId === GLOBAL_GROUP_CHANNEL_ID) {
+      return wsDir;
+    }
+    const leaderId = parseDepartmentChannelLeaderId(cleanChannelId);
+    if (!leaderId) {
+      throw AppError.badRequest(`非法的部门群频道 ID: ${channelId}`, "VALIDATION_ERROR", {
+        field: "channelId",
+      });
+    }
+    const channelsRoot = path.resolve(wsDir, "group-channels");
+    const safeDirName = `dept__${leaderId}`;
+    const target = path.resolve(channelsRoot, safeDirName);
+    if (!target.startsWith(`${channelsRoot}${path.sep}`)) {
+      throw AppError.badRequest(`非法的群聊频道路径: ${channelId}`, "VALIDATION_ERROR", {
+        field: "channelId",
+      });
+    }
+    return target;
   }
 
-  stateFilePath(workspaceId: string): string {
-    return path.join(this.workspaceDirPath(workspaceId), "group-state.json");
+  messagesFilePath(workspaceId: string, channelId: string = GLOBAL_GROUP_CHANNEL_ID): string {
+    return path.join(this.channelDirPath(workspaceId, channelId), "group-messages.jsonl");
+  }
+
+  stateFilePath(workspaceId: string, channelId: string = GLOBAL_GROUP_CHANNEL_ID): string {
+    return path.join(this.channelDirPath(workspaceId, channelId), "group-state.json");
+  }
+
+  /**
+   * Pure read listing all channel IDs that exist on disk for `workspaceId` (always includes `"global"`).
+   */
+  listExistingChannelIds(workspaceId: string): string[] {
+    const cleanWsId = this.assertValidWorkspaceId(workspaceId);
+    const out: string[] = [GLOBAL_GROUP_CHANNEL_ID];
+    const channelsRoot = path.join(this.workspaceDirPath(cleanWsId), "group-channels");
+    try {
+      const entries = fs.readdirSync(channelsRoot, { withFileTypes: true });
+      for (const entry of entries) {
+        if (!entry.isDirectory()) continue;
+        if (!entry.name.startsWith("dept__")) continue;
+        const leaderId = entry.name.slice("dept__".length);
+        const candidate = `dept:${leaderId}`;
+        if (VALID_DEPT_GROUP_CHANNEL_RE.test(candidate)) {
+          out.push(candidate);
+        }
+      }
+    } catch {
+      // directory absent -> only global exists
+    }
+    return out;
   }
 
   /**
    * Pure read of `group-messages.jsonl`. Never creates dirs or files.
    */
-  private readMessagesFromDisk(workspaceId: string): GroupMessageRecord[] {
-    const filePath = this.messagesFilePath(workspaceId);
+  private readMessagesFromDisk(
+    workspaceId: string,
+    channelId: string = GLOBAL_GROUP_CHANNEL_ID,
+  ): GroupMessageRecord[] {
+    const cleanChannelId = assertValidGroupChannelId(channelId);
+    const filePath = this.messagesFilePath(workspaceId, cleanChannelId);
     try {
       return this.messagesCache.get(filePath, (raw) => {
         const out: GroupMessageRecord[] = [];
@@ -708,11 +842,12 @@ export class WorkspaceGroupChatStore {
           if (!line) continue;
           try {
             const parsed: unknown = JSON.parse(line);
-            const rec = normalizeMessageRecord(parsed, workspaceId);
+            const rec = normalizeMessageRecord(parsed, workspaceId, cleanChannelId);
             if (rec) out.push(rec);
           } catch (err) {
             groupChatLogger.warn("跳过损坏的群聊 JSONL 行", {
               workspaceId,
+              channelId: cleanChannelId,
               lineNumber: i + 1,
               err,
             });
@@ -722,7 +857,12 @@ export class WorkspaceGroupChatStore {
         return out;
       });
     } catch (err) {
-      groupChatLogger.error("读取项目同步群消息流水失败", { workspaceId, filePath, err });
+      groupChatLogger.error("读取项目同步群消息流水失败", {
+        workspaceId,
+        channelId: cleanChannelId,
+        filePath,
+        err,
+      });
       return [];
     }
   }
@@ -730,8 +870,12 @@ export class WorkspaceGroupChatStore {
   /**
    * Pure read of `group-state.json` (with quarantine on corrupt JSON). Never creates dirs/files.
    */
-  private readStateFromDisk(workspaceId: string): WorkspaceGroupStateFile | null {
-    const filePath = this.stateFilePath(workspaceId);
+  private readStateFromDisk(
+    workspaceId: string,
+    channelId: string = GLOBAL_GROUP_CHANNEL_ID,
+  ): WorkspaceGroupStateFile | null {
+    const cleanChannelId = assertValidGroupChannelId(channelId);
+    const filePath = this.stateFilePath(workspaceId, cleanChannelId);
     const parsed = readJsonSafeWithQuarantine<WorkspaceGroupStateFile | null>(filePath, null, {
       validate: isValidStateFile,
       logger: groupChatLogger,
@@ -739,7 +883,7 @@ export class WorkspaceGroupChatStore {
     if (!parsed) return null;
     const topics = Array.isArray(parsed.topics)
       ? parsed.topics
-          .map((item) => normalizeTopicRecord(item, workspaceId))
+          .map((item) => normalizeTopicRecord(item, workspaceId, cleanChannelId))
           .filter((t): t is GroupDiscussionTopic => t !== null)
       : undefined;
     return {
@@ -751,7 +895,12 @@ export class WorkspaceGroupChatStore {
     };
   }
 
-  private writeStateToDisk(workspaceId: string, state: WorkspaceGroupStateFile): void {
+  private writeStateToDisk(
+    workspaceId: string,
+    state: WorkspaceGroupStateFile,
+    channelId: string = GLOBAL_GROUP_CHANNEL_ID,
+  ): void {
+    const cleanChannelId = assertValidGroupChannelId(channelId);
     const normalized: WorkspaceGroupStateFile = {
       version: 1,
       nextSeq: state.nextSeq,
@@ -761,7 +910,7 @@ export class WorkspaceGroupChatStore {
         : {}),
       updatedAt: state.updatedAt,
     };
-    writeJsonAtomicSafe(this.stateFilePath(workspaceId), normalized, {
+    writeJsonAtomicSafe(this.stateFilePath(workspaceId, cleanChannelId), normalized, {
       dirMode: 0o700,
       fileMode: 0o600,
       logger: groupChatLogger,
@@ -795,6 +944,7 @@ export class WorkspaceGroupChatStore {
    */
   appendMessage(workspaceId: string, input: AppendGroupMessageInput): GroupMessageRecord {
     const cleanWorkspaceId = this.assertWorkspaceExists(workspaceId);
+    const cleanChannelId = assertValidGroupChannelId(input.channelId);
 
     const text = typeof input.text === "string" ? input.text.trim() : "";
     if (!text) {
@@ -860,9 +1010,9 @@ export class WorkspaceGroupChatStore {
         ? input.hopCount
         : 1;
 
-    const existingMessages = this.readMessagesFromDisk(cleanWorkspaceId);
+    const existingMessages = this.readMessagesFromDisk(cleanWorkspaceId, cleanChannelId);
     const maxJsonlSeq = this.computeMaxSeq(existingMessages);
-    const existingState = this.readStateFromDisk(cleanWorkspaceId);
+    const existingState = this.readStateFromDisk(cleanWorkspaceId, cleanChannelId);
 
     const stateNextSeq = existingState?.nextSeq ?? 1;
     const seq = Math.max(stateNextSeq, maxJsonlSeq + 1, 1);
@@ -873,6 +1023,7 @@ export class WorkspaceGroupChatStore {
       id: `grp-${nowDate.getTime().toString(36)}-${crypto.randomBytes(3).toString("hex")}`,
       seq,
       workspaceId: cleanWorkspaceId,
+      channelId: cleanChannelId,
       senderType,
       senderId,
       senderName,
@@ -894,11 +1045,11 @@ export class WorkspaceGroupChatStore {
       ts: nowIso,
     };
 
-    const msgPath = this.messagesFilePath(cleanWorkspaceId);
-    const wsDir = path.dirname(msgPath);
-    fs.mkdirSync(wsDir, { recursive: true, mode: 0o700 });
+    const msgPath = this.messagesFilePath(cleanWorkspaceId, cleanChannelId);
+    const channelDir = path.dirname(msgPath);
+    fs.mkdirSync(channelDir, { recursive: true, mode: 0o700 });
     try {
-      fs.chmodSync(wsDir, 0o700);
+      fs.chmodSync(channelDir, 0o700);
     } catch {
       // best-effort on non-POSIX filesystems
     }
@@ -929,13 +1080,17 @@ export class WorkspaceGroupChatStore {
       nextCursors[senderId] = Math.max(nextCursors[senderId] ?? 0, seq);
     }
 
-    this.writeStateToDisk(cleanWorkspaceId, {
-      version: 1,
-      nextSeq: seq + 1,
-      cursors: nextCursors,
-      ...(existingState?.topics ? { topics: existingState.topics } : {}),
-      updatedAt: nowIso,
-    });
+    this.writeStateToDisk(
+      cleanWorkspaceId,
+      {
+        version: 1,
+        nextSeq: seq + 1,
+        cursors: nextCursors,
+        ...(existingState?.topics ? { topics: existingState.topics } : {}),
+        updatedAt: nowIso,
+      },
+      cleanChannelId,
+    );
 
     return record;
   }
@@ -945,8 +1100,9 @@ export class WorkspaceGroupChatStore {
    */
   listMessages(workspaceId: string, opts?: ListGroupMessagesOptions): ListGroupMessagesResult {
     const cleanWorkspaceId = this.assertValidWorkspaceId(workspaceId);
-    const all = this.readMessagesFromDisk(cleanWorkspaceId);
-    const state = this.readStateFromDisk(cleanWorkspaceId);
+    const cleanChannelId = assertValidGroupChannelId(opts?.channelId);
+    const all = this.readMessagesFromDisk(cleanWorkspaceId, cleanChannelId);
+    const state = this.readStateFromDisk(cleanWorkspaceId, cleanChannelId);
     const latestSeq = this.computeLatestSeq(state, all);
 
     const rawLimit = opts?.limit;
@@ -965,6 +1121,7 @@ export class WorkspaceGroupChatStore {
 
     return {
       workspaceId: cleanWorkspaceId,
+      channelId: cleanChannelId,
       latestSeq,
       messages,
     };
@@ -973,41 +1130,56 @@ export class WorkspaceGroupChatStore {
   /**
    * Pure read returning all messages belonging to a specific discussion `topicId`.
    */
-  listMessagesByTopic(workspaceId: string, topicId: string): GroupMessageRecord[] {
+  listMessagesByTopic(
+    workspaceId: string,
+    topicId: string,
+    channelId: string = GLOBAL_GROUP_CHANNEL_ID,
+  ): GroupMessageRecord[] {
     const cleanWorkspaceId = this.assertValidWorkspaceId(workspaceId);
+    const cleanChannelId = assertValidGroupChannelId(channelId);
     const cleanTopicId = topicId.trim();
     if (!cleanTopicId) return [];
-    return this.readMessagesFromDisk(cleanWorkspaceId).filter((m) => m.topicId === cleanTopicId);
+    return this.readMessagesFromDisk(cleanWorkspaceId, cleanChannelId).filter(
+      (m) => m.topicId === cleanTopicId,
+    );
   }
 
   /**
-   * Pure read returning the latest monotonic `seq` in this workspace (0 if empty).
+   * Pure read returning the latest monotonic `seq` in this workspace channel (0 if empty).
    */
-  getLatestSeq(workspaceId: string): number {
+  getLatestSeq(workspaceId: string, channelId: string = GLOBAL_GROUP_CHANNEL_ID): number {
     const cleanWorkspaceId = this.assertValidWorkspaceId(workspaceId);
-    const all = this.readMessagesFromDisk(cleanWorkspaceId);
-    const state = this.readStateFromDisk(cleanWorkspaceId);
+    const cleanChannelId = assertValidGroupChannelId(channelId);
+    const all = this.readMessagesFromDisk(cleanWorkspaceId, cleanChannelId);
+    const state = this.readStateFromDisk(cleanWorkspaceId, cleanChannelId);
     return this.computeLatestSeq(state, all);
   }
 
   /**
-   * Pure read returning the Bot's last read `seq` (0 if unset).
+   * Pure read returning the Bot's last read `seq` in this channel (0 if unset).
    */
-  getBotCursor(workspaceId: string, botId: string): number {
+  getBotCursor(workspaceId: string, botId: string, channelId: string = GLOBAL_GROUP_CHANNEL_ID): number {
     const cleanWorkspaceId = this.assertValidWorkspaceId(workspaceId);
+    const cleanChannelId = assertValidGroupChannelId(channelId);
     const cleanBotId = typeof botId === "string" ? botId.trim() : "";
     if (!cleanBotId) return 0;
-    const state = this.readStateFromDisk(cleanWorkspaceId);
+    const state = this.readStateFromDisk(cleanWorkspaceId, cleanChannelId);
     const val = state?.cursors[cleanBotId];
     return typeof val === "number" && Number.isFinite(val) && val >= 0 ? val : 0;
   }
 
   /**
-   * Monotonically advances a Bot's `lastReadSeq` cursor.
+   * Monotonically advances a Bot's `lastReadSeq` cursor for `channelId`.
    * No-op (does not write to disk) if `seq <= currentCursor`.
    */
-  advanceBotCursor(workspaceId: string, botId: string, seq: number): number {
+  advanceBotCursor(
+    workspaceId: string,
+    botId: string,
+    seq: number,
+    channelId: string = GLOBAL_GROUP_CHANNEL_ID,
+  ): number {
     const cleanWorkspaceId = this.assertWorkspaceExists(workspaceId);
+    const cleanChannelId = assertValidGroupChannelId(channelId);
     const cleanBotId = typeof botId === "string" ? botId.trim() : "";
     if (!cleanBotId) {
       throw AppError.badRequest("botId 不能为空", "VALIDATION_ERROR", { field: "botId" });
@@ -1017,24 +1189,28 @@ export class WorkspaceGroupChatStore {
     }
     const targetSeq = Math.floor(seq);
 
-    const existingState = this.readStateFromDisk(cleanWorkspaceId);
+    const existingState = this.readStateFromDisk(cleanWorkspaceId, cleanChannelId);
     const prev = existingState?.cursors[cleanBotId] ?? 0;
     if (targetSeq <= prev) {
       return prev;
     }
 
-    const existingMessages = this.readMessagesFromDisk(cleanWorkspaceId);
+    const existingMessages = this.readMessagesFromDisk(cleanWorkspaceId, cleanChannelId);
     const maxJsonlSeq = this.computeMaxSeq(existingMessages);
-    this.writeStateToDisk(cleanWorkspaceId, {
-      version: 1,
-      nextSeq: Math.max(existingState?.nextSeq ?? 1, maxJsonlSeq + 1, 1),
-      cursors: {
-        ...(existingState?.cursors ?? {}),
-        [cleanBotId]: targetSeq,
+    this.writeStateToDisk(
+      cleanWorkspaceId,
+      {
+        version: 1,
+        nextSeq: Math.max(existingState?.nextSeq ?? 1, maxJsonlSeq + 1, 1),
+        cursors: {
+          ...(existingState?.cursors ?? {}),
+          [cleanBotId]: targetSeq,
+        },
+        ...(existingState?.topics ? { topics: existingState.topics } : {}),
+        updatedAt: this.nowFn().toISOString(),
       },
-      ...(existingState?.topics ? { topics: existingState.topics } : {}),
-      updatedAt: this.nowFn().toISOString(),
-    });
+      cleanChannelId,
+    );
 
     return targetSeq;
   }
@@ -1044,9 +1220,10 @@ export class WorkspaceGroupChatStore {
   /**
    * Pure read returning all stored discussion topics sorted by `updatedAt` desc.
    */
-  listTopics(workspaceId: string): GroupDiscussionTopic[] {
+  listTopics(workspaceId: string, channelId: string = GLOBAL_GROUP_CHANNEL_ID): GroupDiscussionTopic[] {
     const cleanWorkspaceId = this.assertValidWorkspaceId(workspaceId);
-    const state = this.readStateFromDisk(cleanWorkspaceId);
+    const cleanChannelId = assertValidGroupChannelId(channelId);
+    const state = this.readStateFromDisk(cleanWorkspaceId, cleanChannelId);
     if (!state?.topics || state.topics.length === 0) return [];
     return state.topics
       .map(cloneTopic)
@@ -1057,8 +1234,12 @@ export class WorkspaceGroupChatStore {
    * Pure read returning all `open` / `summarizing` topics (updatedAt desc) plus up to
    * `maxRecentClosed` (default 5) most recent `closed` topics. Zero disk writes.
    */
-  listActiveAndRecentTopics(workspaceId: string, maxRecentClosed = 5): GroupDiscussionTopic[] {
-    const all = this.listTopics(workspaceId);
+  listActiveAndRecentTopics(
+    workspaceId: string,
+    maxRecentClosed = 5,
+    channelId: string = GLOBAL_GROUP_CHANNEL_ID,
+  ): GroupDiscussionTopic[] {
+    const all = this.listTopics(workspaceId, channelId);
     if (all.length === 0) return [];
     const active = all.filter((t) => t.status === "open" || t.status === "summarizing");
     const closed = all
@@ -1070,11 +1251,16 @@ export class WorkspaceGroupChatStore {
   /**
    * Pure read returning a single discussion topic by ID (null if absent).
    */
-  getTopic(workspaceId: string, topicId: string): GroupDiscussionTopic | null {
+  getTopic(
+    workspaceId: string,
+    topicId: string,
+    channelId: string = GLOBAL_GROUP_CHANNEL_ID,
+  ): GroupDiscussionTopic | null {
     const cleanWorkspaceId = this.assertValidWorkspaceId(workspaceId);
+    const cleanChannelId = assertValidGroupChannelId(channelId);
     const cleanTopicId = typeof topicId === "string" ? topicId.trim() : "";
     if (!cleanTopicId) return null;
-    const state = this.readStateFromDisk(cleanWorkspaceId);
+    const state = this.readStateFromDisk(cleanWorkspaceId, cleanChannelId);
     const found = state?.topics?.find((t) => t.id === cleanTopicId);
     return found ? cloneTopic(found) : null;
   }
@@ -1084,6 +1270,7 @@ export class WorkspaceGroupChatStore {
    */
   createTopic(workspaceId: string, input: CreateGroupDiscussionTopicInput): GroupDiscussionTopic {
     const cleanWorkspaceId = this.assertWorkspaceExists(workspaceId);
+    const cleanChannelId = assertValidGroupChannelId(input.channelId);
     const nowDate = this.nowFn();
     const nowIso = nowDate.toISOString();
 
@@ -1099,6 +1286,7 @@ export class WorkspaceGroupChatStore {
     const topic: GroupDiscussionTopic = {
       id: topicId,
       workspaceId: cleanWorkspaceId,
+      channelId: cleanChannelId,
       title: input.title?.trim()
         ? extractDiscussionTitle(input.title)
         : extractDiscussionTitle(input.openingText ?? ""),
@@ -1120,35 +1308,37 @@ export class WorkspaceGroupChatStore {
       deadlineAt: input.deadlineAt,
     };
 
-    const existingState = this.readStateFromDisk(cleanWorkspaceId);
-    const existingMessages = this.readMessagesFromDisk(cleanWorkspaceId);
+    const existingState = this.readStateFromDisk(cleanWorkspaceId, cleanChannelId);
+    const existingMessages = this.readMessagesFromDisk(cleanWorkspaceId, cleanChannelId);
     const maxJsonlSeq = this.computeMaxSeq(existingMessages);
     const nextTopics = [
       topic,
       ...(existingState?.topics ?? []).filter((t) => t.id !== topic.id),
     ];
 
-    this.writeStateToDisk(cleanWorkspaceId, {
-      version: 1,
-      nextSeq: Math.max(existingState?.nextSeq ?? 1, maxJsonlSeq + 1, 1),
-      cursors: { ...(existingState?.cursors ?? {}) },
-      topics: nextTopics,
-      updatedAt: nowIso,
-    });
+    this.writeStateToDisk(
+      cleanWorkspaceId,
+      {
+        version: 1,
+        nextSeq: Math.max(existingState?.nextSeq ?? 1, maxJsonlSeq + 1, 1),
+        cursors: { ...(existingState?.cursors ?? {}) },
+        topics: nextTopics,
+        updatedAt: nowIso,
+      },
+      cleanChannelId,
+    );
 
     return cloneTopic(topic);
   }
 
   /**
    * Records a participant Bot's reply on an `open` discussion topic.
-   * When all `participantBotIds` have responded and a `moderatorBotId` is assigned,
-   * atomically flips `open -> summarizing` in the same persisted state update to prevent
-   * double-trigger races against the deadline timer or manual `/summarize`.
    */
   recordTopicParticipantResponse(
     workspaceId: string,
     topicId: string,
     botId: string,
+    channelId: string = GLOBAL_GROUP_CHANNEL_ID,
   ): {
     topic: GroupDiscussionTopic;
     recorded: boolean;
@@ -1156,11 +1346,12 @@ export class WorkspaceGroupChatStore {
     transitionedToSummarizing: boolean;
   } | null {
     const cleanWorkspaceId = this.assertWorkspaceExists(workspaceId);
+    const cleanChannelId = assertValidGroupChannelId(channelId);
     const cleanTopicId = topicId.trim();
     const cleanBotId = botId.trim();
     if (!cleanTopicId || !cleanBotId) return null;
 
-    const existingState = this.readStateFromDisk(cleanWorkspaceId);
+    const existingState = this.readStateFromDisk(cleanWorkspaceId, cleanChannelId);
     const topics = existingState?.topics ? existingState.topics.map(cloneTopic) : [];
     const idx = topics.findIndex((t) => t.id === cleanTopicId);
     if (idx === -1) return null;
@@ -1205,14 +1396,20 @@ export class WorkspaceGroupChatStore {
       const nowIso = this.nowFn().toISOString();
       topic.updatedAt = nowIso;
       topics[idx] = topic;
-      const maxJsonlSeq = this.computeMaxSeq(this.readMessagesFromDisk(cleanWorkspaceId));
-      this.writeStateToDisk(cleanWorkspaceId, {
-        version: 1,
-        nextSeq: Math.max(existingState?.nextSeq ?? 1, maxJsonlSeq + 1, 1),
-        cursors: { ...(existingState?.cursors ?? {}) },
-        topics,
-        updatedAt: nowIso,
-      });
+      const maxJsonlSeq = this.computeMaxSeq(
+        this.readMessagesFromDisk(cleanWorkspaceId, cleanChannelId),
+      );
+      this.writeStateToDisk(
+        cleanWorkspaceId,
+        {
+          version: 1,
+          nextSeq: Math.max(existingState?.nextSeq ?? 1, maxJsonlSeq + 1, 1),
+          cursors: { ...(existingState?.cursors ?? {}) },
+          topics,
+          updatedAt: nowIso,
+        },
+        cleanChannelId,
+      );
     }
 
     return {
@@ -1225,18 +1422,19 @@ export class WorkspaceGroupChatStore {
 
   /**
    * Atomically transitions a topic from `open -> summarizing`.
-   * Returns `transitioned: false` if the topic is already `summarizing` or `closed`.
    */
   transitionTopicToSummarizing(
     workspaceId: string,
     topicId: string,
     moderatorOverride?: { botId: string; botName?: string },
+    channelId: string = GLOBAL_GROUP_CHANNEL_ID,
   ): { topic: GroupDiscussionTopic; transitioned: boolean } | null {
     const cleanWorkspaceId = this.assertWorkspaceExists(workspaceId);
+    const cleanChannelId = assertValidGroupChannelId(channelId);
     const cleanTopicId = topicId.trim();
     if (!cleanTopicId) return null;
 
-    const existingState = this.readStateFromDisk(cleanWorkspaceId);
+    const existingState = this.readStateFromDisk(cleanWorkspaceId, cleanChannelId);
     const topics = existingState?.topics ? existingState.topics.map(cloneTopic) : [];
     const idx = topics.findIndex((t) => t.id === cleanTopicId);
     if (idx === -1) return null;
@@ -1257,14 +1455,20 @@ export class WorkspaceGroupChatStore {
     topic.updatedAt = nowIso;
     topics[idx] = topic;
 
-    const maxJsonlSeq = this.computeMaxSeq(this.readMessagesFromDisk(cleanWorkspaceId));
-    this.writeStateToDisk(cleanWorkspaceId, {
-      version: 1,
-      nextSeq: Math.max(existingState?.nextSeq ?? 1, maxJsonlSeq + 1, 1),
-      cursors: { ...(existingState?.cursors ?? {}) },
-      topics,
-      updatedAt: nowIso,
-    });
+    const maxJsonlSeq = this.computeMaxSeq(
+      this.readMessagesFromDisk(cleanWorkspaceId, cleanChannelId),
+    );
+    this.writeStateToDisk(
+      cleanWorkspaceId,
+      {
+        version: 1,
+        nextSeq: Math.max(existingState?.nextSeq ?? 1, maxJsonlSeq + 1, 1),
+        cursors: { ...(existingState?.cursors ?? {}) },
+        topics,
+        updatedAt: nowIso,
+      },
+      cleanChannelId,
+    );
 
     return { topic: cloneTopic(topic), transitioned: true };
   }
@@ -1276,14 +1480,16 @@ export class WorkspaceGroupChatStore {
     workspaceId: string,
     topicId: string,
     input: ReopenGroupDiscussionTopicInput,
+    channelId: string = GLOBAL_GROUP_CHANNEL_ID,
   ): GroupDiscussionTopic {
     const cleanWorkspaceId = this.assertWorkspaceExists(workspaceId);
+    const cleanChannelId = assertValidGroupChannelId(channelId);
     const cleanTopicId = topicId.trim();
     if (!cleanTopicId) {
       throw AppError.notFound("TOPIC_NOT_FOUND", "讨论议题不存在");
     }
 
-    const existingState = this.readStateFromDisk(cleanWorkspaceId);
+    const existingState = this.readStateFromDisk(cleanWorkspaceId, cleanChannelId);
     const topics = existingState?.topics ? existingState.topics.map(cloneTopic) : [];
     const idx = topics.findIndex((t) => t.id === cleanTopicId);
     if (idx === -1) {
@@ -1317,14 +1523,20 @@ export class WorkspaceGroupChatStore {
     topic.updatedAt = nowIso;
     topics[idx] = topic;
 
-    const maxJsonlSeq = this.computeMaxSeq(this.readMessagesFromDisk(cleanWorkspaceId));
-    this.writeStateToDisk(cleanWorkspaceId, {
-      version: 1,
-      nextSeq: Math.max(existingState?.nextSeq ?? 1, maxJsonlSeq + 1, 1),
-      cursors: { ...(existingState?.cursors ?? {}) },
-      topics,
-      updatedAt: nowIso,
-    });
+    const maxJsonlSeq = this.computeMaxSeq(
+      this.readMessagesFromDisk(cleanWorkspaceId, cleanChannelId),
+    );
+    this.writeStateToDisk(
+      cleanWorkspaceId,
+      {
+        version: 1,
+        nextSeq: Math.max(existingState?.nextSeq ?? 1, maxJsonlSeq + 1, 1),
+        cursors: { ...(existingState?.cursors ?? {}) },
+        topics,
+        updatedAt: nowIso,
+      },
+      cleanChannelId,
+    );
 
     return cloneTopic(topic);
   }
@@ -1336,12 +1548,14 @@ export class WorkspaceGroupChatStore {
     workspaceId: string,
     topicId: string,
     summary?: { messageId?: string; seq?: number },
+    channelId: string = GLOBAL_GROUP_CHANNEL_ID,
   ): { topic: GroupDiscussionTopic; changed: boolean } | null {
     const cleanWorkspaceId = this.assertWorkspaceExists(workspaceId);
+    const cleanChannelId = assertValidGroupChannelId(channelId);
     const cleanTopicId = topicId.trim();
     if (!cleanTopicId) return null;
 
-    const existingState = this.readStateFromDisk(cleanWorkspaceId);
+    const existingState = this.readStateFromDisk(cleanWorkspaceId, cleanChannelId);
     const topics = existingState?.topics ? existingState.topics.map(cloneTopic) : [];
     const idx = topics.findIndex((t) => t.id === cleanTopicId);
     if (idx === -1) return null;
@@ -1363,23 +1577,26 @@ export class WorkspaceGroupChatStore {
     }
     topics[idx] = topic;
 
-    const maxJsonlSeq = this.computeMaxSeq(this.readMessagesFromDisk(cleanWorkspaceId));
-    this.writeStateToDisk(cleanWorkspaceId, {
-      version: 1,
-      nextSeq: Math.max(existingState?.nextSeq ?? 1, maxJsonlSeq + 1, 1),
-      cursors: { ...(existingState?.cursors ?? {}) },
-      topics,
-      updatedAt: nowIso,
-    });
+    const maxJsonlSeq = this.computeMaxSeq(
+      this.readMessagesFromDisk(cleanWorkspaceId, cleanChannelId),
+    );
+    this.writeStateToDisk(
+      cleanWorkspaceId,
+      {
+        version: 1,
+        nextSeq: Math.max(existingState?.nextSeq ?? 1, maxJsonlSeq + 1, 1),
+        cursors: { ...(existingState?.cursors ?? {}) },
+        topics,
+        updatedAt: nowIso,
+      },
+      cleanChannelId,
+    );
 
     return { topic: cloneTopic(topic), changed: true };
   }
 
   /**
-   * Pure read returning incremental unread group messages for a Bot:
-   * - Excludes messages authored by `botId`
-   * - Uses `seq > lastReadSeq` when cursor exists; otherwise filters `ts >= botCreatedAt` (if provided)
-   * - Caps returned slice at `maxMessages` (default 15, keeping the latest) and reports `omittedCount`
+   * Pure read returning incremental unread group messages for a Bot in `channelId`.
    */
   peekUnreadForBot(
     workspaceId: string,
@@ -1387,9 +1604,10 @@ export class WorkspaceGroupChatStore {
     opts?: PeekUnreadGroupOptions,
   ): PeekUnreadGroupResult {
     const cleanWorkspaceId = this.assertValidWorkspaceId(workspaceId);
+    const cleanChannelId = assertValidGroupChannelId(opts?.channelId);
     const cleanBotId = typeof botId === "string" ? botId.trim() : "";
-    const all = this.readMessagesFromDisk(cleanWorkspaceId);
-    const state = this.readStateFromDisk(cleanWorkspaceId);
+    const all = this.readMessagesFromDisk(cleanWorkspaceId, cleanChannelId);
+    const state = this.readStateFromDisk(cleanWorkspaceId, cleanChannelId);
     const latestSeq = this.computeLatestSeq(state, all);
 
     if (!cleanBotId || all.length === 0) {
@@ -1425,12 +1643,11 @@ export class WorkspaceGroupChatStore {
 
   /**
    * Builds the compact `<project_group_sync>` prompt block strictly bounded by `maxChars` (default 2000).
-   * Returns `""` when `unread.messages` is empty.
    */
   buildSyncPromptBlock(
     workspaceName: string,
     unread: { messages: GroupMessageRecord[]; latestSeq: number; omittedCount: number },
-    opts?: { maxChars?: number },
+    opts?: { maxChars?: number; channelId?: string; channelName?: string },
   ): string {
     if (!unread.messages || unread.messages.length === 0) {
       return "";
@@ -1442,7 +1659,11 @@ export class WorkspaceGroupChatStore {
         : MAX_GROUP_SYNC_CHARS;
 
     const totalUnread = unread.messages.length + Math.max(0, unread.omittedCount);
-    const openTag = `<project_group_sync workspace=${JSON.stringify(workspaceName)} unread=${JSON.stringify(String(totalUnread))} latest_seq=${JSON.stringify(String(unread.latestSeq))}>`;
+    const channelAttrs = [
+      ...(opts?.channelId ? [`channel=${JSON.stringify(opts.channelId)}`] : []),
+      ...(opts?.channelName ? [`channel_name=${JSON.stringify(opts.channelName)}`] : []),
+    ].join(" ");
+    const openTag = `<project_group_sync workspace=${JSON.stringify(workspaceName)}${channelAttrs ? ` ${channelAttrs}` : ""} unread=${JSON.stringify(String(totalUnread))} latest_seq=${JSON.stringify(String(unread.latestSeq))}>`;
     const closeTag = `</project_group_sync>`;
 
     const wrapperLen = openTag.length + closeTag.length + 2;
@@ -1493,15 +1714,17 @@ export class WorkspaceGroupChatStore {
   }
 
   /**
-   * Pure read returning cursor & unread sync statuses for all given Bots in the workspace.
+   * Pure read returning cursor & unread sync statuses for all given Bots in `channelId`.
    */
   listCursorStatuses(
     workspaceId: string,
     workspaceBots: readonly GroupCursorBotInput[],
+    channelId: string = GLOBAL_GROUP_CHANNEL_ID,
   ): GroupBotCursorStatus[] {
     const cleanWorkspaceId = this.assertValidWorkspaceId(workspaceId);
-    const all = this.readMessagesFromDisk(cleanWorkspaceId);
-    const state = this.readStateFromDisk(cleanWorkspaceId);
+    const cleanChannelId = assertValidGroupChannelId(channelId);
+    const all = this.readMessagesFromDisk(cleanWorkspaceId, cleanChannelId);
+    const state = this.readStateFromDisk(cleanWorkspaceId, cleanChannelId);
     const latestSeq = this.computeLatestSeq(state, all);
 
     return workspaceBots.map((bot) => {
@@ -1528,16 +1751,19 @@ export class WorkspaceGroupChatStore {
   }
 
   /**
-   * Deletes `group-messages.jsonl`, `group-state.json`, and any quarantined/temp siblings
-   * for `workspaceId` (missing files/dirs are ignored).
+   * Deletes global `group-messages.jsonl`, `group-state.json`, any quarantined/temp siblings,
+   * and the entire `group-channels/` subdirectory for `workspaceId`.
    */
   purgeWorkspace(workspaceId: string): void {
     const cleanWorkspaceId = this.assertValidWorkspaceId(workspaceId);
     const wsDir = this.workspaceDirPath(cleanWorkspaceId);
+    const existingChannels = this.listExistingChannelIds(cleanWorkspaceId);
+    for (const chId of existingChannels) {
+      this.messagesCache.invalidate(this.messagesFilePath(cleanWorkspaceId, chId));
+    }
+
     const msgPath = this.messagesFilePath(cleanWorkspaceId);
     const statePath = this.stateFilePath(cleanWorkspaceId);
-    this.messagesCache.invalidate(msgPath);
-
     for (const filePath of [msgPath, statePath]) {
       try {
         fs.unlinkSync(filePath);
@@ -1547,6 +1773,18 @@ export class WorkspaceGroupChatStore {
           groupChatLogger.warn("清理项目同步群文件失败", { workspaceId: cleanWorkspaceId, filePath, err });
         }
       }
+    }
+
+    // Remove department channels directory
+    const channelsDir = path.join(wsDir, "group-channels");
+    try {
+      fs.rmSync(channelsDir, { recursive: true, force: true });
+    } catch (err) {
+      groupChatLogger.warn("清理项目部门群目录失败", {
+        workspaceId: cleanWorkspaceId,
+        channelsDir,
+        err,
+      });
     }
 
     try {
