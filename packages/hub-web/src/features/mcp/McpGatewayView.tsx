@@ -9,7 +9,6 @@
  */
 
 import { useEffect, useState } from "react";
-import { Dialog as DialogPrimitive } from "radix-ui";
 import {
   ChevronDown,
   ChevronRight,
@@ -28,6 +27,10 @@ import {
   X,
   Zap,
 } from "lucide-react";
+import { Alert, AlertDescription } from "@/components/ui/alert";
+import { ConfirmDialog } from "@/components/ui/alert-dialog";
+import { Button } from "@/components/ui/button";
+import { Empty, EmptyContent, EmptyDescription, EmptyMedia, EmptyTitle } from "@/components/ui/empty";
 import type {
   CreateMcpServerInput,
   McpServerView,
@@ -210,7 +213,7 @@ export function McpGatewayView({
 
       {/* Scrollable Body */}
       <div className="min-h-0 flex-1 overflow-y-auto px-6 py-5">
-        <div className="mx-auto max-w-4xl space-y-5">
+        <div className="mx-auto flex max-w-4xl flex-col gap-5">
           {/* Quiet Summary Strip (#F5F5F7, tabular-nums, zero green dots) */}
           <section
             aria-label="MCP 网关运行摘要"
@@ -266,31 +269,32 @@ export function McpGatewayView({
 
           {/* External Registered MCP Servers List */}
           {servers.length === 0 ? (
-            <div className="mx-auto flex max-w-md flex-col items-center justify-center py-16 text-center">
-              <div className="mb-3 grid size-12 place-items-center rounded-2xl bg-[#F5F5F7] text-[#6E6E73]">
-                <Plug className="size-6" />
-              </div>
-              <div className="text-[15px] font-semibold text-[#1D1D1F]">
-                尚未注册外部 MCP Server
-              </div>
-              <p className="mt-1.5 text-xs leading-relaxed text-[#6E6E73]">
+            <Empty className="mx-auto max-w-md border-none py-16">
+              <EmptyMedia className="size-12 rounded-2xl bg-[#F5F5F7]">
+                <Plug className="size-6 text-[#6E6E73]" />
+              </EmptyMedia>
+              <EmptyTitle className="text-[15px]">尚未注册外部 MCP Server</EmptyTitle>
+              <EmptyDescription className="max-w-sm">
                 在中心统一配置一次外部 HTTP 或 Stdio MCP 服务（如 Linear、GitHub、数据库查询），即可安全授权给本机与任意边缘员工使用。
-              </p>
-              <button
-                type="button"
-                disabled={hubLocked}
-                onClick={() => {
-                  setEditingServer(null);
-                  setModalOpen(true);
-                }}
-                className="mt-4 inline-flex h-9 items-center gap-1.5 rounded-full bg-[#0071E3] px-4 text-xs font-medium text-white transition-colors hover:bg-[#0077ED] disabled:opacity-45"
-              >
-                <Plus className="size-3.5" />
-                <span>添加第一个 MCP Server</span>
-              </button>
-            </div>
+              </EmptyDescription>
+              <EmptyContent>
+                <Button
+                  type="button"
+                  size="sm"
+                  disabled={hubLocked}
+                  onClick={() => {
+                    setEditingServer(null);
+                    setModalOpen(true);
+                  }}
+                  className="h-9 rounded-full px-4"
+                >
+                  <Plus className="size-3.5" />
+                  <span>添加第一个 MCP Server</span>
+                </Button>
+              </EmptyContent>
+            </Empty>
           ) : (
-            <div className="space-y-3">
+            <div className="flex flex-col gap-3">
               {servers.map((server) => {
                 const isTesting = Boolean(testingById[server.id]);
                 const isLoadingTools = Boolean(loadingToolsById[server.id]);
@@ -392,9 +396,11 @@ export function McpGatewayView({
                         </div>
 
                         {server.runtime.lastError && (
-                          <div className="mt-2 rounded-[10px] bg-[#FFF1F0] px-3 py-1.5 text-xs text-[#D70015] break-all">
-                            {server.runtime.lastError}
-                          </div>
+                          <Alert variant="destructive" className="mt-2 px-3 py-1.5">
+                            <AlertDescription className="break-all">
+                              {server.runtime.lastError}
+                            </AlertDescription>
+                          </Alert>
                         )}
 
                         {testFeedback && (
@@ -523,11 +529,13 @@ export function McpGatewayView({
                             正在拉取工具清单…
                           </div>
                         ) : server.runtime.tools.length === 0 ? (
-                          <div className="py-4 text-center text-xs text-[#86868B]">
-                            暂无缓存工具，点击右上角「测试连接」发现工具清单。
-                          </div>
+                          <Empty className="border-none py-4">
+                            <EmptyDescription>
+                              暂无缓存工具，点击右上角「测试连接」发现工具清单。
+                            </EmptyDescription>
+                          </Empty>
                         ) : (
-                          <div className="max-h-60 space-y-1.5 overflow-y-auto">
+                          <div className="flex max-h-60 flex-col gap-1.5 overflow-y-auto">
                             {server.runtime.tools.map((tool) => {
                               const isReadOnlyAllowed =
                                 readOnlySet.has(tool.name) ||
@@ -584,52 +592,19 @@ export function McpGatewayView({
         onSave={handleSaveServer}
       />
 
-      {/* Delete Confirmation Dialog (22px Apple Dialog, pure linear ×) */}
-      <DialogPrimitive.Root
+      {/* Delete Confirmation Dialog */}
+      <ConfirmDialog
         open={Boolean(deleteTarget)}
         onOpenChange={(nextOpen) => {
           if (!nextOpen) setDeleteTarget(null);
         }}
-      >
-        <DialogPrimitive.Portal>
-          <DialogPrimitive.Overlay className="fixed inset-0 z-50 bg-black/25 backdrop-blur-sm" />
-          <DialogPrimitive.Content className="fixed left-1/2 top-1/2 z-50 w-[min(420px,92vw)] -translate-x-1/2 -translate-y-1/2 rounded-[22px] border border-[#E8E8ED] bg-[#FFFFFF] p-6 text-[#1D1D1F] tracking-normal shadow-[var(--sh-modal)] outline-none">
-            <div className="flex items-start justify-between gap-3">
-              <DialogPrimitive.Title className="text-[16px] font-semibold text-[#1D1D1F]">
-                确认删除「{deleteTarget?.name}」？
-              </DialogPrimitive.Title>
-              <button
-                type="button"
-                aria-label="关闭确认弹窗"
-                onClick={() => setDeleteTarget(null)}
-                className="p-0.5 text-[#86868B] hover:text-[#1D1D1F]"
-              >
-                <X className="size-4" />
-              </button>
-            </div>
-            <DialogPrimitive.Description className="mt-2 text-xs leading-relaxed text-[#6E6E73]">
-              将立即停止对应的本地子进程（如有）、清除保存的脱敏密钥，并自动解除全部员工的授权引用。
-            </DialogPrimitive.Description>
-            <div className="mt-5 flex justify-end gap-2">
-              <button
-                type="button"
-                onClick={() => setDeleteTarget(null)}
-                className="h-9 rounded-full bg-[#E8E8ED] px-4 text-xs font-medium text-[#1D1D1F] hover:bg-[#DCDCE2]"
-              >
-                取消
-              </button>
-              <button
-                type="button"
-                disabled={deleteBusy}
-                onClick={() => void handleConfirmDelete()}
-                className="h-9 rounded-full bg-[#D70015] px-4 text-xs font-medium text-white hover:bg-[#B80012] disabled:opacity-50"
-              >
-                {deleteBusy ? "删除中…" : "确认删除"}
-              </button>
-            </div>
-          </DialogPrimitive.Content>
-        </DialogPrimitive.Portal>
-      </DialogPrimitive.Root>
+        title={`确认删除「${deleteTarget?.name ?? ""}」？`}
+        description="将立即停止对应的本地子进程（如有）、清除保存的脱敏密钥，并自动解除全部员工的授权引用。"
+        confirmLabel={deleteBusy ? "删除中…" : "确认删除"}
+        variant="destructive"
+        busy={deleteBusy}
+        onConfirm={handleConfirmDelete}
+      />
     </div>
   );
 }

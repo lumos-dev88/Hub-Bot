@@ -9,7 +9,6 @@
  */
 
 import { Suspense, lazy, useEffect, useMemo, useState, type FormEvent } from "react";
-import { Dialog as DialogPrimitive } from "radix-ui";
 import {
   AlertTriangle,
   Check,
@@ -34,6 +33,19 @@ import {
   UserPlus,
   X,
 } from "lucide-react";
+import { Alert, AlertDescription } from "@/components/ui/alert";
+import { ConfirmDialog } from "@/components/ui/alert-dialog";
+import { Button } from "@/components/ui/button";
+import {
+  Dialog,
+  DialogBody,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
+import { Empty, EmptyContent, EmptyDescription, EmptyMedia, EmptyTitle } from "@/components/ui/empty";
 import {
   Select,
   SelectContent,
@@ -170,38 +182,31 @@ function AdoptRemoteBotModal({
   }
 
   return (
-    <DialogPrimitive.Root
+    <Dialog
       open
       onOpenChange={(nextOpen) => {
         if (!nextOpen) onClose();
       }}
     >
-      <DialogPrimitive.Portal>
-        <DialogPrimitive.Overlay className="fixed inset-0 z-50 bg-black/25 backdrop-blur-sm data-[state=open]:animate-in data-[state=closed]:animate-out data-[state=closed]:fade-out-0 data-[state=open]:fade-in-0" />
-        <DialogPrimitive.Content className="fixed left-1/2 top-1/2 z-50 w-[min(480px,92vw)] -translate-x-1/2 -translate-y-1/2 overflow-hidden rounded-[22px] border border-[#E8E8ED] bg-[#FFFFFF] text-[#1D1D1F] tracking-normal shadow-[var(--sh-modal)] outline-none">
-          <div className="flex items-start justify-between gap-4 border-b border-[#EBEBF0] px-6 py-5">
-            <div>
-              <DialogPrimitive.Title className="text-[17px] font-semibold text-[#1D1D1F]">
-                纳编为项目员工 · {botView.bot.name}
-              </DialogPrimitive.Title>
-              <DialogPrimitive.Description className="mt-1 text-xs text-[#6E6E73]">
-                将「{node.name}」上的远端 Bot 纳入项目编织，自动挂载中心邮箱、任务看板与同步群。
-              </DialogPrimitive.Description>
-            </div>
-            <button
-              type="button"
-              aria-label="关闭纳编弹窗"
-              onClick={onClose}
-              className="p-1 text-[#86868B] transition-colors hover:text-[#1D1D1F]"
-            >
-              <X className="size-4" />
-            </button>
-          </div>
+      <DialogContent
+        closeLabel="关闭纳编弹窗"
+        closeDisabled={submitting}
+        className="w-[min(480px,92vw)]"
+      >
+        <DialogHeader className="py-5 pr-12">
+          <DialogTitle className="text-[17px]">
+            纳编为项目员工 · {botView.bot.name}
+          </DialogTitle>
+          <DialogDescription>
+            将「{node.name}」上的远端 Bot 纳入项目编织，自动挂载中心邮箱、任务看板与同步群。
+          </DialogDescription>
+        </DialogHeader>
 
-          <form onSubmit={handleSubmit} className="space-y-4 px-6 py-5">
+        <form onSubmit={handleSubmit} className="flex flex-col">
+          <DialogBody className="py-5">
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-              <div className="space-y-1.5">
-                <label className="block text-xs font-medium text-[#1D1D1F]">目标项目</label>
+              <div className="flex flex-col gap-1.5">
+                <label className="text-xs font-medium text-[#1D1D1F]">目标项目</label>
                 <Select value={workspaceId} onValueChange={handleWorkspaceChange}>
                   <SelectTrigger aria-label="选择目标项目" className="h-9 w-full rounded-[10px]">
                     <SelectValue />
@@ -220,8 +225,8 @@ function AdoptRemoteBotModal({
                 </Select>
               </div>
 
-              <div className="space-y-1.5">
-                <label className="block text-xs font-medium text-[#1D1D1F]">组织层级</label>
+              <div className="flex flex-col gap-1.5">
+                <label className="text-xs font-medium text-[#1D1D1F]">组织层级</label>
                 <Select value={tier} onValueChange={(v) => setTier(v as BotRoleTier)}>
                   <SelectTrigger aria-label="选择组织层级" className="h-9 w-full rounded-[10px]">
                     <SelectValue />
@@ -235,10 +240,10 @@ function AdoptRemoteBotModal({
             </div>
 
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-              <div className="space-y-1.5">
+              <div className="flex flex-col gap-1.5">
                 <label
                   htmlFor="adopt-bot-name"
-                  className="block text-xs font-medium text-[#1D1D1F]"
+                  className="text-xs font-medium text-[#1D1D1F]"
                 >
                   员工名称
                 </label>
@@ -251,10 +256,10 @@ function AdoptRemoteBotModal({
                 />
               </div>
 
-              <div className="space-y-1.5">
+              <div className="flex flex-col gap-1.5">
                 <label
                   htmlFor="adopt-role-title"
-                  className="block text-xs font-medium text-[#1D1D1F]"
+                  className="text-xs font-medium text-[#1D1D1F]"
                 >
                   岗位头衔（可选）
                 </label>
@@ -268,8 +273,8 @@ function AdoptRemoteBotModal({
               </div>
             </div>
 
-            <div className="space-y-1.5">
-              <label className="block text-xs font-medium text-[#1D1D1F]">直属汇报上级</label>
+            <div className="flex flex-col gap-1.5">
+              <label className="text-xs font-medium text-[#1D1D1F]">直属汇报上级</label>
               <Select
                 value={effectiveReportsTo || ADOPT_NO_SUPERIOR}
                 onValueChange={(val) => setReportsTo(val === ADOPT_NO_SUPERIOR ? "" : val)}
@@ -290,32 +295,35 @@ function AdoptRemoteBotModal({
             </div>
 
             {error && (
-              <div className="rounded-[12px] bg-[#FFF1F0] px-3.5 py-2.5 text-xs text-[#D70015]">
-                {error}
-              </div>
+              <Alert variant="destructive">
+                <AlertDescription>{error}</AlertDescription>
+              </Alert>
             )}
+          </DialogBody>
 
-            <div className="flex items-center justify-end gap-2 pt-2">
-              <button
-                type="button"
-                onClick={onClose}
-                className="h-9 rounded-full bg-[#E8E8ED] px-4 text-xs font-medium text-[#1D1D1F] hover:bg-[#DCDCE2]"
-              >
-                取消
-              </button>
-              <button
-                type="submit"
-                disabled={submitting}
-                className="inline-flex h-9 items-center gap-1.5 rounded-full bg-[#0071E3] px-5 text-xs font-medium text-white hover:bg-[#0077ED] disabled:opacity-50"
-              >
-                <UserPlus className="size-3.5" />
-                <span>{submitting ? "纳编中…" : "确认纳编"}</span>
-              </button>
-            </div>
-          </form>
-        </DialogPrimitive.Content>
-      </DialogPrimitive.Portal>
-    </DialogPrimitive.Root>
+          <DialogFooter className="border-t-0 pt-2">
+            <Button
+              type="button"
+              variant="secondary"
+              size="sm"
+              onClick={onClose}
+              className="h-9 rounded-full bg-[#E8E8ED] px-4 hover:bg-[#DCDCE2]"
+            >
+              取消
+            </Button>
+            <Button
+              type="submit"
+              size="sm"
+              disabled={submitting}
+              className="h-9 rounded-full px-5"
+            >
+              <UserPlus className="size-3.5" />
+              <span>{submitting ? "纳编中…" : "确认纳编"}</span>
+            </Button>
+          </DialogFooter>
+        </form>
+      </DialogContent>
+    </Dialog>
   );
 }
 
@@ -580,28 +588,29 @@ export function EdgeNodesView({
       <div className="flex min-h-0 flex-1 overflow-hidden">
         <div className="min-w-0 flex-1 overflow-y-auto px-6 py-5">
           {nodes.length === 0 ? (
-            <div className="mx-auto flex max-w-md flex-col items-center justify-center py-20 text-center">
-              <div className="mb-3 grid size-12 place-items-center rounded-2xl bg-[#F5F5F7] text-[#6E6E73]">
-                <Server className="size-6" />
-              </div>
-              <div className="text-[15px] font-semibold text-[#1D1D1F]">
-                尚未配对边缘设备
-              </div>
-              <p className="mt-1.5 text-xs leading-relaxed text-[#6E6E73]">
+            <Empty className="mx-auto max-w-md border-none py-20">
+              <EmptyMedia className="size-12 rounded-2xl bg-[#F5F5F7]">
+                <Server className="size-6 text-[#6E6E73]" />
+              </EmptyMedia>
+              <EmptyTitle className="text-[15px]">尚未配对边缘设备</EmptyTitle>
+              <EmptyDescription className="max-w-sm">
                 在任意 Mac、Linux 服务器或 Docker 容器运行 `hub-node` 并通过纯出站 WebSocket 接入后，即可在此统一管理该设备上的多个自治 Bot。
-              </p>
-              <button
-                type="button"
-                disabled={hubLocked}
-                onClick={() => setPairModalOpen(true)}
-                className="mt-4 inline-flex h-9 items-center gap-1.5 rounded-full bg-[#0071E3] px-4 text-xs font-medium text-white transition-colors hover:bg-[#0077ED] disabled:opacity-45"
-              >
-                <Plus className="size-3.5" />
-                <span>配对第一台边缘设备</span>
-              </button>
-            </div>
+              </EmptyDescription>
+              <EmptyContent>
+                <Button
+                  type="button"
+                  size="sm"
+                  disabled={hubLocked}
+                  onClick={() => setPairModalOpen(true)}
+                  className="h-9 rounded-full px-4"
+                >
+                  <Plus className="size-3.5" />
+                  <span>配对第一台边缘设备</span>
+                </Button>
+              </EmptyContent>
+            </Empty>
           ) : (
-            <div className="mx-auto max-w-4xl space-y-4">
+            <div className="mx-auto flex max-w-4xl flex-col gap-4">
               {nodes.map((node) => {
                 const availableFrameworks = (node.detectedFrameworks ?? []).filter(
                   (f) => f.available && f.id !== "custom",
@@ -783,7 +792,7 @@ export function EdgeNodesView({
                     )}
 
                     {/* Remote Bots List (White Cards on #F5F5F7 Surface) */}
-                    <div className="mt-3.5 space-y-2">
+                    <div className="mt-3.5 flex flex-col gap-2">
                       {node.bots.length === 0 ? (
                         <div className="rounded-[12px] bg-white/80 px-3.5 py-3 text-xs text-[#86868B]">
                           {node.online
@@ -1072,232 +1081,156 @@ export function EdgeNodesView({
       )}
 
       {/* Remote Node Logs Modal */}
-      <DialogPrimitive.Root
+      <Dialog
         open={Boolean(logsNode)}
         onOpenChange={(nextOpen) => {
           if (!nextOpen) setLogsNode(null);
         }}
       >
-        <DialogPrimitive.Portal>
-          <DialogPrimitive.Overlay className="fixed inset-0 z-50 bg-black/25 backdrop-blur-sm" />
-          <DialogPrimitive.Content className="fixed left-1/2 top-1/2 z-50 flex max-h-[82vh] w-[min(780px,94vw)] -translate-x-1/2 -translate-y-1/2 flex-col overflow-hidden rounded-[22px] border border-[#E8E8ED] bg-[#FFFFFF] text-[#1D1D1F] tracking-normal shadow-[var(--sh-modal)] outline-none">
-            <div className="flex shrink-0 items-center justify-between gap-4 border-b border-[#EBEBF0] px-6 py-4">
-              <div>
-                <DialogPrimitive.Title className="text-[16px] font-semibold text-[#1D1D1F]">
-                  远程节点日志 · {logsNode?.name}
-                </DialogPrimitive.Title>
-                <DialogPrimitive.Description className="mt-0.5 text-xs text-[#6E6E73]">
-                  按需从边缘设备拉取最近 200 条运行日志，不占用常驻公网带宽。
-                </DialogPrimitive.Description>
-              </div>
-              <button
-                type="button"
-                aria-label="关闭日志弹窗"
-                onClick={() => setLogsNode(null)}
-                className="p-1 text-[#86868B] transition-colors hover:text-[#1D1D1F]"
-              >
-                <X className="size-4" />
-              </button>
-            </div>
+        <DialogContent
+          closeLabel="关闭日志弹窗"
+          className="max-h-[82vh] w-[min(780px,94vw)]"
+        >
+          <DialogHeader className="pr-12">
+            <DialogTitle className="text-[16px]">
+              远程节点日志 · {logsNode?.name}
+            </DialogTitle>
+            <DialogDescription>
+              按需从边缘设备拉取最近 200 条运行日志，不占用常驻公网带宽。
+            </DialogDescription>
+          </DialogHeader>
 
-            {/* Filter Toolbar */}
-            <div className="flex flex-wrap items-center gap-2 border-b border-[#EBEBF0] bg-[#F5F5F7]/60 px-6 py-2.5">
-              <Select value={logLevelFilter} onValueChange={setLogLevelFilter}>
-                <SelectTrigger aria-label="日志级别筛选" className="h-8 w-28 bg-white">
-                  <SelectValue placeholder="全部级别" />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value={LOG_LEVEL_ALL}>全部级别</SelectItem>
-                  <SelectItem value="info">info</SelectItem>
-                  <SelectItem value="warn">warn</SelectItem>
-                  <SelectItem value="error">error</SelectItem>
-                  <SelectItem value="debug">debug</SelectItem>
-                </SelectContent>
-              </Select>
+          {/* Filter Toolbar */}
+          <div className="flex flex-wrap items-center gap-2 border-b border-[#EBEBF0] bg-[#F5F5F7]/60 px-6 py-2.5">
+            <Select value={logLevelFilter} onValueChange={setLogLevelFilter}>
+              <SelectTrigger aria-label="日志级别筛选" className="h-8 w-28 bg-white">
+                <SelectValue placeholder="全部级别" />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value={LOG_LEVEL_ALL}>全部级别</SelectItem>
+                <SelectItem value="info">info</SelectItem>
+                <SelectItem value="warn">warn</SelectItem>
+                <SelectItem value="error">error</SelectItem>
+                <SelectItem value="debug">debug</SelectItem>
+              </SelectContent>
+            </Select>
 
-              <Select value={logBotFilter} onValueChange={setLogBotFilter}>
-                <SelectTrigger aria-label="按 Bot 筛选日志" className="h-8 w-40 bg-white">
-                  <SelectValue placeholder="全部 Bot" />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value={LOG_BOT_ALL}>全部 Bot</SelectItem>
-                  {(logsNode?.bots ?? []).map((b) => (
-                    <SelectItem key={b.bot.id} value={b.bot.id}>
-                      {b.bot.name}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
+            <Select value={logBotFilter} onValueChange={setLogBotFilter}>
+              <SelectTrigger aria-label="按 Bot 筛选日志" className="h-8 w-40 bg-white">
+                <SelectValue placeholder="全部 Bot" />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value={LOG_BOT_ALL}>全部 Bot</SelectItem>
+                {(logsNode?.bots ?? []).map((b) => (
+                  <SelectItem key={b.bot.id} value={b.bot.id}>
+                    {b.bot.name}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
 
-              <input
-                value={logQuery}
-                onChange={(e) => setLogQuery(e.target.value)}
-                placeholder="关键词过滤…"
-                className="h-8 min-w-[160px] flex-1 rounded-lg bg-white px-3 text-xs text-[#1D1D1F] placeholder:text-[#86868B] outline-none focus:ring-1 focus:ring-[#0071E3]"
+            <input
+              value={logQuery}
+              onChange={(e) => setLogQuery(e.target.value)}
+              placeholder="关键词过滤…"
+              className="h-8 min-w-[160px] flex-1 rounded-lg bg-white px-3 text-xs text-[#1D1D1F] placeholder:text-[#86868B] outline-none focus:ring-1 focus:ring-[#0071E3]"
+            />
+
+            <button
+              type="button"
+              onClick={() => {
+                if (!logsNode) return;
+                void fetchNodeLogs(logsNode.id, {
+                  limit: 200,
+                  level:
+                    logLevelFilter === LOG_LEVEL_ALL
+                      ? undefined
+                      : (logLevelFilter as NodeLogLevel),
+                  botId: logBotFilter === LOG_BOT_ALL ? undefined : logBotFilter,
+                });
+              }}
+              className="inline-flex h-8 cursor-pointer items-center gap-1 rounded-full bg-white px-3 text-xs font-medium text-[#424245] shadow-[var(--sh-card)] hover:text-[#1D1D1F]"
+            >
+              <RefreshCw
+                className={`size-3.5 ${
+                  logsNode && loadingLogsByNode[logsNode.id] ? "animate-spin" : ""
+                }`}
               />
+              <span>刷新</span>
+            </button>
+          </div>
 
-              <button
-                type="button"
-                onClick={() => {
-                  if (!logsNode) return;
-                  void fetchNodeLogs(logsNode.id, {
-                    limit: 200,
-                    level:
-                      logLevelFilter === LOG_LEVEL_ALL
-                        ? undefined
-                        : (logLevelFilter as NodeLogLevel),
-                    botId: logBotFilter === LOG_BOT_ALL ? undefined : logBotFilter,
-                  });
-                }}
-                className="inline-flex h-8 items-center gap-1 rounded-full bg-white px-3 text-xs font-medium text-[#424245] shadow-[var(--sh-card)] hover:text-[#1D1D1F]"
-              >
-                <RefreshCw
-                  className={`size-3.5 ${
-                    logsNode && loadingLogsByNode[logsNode.id] ? "animate-spin" : ""
-                  }`}
-                />
-                <span>刷新</span>
-              </button>
-            </div>
-
-            <div className="min-h-0 flex-1 overflow-y-auto bg-[#F5F5F7] px-5 py-3 font-mono text-[11.5px]">
-              {logsNode && loadingLogsByNode[logsNode.id] && filteredLogs.length === 0 ? (
-                <div className="py-10 text-center font-sans text-xs text-[#86868B]">
-                  正在拉取远程日志…
-                </div>
-              ) : filteredLogs.length === 0 ? (
-                <div className="py-10 text-center font-sans text-xs text-[#86868B]">
-                  暂无匹配日志记录。
-                </div>
-              ) : (
-                <div className="space-y-1">
-                  {filteredLogs.map((entry) => (
-                    <div
-                      key={entry.id}
-                      className="flex items-start gap-2 rounded-lg bg-white px-2.5 py-1.5 leading-relaxed"
+          <div className="min-h-0 flex-1 overflow-y-auto bg-[#F5F5F7] px-5 py-3 font-mono text-[11.5px]">
+            {logsNode && loadingLogsByNode[logsNode.id] && filteredLogs.length === 0 ? (
+              <Empty className="border-none py-10 font-sans">
+                <EmptyDescription>正在拉取远程日志…</EmptyDescription>
+              </Empty>
+            ) : filteredLogs.length === 0 ? (
+              <Empty className="border-none py-10 font-sans">
+                <EmptyDescription>暂无匹配日志记录。</EmptyDescription>
+              </Empty>
+            ) : (
+              <div className="flex flex-col gap-1">
+                {filteredLogs.map((entry) => (
+                  <div
+                    key={entry.id}
+                    className="flex items-start gap-2 rounded-lg bg-white px-2.5 py-1.5 leading-relaxed"
+                  >
+                    <span className="num shrink-0 text-[#86868B]">
+                      {formatShortTime(entry.ts)}
+                    </span>
+                    <span
+                      className={`w-11 shrink-0 font-semibold uppercase ${
+                        entry.level === "error"
+                          ? "text-[#D70015]"
+                          : entry.level === "warn"
+                            ? "text-[#B64400]"
+                            : entry.level === "debug"
+                              ? "text-[#86868B]"
+                              : "text-[#0066CC]"
+                      }`}
                     >
-                      <span className="num shrink-0 text-[#86868B]">
-                        {formatShortTime(entry.ts)}
-                      </span>
-                      <span
-                        className={`w-11 shrink-0 uppercase font-semibold ${
-                          entry.level === "error"
-                            ? "text-[#D70015]"
-                            : entry.level === "warn"
-                              ? "text-[#B64400]"
-                              : entry.level === "debug"
-                                ? "text-[#86868B]"
-                                : "text-[#0066CC]"
-                        }`}
-                      >
-                        {entry.level}
-                      </span>
-                      <span className="shrink-0 text-[#6E6E73]">[{entry.module}]</span>
-                      <span className="min-w-0 flex-1 break-all text-[#1D1D1F]">
-                        {entry.message}
-                      </span>
-                    </div>
-                  ))}
-                </div>
-              )}
-            </div>
-          </DialogPrimitive.Content>
-        </DialogPrimitive.Portal>
-      </DialogPrimitive.Root>
+                      {entry.level}
+                    </span>
+                    <span className="shrink-0 text-[#6E6E73]">[{entry.module}]</span>
+                    <span className="min-w-0 flex-1 break-all text-[#1D1D1F]">
+                      {entry.message}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </DialogContent>
+      </Dialog>
 
       {/* Revoke Node Confirmation Dialog */}
-      <DialogPrimitive.Root
+      <ConfirmDialog
         open={Boolean(revokeTarget)}
         onOpenChange={(nextOpen) => {
           if (!nextOpen) setRevokeTarget(null);
         }}
-      >
-        <DialogPrimitive.Portal>
-          <DialogPrimitive.Overlay className="fixed inset-0 z-50 bg-black/25 backdrop-blur-sm" />
-          <DialogPrimitive.Content className="fixed left-1/2 top-1/2 z-50 w-[min(420px,92vw)] -translate-x-1/2 -translate-y-1/2 rounded-[22px] border border-[#E8E8ED] bg-[#FFFFFF] p-6 text-[#1D1D1F] tracking-normal shadow-[var(--sh-modal)] outline-none">
-            <div className="flex items-start justify-between gap-3">
-              <DialogPrimitive.Title className="text-[16px] font-semibold text-[#1D1D1F]">
-                确认吊销「{revokeTarget?.name}」？
-              </DialogPrimitive.Title>
-              <button
-                type="button"
-                aria-label="关闭确认弹窗"
-                onClick={() => setRevokeTarget(null)}
-                className="p-0.5 text-[#86868B] hover:text-[#1D1D1F]"
-              >
-                <X className="size-4" />
-              </button>
-            </div>
-            <DialogPrimitive.Description className="mt-2 text-xs leading-relaxed text-[#6E6E73]">
-              吊销后中心 Hub 将立即删除该设备的配对令牌并断开在线连接，设备上的本地 Bot 数据不会被删除。
-            </DialogPrimitive.Description>
-            <div className="mt-5 flex justify-end gap-2">
-              <button
-                type="button"
-                onClick={() => setRevokeTarget(null)}
-                className="h-9 rounded-full bg-[#E8E8ED] px-4 text-xs font-medium text-[#1D1D1F] hover:bg-[#DCDCE2]"
-              >
-                取消
-              </button>
-              <button
-                type="button"
-                disabled={busyConfirm}
-                onClick={() => void handleConfirmRevoke()}
-                className="h-9 rounded-full bg-[#D70015] px-4 text-xs font-medium text-white hover:bg-[#B80012] disabled:opacity-50"
-              >
-                {busyConfirm ? "吊销中…" : "确认吊销"}
-              </button>
-            </div>
-          </DialogPrimitive.Content>
-        </DialogPrimitive.Portal>
-      </DialogPrimitive.Root>
+        title={`确认吊销「${revokeTarget?.name ?? ""}」？`}
+        description="吊销后中心 Hub 将立即删除该设备的配对令牌并断开在线连接，设备上的本地 Bot 数据不会被删除。"
+        confirmLabel={busyConfirm ? "吊销中…" : "确认吊销"}
+        variant="destructive"
+        busy={busyConfirm}
+        onConfirm={handleConfirmRevoke}
+      />
 
       {/* Delete Remote Bot Confirmation Dialog */}
-      <DialogPrimitive.Root
+      <ConfirmDialog
         open={Boolean(deleteBotTarget)}
         onOpenChange={(nextOpen) => {
           if (!nextOpen) setDeleteBotTarget(null);
         }}
-      >
-        <DialogPrimitive.Portal>
-          <DialogPrimitive.Overlay className="fixed inset-0 z-50 bg-black/25 backdrop-blur-sm" />
-          <DialogPrimitive.Content className="fixed left-1/2 top-1/2 z-50 w-[min(420px,92vw)] -translate-x-1/2 -translate-y-1/2 rounded-[22px] border border-[#E8E8ED] bg-[#FFFFFF] p-6 text-[#1D1D1F] tracking-normal shadow-[var(--sh-modal)] outline-none">
-            <div className="flex items-start justify-between gap-3">
-              <DialogPrimitive.Title className="text-[16px] font-semibold text-[#1D1D1F]">
-                删除远程 Bot「{deleteBotTarget?.botView.bot.name}」？
-              </DialogPrimitive.Title>
-              <button
-                type="button"
-                aria-label="关闭确认弹窗"
-                onClick={() => setDeleteBotTarget(null)}
-                className="p-0.5 text-[#86868B] hover:text-[#1D1D1F]"
-              >
-                <X className="size-4" />
-              </button>
-            </div>
-            <DialogPrimitive.Description className="mt-2 text-xs leading-relaxed text-[#6E6E73]">
-              将优雅终止目标设备「{deleteBotTarget?.node.name}」上的该 Bot 进程并移除其状态目录，此操作不可恢复。
-            </DialogPrimitive.Description>
-            <div className="mt-5 flex justify-end gap-2">
-              <button
-                type="button"
-                onClick={() => setDeleteBotTarget(null)}
-                className="h-9 rounded-full bg-[#E8E8ED] px-4 text-xs font-medium text-[#1D1D1F] hover:bg-[#DCDCE2]"
-              >
-                取消
-              </button>
-              <button
-                type="button"
-                disabled={busyConfirm}
-                onClick={() => void handleConfirmDeleteBot()}
-                className="h-9 rounded-full bg-[#D70015] px-4 text-xs font-medium text-white hover:bg-[#B80012] disabled:opacity-50"
-              >
-                {busyConfirm ? "删除中…" : "确认删除"}
-              </button>
-            </div>
-          </DialogPrimitive.Content>
-        </DialogPrimitive.Portal>
-      </DialogPrimitive.Root>
+        title={`删除远程 Bot「${deleteBotTarget?.botView.bot.name ?? ""}」？`}
+        description={`将优雅终止目标设备「${deleteBotTarget?.node.name ?? ""}」上的该 Bot 进程并移除其状态目录，此操作不可恢复。`}
+        confirmLabel={busyConfirm ? "删除中…" : "确认删除"}
+        variant="destructive"
+        busy={busyConfirm}
+        onConfirm={handleConfirmDeleteBot}
+      />
       {/* Center System Doctor Modal (Lazy-loaded, HUB-35) */}
       {doctorModalOpen && (
         <Suspense fallback={null}>

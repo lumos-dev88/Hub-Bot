@@ -16,6 +16,15 @@ import {
   Trash2,
   X,
 } from "lucide-react";
+import { Alert, AlertDescription } from "@/components/ui/alert";
+import { Badge } from "@/components/ui/badge";
+import {
+  Collapsible,
+  CollapsibleContent,
+  CollapsibleTrigger,
+} from "@/components/ui/collapsible";
+import { Empty, EmptyDescription, EmptyMedia, EmptyTitle } from "@/components/ui/empty";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import {
   BOT_MEMORY_MAX_FACT_CHARS,
   BOT_MEMORY_MAX_JOURNAL_ENTRY_CHARS,
@@ -362,7 +371,7 @@ export function BotMemoryTab({ bot }: BotMemoryTabProps) {
 
   if (isInitialLoading) {
     return (
-      <div className="space-y-3">
+      <div className="flex flex-col gap-3">
         <div className="rounded-[12px] bg-white p-3.5 shadow-[var(--sh-card)]">
           <div className="flex items-center gap-2 text-[12px] text-[#6E6E73]">
             <Loader2 className="size-3.5 animate-spin text-[#0071E3]" />
@@ -374,20 +383,25 @@ export function BotMemoryTab({ bot }: BotMemoryTabProps) {
   }
 
   return (
-    <div className="space-y-3 tracking-normal">
+    <div className="flex flex-col gap-3 tracking-normal">
       {/* Inline error notice */}
       {errorMessage && (
-        <div className="flex items-start justify-between gap-2 rounded-[12px] bg-[#FFF0F1] px-3 py-2 text-[11.5px] leading-snug text-[#D70015]">
-          <span className="min-w-0 flex-1 break-words">{errorMessage}</span>
+        <Alert
+          variant="destructive"
+          className="flex items-start justify-between gap-2 px-3 py-2 text-[11.5px]"
+        >
+          <AlertDescription className="min-w-0 flex-1 break-words text-[11.5px]">
+            {errorMessage}
+          </AlertDescription>
           <button
             type="button"
             aria-label="关闭错误提示"
             onClick={() => setErrorState({ botId, message: null })}
-            className="shrink-0 p-0.5 text-[#D70015]/75 hover:text-[#D70015]"
+            className="shrink-0 cursor-pointer p-0.5 text-[#D70015]/75 hover:text-[#D70015]"
           >
             <X className="size-3.5" />
           </button>
-        </div>
+        </Alert>
       )}
 
       {/* Overview & Sleep Consolidation White Card */}
@@ -491,16 +505,16 @@ export function BotMemoryTab({ bot }: BotMemoryTabProps) {
         {/* Inline Sleep Consolidation Report Banner */}
         {activeSleepBanner && (() => {
           const formatted = formatBotMemorySleepReport(activeSleepBanner.report);
-          const bgClass =
+          const alertVariant =
             formatted.tone === "amber"
-              ? "bg-[#FFF4E5] text-[#9A3412]"
+              ? "warning"
               : formatted.tone === "blue"
-                ? "bg-[#EEF5FE] text-[#1D1D1F]"
-                : "bg-[#F5F5F7] text-[#424245]";
+                ? "info"
+                : "default";
           const undoId = activeSleepBanner.undoHistoryId;
           const isUndoing = Boolean(undoId && undoingHistoryId === undoId);
           return (
-            <div className={`mt-2.5 rounded-[10px] px-2.5 py-2 text-[11.5px] ${bgClass}`}>
+            <Alert variant={alertVariant} className="mt-2.5 px-2.5 py-2 text-[11.5px]">
               <div className="flex items-start justify-between gap-2">
                 <div className="min-w-0 flex-1">
                   <div className="font-medium">{formatted.headline}</div>
@@ -514,7 +528,7 @@ export function BotMemoryTab({ bot }: BotMemoryTabProps) {
                       type="button"
                       disabled={isUndoing}
                       onClick={() => void handleUndoHistory(undoId)}
-                      className="inline-flex items-center gap-0.5 rounded-full bg-white px-2 py-0.5 text-[10.5px] font-medium text-[#0066CC] shadow-[var(--sh-card)] hover:bg-[#F5F5F7] disabled:opacity-50"
+                      className="inline-flex cursor-pointer items-center gap-0.5 rounded-full bg-white px-2 py-0.5 text-[10.5px] font-medium text-[#0066CC] shadow-[var(--sh-card)] hover:bg-[#F5F5F7] disabled:opacity-50"
                     >
                       <RotateCcw className="size-2.5" />
                       <span>{isUndoing ? "撤销中" : "撤销"}</span>
@@ -524,48 +538,40 @@ export function BotMemoryTab({ bot }: BotMemoryTabProps) {
                     type="button"
                     aria-label="关闭整理报告"
                     onClick={() => setSleepBanner(null)}
-                    className="p-0.5 text-[#86868B] hover:text-[#1D1D1F]"
+                    className="cursor-pointer p-0.5 text-[#86868B] hover:text-[#1D1D1F]"
                   >
                     <X className="size-3.5" />
                   </button>
                 </div>
               </div>
-            </div>
+            </Alert>
           );
         })()}
       </div>
 
-      {/* 4-Way Compact Secondary Segmented Switch */}
-      <div className="grid grid-cols-4 rounded-[10px] bg-[#E8E8ED] p-0.5 text-[11.5px] font-medium">
-        {(
-          [
-            { id: "active", label: "活跃" },
-            { id: "soul", label: "人格" },
-            { id: "journal", label: "日记" },
-            { id: "archive", label: "归档" },
-          ] as const
-        ).map((item) => {
-          const active = subTab === item.id;
-          return (
-            <button
-              key={item.id}
-              type="button"
-              onClick={() => setSubTab(item.id)}
-              className={`flex items-center justify-center whitespace-nowrap rounded-[8px] px-2 py-1 transition-all ${
-                active
-                  ? "bg-white text-[#1D1D1F] shadow-[var(--sh-card)]"
-                  : "text-[#6E6E73] hover:text-[#1D1D1F]"
-              }`}
-            >
-              {item.label}
-            </button>
-          );
-        })}
-      </div>
+      {/* 4-Way Compact Secondary Segmented Switch via Radix Tabs */}
+      <Tabs
+        value={subTab}
+        onValueChange={(v) => setSubTab(v as MemorySubTab)}
+        className="flex flex-col gap-3"
+      >
+        <TabsList className="grid w-full grid-cols-4 text-[11.5px]">
+          <TabsTrigger value="active" className="py-1 text-[11.5px]">
+            活跃
+          </TabsTrigger>
+          <TabsTrigger value="soul" className="py-1 text-[11.5px]">
+            人格
+          </TabsTrigger>
+          <TabsTrigger value="journal" className="py-1 text-[11.5px]">
+            日记
+          </TabsTrigger>
+          <TabsTrigger value="archive" className="py-1 text-[11.5px]">
+            归档
+          </TabsTrigger>
+        </TabsList>
 
-      {/* 1. Active Facts View */}
-      {subTab === "active" && (
-        <div className="space-y-2.5">
+        {/* 1. Active Facts View */}
+        <TabsContent value="active" className="mt-0 flex flex-col gap-2.5">
           {/* Quick-Add Form */}
           <form
             onSubmit={(e) => {
@@ -589,7 +595,7 @@ export function BotMemoryTab({ bot }: BotMemoryTabProps) {
                 aria-pressed={factPinned}
                 title={factPinned ? "已设为固定记忆（永不衰减）" : "点击设为固定记忆（永不衰减）"}
                 onClick={() => setFactPinned((v) => !v)}
-                className={`grid size-7 shrink-0 place-items-center rounded-full transition-colors ${
+                className={`grid size-7 shrink-0 cursor-pointer place-items-center rounded-full transition-colors ${
                   factPinned
                     ? "bg-[#EEF5FE] text-[#0071E3]"
                     : "bg-[#F5F5F7] text-[#86868B] hover:text-[#1D1D1F]"
@@ -600,7 +606,7 @@ export function BotMemoryTab({ bot }: BotMemoryTabProps) {
               <button
                 type="submit"
                 disabled={addingFact || !factDraft.trim()}
-                className="inline-flex h-7 shrink-0 items-center justify-center rounded-full bg-[#0071E3] px-3 text-[11.5px] font-medium text-white transition-colors hover:bg-[#0077ED] disabled:bg-[#D2D2D7]"
+                className="inline-flex h-7 shrink-0 cursor-pointer items-center justify-center rounded-full bg-[#0071E3] px-3 text-[11.5px] font-medium text-white transition-colors hover:bg-[#0077ED] disabled:bg-[#D2D2D7]"
               >
                 {addingFact ? "保存…" : "记住"}
               </button>
@@ -608,15 +614,17 @@ export function BotMemoryTab({ bot }: BotMemoryTabProps) {
           </form>
 
           {sortedActiveFacts.length === 0 ? (
-            <div className="rounded-[12px] bg-white px-4 py-6 text-center shadow-[var(--sh-card)]">
-              <Brain className="mx-auto size-5 text-[#86868B]" />
-              <p className="mt-2 text-[12.5px] font-medium text-[#1D1D1F]">暂无活跃长期记忆</p>
-              <p className="mt-0.5 text-[11.5px] text-[#6E6E73]">
+            <Empty className="rounded-[12px] border-none bg-white px-4 py-6 shadow-[var(--sh-card)]">
+              <EmptyMedia className="size-9 rounded-xl bg-[#F5F5F7]">
+                <Brain className="size-4 text-[#86868B]" />
+              </EmptyMedia>
+              <EmptyTitle className="text-[12.5px]">暂无活跃长期记忆</EmptyTitle>
+              <EmptyDescription className="text-[11.5px]">
                 在上方添加关键偏好，或让 Bot 在对话中自动沉淀。
-              </p>
-            </div>
+              </EmptyDescription>
+            </Empty>
           ) : (
-            <div className="space-y-2">
+            <div className="flex flex-col gap-2">
               {sortedActiveFacts.map((fact) => {
                 const strength = classifyBotMemoryStrength(fact);
                 const isEditing = editingFactId === fact.id;
@@ -633,7 +641,7 @@ export function BotMemoryTab({ bot }: BotMemoryTabProps) {
                           e.preventDefault();
                           void handleSaveEditFact(fact.id);
                         }}
-                        className="space-y-2"
+                        className="flex flex-col gap-2"
                       >
                         <textarea
                           rows={2}
@@ -651,14 +659,14 @@ export function BotMemoryTab({ bot }: BotMemoryTabProps) {
                               setEditingFactId(null);
                               setEditingFactText("");
                             }}
-                            className="rounded-full px-2.5 py-0.5 text-[11px] text-[#6E6E73] hover:bg-[#F5F5F7]"
+                            className="cursor-pointer rounded-full px-2.5 py-0.5 text-[11px] text-[#6E6E73] hover:bg-[#F5F5F7]"
                           >
                             取消
                           </button>
                           <button
                             type="submit"
                             disabled={isBusy || !editingFactText.trim()}
-                            className="inline-flex items-center gap-1 rounded-full bg-[#0071E3] px-2.5 py-0.5 text-[11px] font-medium text-white hover:bg-[#0077ED] disabled:bg-[#D2D2D7]"
+                            className="inline-flex cursor-pointer items-center gap-1 rounded-full bg-[#0071E3] px-2.5 py-0.5 text-[11px] font-medium text-white hover:bg-[#0077ED] disabled:bg-[#D2D2D7]"
                           >
                             <Check className="size-3" />
                             <span>保存</span>
@@ -672,9 +680,9 @@ export function BotMemoryTab({ bot }: BotMemoryTabProps) {
                             {fact.text}
                           </p>
                           {fact.pinned ? (
-                            <span className="shrink-0 rounded-full bg-[#EEF5FE] px-1.5 py-0.5 text-[10px] font-medium text-[#0066CC]">
+                            <Badge variant="info" className="shrink-0 px-1.5 text-[10px]">
                               永久
-                            </span>
+                            </Badge>
                           ) : (
                             <span
                               className={`shrink-0 tabular-nums text-[10.5px] font-medium ${
@@ -712,7 +720,7 @@ export function BotMemoryTab({ bot }: BotMemoryTabProps) {
                                 setEditingFactId(fact.id);
                                 setEditingFactText(fact.text);
                               }}
-                              className="rounded-md p-1 text-[#86868B] transition-colors hover:bg-[#F5F5F7] hover:text-[#1D1D1F] disabled:opacity-40"
+                              className="cursor-pointer rounded-md p-1 text-[#86868B] transition-colors hover:bg-[#F5F5F7] hover:text-[#1D1D1F] disabled:opacity-40"
                             >
                               <Pencil className="size-3" />
                             </button>
@@ -722,7 +730,7 @@ export function BotMemoryTab({ bot }: BotMemoryTabProps) {
                               aria-label={fact.pinned ? "取消固定" : "固定记忆"}
                               title={fact.pinned ? "取消固定" : "设为固定（免衰减）"}
                               onClick={() => void handleTogglePin(fact.id, !fact.pinned)}
-                              className={`rounded-md p-1 transition-colors disabled:opacity-40 ${
+                              className={`cursor-pointer rounded-md p-1 transition-colors disabled:opacity-40 ${
                                 fact.pinned
                                   ? "text-[#0071E3] hover:bg-[#EEF5FE]"
                                   : "text-[#86868B] hover:bg-[#F5F5F7] hover:text-[#1D1D1F]"
@@ -734,9 +742,11 @@ export function BotMemoryTab({ bot }: BotMemoryTabProps) {
                               type="button"
                               disabled={isBusy || fact.pinned}
                               aria-label="移入冷归档"
-                              title={fact.pinned ? "固定记忆需先取消固定才可归档" : "移入冷归档"}
+                              title={
+                                fact.pinned ? "固定记忆需先取消固定才可归档" : "移入冷归档"
+                              }
                               onClick={() => void handleArchiveFact(fact.id)}
-                              className="rounded-md p-1 text-[#86868B] transition-colors hover:bg-[#F5F5F7] hover:text-[#D70015] disabled:opacity-30"
+                              className="cursor-pointer rounded-md p-1 text-[#86868B] transition-colors hover:bg-[#F5F5F7] hover:text-[#D70015] disabled:opacity-30"
                             >
                               <Archive className="size-3" />
                             </button>
@@ -749,57 +759,59 @@ export function BotMemoryTab({ bot }: BotMemoryTabProps) {
               })}
             </div>
           )}
-        </div>
-      )}
+        </TabsContent>
 
-      {/* 2. Soul (`SOUL.md`) View */}
-      {subTab === "soul" && (
-        <div className="rounded-[12px] bg-white p-3 shadow-[var(--sh-card)]">
-          <div className="flex items-center justify-between gap-2">
-            <span className="text-[12px] font-semibold text-[#1D1D1F]">人格与原则（SOUL.md）</span>
-            {isSoulDirty && (
-              <span className="text-[11px] font-medium text-[#D97706]">未保存</span>
-            )}
+        {/* 2. Soul (`SOUL.md`) View */}
+        <TabsContent value="soul" className="mt-0">
+          <div className="rounded-[12px] bg-white p-3 shadow-[var(--sh-card)]">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[12px] font-semibold text-[#1D1D1F]">
+                人格与原则（SOUL.md）
+              </span>
+              {isSoulDirty && (
+                <Badge variant="warning" className="text-[10.5px]">
+                  未保存
+                </Badge>
+              )}
+            </div>
+            <p className="mt-1 text-[11px] leading-relaxed text-[#6E6E73]">
+              定义身份定位、表达风格与固定红线，永不衰减，换底层框架后仍自动生效。
+            </p>
+            <textarea
+              rows={10}
+              maxLength={BOT_MEMORY_MAX_SOUL_CHARS}
+              value={soulText}
+              disabled={savingSoul}
+              onChange={(e) =>
+                setSoulState({ botId, text: e.target.value, dirty: true })
+              }
+              placeholder="例如：回复结论先行、遵守项目架构红线、严禁擅自重启宿主机服务…"
+              className="mt-2.5 block w-full resize-y rounded-[10px] bg-[#F5F5F7] p-2.5 text-[12px] leading-relaxed text-[#1D1D1F] placeholder:text-[#86868B] outline-none focus:ring-2 focus:ring-[#0071E3]"
+            />
+            <div className="mt-2.5 flex items-center justify-between gap-2">
+              <span
+                className={`tabular-nums text-[11px] ${
+                  soulText.length >= BOT_MEMORY_MAX_SOUL_CHARS * 0.9
+                    ? "text-[#D97706]"
+                    : "text-[#86868B]"
+                }`}
+              >
+                {soulText.length} / {BOT_MEMORY_MAX_SOUL_CHARS}
+              </span>
+              <button
+                type="button"
+                disabled={savingSoul || !isSoulDirty}
+                onClick={() => void handleSaveSoul()}
+                className="inline-flex h-7 cursor-pointer items-center justify-center rounded-full bg-[#0071E3] px-3.5 text-[11.5px] font-medium text-white transition-colors hover:bg-[#0077ED] disabled:bg-[#D2D2D7]"
+              >
+                {savingSoul ? "保存中…" : "保存原则"}
+              </button>
+            </div>
           </div>
-          <p className="mt-1 text-[11px] leading-relaxed text-[#6E6E73]">
-            定义身份定位、表达风格与固定红线，永不衰减，换底层框架后仍自动生效。
-          </p>
-          <textarea
-            rows={10}
-            maxLength={BOT_MEMORY_MAX_SOUL_CHARS}
-            value={soulText}
-            disabled={savingSoul}
-            onChange={(e) =>
-              setSoulState({ botId, text: e.target.value, dirty: true })
-            }
-            placeholder="例如：回复结论先行、遵守项目架构红线、严禁擅自重启宿主机服务…"
-            className="mt-2.5 block w-full resize-y rounded-[10px] bg-[#F5F5F7] p-2.5 text-[12px] leading-relaxed text-[#1D1D1F] placeholder:text-[#86868B] outline-none focus:ring-2 focus:ring-[#0071E3]"
-          />
-          <div className="mt-2.5 flex items-center justify-between gap-2">
-            <span
-              className={`tabular-nums text-[11px] ${
-                soulText.length >= BOT_MEMORY_MAX_SOUL_CHARS * 0.9
-                  ? "text-[#D97706]"
-                  : "text-[#86868B]"
-              }`}
-            >
-              {soulText.length} / {BOT_MEMORY_MAX_SOUL_CHARS}
-            </span>
-            <button
-              type="button"
-              disabled={savingSoul || !isSoulDirty}
-              onClick={() => void handleSaveSoul()}
-              className="inline-flex h-7 items-center justify-center rounded-full bg-[#0071E3] px-3.5 text-[11.5px] font-medium text-white transition-colors hover:bg-[#0077ED] disabled:bg-[#D2D2D7]"
-            >
-              {savingSoul ? "保存中…" : "保存原则"}
-            </button>
-          </div>
-        </div>
-      )}
+        </TabsContent>
 
-      {/* 3. Work Journal (`journal`) View */}
-      {subTab === "journal" && (
-        <div className="space-y-2.5">
+        {/* 3. Work Journal (`journal`) View */}
+        <TabsContent value="journal" className="mt-0 flex flex-col gap-2.5">
           <form
             onSubmit={(e) => {
               e.preventDefault();
@@ -819,7 +831,7 @@ export function BotMemoryTab({ bot }: BotMemoryTabProps) {
               <button
                 type="submit"
                 disabled={savingJournal || !journalDraft.trim()}
-                className="inline-flex h-7 shrink-0 items-center justify-center rounded-full bg-[#0071E3] px-3 text-[11.5px] font-medium text-white transition-colors hover:bg-[#0077ED] disabled:bg-[#D2D2D7]"
+                className="inline-flex h-7 shrink-0 cursor-pointer items-center justify-center rounded-full bg-[#0071E3] px-3 text-[11.5px] font-medium text-white transition-colors hover:bg-[#0077ED] disabled:bg-[#D2D2D7]"
               >
                 {savingJournal ? "记录…" : "记录"}
               </button>
@@ -827,46 +839,50 @@ export function BotMemoryTab({ bot }: BotMemoryTabProps) {
           </form>
 
           {!snapshot || snapshot.recentJournals.length === 0 ? (
-            <div className="rounded-[12px] bg-white px-4 py-6 text-center shadow-[var(--sh-card)]">
-              <BookOpen className="mx-auto size-5 text-[#86868B]" />
-              <p className="mt-2 text-[12.5px] font-medium text-[#1D1D1F]">近 7 天暂无工作日记</p>
-              <p className="mt-0.5 text-[11.5px] text-[#6E6E73]">
+            <Empty className="rounded-[12px] border-none bg-white px-4 py-6 shadow-[var(--sh-card)]">
+              <EmptyMedia className="size-9 rounded-xl bg-[#F5F5F7]">
+                <BookOpen className="size-4 text-[#86868B]" />
+              </EmptyMedia>
+              <EmptyTitle className="text-[12.5px]">近 7 天暂无工作日记</EmptyTitle>
+              <EmptyDescription className="text-[11.5px]">
                 记录关键进展与踩坑，夜间睡眠整理会自动提炼为长期记忆。
-              </p>
-            </div>
+              </EmptyDescription>
+            </Empty>
           ) : (
-            <div className="space-y-2">
+            <div className="flex flex-col gap-2">
               {snapshot.recentJournals.map((day, idx) => {
                 const isOpen =
                   day.date in journalOverrides ? Boolean(journalOverrides[day.date]) : idx === 0;
                 return (
-                  <div
+                  <Collapsible
                     key={day.date}
+                    open={isOpen}
+                    onOpenChange={() => toggleJournalDay(day.date, isOpen)}
                     className="overflow-hidden rounded-[12px] bg-white shadow-[var(--sh-card)]"
                   >
-                    <button
-                      type="button"
-                      aria-expanded={isOpen}
-                      onClick={() => toggleJournalDay(day.date, isOpen)}
-                      className="flex w-full items-center justify-between gap-2 px-3 py-2.5 text-left transition-colors hover:bg-[#F5F5F7]/60"
-                    >
-                      <div className="flex items-center gap-1.5">
-                        {isOpen ? (
-                          <ChevronDown className="size-3.5 text-[#86868B]" />
-                        ) : (
-                          <ChevronRight className="size-3.5 text-[#86868B]" />
-                        )}
-                        <span className="font-mono text-[12px] font-medium tabular-nums text-[#1D1D1F]">
-                          {day.date}
+                    <CollapsibleTrigger asChild>
+                      <button
+                        type="button"
+                        className="flex w-full cursor-pointer items-center justify-between gap-2 px-3 py-2.5 text-left transition-colors hover:bg-[#F5F5F7]/60"
+                      >
+                        <div className="flex items-center gap-1.5">
+                          {isOpen ? (
+                            <ChevronDown className="size-3.5 text-[#86868B]" />
+                          ) : (
+                            <ChevronRight className="size-3.5 text-[#86868B]" />
+                          )}
+                          <span className="font-mono text-[12px] font-medium tabular-nums text-[#1D1D1F]">
+                            {day.date}
+                          </span>
+                        </div>
+                        <span className="tabular-nums text-[11px] text-[#86868B]">
+                          {day.lineCount} 条
                         </span>
-                      </div>
-                      <span className="tabular-nums text-[11px] text-[#86868B]">
-                        {day.lineCount} 条
-                      </span>
-                    </button>
+                      </button>
+                    </CollapsibleTrigger>
 
-                    {isOpen && (
-                      <div className="space-y-1.5 border-t border-[#E8E8ED] px-3 py-2.5">
+                    <CollapsibleContent>
+                      <div className="flex flex-col gap-1.5 border-t border-[#E8E8ED] px-3 py-2.5">
                         {day.entries.map((line, lineIdx) => (
                           <p
                             key={`${day.date}-${lineIdx}`}
@@ -876,30 +892,30 @@ export function BotMemoryTab({ bot }: BotMemoryTabProps) {
                           </p>
                         ))}
                       </div>
-                    )}
-                  </div>
+                    </CollapsibleContent>
+                  </Collapsible>
                 );
               })}
             </div>
           )}
-        </div>
-      )}
+        </TabsContent>
 
-      {/* 4. Cold Archive & Change History View */}
-      {subTab === "archive" && (
-        <div className="space-y-3">
+        {/* 4. Cold Archive & Change History View */}
+        <TabsContent value="archive" className="mt-0 flex flex-col gap-3">
           {/* Cold Archive Section */}
-          <div className="space-y-2">
+          <div className="flex flex-col gap-2">
             <div className="flex items-center justify-between px-0.5 text-[11px] text-[#6E6E73]">
               <span>冷归档（{snapshot?.archivedFacts.length ?? 0}）</span>
               <span className="text-[10.5px] text-[#86868B]">复活后自动强化回活跃库</span>
             </div>
 
             {!snapshot || snapshot.archivedFacts.length === 0 ? (
-              <div className="rounded-[12px] bg-white px-4 py-5 text-center shadow-[var(--sh-card)]">
-                <Archive className="mx-auto size-4 text-[#86868B]" />
-                <p className="mt-1.5 text-[12px] text-[#6E6E73]">暂无冷归档记忆</p>
-              </div>
+              <Empty className="rounded-[12px] border-none bg-white px-4 py-5 shadow-[var(--sh-card)]">
+                <EmptyMedia className="size-8 rounded-xl bg-[#F5F5F7]">
+                  <Archive className="size-4 text-[#86868B]" />
+                </EmptyMedia>
+                <EmptyDescription className="text-[12px]">暂无冷归档记忆</EmptyDescription>
+              </Empty>
             ) : (
               snapshot.archivedFacts.map((fact) => {
                 const isBusy = busyFactId === fact.id;
@@ -913,15 +929,15 @@ export function BotMemoryTab({ bot }: BotMemoryTabProps) {
                       {fact.text}
                     </p>
                     <div className="mt-2 flex items-center justify-between gap-2">
-                      <span className="rounded-full bg-[#F5F5F7] px-2 py-0.5 text-[10px] font-medium text-[#6E6E73]">
+                      <Badge variant="secondary" className="text-[10px]">
                         {formatBotMemoryArchiveReason(fact.archivedReason)}
-                      </span>
+                      </Badge>
                       <div className="flex items-center gap-1.5">
                         <button
                           type="button"
                           disabled={isBusy}
                           onClick={() => void handleReviveFact(fact.id)}
-                          className="inline-flex items-center gap-1 rounded-full bg-[#0071E3] px-2.5 py-0.5 text-[11px] font-medium text-white transition-colors hover:bg-[#0077ED] disabled:opacity-50"
+                          className="inline-flex cursor-pointer items-center gap-1 rounded-full bg-[#0071E3] px-2.5 py-0.5 text-[11px] font-medium text-white transition-colors hover:bg-[#0077ED] disabled:opacity-50"
                         >
                           <RotateCcw className="size-2.5" />
                           <span>复活</span>
@@ -931,7 +947,7 @@ export function BotMemoryTab({ bot }: BotMemoryTabProps) {
                             type="button"
                             disabled={isBusy}
                             onClick={() => void handlePermanentDeleteFact(fact.id)}
-                            className="rounded-full bg-[#FFF0F1] px-2 py-0.5 text-[10.5px] font-medium text-[#D70015] hover:bg-[#FFE0E3] disabled:opacity-50"
+                            className="cursor-pointer rounded-full bg-[#FFF0F1] px-2 py-0.5 text-[10.5px] font-medium text-[#D70015] hover:bg-[#FFE0E3] disabled:opacity-50"
                           >
                             确认移除
                           </button>
@@ -942,7 +958,7 @@ export function BotMemoryTab({ bot }: BotMemoryTabProps) {
                             aria-label="彻底移除记忆"
                             title="彻底移除"
                             onClick={() => setConfirmDeleteId(fact.id)}
-                            className="rounded-md p-1 text-[#86868B] transition-colors hover:bg-[#F5F5F7] hover:text-[#D70015] disabled:opacity-40"
+                            className="cursor-pointer rounded-md p-1 text-[#86868B] transition-colors hover:bg-[#F5F5F7] hover:text-[#D70015] disabled:opacity-40"
                           >
                             <Trash2 className="size-3" />
                           </button>
@@ -956,16 +972,16 @@ export function BotMemoryTab({ bot }: BotMemoryTabProps) {
           </div>
 
           {/* Recent Change History Section */}
-          <div className="space-y-2">
+          <div className="flex flex-col gap-2">
             <div className="flex items-center gap-1.5 px-0.5 text-[11px] text-[#6E6E73]">
               <History className="size-3 text-[#86868B]" />
               <span>最近变更历史（{snapshot?.history.length ?? 0}）</span>
             </div>
 
             {!snapshot || snapshot.history.length === 0 ? (
-              <div className="rounded-[12px] bg-white px-4 py-4 text-center text-[11.5px] text-[#86868B] shadow-[var(--sh-card)]">
-                暂无变更记录
-              </div>
+              <Empty className="rounded-[12px] border-none bg-white px-4 py-4 shadow-[var(--sh-card)]">
+                <EmptyDescription className="text-[11.5px]">暂无变更记录</EmptyDescription>
+              </Empty>
             ) : (
               <div className="divide-y divide-[#E8E8ED] rounded-[12px] bg-white shadow-[var(--sh-card)]">
                 {snapshot.history.map((item) => {
@@ -982,7 +998,9 @@ export function BotMemoryTab({ bot }: BotMemoryTabProps) {
                             <span>·</span>
                             <span>{formatActorLabel(item.actor)}</span>
                             <span>·</span>
-                            <span className="tabular-nums">{formatShortTimestamp(item.ts)}</span>
+                            <span className="tabular-nums">
+                              {formatShortTimestamp(item.ts)}
+                            </span>
                           </div>
                           <p className="mt-0.5 break-words text-[11.5px] leading-snug text-[#1D1D1F]">
                             {item.summary}
@@ -993,7 +1011,7 @@ export function BotMemoryTab({ bot }: BotMemoryTabProps) {
                             type="button"
                             disabled={isUndoing}
                             onClick={() => void handleUndoHistory(item.id)}
-                            className="inline-flex shrink-0 items-center gap-0.5 rounded-full bg-[#F5F5F7] px-2 py-0.5 text-[10.5px] font-medium text-[#0066CC] transition-colors hover:bg-[#EEF5FE] disabled:opacity-50"
+                            className="inline-flex shrink-0 cursor-pointer items-center gap-0.5 rounded-full bg-[#F5F5F7] px-2 py-0.5 text-[10.5px] font-medium text-[#0066CC] transition-colors hover:bg-[#EEF5FE] disabled:opacity-50"
                           >
                             <RotateCcw className="size-2.5" />
                             <span>{isUndoing ? "撤销…" : "撤销"}</span>
@@ -1008,8 +1026,8 @@ export function BotMemoryTab({ bot }: BotMemoryTabProps) {
               </div>
             )}
           </div>
-        </div>
-      )}
+        </TabsContent>
+      </Tabs>
     </div>
   );
 }

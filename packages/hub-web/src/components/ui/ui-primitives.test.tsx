@@ -1,5 +1,5 @@
 import { describe, expect, it } from "bun:test";
-import { readFileSync, readdirSync } from "node:fs";
+import { readFileSync, readdirSync, statSync } from "node:fs";
 import path from "node:path";
 import { renderToStaticMarkup } from "react-dom/server";
 import { Alert, AlertDescription, AlertTitle, alertVariants } from "./alert";
@@ -85,9 +85,49 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "./tabs";
 import { Textarea } from "./textarea";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "./tooltip";
 import { BotContextMenu } from "@/features/bots/BotContextMenu";
+import {
+  RemoteChangesDiffSplit,
+  VirtualizedDiffViewer,
+} from "@/features/nodes/RemoteChangesDiffSidebar";
+import { RemoteChangesPrMergeBar } from "@/features/nodes/RemoteChangesPrMergeBar";
+import { RemoteChangesWorktreesStrip } from "@/features/nodes/RemoteChangesWorktreesStrip";
 
 const UI_DIR = path.resolve(import.meta.dir);
 const SRC_DIR = path.resolve(UI_DIR, "..", "..");
+const FEATURES_DIR = path.join(SRC_DIR, "features");
+
+function collectTsxFiles(dir: string): string[] {
+  const results: string[] = [];
+  for (const entry of readdirSync(dir)) {
+    const full = path.join(dir, entry);
+    const stat = statSync(full);
+    if (stat.isDirectory()) {
+      results.push(...collectTsxFiles(full));
+    } else if (entry.endsWith(".tsx") && !entry.endsWith(".test.tsx")) {
+      results.push(full);
+    }
+  }
+  return results;
+}
+
+const WAVE2_BUSINESS_FILES = [
+  "features/nodes/EdgeNodesView.tsx",
+  "features/nodes/PairNodeModal.tsx",
+  "features/nodes/RemoteBotModal.tsx",
+  "features/nodes/SystemDoctorModal.tsx",
+  "features/nodes/RemoteChangesModal.tsx",
+  "features/nodes/RemoteChangesDiffSidebar.tsx",
+  "features/nodes/RemoteChangesPrMergeBar.tsx",
+  "features/nodes/RemoteChangesWorktreesStrip.tsx",
+  "features/bots/BotModal.tsx",
+  "features/bots/ChannelBindModal.tsx",
+  "features/native-chat/BotMemoryTab.tsx",
+  "features/desktop/ProjectRowModal.tsx",
+  "features/desktop/TableSchemaModal.tsx",
+  "features/desktop/CommandPaletteModal.tsx",
+  "features/mcp/McpServerModal.tsx",
+  "features/mcp/McpGatewayView.tsx",
+];
 
 const WAVE1_BUSINESS_FILES = [
   "features/bots/BotContextMenu.tsx",
@@ -318,6 +358,30 @@ describe("HUB-41 — shadcn/Radix UI primitives & Wave 1 standards", () => {
       expect(source).not.toMatch(/role=["']dialog["']/);
       expect(source).not.toMatch(/role=["']switch["']/);
       expect(source).not.toContain("createPortal");
+    }
+  });
+
+  it("HUB-42 — enforces zero direct DialogPrimitive imports across all src/features/**/*.tsx and clean Wave 2 subcomponents", () => {
+    expect(RemoteChangesDiffSplit).toBeDefined();
+    expect(VirtualizedDiffViewer).toBeDefined();
+    expect(RemoteChangesPrMergeBar).toBeDefined();
+    expect(RemoteChangesWorktreesStrip).toBeDefined();
+
+    const featureFiles = collectTsxFiles(FEATURES_DIR);
+    expect(featureFiles.length).toBeGreaterThan(20);
+
+    for (const fullPath of featureFiles) {
+      const source = readFileSync(fullPath, "utf8");
+      expect(source).not.toContain("DialogPrimitive");
+      expect(source).not.toContain("@radix-ui/react-");
+      expect(source).not.toMatch(/from\s+["']radix-ui["']/);
+    }
+
+    for (const relPath of WAVE2_BUSINESS_FILES) {
+      const source = readFileSync(path.join(SRC_DIR, relPath), "utf8");
+      expect(source).not.toMatch(/\bspace-[xy]-/);
+      expect(source).not.toMatch(/\bforwardRef\b/);
+      expect(source).not.toContain("z-[60]");
     }
   });
 });

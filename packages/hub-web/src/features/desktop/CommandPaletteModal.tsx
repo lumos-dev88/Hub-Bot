@@ -8,7 +8,6 @@
  */
 
 import { useMemo, useState, type KeyboardEvent } from "react";
-import { Dialog as DialogPrimitive } from "radix-ui";
 import {
   FileText,
   Hash,
@@ -22,6 +21,13 @@ import {
   UserRound,
   X,
 } from "lucide-react";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogTitle,
+} from "@/components/ui/dialog";
+import { Empty, EmptyDescription } from "@/components/ui/empty";
 import type { BotConfig } from "@/features/bots/catalog";
 import { Avatar } from "@/icons";
 import type { ProjectTableRowView } from "./api";
@@ -169,147 +175,149 @@ function CommandPaletteModalBody({
   }
 
   return (
-    <DialogPrimitive.Root
+    <Dialog
       open
       onOpenChange={(nextOpen) => {
         if (!nextOpen) onClose();
       }}
     >
-      <DialogPrimitive.Portal>
-        <DialogPrimitive.Overlay className="fixed inset-0 z-50 bg-black/25 backdrop-blur-sm data-[state=open]:animate-in data-[state=closed]:animate-out data-[state=closed]:fade-out-0 data-[state=open]:fade-in-0" />
-        <DialogPrimitive.Content className="fixed left-1/2 top-[15vh] z-50 flex max-h-[68vh] w-[min(560px,92vw)] -translate-x-1/2 flex-col overflow-hidden rounded-[18px] border border-[#E8E8ED] bg-white/95 text-[#1D1D1F] tracking-normal shadow-[var(--sh-modal)] backdrop-blur-xl outline-none">
-          <DialogPrimitive.Title className="sr-only">全局命令与快速跳转</DialogPrimitive.Title>
-          <DialogPrimitive.Description className="sr-only">
-            搜索并快速跳转至工作台视图、项目成员、需求行或共享黑板。
-          </DialogPrimitive.Description>
+      <DialogContent
+        showCloseButton={false}
+        className="top-[15vh] max-h-[68vh] w-[min(560px,92vw)] translate-y-0 rounded-[18px] bg-white/95 backdrop-blur-xl"
+      >
+        <DialogTitle className="sr-only">全局命令与快速跳转</DialogTitle>
+        <DialogDescription className="sr-only">
+          搜索并快速跳转至工作台视图、项目成员、需求行或共享黑板。
+        </DialogDescription>
 
-          {/* Search Input Row */}
-          <div className="flex h-12 shrink-0 items-center gap-3 border-b border-[#EBEBF0] px-4">
-            <Search className="size-4 shrink-0 text-[#86868B]" />
-            <input
-              autoFocus
-              value={query}
-              onChange={(e) => {
-                setQuery(e.target.value);
+        {/* Search Input Row */}
+        <div className="flex h-12 shrink-0 items-center gap-3 border-b border-[#EBEBF0] px-4">
+          <Search className="size-4 shrink-0 text-[#86868B]" />
+          <input
+            autoFocus
+            value={query}
+            onChange={(e) => {
+              setQuery(e.target.value);
+              setActiveIdx(0);
+            }}
+            onKeyDown={handleKeyDown}
+            placeholder={`搜索视图、成员、需求编号（如 HUB-19）或黑板…`}
+            aria-label="全局搜索命令面板"
+            className="flex-1 bg-transparent text-[14px] text-[#1D1D1F] placeholder:text-[#86868B] outline-none"
+          />
+          {query && (
+            <button
+              type="button"
+              aria-label="清空搜索"
+              onClick={() => {
+                setQuery("");
                 setActiveIdx(0);
               }}
-              onKeyDown={handleKeyDown}
-              placeholder={`搜索视图、成员、需求编号（如 HUB-19）或黑板…`}
-              aria-label="全局搜索命令面板"
-              className="flex-1 bg-transparent text-[14px] text-[#1D1D1F] placeholder:text-[#86868B] outline-none"
-            />
-            {query && (
-              <button
-                type="button"
-                aria-label="清空搜索"
-                onClick={() => {
-                  setQuery("");
-                  setActiveIdx(0);
-                }}
-                className="p-1 text-[#86868B] transition-colors hover:text-[#1D1D1F]"
-              >
-                <X className="size-3.5" />
-              </button>
-            )}
-            <kbd className="rounded-md bg-[#F5F5F7] px-1.5 py-0.5 font-mono text-[10px] font-medium text-[#86868B]">
-              ESC
-            </kbd>
-          </div>
+              className="cursor-pointer p-1 text-[#86868B] transition-colors hover:text-[#1D1D1F]"
+            >
+              <X className="size-3.5" />
+            </button>
+          )}
+          <kbd className="rounded-md bg-[#F5F5F7] px-1.5 py-0.5 font-mono text-[10px] font-medium text-[#86868B]">
+            ESC
+          </kbd>
+        </div>
 
-          {/* Results List */}
-          <div
-            role="listbox"
-            aria-label="搜索结果"
-            className="min-h-0 flex-1 overflow-y-auto p-2"
-          >
-            {flatOrdered.length === 0 ? (
-              <div className="py-10 text-center text-xs text-[#86868B]">
+        {/* Results List */}
+        <div
+          role="listbox"
+          aria-label="搜索结果"
+          className="min-h-0 flex-1 overflow-y-auto p-2"
+        >
+          {flatOrdered.length === 0 ? (
+            <Empty className="border-none py-10">
+              <EmptyDescription>
                 未找到与「{query.trim()}」匹配的视图、成员或需求行。
-              </div>
-            ) : (
-              groupedSections.map((section, sIdx) => (
-                <div key={section.group ?? `search-${sIdx}`} className={sIdx > 0 ? "mt-2" : ""}>
-                  {section.group && (
-                    <div className="px-3 py-1 text-[11px] font-medium text-[#86868B]">
-                      {COMMAND_PALETTE_GROUP_LABELS[section.group]}
-                    </div>
-                  )}
-                  <div className="space-y-1">
-                    {section.entries.map(({ item, idx }) => {
-                      const active = idx === safeIdx;
-                      return (
-                        <button
-                          key={item.id}
-                          type="button"
-                          role="option"
-                          aria-selected={active}
-                          onMouseEnter={() => setActiveIdx(idx)}
-                          onClick={() => executeItem(item)}
-                          className={`flex w-full items-center gap-3 rounded-[11px] px-3 py-2 text-left transition-colors ${
-                            active
-                              ? "bg-[#EEF5FE] text-[#0066CC]"
-                              : "text-[#1D1D1F] hover:bg-[#F5F5F7]"
-                          }`}
-                        >
-                          <span className="grid size-6 shrink-0 place-items-center">
-                            {renderIcon(item)}
-                          </span>
+              </EmptyDescription>
+            </Empty>
+          ) : (
+            groupedSections.map((section, sIdx) => (
+              <div key={section.group ?? `search-${sIdx}`} className={sIdx > 0 ? "mt-2" : ""}>
+                {section.group && (
+                  <div className="px-3 py-1 text-[11px] font-medium text-[#86868B]">
+                    {COMMAND_PALETTE_GROUP_LABELS[section.group]}
+                  </div>
+                )}
+                <div className="flex flex-col gap-1">
+                  {section.entries.map(({ item, idx }) => {
+                    const active = idx === safeIdx;
+                    return (
+                      <button
+                        key={item.id}
+                        type="button"
+                        role="option"
+                        aria-selected={active}
+                        onMouseEnter={() => setActiveIdx(idx)}
+                        onClick={() => executeItem(item)}
+                        className={`flex w-full cursor-pointer items-center gap-3 rounded-[11px] px-3 py-2 text-left transition-colors ${
+                          active
+                            ? "bg-[#EEF5FE] text-[#0066CC]"
+                            : "text-[#1D1D1F] hover:bg-[#F5F5F7]"
+                        }`}
+                      >
+                        <span className="grid size-6 shrink-0 place-items-center">
+                          {renderIcon(item)}
+                        </span>
 
-                          <div className="min-w-0 flex-1">
-                            <div className="flex items-center gap-2">
-                              {item.exactCode && (
-                                <span
-                                  className={`num shrink-0 font-mono text-[11px] ${
-                                    active ? "text-[#0066CC]" : "text-[#6E6E73]"
-                                  }`}
-                                >
-                                  {item.exactCode}
-                                </span>
-                              )}
-                              <span className="truncate text-[13px] font-medium">
-                                {item.title}
-                              </span>
-                            </div>
-                            {item.subtitle && (
-                              <div
-                                className={`mt-0.5 truncate text-[11px] ${
-                                  active ? "text-[#0066CC]/80" : "text-[#86868B]"
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center gap-2">
+                            {item.exactCode && (
+                              <span
+                                className={`num shrink-0 font-mono text-[11px] ${
+                                  active ? "text-[#0066CC]" : "text-[#6E6E73]"
                                 }`}
                               >
-                                {item.subtitle}
-                              </div>
+                                {item.exactCode}
+                              </span>
                             )}
+                            <span className="truncate text-[13px] font-medium">
+                              {item.title}
+                            </span>
                           </div>
-
-                          {item.badge && (
-                            <span
-                              className={`shrink-0 rounded-full px-2 py-0.5 text-[10.5px] font-medium ${
-                                active
-                                  ? "bg-white/80 text-[#0066CC]"
-                                  : "bg-[#F5F5F7] text-[#6E6E73]"
+                          {item.subtitle && (
+                            <div
+                              className={`mt-0.5 truncate text-[11px] ${
+                                active ? "text-[#0066CC]/80" : "text-[#86868B]"
                               }`}
                             >
-                              {item.badge}
-                            </span>
+                              {item.subtitle}
+                            </div>
                           )}
-                        </button>
-                      );
-                    })}
-                  </div>
-                </div>
-              ))
-            )}
-          </div>
+                        </div>
 
-          {/* Minimal Footer Hint */}
-          <div className="flex items-center justify-between border-t border-[#EBEBF0] bg-[#F5F5F7]/70 px-4 py-2 text-[11px] text-[#86868B]">
-            <span>↑↓ 选择 · ↵ 打开 · Esc 关闭</span>
-            <span className="num">
-              {workspaceName} · {flatOrdered.length} 项
-            </span>
-          </div>
-        </DialogPrimitive.Content>
-      </DialogPrimitive.Portal>
-    </DialogPrimitive.Root>
+                        {item.badge && (
+                          <span
+                            className={`shrink-0 rounded-full px-2 py-0.5 text-[10.5px] font-medium ${
+                              active
+                                ? "bg-white/80 text-[#0066CC]"
+                                : "bg-[#F5F5F7] text-[#6E6E73]"
+                            }`}
+                          >
+                            {item.badge}
+                          </span>
+                        )}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            ))
+          )}
+        </div>
+
+        {/* Minimal Footer Hint */}
+        <div className="flex items-center justify-between border-t border-[#EBEBF0] bg-[#F5F5F7]/70 px-4 py-2 text-[11px] text-[#86868B]">
+          <span>↑↓ 选择 · ↵ 打开 · Esc 关闭</span>
+          <span className="num">
+            {workspaceName} · {flatOrdered.length} 项
+          </span>
+        </div>
+      </DialogContent>
+    </Dialog>
   );
 }

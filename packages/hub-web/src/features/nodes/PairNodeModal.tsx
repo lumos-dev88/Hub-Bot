@@ -7,8 +7,18 @@
  */
 
 import { useState, type FormEvent } from "react";
-import { Dialog as DialogPrimitive } from "radix-ui";
-import { Check, Copy, KeyRound, Terminal, X } from "lucide-react";
+import { Check, Copy, KeyRound, Terminal } from "lucide-react";
+import { Alert, AlertDescription } from "@/components/ui/alert";
+import { Button } from "@/components/ui/button";
+import {
+  Dialog,
+  DialogBody,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
 import { buildHubNodeWsUrl, type PairEdgeNodeResult } from "./api";
 
 export interface PairNodeModalProps {
@@ -67,43 +77,31 @@ function PairNodeModalBody({
     : "";
 
   return (
-    <DialogPrimitive.Root
+    <Dialog
       open
       onOpenChange={(nextOpen) => {
         if (!nextOpen) onClose();
       }}
     >
-      <DialogPrimitive.Portal>
-        <DialogPrimitive.Overlay className="fixed inset-0 z-50 bg-black/25 backdrop-blur-sm data-[state=open]:animate-in data-[state=closed]:animate-out data-[state=closed]:fade-out-0 data-[state=open]:fade-in-0" />
-        <DialogPrimitive.Content className="fixed left-1/2 top-1/2 z-50 w-[min(520px,92vw)] -translate-x-1/2 -translate-y-1/2 overflow-hidden rounded-[22px] border border-[#E8E8ED] bg-[#FFFFFF] text-[#1D1D1F] tracking-normal shadow-[var(--sh-modal)] outline-none">
-          {/* Header */}
-          <div className="flex items-start justify-between gap-4 border-b border-[#EBEBF0] px-6 py-5">
-            <div>
-              <DialogPrimitive.Title className="text-[17px] font-semibold text-[#1D1D1F]">
-                {result ? "边缘设备配对令牌已生成" : "配对新边缘设备"}
-              </DialogPrimitive.Title>
-              <DialogPrimitive.Description className="mt-1 text-xs text-[#6E6E73]">
-                {result
-                  ? "明文令牌仅展示这一次，请复制到目标设备的 hub-node 配置中完成接入。"
-                  : "边缘设备通过纯出站 WebSocket 接入中心 Hub，目标设备无需预装 Git、无需开放入站端口。"}
-              </DialogPrimitive.Description>
-            </div>
-            <button
-              type="button"
-              aria-label="关闭弹窗"
-              onClick={onClose}
-              className="p-1 text-[#86868B] transition-colors hover:text-[#1D1D1F]"
-            >
-              <X className="size-4" />
-            </button>
-          </div>
+      <DialogContent closeLabel="关闭弹窗" className="w-[min(520px,92vw)]">
+        <DialogHeader className="py-5 pr-12">
+          <DialogTitle className="text-[17px]">
+            {result ? "边缘设备配对令牌已生成" : "配对新边缘设备"}
+          </DialogTitle>
+          <DialogDescription>
+            {result
+              ? "明文令牌仅展示这一次，请复制到目标设备的 hub-node 配置中完成接入。"
+              : "边缘设备通过纯出站 WebSocket 接入中心 Hub，目标设备无需预装 Git、无需开放入站端口。"}
+          </DialogDescription>
+        </DialogHeader>
 
-          {!result ? (
-            <form onSubmit={handleSubmit} className="space-y-4 px-6 py-5">
-              <div className="space-y-1.5">
+        {!result ? (
+          <form onSubmit={handleSubmit} className="flex flex-col">
+            <DialogBody className="py-5">
+              <div className="flex flex-col gap-1.5">
                 <label
                   htmlFor="edge-node-label"
-                  className="block text-xs font-medium text-[#1D1D1F]"
+                  className="text-xs font-medium text-[#1D1D1F]"
                 >
                   设备备注名称（可选）
                 </label>
@@ -119,44 +117,51 @@ function PairNodeModalBody({
               </div>
 
               {error && (
-                <div className="rounded-[12px] bg-[#FFF1F0] px-3.5 py-2.5 text-xs text-[#D70015]">
-                  {error}
-                </div>
+                <Alert variant="destructive">
+                  <AlertDescription>{error}</AlertDescription>
+                </Alert>
               )}
+            </DialogBody>
 
-              <div className="flex items-center justify-end gap-2 pt-2">
-                <button
-                  type="button"
-                  onClick={onClose}
-                  className="h-9 rounded-full bg-[#E8E8ED] px-4 text-xs font-medium text-[#1D1D1F] transition-colors hover:bg-[#DCDCE2]"
-                >
-                  取消
-                </button>
-                <button
-                  type="submit"
-                  disabled={submitting}
-                  className="inline-flex h-9 items-center gap-1.5 rounded-full bg-[#0071E3] px-5 text-xs font-medium text-white transition-colors hover:bg-[#0077ED] disabled:opacity-50"
-                >
-                  <KeyRound className="size-3.5" />
-                  <span>{submitting ? "生成中…" : "生成配对令牌"}</span>
-                </button>
-              </div>
-            </form>
-          ) : (
-            <div className="space-y-4 px-6 py-5">
+            <DialogFooter className="border-t-0 pt-2">
+              <Button
+                type="button"
+                variant="secondary"
+                size="sm"
+                onClick={onClose}
+                className="h-9 rounded-full bg-[#E8E8ED] px-4 hover:bg-[#DCDCE2]"
+              >
+                取消
+              </Button>
+              <Button
+                type="submit"
+                size="sm"
+                disabled={submitting}
+                className="h-9 rounded-full px-5"
+              >
+                <KeyRound className="size-3.5" />
+                <span>{submitting ? "生成中…" : "生成配对令牌"}</span>
+              </Button>
+            </DialogFooter>
+          </form>
+        ) : (
+          <>
+            <DialogBody className="py-5">
               {/* One-time notice */}
-              <div className="rounded-[12px] bg-[#FFF4E5] px-3.5 py-2.5 text-xs leading-relaxed text-[#B64400]">
-                安全提示：中心 Hub 仅保存令牌哈希值，关闭本窗口后无法再次查看明文令牌；如遗失请吊销后重新配对。
-              </div>
+              <Alert variant="warning">
+                <AlertDescription>
+                  安全提示：中心 Hub 仅保存令牌哈希值，关闭本窗口后无法再次查看明文令牌；如遗失请吊销后重新配对。
+                </AlertDescription>
+              </Alert>
 
               {/* Hub WS URL */}
-              <div className="space-y-1">
+              <div className="flex flex-col gap-1">
                 <div className="flex items-center justify-between text-xs">
                   <span className="font-medium text-[#1D1D1F]">中心连接地址 (Hub URL)</span>
                   <button
                     type="button"
                     onClick={() => handleCopy("url", wsUrl)}
-                    className="inline-flex items-center gap-1 text-[11px] font-medium text-[#0066CC] hover:underline"
+                    className="inline-flex cursor-pointer items-center gap-1 text-[11px] font-medium text-[#0066CC] hover:underline"
                   >
                     {copiedKey === "url" ? (
                       <>
@@ -171,13 +176,13 @@ function PairNodeModalBody({
                     )}
                   </button>
                 </div>
-                <div className="rounded-[12px] bg-[#F5F5F7] px-3.5 py-2.5 font-mono text-xs text-[#1D1D1F] break-all">
+                <div className="break-all rounded-[12px] bg-[#F5F5F7] px-3.5 py-2.5 font-mono text-xs text-[#1D1D1F]">
                   {wsUrl}
                 </div>
               </div>
 
               {/* One-time Node Token */}
-              <div className="space-y-1">
+              <div className="flex flex-col gap-1">
                 <div className="flex items-center justify-between text-xs">
                   <span className="font-medium text-[#1D1D1F]">
                     节点配对令牌 (nodeToken · 仅此一次)
@@ -185,7 +190,7 @@ function PairNodeModalBody({
                   <button
                     type="button"
                     onClick={() => handleCopy("token", result.nodeToken)}
-                    className="inline-flex items-center gap-1 text-[11px] font-medium text-[#0066CC] hover:underline"
+                    className="inline-flex cursor-pointer items-center gap-1 text-[11px] font-medium text-[#0066CC] hover:underline"
                   >
                     {copiedKey === "token" ? (
                       <>
@@ -200,13 +205,13 @@ function PairNodeModalBody({
                     )}
                   </button>
                 </div>
-                <div className="rounded-[12px] bg-[#F5F5F7] px-3.5 py-2.5 font-mono text-xs text-[#1D1D1F] break-all select-all">
+                <div className="select-all break-all rounded-[12px] bg-[#F5F5F7] px-3.5 py-2.5 font-mono text-xs text-[#1D1D1F]">
                   {result.nodeToken}
                 </div>
               </div>
 
               {/* CLI Quick Command */}
-              <div className="space-y-1">
+              <div className="flex flex-col gap-1">
                 <div className="flex items-center justify-between text-xs">
                   <span className="inline-flex items-center gap-1.5 font-medium text-[#1D1D1F]">
                     <Terminal className="size-3.5 text-[#6E6E73]" />
@@ -215,7 +220,7 @@ function PairNodeModalBody({
                   <button
                     type="button"
                     onClick={() => handleCopy("cmd", cliCommand)}
-                    className="inline-flex items-center gap-1 text-[11px] font-medium text-[#0066CC] hover:underline"
+                    className="inline-flex cursor-pointer items-center gap-1 text-[11px] font-medium text-[#0066CC] hover:underline"
                   >
                     {copiedKey === "cmd" ? (
                       <>
@@ -234,23 +239,24 @@ function PairNodeModalBody({
                   {cliCommand}
                 </pre>
               </div>
+            </DialogBody>
 
-              <div className="flex items-center justify-between pt-2">
-                <span className="num font-mono text-[11px] text-[#86868B]">
-                  配对 ID: {result.node.pairingId}
-                </span>
-                <button
-                  type="button"
-                  onClick={onClose}
-                  className="h-9 rounded-full bg-[#0071E3] px-5 text-xs font-medium text-white transition-colors hover:bg-[#0077ED]"
-                >
-                  我已保存，完成
-                </button>
-              </div>
-            </div>
-          )}
-        </DialogPrimitive.Content>
-      </DialogPrimitive.Portal>
-    </DialogPrimitive.Root>
+            <DialogFooter className="border-t-0 pt-2 sm:justify-between">
+              <span className="num font-mono text-[11px] text-[#86868B]">
+                配对 ID: {result.node.pairingId}
+              </span>
+              <Button
+                type="button"
+                size="sm"
+                onClick={onClose}
+                className="h-9 rounded-full px-5"
+              >
+                我已保存，完成
+              </Button>
+            </DialogFooter>
+          </>
+        )}
+      </DialogContent>
+    </Dialog>
   );
 }

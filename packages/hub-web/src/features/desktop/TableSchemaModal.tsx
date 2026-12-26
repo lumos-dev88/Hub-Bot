@@ -8,8 +8,20 @@
  */
 
 import { useState } from "react";
-import { Dialog as DialogPrimitive } from "radix-ui";
-import { Plus, Trash2, X } from "lucide-react";
+import { Plus, Trash2 } from "lucide-react";
+import { Alert, AlertDescription } from "@/components/ui/alert";
+import { ConfirmDialog } from "@/components/ui/alert-dialog";
+import { Button } from "@/components/ui/button";
+import {
+  Dialog,
+  DialogBody,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
+import { Empty, EmptyDescription } from "@/components/ui/empty";
 import {
   Select,
   SelectContent,
@@ -215,37 +227,38 @@ function TableSchemaModalBody({
     : GROUP_BY_STATUS_SENTINEL;
 
   return (
-    <DialogPrimitive.Root
-      open={open}
-      onOpenChange={(nextOpen) => {
-        if (!nextOpen) onClose();
-      }}
-    >
-      <DialogPrimitive.Portal>
-        <DialogPrimitive.Overlay className="fixed inset-0 z-50 bg-black/30 backdrop-blur-sm data-[state=open]:animate-in data-[state=closed]:animate-out data-[state=closed]:fade-out-0 data-[state=open]:fade-in-0" />
-        <DialogPrimitive.Content className="fixed left-1/2 top-1/2 z-50 flex max-h-[86vh] w-[min(620px,94vw)] -translate-x-1/2 -translate-y-1/2 flex-col overflow-hidden rounded-[22px] bg-white text-[#1D1D1F] shadow-[var(--sh-modal)] outline-none">
+    <>
+      <Dialog
+        open={open}
+        onOpenChange={(nextOpen) => {
+          if (!nextOpen && !confirmDelete) onClose();
+        }}
+      >
+        <DialogContent
+          closeLabel="关闭表格配置弹层"
+          closeDisabled={busy}
+          onEscapeKeyDown={(e) => {
+            if (confirmDelete) e.preventDefault();
+          }}
+          onInteractOutside={(e) => {
+            if (confirmDelete) e.preventDefault();
+          }}
+          className="max-h-[86vh] w-[min(620px,94vw)]"
+        >
           <form onSubmit={(e) => void handleSubmit(e)} className="flex min-h-0 flex-1 flex-col">
-            <div className="flex items-start justify-between gap-3 border-b border-[#EBEBF0] px-6 py-4">
-              <div>
-                <DialogPrimitive.Title className="text-[15px] font-semibold tracking-normal text-[#1D1D1F]">
-                  {mode === "create" ? "新建多维表格" : `编辑列配置 · ${initialSchema?.name}`}
-                </DialogPrimitive.Title>
-                <DialogPrimitive.Description className="mt-0.5 text-xs text-[#6E6E73]">
-                  最多定义 12 个 AI 自定义列，支持单选、多选、文本、数字、日期与链接/黑板引用。
-                </DialogPrimitive.Description>
-              </div>
-              <DialogPrimitive.Close
-                aria-label="关闭表格配置弹层"
-                className="p-1 text-[#86868B] transition-colors hover:text-[#1D1D1F]"
-              >
-                <X className="size-4" />
-              </DialogPrimitive.Close>
-            </div>
+            <DialogHeader className="pr-12">
+              <DialogTitle>
+                {mode === "create" ? "新建多维表格" : `编辑列配置 · ${initialSchema?.name}`}
+              </DialogTitle>
+              <DialogDescription>
+                最多定义 12 个 AI 自定义列，支持单选、多选、文本、数字、日期与链接/黑板引用。
+              </DialogDescription>
+            </DialogHeader>
 
-            <div className="flex-1 space-y-4 overflow-y-auto px-6 py-5">
+            <DialogBody className="py-5">
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
-                <label className="sm:col-span-2">
-                  <span className="mb-1 block text-xs font-medium text-[#424245]">表格名称</span>
+                <label className="flex flex-col gap-1 sm:col-span-2">
+                  <span className="text-xs font-medium text-[#424245]">表格名称</span>
                   <input
                     autoFocus
                     value={name}
@@ -254,8 +267,8 @@ function TableSchemaModalBody({
                     className="h-9 w-full rounded-xl border border-[#D2D2D7] bg-white px-3 text-xs text-[#1D1D1F] outline-none focus:border-[#0071E3] focus:shadow-[0_0_0_1px_#0071E3]"
                   />
                 </label>
-                <label>
-                  <span className="mb-1 block text-xs font-medium text-[#424245]">编号前缀</span>
+                <label className="flex flex-col gap-1">
+                  <span className="text-xs font-medium text-[#424245]">编号前缀</span>
                   <input
                     value={codePrefix}
                     onChange={(e) => setCodePrefix(e.target.value)}
@@ -267,8 +280,8 @@ function TableSchemaModalBody({
 
               {mode === "create" && (
                 <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                  <label>
-                    <span className="mb-1 block text-xs font-medium text-[#424245]">
+                  <label className="flex flex-col gap-1">
+                    <span className="text-xs font-medium text-[#424245]">
                       表 ID（英文短标识，留空自动生成）
                     </span>
                     <input
@@ -278,8 +291,8 @@ function TableSchemaModalBody({
                       className="h-9 w-full rounded-xl border border-[#D2D2D7] bg-white px-3 font-mono text-xs text-[#1D1D1F] outline-none focus:border-[#0071E3]"
                     />
                   </label>
-                  <label>
-                    <span className="mb-1 block text-xs font-medium text-[#424245]">备注说明</span>
+                  <label className="flex flex-col gap-1">
+                    <span className="text-xs font-medium text-[#424245]">备注说明</span>
                     <input
                       value={description}
                       onChange={(e) => setDescription(e.target.value)}
@@ -290,7 +303,7 @@ function TableSchemaModalBody({
                 </div>
               )}
 
-              <div className="space-y-2.5">
+              <div className="flex flex-col gap-2.5">
                 <div className="flex items-center justify-between">
                   <div className="text-xs font-semibold text-[#1D1D1F]">
                     AI 自定义列（<span className="num">{columns.length}/12</span>）
@@ -299,7 +312,7 @@ function TableSchemaModalBody({
                     type="button"
                     disabled={columns.length >= 12}
                     onClick={handleAddColumn}
-                    className="inline-flex h-7 items-center gap-1 rounded-full bg-[#EEF5FE] px-3 text-xs font-medium text-[#0066CC] transition-colors hover:bg-[#DCEBFC] disabled:opacity-40"
+                    className="inline-flex h-7 cursor-pointer items-center gap-1 rounded-full bg-[#EEF5FE] px-3 text-xs font-medium text-[#0066CC] transition-colors hover:bg-[#DCEBFC] disabled:opacity-40"
                   >
                     <Plus className="size-3.5" />
                     添加列
@@ -307,15 +320,17 @@ function TableSchemaModalBody({
                 </div>
 
                 {columns.length === 0 ? (
-                  <div className="rounded-xl bg-[#F5F5F7] px-4 py-6 text-center text-xs text-[#6E6E73]">
-                    尚未添加自定义列，当前仅使用核心列（编号 / 标题 / 状态 / 关联子单 / 维护人）。
-                  </div>
+                  <Empty className="rounded-xl border-none bg-[#F5F5F7] px-4 py-6">
+                    <EmptyDescription>
+                      尚未添加自定义列，当前仅使用核心列（编号 / 标题 / 状态 / 关联子单 / 维护人）。
+                    </EmptyDescription>
+                  </Empty>
                 ) : (
-                  <div className="space-y-2">
+                  <div className="flex flex-col gap-2">
                     {columns.map((col, idx) => {
                       const isSelect = col.type === "single_select" || col.type === "multi_select";
                       return (
-                        <div key={idx} className="space-y-2 rounded-xl bg-[#F5F5F7] p-3">
+                        <div key={idx} className="flex flex-col gap-2 rounded-xl bg-[#F5F5F7] p-3">
                           <div className="grid grid-cols-[1fr_110px_160px_28px] items-center gap-2">
                             <input
                               value={col.label}
@@ -373,7 +388,7 @@ function TableSchemaModalBody({
                               onClick={() =>
                                 setColumns((prev) => prev.filter((_, i) => i !== idx))
                               }
-                              className="grid size-7 place-items-center rounded-lg text-[#86868B] hover:bg-white hover:text-[#D70015]"
+                              className="grid size-7 cursor-pointer place-items-center rounded-lg text-[#86868B] hover:bg-white hover:text-[#D70015]"
                             >
                               <Trash2 className="size-3.5" />
                             </button>
@@ -401,8 +416,8 @@ function TableSchemaModalBody({
               </div>
 
               {singleSelectCols.length > 0 && (
-                <div>
-                  <span className="mb-1 block text-xs font-medium text-[#424245]">
+                <div className="flex flex-col gap-1">
+                  <span className="text-xs font-medium text-[#424245]">
                     默认分组列（可选）
                   </span>
                   <Select
@@ -431,67 +446,61 @@ function TableSchemaModalBody({
               )}
 
               {error && (
-                <div className="rounded-xl bg-[#FFF0F1] px-3 py-2 text-xs text-[#D70015]">
-                  {error}
-                </div>
+                <Alert variant="destructive">
+                  <AlertDescription>{error}</AlertDescription>
+                </Alert>
               )}
-            </div>
+            </DialogBody>
 
-            <div className="flex items-center justify-between gap-2 border-t border-[#EBEBF0] px-6 py-3.5">
+            <DialogFooter className="sm:justify-between">
               <div>
-                {mode === "edit" &&
-                  initialSchema &&
-                  onDeleteTable &&
-                  (confirmDelete ? (
-                    <span className="inline-flex items-center gap-2 text-xs">
-                      <button
-                        type="button"
-                        disabled={busy}
-                        onClick={() => void handleConfirmDelete()}
-                        className="font-semibold text-[#D70015] hover:underline"
-                      >
-                        确认删除整张表
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setConfirmDelete(false)}
-                        className="text-[#6E6E73]"
-                      >
-                        取消
-                      </button>
-                    </span>
-                  ) : (
-                    <button
-                      type="button"
-                      onClick={() => setConfirmDelete(true)}
-                      className="inline-flex items-center gap-1 text-xs text-[#D70015] hover:underline"
-                    >
-                      <Trash2 className="size-3.5" />
-                      删除该表
-                    </button>
-                  ))}
+                {mode === "edit" && initialSchema && onDeleteTable && (
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => setConfirmDelete(true)}
+                    className="inline-flex cursor-pointer items-center gap-1 text-xs text-[#D70015] hover:underline disabled:opacity-45"
+                  >
+                    <Trash2 className="size-3.5" />
+                    删除该表
+                  </button>
+                )}
               </div>
 
               <div className="flex items-center gap-2">
-                <button
+                <Button
                   type="button"
+                  variant="ghost"
+                  size="sm"
                   onClick={onClose}
-                  className="h-9 rounded-full px-4 text-xs font-medium text-[#6E6E73] hover:bg-[#F5F5F7] hover:text-[#1D1D1F]"
+                  className="h-9 rounded-full px-4"
                 >
                   取消
-                </button>
-                <button
+                </Button>
+                <Button
                   type="submit"
+                  size="sm"
                   disabled={busy}
-                  className="h-9 rounded-full bg-[#0071E3] px-5 text-xs font-medium text-white hover:bg-[#0077ED] disabled:opacity-40"
+                  className="h-9 rounded-full px-5"
                 >
                   {busy ? "保存中…" : mode === "create" ? "创建表格" : "保存 Schema"}
-                </button>
+                </Button>
               </div>
-            </div>
+            </DialogFooter>
           </form>
-        </DialogPrimitive.Content>
-      </DialogPrimitive.Portal>
-    </DialogPrimitive.Root>
+        </DialogContent>
+      </Dialog>
+
+      <ConfirmDialog
+        open={confirmDelete}
+        onOpenChange={setConfirmDelete}
+        title={`确认删除整张表「${initialSchema?.name ?? ""}」？`}
+        description="删除后该表下的全部自定义列与条目数据将被永久移除，此操作不可恢复。"
+        confirmLabel={busy ? "删除中…" : "确认删除整张表"}
+        variant="destructive"
+        busy={busy}
+        onConfirm={handleConfirmDelete}
+      />
+    </>
   );
 }

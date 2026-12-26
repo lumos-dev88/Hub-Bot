@@ -1,7 +1,24 @@
-import React, { useMemo, useState } from "react";
-import { Dialog as DialogPrimitive } from "radix-ui";
-import { ChevronDown, X } from "lucide-react";
+import { useMemo, useState } from "react";
+import { ChevronDown } from "lucide-react";
+import { Alert, AlertDescription } from "@/components/ui/alert";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
+import {
+  Collapsible,
+  CollapsibleContent,
+  CollapsibleTrigger,
+} from "@/components/ui/collapsible";
+import {
+  Dialog,
+  DialogBody,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
+import { Input } from "@/components/ui/input";
 import {
   Select,
   SelectContent,
@@ -10,6 +27,8 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
+import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { Textarea } from "@/components/ui/textarea";
 import { Avatar, IconCheck } from "@/icons";
 import type { McpServerView } from "@/features/mcp/api";
 import {
@@ -224,11 +243,11 @@ function BotModalContent({
   function renderModelField() {
     if (framework === "custom") return null;
     return (
-      <div>
-        <label style={labelStyle}>
+      <div className="flex flex-col gap-1.5">
+        <label className="text-[11.5px] font-medium text-[#424245]">
           模型选择
           {framework === "antigravity" && initialBot?.currentModelId && !currentModelValue && (
-            <span style={{ marginLeft: 6, fontWeight: 400, color: "var(--text-3)" }}>
+            <span className="ml-1.5 font-normal text-[#86868B]">
               （当前默认：
               {modelOptions.find((o) => o.modelId === initialBot.currentModelId)?.name ??
                 initialBot.currentModelId}
@@ -269,14 +288,14 @@ function BotModalContent({
           </SelectContent>
         </Select>
         {customModelMode && (
-          <input
+          <Input
             value={frameworkConfig.model ?? ""}
             onChange={(e) => setFrameworkConfig((prev) => ({ ...prev, model: e.target.value }))}
             placeholder="输入完整模型 ID，例如 gemini-4-neon-high / claude-sonnet-4-6"
-            style={{ ...inputStyle, marginTop: 8, fontFamily: "var(--mono)" }}
+            className="font-mono"
           />
         )}
-        <div style={{ marginTop: 5, fontSize: 11, color: "var(--text-3)" }}>
+        <div className="text-[11px] text-[#86868B]">
           {framework === "antigravity"
             ? "仅修改模型时支持热切换，不重启 agy 会话。"
             : "留空则使用本机 CLI 默认模型配置。"}
@@ -333,152 +352,92 @@ function BotModalContent({
   }
 
   return (
-    <DialogPrimitive.Root
+    <Dialog
       open
       onOpenChange={(nextOpen) => {
         if (!nextOpen) onClose();
       }}
     >
-      <DialogPrimitive.Portal>
-        <DialogPrimitive.Overlay className="fixed inset-0 z-50 bg-black/30 backdrop-blur-sm data-[state=open]:animate-in data-[state=closed]:animate-out data-[state=closed]:fade-out-0 data-[state=open]:fade-in-0" />
-        <DialogPrimitive.Content
-          style={{
-            width: "min(640px, 94vw)",
-            maxHeight: "88vh",
-            display: "flex",
-            flexDirection: "column",
-            borderRadius: 22,
-            background: "var(--bg)",
-            boxShadow: "var(--sh-modal)",
-            overflow: "hidden",
-          }}
-          className="fixed left-1/2 top-1/2 z-50 -translate-x-1/2 -translate-y-1/2 outline-none"
-        >
-          <div
-            style={{
-              padding: "18px 22px 14px",
-              borderBottom: "1px solid var(--border-soft)",
-              display: "flex",
-              alignItems: "center",
-              justifyContent: "space-between",
-            }}
-          >
-            <div>
-              <DialogPrimitive.Title
-                style={{ fontSize: 16, fontWeight: 600, color: "var(--text-0)" }}
-              >
-                {initialBot ? `编辑 Bot · ${initialBot.name}` : "创建新 Bot"}
-              </DialogPrimitive.Title>
-              <DialogPrimitive.Description
-                style={{ fontSize: 12, color: "var(--text-3)", marginTop: 2 }}
-              >
-                定义 Bot 身份与 Agent 框架；创建完成后在详情页绑定专属微信 / 钉钉 / 飞书 / DevTailor 渠道
-              </DialogPrimitive.Description>
-            </div>
-            <DialogPrimitive.Close
-              aria-label="关闭"
-              className="p-1 text-[#86868B] transition-colors hover:text-[#1D1D1F]"
-            >
-              <X className="size-4" />
-            </DialogPrimitive.Close>
-          </div>
+      <DialogContent className="max-h-[88vh] w-[min(640px,94vw)]">
+        <DialogHeader className="pr-12">
+          <DialogTitle className="text-[16px]">
+            {initialBot ? `编辑 Bot · ${initialBot.name}` : "创建新 Bot"}
+          </DialogTitle>
+          <DialogDescription>
+            定义 Bot 身份与 Agent 框架；创建完成后在详情页绑定专属微信 / 钉钉 / 飞书 / DevTailor 渠道
+          </DialogDescription>
+        </DialogHeader>
 
-        <div
-          style={{
-            display: "grid",
-            gridTemplateColumns: "repeat(2, 1fr)",
-            gap: 8,
-            padding: "12px 22px",
-            borderBottom: "1px solid var(--border-subtle)",
-            background: "var(--bg-2)",
-          }}
-        >
-          {STEPS.map((s) => {
-            const active = step === s.id;
-            const completed = step > s.id;
-            return (
-              <button
-                key={s.id}
-                type="button"
-                onClick={() => setStep(s.id)}
-                style={{
-                  padding: "8px 10px",
-                  borderRadius: 9,
-                  fontSize: 12,
-                  fontWeight: active ? 600 : 500,
-                  textAlign: "left",
-                  display: "flex",
-                  alignItems: "center",
-                  justifyContent: "space-between",
-                  color: active ? "var(--text-0)" : completed ? "var(--indigo-soft)" : "var(--text-3)",
-                  background: active ? "var(--indigo-bg)" : "transparent",
-                  border: active ? "1px solid var(--indigo-border)" : "1px solid var(--border-soft)",
-                }}
-              >
-                <span>{s.label}</span>
-                {completed && <IconCheck size={12} />}
-              </button>
-            );
-          })}
+        {/* Stepper via Radix Tabs */}
+        <div className="shrink-0 border-b border-[#EBEBF0] bg-[#F5F5F7]/70 px-6 py-2.5">
+          <Tabs
+            value={String(step)}
+            onValueChange={(val) => setStep(val === "2" ? 2 : 1)}
+            className="gap-0"
+          >
+            <TabsList className="grid w-full grid-cols-2">
+              {STEPS.map((s) => {
+                const completed = step > s.id;
+                return (
+                  <TabsTrigger
+                    key={s.id}
+                    value={String(s.id)}
+                    className="justify-between px-3 py-1.5"
+                  >
+                    <span>{s.label}</span>
+                    {completed && <IconCheck size={12} />}
+                  </TabsTrigger>
+                );
+              })}
+            </TabsList>
+          </Tabs>
         </div>
 
-        <div style={{ padding: "20px 22px", overflowY: "auto", flex: 1 }}>
+        <DialogBody className="py-5">
           {error && (
-            <div
-              style={{
-                marginBottom: 14,
-                padding: "9px 12px",
-                borderRadius: 9,
-                background: "rgba(248,113,113,0.12)",
-                border: "1px solid rgba(248,113,113,0.3)",
-                color: "var(--red)",
-                fontSize: 12,
-              }}
-            >
-              {error}
-            </div>
+            <Alert variant="destructive">
+              <AlertDescription>{error}</AlertDescription>
+            </Alert>
           )}
 
           {step === 1 && (
-            <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
-              <div style={{ display: "flex", alignItems: "center", gap: 16 }}>
-                <Avatar ai={{ seed: avatarSeed, shape: avatarShape, name: name || "Bot" }} size={56} ring />
-                <div style={{ flex: 1, display: "flex", flexDirection: "column", gap: 8 }}>
-                  <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+            <div className="flex flex-col gap-4">
+              <div className="flex items-center gap-4">
+                <Avatar
+                  ai={{ seed: avatarSeed, shape: avatarShape, name: name || "Bot" }}
+                  size={56}
+                  ring
+                />
+                <div className="flex flex-1 flex-col gap-2">
+                  <div className="flex flex-wrap gap-1.5">
                     {PRESET_SEEDS.map((seed) => (
                       <button
                         key={seed}
                         type="button"
+                        aria-label={`选择头像配色 ${seed}`}
                         onClick={() => setAvatarSeed(seed)}
                         style={{
-                          width: 22,
-                          height: 22,
-                          borderRadius: "50%",
                           background: `linear-gradient(135deg, hsl(${seed} 70% 58%) 0%, hsl(${(seed + 40) % 360} 65% 42%) 100%)`,
-                          border: avatarSeed === seed ? "2px solid var(--blue)" : "1px solid rgba(0,0,0,0.12)",
-                          boxShadow: avatarSeed === seed ? "0 0 0 2px #ffffff inset" : "none",
                         }}
+                        className={`size-[22px] cursor-pointer rounded-full transition-shadow ${
+                          avatarSeed === seed
+                            ? "ring-2 ring-[#0071E3] ring-offset-2"
+                            : "border border-black/10"
+                        }`}
                       />
                     ))}
                   </div>
-                  <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                  <div className="flex flex-wrap gap-1.5">
                     {AVATAR_SHAPES.map((shape) => (
                       <button
                         key={shape}
                         type="button"
                         onClick={() => setAvatarShape(shape)}
-                        style={{
-                          padding: "3px 8px",
-                          borderRadius: 6,
-                          fontSize: 11,
-                          fontFamily: "var(--mono)",
-                          color: avatarShape === shape ? "var(--text-0)" : "var(--text-3)",
-                          background: avatarShape === shape ? "var(--info-bg)" : "var(--bg-2)",
-                          border:
-                            avatarShape === shape
-                              ? "1px solid var(--indigo-border)"
-                              : "1px solid var(--border-soft)",
-                        }}
+                        className={`cursor-pointer rounded-md border px-2 py-0.5 font-mono text-[11px] transition-colors ${
+                          avatarShape === shape
+                            ? "border-[#0071E3]/40 bg-[#EEF5FE] text-[#0066CC]"
+                            : "border-[#E8E8ED] bg-[#F5F5F7] text-[#6E6E73] hover:text-[#1D1D1F]"
+                        }`}
                       >
                         {shape}
                       </button>
@@ -487,23 +446,24 @@ function BotModalContent({
                 </div>
               </div>
 
-              <div>
-                <label style={labelStyle}>Bot 名称 *</label>
-                <input
+              <div className="flex flex-col gap-1.5">
+                <label className="text-[11.5px] font-medium text-[#424245]">Bot 名称 *</label>
+                <Input
                   value={name}
                   onChange={(e) => {
                     setName(e.target.value);
                     if (error) setError("");
                   }}
                   placeholder="例如：总架构领导人 / 前端负责人 / 测试回归员工"
-                  style={inputStyle}
                   autoFocus
                 />
               </div>
 
-              <div>
-                <label style={labelStyle}>三层蜂群层级（组织角色）</label>
-                <div style={{ display: "grid", gridTemplateColumns: "repeat(3, 1fr)", gap: 8 }}>
+              <div className="flex flex-col gap-1.5">
+                <label className="text-[11.5px] font-medium text-[#424245]">
+                  三层蜂群层级（组织角色）
+                </label>
+                <div className="grid grid-cols-3 gap-2">
                   {BOT_ROLE_TIERS.map((opt) => {
                     const active = tier === opt.id;
                     return (
@@ -514,21 +474,16 @@ function BotModalContent({
                           setTier(opt.id);
                           if (opt.id === "leader") setReportsTo("");
                         }}
-                        style={{
-                          padding: "9px 10px",
-                          borderRadius: 10,
-                          textAlign: "left",
-                          background: active ? "var(--info-bg)" : "var(--bg-2)",
-                          border: active ? "1px solid var(--indigo-border)" : "1px solid var(--border-soft)",
-                          display: "flex",
-                          flexDirection: "column",
-                          gap: 3,
-                        }}
+                        className={`flex cursor-pointer flex-col gap-0.5 rounded-[10px] border p-2.5 text-left transition-colors ${
+                          active
+                            ? "border-[#0071E3] bg-[#EEF5FE]"
+                            : "border-[#E8E8ED] bg-[#F5F5F7] hover:bg-[#EBEBF0]/70"
+                        }`}
                       >
-                        <span style={{ fontSize: 12, fontWeight: 600, color: "var(--text-0)" }}>
+                        <span className="text-xs font-semibold text-[#1D1D1F]">
                           {opt.label}
                         </span>
-                        <span style={{ fontSize: 10.5, color: "var(--text-3)", lineHeight: 1.4 }}>
+                        <span className="text-[10.5px] leading-snug text-[#6E6E73]">
                           {opt.hint}
                         </span>
                       </button>
@@ -537,19 +492,24 @@ function BotModalContent({
                 </div>
               </div>
 
-              <div style={{ display: "grid", gridTemplateColumns: tier === "leader" ? "1fr" : "1fr 1fr", gap: 10 }}>
-                <div>
-                  <label style={labelStyle}>岗位头衔（可选）</label>
-                  <input
+              <div
+                className={`grid gap-2.5 ${tier === "leader" ? "grid-cols-1" : "grid-cols-1 sm:grid-cols-2"}`}
+              >
+                <div className="flex flex-col gap-1.5">
+                  <label className="text-[11.5px] font-medium text-[#424245]">
+                    岗位头衔（可选）
+                  </label>
+                  <Input
                     value={roleTitle}
                     onChange={(e) => setRoleTitle(e.target.value)}
                     placeholder="如：全局总控 / 前端技术负责人 / UI 自动化员工"
-                    style={inputStyle}
                   />
                 </div>
                 {tier !== "leader" && (
-                  <div>
-                    <label style={labelStyle}>直属汇报上级（可选）</label>
+                  <div className="flex flex-col gap-1.5">
+                    <label className="text-[11.5px] font-medium text-[#424245]">
+                      直属汇报上级（可选）
+                    </label>
                     <Select
                       value={reportsTo || EMPTY_SELECT_SENTINEL}
                       onValueChange={(val) =>
@@ -558,7 +518,7 @@ function BotModalContent({
                     >
                       <SelectTrigger
                         aria-label="直属汇报上级"
-                        className="h-[38px] w-full rounded-[9px] border border-[#D2D2D7] bg-white px-3 text-[13px] hover:bg-white"
+                        className="h-9 w-full rounded-lg border border-[#D2D2D7] bg-white px-3 text-[13px] hover:bg-white"
                       >
                         <SelectValue />
                       </SelectTrigger>
@@ -584,29 +544,30 @@ function BotModalContent({
                 )}
               </div>
 
-              <div>
-                <label style={labelStyle}>角色职责说明（可选）</label>
-                <textarea
+              <div className="flex flex-col gap-1.5">
+                <label className="text-[11.5px] font-medium text-[#424245]">
+                  角色职责说明（可选）
+                </label>
+                <Textarea
                   value={description}
                   onChange={(e) => setDescription(e.target.value)}
                   placeholder="一句话描述这个 Bot 负责什么任务或对应哪个项目"
                   rows={3}
-                  style={{ ...inputStyle, resize: "vertical", minHeight: 74 }}
                 />
               </div>
             </div>
           )}
 
           {step === 2 && (
-            <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
+            <div className="flex flex-col gap-4">
               {/* Execution Host Selector (only shown when paired edge nodes exist) */}
               {!initialBot && edgeNodes.length > 0 && (
-                <div>
-                  <label style={labelStyle}>运行设备</label>
+                <div className="flex flex-col gap-1.5">
+                  <label className="text-[11.5px] font-medium text-[#424245]">运行设备</label>
                   <Select value={targetNodeKey} onValueChange={handleHostChange}>
                     <SelectTrigger
                       aria-label="运行设备"
-                      className="h-[38px] w-full rounded-[9px] border border-[#D2D2D7] bg-white px-3 text-[13px] hover:bg-white"
+                      className="h-9 w-full rounded-lg border border-[#D2D2D7] bg-white px-3 text-[13px] hover:bg-white"
                     >
                       <SelectValue />
                     </SelectTrigger>
@@ -626,7 +587,7 @@ function BotModalContent({
                       ))}
                     </SelectContent>
                   </Select>
-                  <div style={{ marginTop: 5, fontSize: 11, color: "var(--text-3)" }}>
+                  <div className="text-[11px] text-[#86868B]">
                     {selectedEdgeNode
                       ? `将在边缘设备「${selectedEdgeNode.name}」自动拉起远程 Bot 并纳入本项目编织（统一邮箱/任务/同步群）。`
                       : "默认运行在本机 Hub；也可选择任意在线边缘设备直接入编。"}
@@ -635,18 +596,9 @@ function BotModalContent({
               )}
 
               {isEditingEdgeBot && (
-                <div
-                  style={{
-                    padding: "9px 12px",
-                    borderRadius: 10,
-                    background: "var(--bg-2)",
-                    border: "1px solid var(--border-soft)",
-                    fontSize: 12,
-                    color: "var(--text-2)",
-                  }}
-                >
+                <div className="rounded-[10px] border border-[#E8E8ED] bg-[#F5F5F7] px-3 py-2 text-xs text-[#6E6E73]">
                   运行设备：
-                  <strong style={{ color: "var(--text-0)", fontWeight: 600 }}>
+                  <strong className="font-semibold text-[#1D1D1F]">
                     {initialBot?.edgeHost?.nodeName ||
                       (initialBot?.executionHost?.kind === "edge"
                         ? initialBot.executionHost.nodeLabel || initialBot.executionHost.nodeId
@@ -658,7 +610,7 @@ function BotModalContent({
 
               {selectedEdgeNode ? (
                 <>
-                  <div style={{ display: "grid", gridTemplateColumns: "repeat(2, 1fr)", gap: 10 }}>
+                  <div className="grid grid-cols-2 gap-2.5">
                     {edgeFrameworks.map((fw) => {
                       const selected = framework === fw.id;
                       return (
@@ -666,53 +618,26 @@ function BotModalContent({
                           key={fw.id}
                           type="button"
                           onClick={() => handleFrameworkSelect(fw.id)}
-                          style={{
-                            padding: "13px 14px",
-                            borderRadius: 12,
-                            textAlign: "left",
-                            background: selected ? "var(--info-bg)" : "var(--bg-2)",
-                            border: selected
-                              ? "1px solid var(--indigo-border)"
-                              : "1px solid var(--border-soft)",
-                            display: "flex",
-                            flexDirection: "column",
-                            gap: 6,
-                          }}
+                          className={`flex cursor-pointer flex-col gap-1.5 rounded-[12px] border p-3.5 text-left transition-colors ${
+                            selected
+                              ? "border-[#0071E3] bg-[#EEF5FE]"
+                              : "border-[#E8E8ED] bg-[#F5F5F7] hover:bg-[#EBEBF0]/70"
+                          }`}
                         >
-                          <div
-                            style={{
-                              display: "flex",
-                              alignItems: "center",
-                              justifyContent: "space-between",
-                              gap: 8,
-                            }}
-                          >
-                            <span style={{ fontSize: 13.5, fontWeight: 600, color: "var(--text-0)" }}>
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-[13.5px] font-semibold text-[#1D1D1F]">
                               {fw.label}
                             </span>
                             {fw.id !== "custom" && (
-                              <span
-                                style={{
-                                  fontSize: 10,
-                                  padding: "2px 6px",
-                                  borderRadius: 980,
-                                  color: fw.available ? "#0066CC" : "var(--text-3)",
-                                  background: fw.available ? "#EEF5FE" : "var(--bg)",
-                                }}
+                              <Badge
+                                variant={fw.available ? "info" : "secondary"}
+                                className="text-[10px]"
                               >
                                 {fw.available ? "已就绪" : "未探测到"}
-                              </span>
+                              </Badge>
                             )}
                           </div>
-                          <span
-                            style={{
-                              fontSize: 11,
-                              fontFamily: "var(--mono)",
-                              color: "var(--text-3)",
-                              lineHeight: 1.4,
-                              wordBreak: "break-all",
-                            }}
-                          >
+                          <span className="break-all font-mono text-[11px] leading-snug text-[#6E6E73]">
                             {fw.resolvedPath ||
                               (fw.command
                                 ? `${fw.command} ${fw.args.join(" ")}`.trim()
@@ -723,26 +648,21 @@ function BotModalContent({
                     })}
                   </div>
 
-                  <div
-                    style={{
-                      padding: 14,
-                      borderRadius: 12,
-                      background: "var(--bg-2)",
-                      border: "1px solid var(--border-soft)",
-                      display: "flex",
-                      flexDirection: "column",
-                      gap: 12,
-                    }}
-                  >
-                    <div style={{ fontSize: 12, fontWeight: 600, color: "var(--text-1)" }}>
+                  <div className="flex flex-col gap-3 rounded-[12px] border border-[#E8E8ED] bg-[#F5F5F7] p-3.5">
+                    <div className="text-xs font-semibold text-[#1D1D1F]">
                       远端设备参数（{selectedEdgeNode.name}）
                     </div>
-                    <div>
-                      <label style={labelStyle}>目标设备工作目录（绝对路径）*</label>
-                      <input
+                    <div className="flex flex-col gap-1.5">
+                      <label className="text-[11.5px] font-medium text-[#424245]">
+                        目标设备工作目录（绝对路径）*
+                      </label>
+                      <Input
                         value={frameworkConfig.workingDir ?? ""}
                         onChange={(e) => {
-                          setFrameworkConfig((prev) => ({ ...prev, workingDir: e.target.value }));
+                          setFrameworkConfig((prev) => ({
+                            ...prev,
+                            workingDir: e.target.value,
+                          }));
                           if (error) setError("");
                         }}
                         placeholder={
@@ -750,13 +670,15 @@ function BotModalContent({
                             ? "例如：C:\\Users\\dev\\workspace\\app"
                             : "例如：/Users/dev/workspace/app"
                         }
-                        style={{ ...inputStyle, fontFamily: "var(--mono)" }}
+                        className="font-mono"
                       />
                     </div>
                     {framework === "custom" && (
-                      <div>
-                        <label style={labelStyle}>自定义 ACP 可执行命令 *</label>
-                        <input
+                      <div className="flex flex-col gap-1.5">
+                        <label className="text-[11.5px] font-medium text-[#424245]">
+                          自定义 ACP 可执行命令 *
+                        </label>
+                        <Input
                           value={frameworkConfig.endpointOrCommand ?? ""}
                           onChange={(e) =>
                             setFrameworkConfig((prev) => ({
@@ -765,7 +687,7 @@ function BotModalContent({
                             }))
                           }
                           placeholder="/usr/local/bin/my-acp-agent"
-                          style={{ ...inputStyle, fontFamily: "var(--mono)" }}
+                          className="font-mono"
                         />
                       </div>
                     )}
@@ -773,46 +695,31 @@ function BotModalContent({
                 </>
               ) : (
                 <>
-                  <div style={{ display: "grid", gridTemplateColumns: "repeat(2, 1fr)", gap: 10 }}>
-                    {AGENT_FRAMEWORKS.filter((fw) => fw.id !== "opencode" || framework === "opencode").map((fw) => {
+                  <div className="grid grid-cols-2 gap-2.5">
+                    {AGENT_FRAMEWORKS.filter(
+                      (fw) => fw.id !== "opencode" || framework === "opencode",
+                    ).map((fw) => {
                       const selected = framework === fw.id;
                       return (
                         <button
                           key={fw.id}
                           type="button"
                           onClick={() => handleFrameworkSelect(fw.id)}
-                          style={{
-                            padding: "13px 14px",
-                            borderRadius: 12,
-                            textAlign: "left",
-                            background: selected ? "var(--info-bg)" : "var(--bg-2)",
-                            border: selected
-                              ? "1px solid var(--indigo-border)"
-                              : "1px solid var(--border-soft)",
-                            display: "flex",
-                            flexDirection: "column",
-                            gap: 6,
-                          }}
+                          className={`flex cursor-pointer flex-col gap-1.5 rounded-[12px] border p-3.5 text-left transition-colors ${
+                            selected
+                              ? "border-[#0071E3] bg-[#EEF5FE]"
+                              : "border-[#E8E8ED] bg-[#F5F5F7] hover:bg-[#EBEBF0]/70"
+                          }`}
                         >
-                          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
-                            <span style={{ fontSize: 13.5, fontWeight: 600, color: "var(--text-0)" }}>
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-[13.5px] font-semibold text-[#1D1D1F]">
                               {fw.name}
                             </span>
-                            <span
-                              style={{
-                                fontSize: 10,
-                                fontFamily: "var(--mono)",
-                                padding: "2px 6px",
-                                borderRadius: 5,
-                                color: fw.accent,
-                                background: "var(--bg)",
-                                border: "1px solid var(--border-soft)",
-                              }}
-                            >
+                            <Badge variant="outline" className="bg-white font-mono text-[10px]">
                               {fw.badge}
-                            </span>
+                            </Badge>
                           </div>
-                          <span style={{ fontSize: 11.5, color: "var(--text-3)", lineHeight: 1.5 }}>
+                          <span className="text-[11.5px] leading-relaxed text-[#6E6E73]">
                             {fw.tagline}
                           </span>
                         </button>
@@ -820,24 +727,16 @@ function BotModalContent({
                     })}
                   </div>
 
-                  <div
-                    style={{
-                      padding: 14,
-                      borderRadius: 12,
-                      background: "var(--bg-2)",
-                      border: "1px solid var(--border-soft)",
-                      display: "flex",
-                      flexDirection: "column",
-                      gap: 12,
-                    }}
-                  >
-                    <div style={{ fontSize: 12, fontWeight: 600, color: "var(--text-1)" }}>核心工作区配置</div>
+                  <div className="flex flex-col gap-3 rounded-[12px] border border-[#E8E8ED] bg-[#F5F5F7] p-3.5">
+                    <div className="text-xs font-semibold text-[#1D1D1F]">核心工作区配置</div>
 
                     {framework === "custom" ? (
                       <>
-                        <div>
-                          <label style={labelStyle}>ACP 启动命令或 Webhook 地址</label>
-                          <input
+                        <div className="flex flex-col gap-1.5">
+                          <label className="text-[11.5px] font-medium text-[#424245]">
+                            ACP 启动命令或 Webhook 地址
+                          </label>
+                          <Input
                             value={frameworkConfig.endpointOrCommand ?? ""}
                             onChange={(e) =>
                               setFrameworkConfig((prev) => ({
@@ -846,33 +745,45 @@ function BotModalContent({
                               }))
                             }
                             placeholder="http://127.0.0.1:8080/hook 或 bun run my-agent.ts"
-                            style={{ ...inputStyle, fontFamily: "var(--mono)" }}
+                            className="font-mono"
                           />
                         </div>
-                        <div>
-                          <label style={labelStyle}>工作目录（可选）</label>
-                          <input
+                        <div className="flex flex-col gap-1.5">
+                          <label className="text-[11.5px] font-medium text-[#424245]">
+                            工作目录（可选）
+                          </label>
+                          <Input
                             value={frameworkConfig.workingDir ?? ""}
                             onChange={(e) =>
-                              setFrameworkConfig((prev) => ({ ...prev, workingDir: e.target.value }))
+                              setFrameworkConfig((prev) => ({
+                                ...prev,
+                                workingDir: e.target.value,
+                              }))
                             }
                             placeholder="~/代码"
-                            style={{ ...inputStyle, fontFamily: "var(--mono)" }}
+                            className="font-mono"
                           />
                         </div>
                       </>
                     ) : (
-                      <div>
-                        <label style={labelStyle}>
+                      <div className="flex flex-col gap-1.5">
+                        <label className="text-[11.5px] font-medium text-[#424245]">
                           项目工作目录{framework === "antigravity" ? "（传给 `agy acp`）" : ""}
                         </label>
-                        <input
+                        <Input
                           value={frameworkConfig.workingDir ?? ""}
                           onChange={(e) =>
-                            setFrameworkConfig((prev) => ({ ...prev, workingDir: e.target.value }))
+                            setFrameworkConfig((prev) => ({
+                              ...prev,
+                              workingDir: e.target.value,
+                            }))
                           }
-                          placeholder={framework === "codex" ? "~/代码/project" : "~/代码（留空默认主目录）"}
-                          style={{ ...inputStyle, fontFamily: "var(--mono)" }}
+                          placeholder={
+                            framework === "codex"
+                              ? "~/代码/project"
+                              : "~/代码（留空默认主目录）"
+                          }
+                          className="font-mono"
                         />
                       </div>
                     )}
@@ -880,68 +791,59 @@ function BotModalContent({
                 </>
               )}
 
-              {/* HUB-33: Default-collapsed Advanced Settings Disclosure */}
+              {/* HUB-33: Default-collapsed Advanced Settings Disclosure via Radix Collapsible */}
               {hasAdvancedFields && (
-                <div
-                  style={{
-                    borderRadius: 12,
-                    background: "var(--bg-2)",
-                    border: "1px solid var(--border-soft)",
-                    overflow: "hidden",
-                  }}
+                <Collapsible
+                  open={advancedOpen}
+                  onOpenChange={setAdvancedOpen}
+                  className="overflow-hidden rounded-[12px] border border-[#E8E8ED] bg-[#F5F5F7]"
                 >
-                  <button
-                    type="button"
-                    aria-expanded={advancedOpen}
-                    onClick={() => setAdvancedOpen((prev) => !prev)}
-                    className="flex w-full items-center justify-between gap-3 px-3.5 py-3 text-left transition-colors hover:bg-[#EBEBF0]/60"
-                  >
-                    <div className="min-w-0">
-                      <div className="text-xs font-semibold tracking-normal text-[#1D1D1F]">
-                        高级设置
-                      </div>
-                      <div className="mt-0.5 text-[11px] tracking-normal text-[#6E6E73]">
-                        {selectedEdgeNode
-                          ? "模型覆盖与外部 MCP Server 授权"
-                          : "模型选择、工具权限策略与外部 MCP 授权"}
-                      </div>
-                    </div>
-                    <div className="flex shrink-0 items-center gap-2">
-                      {advancedCustomCount > 0 ? (
-                        <span className="num rounded-full bg-[#EEF5FE] px-2 py-0.5 text-[11px] font-medium text-[#0066CC]">
-                          已自定义 · {advancedCustomCount} 项
-                        </span>
-                      ) : (
-                        <span className="text-[11px] text-[#86868B]">默认配置</span>
-                      )}
-                      <ChevronDown
-                        className={`size-4 text-[#6E6E73] transition-transform duration-200 ${
-                          advancedOpen ? "rotate-180" : ""
-                        }`}
-                      />
-                    </div>
-                  </button>
-
-                  {advancedOpen && (
-                    <div
-                      style={{
-                        padding: "12px 14px 14px",
-                        borderTop: "1px solid var(--border-soft)",
-                        display: "flex",
-                        flexDirection: "column",
-                        gap: 12,
-                      }}
+                  <CollapsibleTrigger asChild>
+                    <button
+                      type="button"
+                      className="flex w-full cursor-pointer items-center justify-between gap-3 px-3.5 py-3 text-left transition-colors hover:bg-[#EBEBF0]/60"
                     >
+                      <div className="min-w-0">
+                        <div className="text-xs font-semibold tracking-normal text-[#1D1D1F]">
+                          高级设置
+                        </div>
+                        <div className="mt-0.5 text-[11px] tracking-normal text-[#6E6E73]">
+                          {selectedEdgeNode
+                            ? "模型覆盖与外部 MCP Server 授权"
+                            : "模型选择、工具权限策略与外部 MCP 授权"}
+                        </div>
+                      </div>
+                      <div className="flex shrink-0 items-center gap-2">
+                        {advancedCustomCount > 0 ? (
+                          <Badge variant="info" className="num text-[11px]">
+                            已自定义 · {advancedCustomCount} 项
+                          </Badge>
+                        ) : (
+                          <span className="text-[11px] text-[#86868B]">默认配置</span>
+                        )}
+                        <ChevronDown
+                          className={`size-4 text-[#6E6E73] transition-transform duration-200 ${
+                            advancedOpen ? "rotate-180" : ""
+                          }`}
+                        />
+                      </div>
+                    </button>
+                  </CollapsibleTrigger>
+
+                  <CollapsibleContent>
+                    <div className="flex flex-col gap-3 border-t border-[#E8E8ED] px-3.5 pb-3.5 pt-3">
                       {selectedEdgeNode ? (
-                        <div>
-                          <label style={labelStyle}>模型 ID（可选）</label>
-                          <input
+                        <div className="flex flex-col gap-1.5">
+                          <label className="text-[11.5px] font-medium text-[#424245]">
+                            模型 ID（可选）
+                          </label>
+                          <Input
                             value={frameworkConfig.model ?? ""}
                             onChange={(e) =>
                               setFrameworkConfig((prev) => ({ ...prev, model: e.target.value }))
                             }
                             placeholder="留空跟随目标设备默认模型"
-                            style={{ ...inputStyle, fontFamily: "var(--mono)" }}
+                            className="font-mono"
                           />
                         </div>
                       ) : (
@@ -949,20 +851,7 @@ function BotModalContent({
                           {renderModelField()}
 
                           {(framework === "antigravity" || framework === "claude-code") && (
-                            <label
-                              style={{
-                                display: "flex",
-                                alignItems: "center",
-                                gap: 10,
-                                padding: "9px 11px",
-                                borderRadius: 9,
-                                background: "var(--bg-1)",
-                                border: "1px solid var(--border)",
-                                cursor: "pointer",
-                                fontSize: 12.5,
-                                color: "var(--text-1)",
-                              }}
-                            >
+                            <label className="flex cursor-pointer items-center gap-2.5 rounded-[9px] border border-[#D2D2D7] bg-white px-3 py-2 text-[12.5px] text-[#1D1D1F]">
                               <Checkbox
                                 checked={Boolean(frameworkConfig.skipPermissions)}
                                 onCheckedChange={(checked) =>
@@ -973,14 +862,20 @@ function BotModalContent({
                                 }
                               />
                               <span>
-                                自动允许工具调用（启动参数加 <code>--dangerously-skip-permissions</code>）
+                                自动允许工具调用（启动参数加{" "}
+                                <code className="font-mono text-xs">
+                                  --dangerously-skip-permissions
+                                </code>
+                                ）
                               </span>
                             </label>
                           )}
 
                           {framework === "codex" && (
-                            <div>
-                              <label style={labelStyle}>审批策略</label>
+                            <div className="flex flex-col gap-1.5">
+                              <label className="text-[11.5px] font-medium text-[#424245]">
+                                审批策略
+                              </label>
                               <Select
                                 value={frameworkConfig.approvalMode ?? "ask"}
                                 onValueChange={(val) =>
@@ -992,7 +887,7 @@ function BotModalContent({
                               >
                                 <SelectTrigger
                                   aria-label="审批策略"
-                                  className="h-[38px] w-full rounded-[9px] border border-[#D2D2D7] bg-white px-3 text-[13px] hover:bg-white"
+                                  className="h-9 w-full rounded-lg border border-[#D2D2D7] bg-white px-3 text-[13px] hover:bg-white"
                                 >
                                   <SelectValue />
                                 </SelectTrigger>
@@ -1008,35 +903,27 @@ function BotModalContent({
 
                       {/* External MCP Server Authorization (shared by both local and edge employees) */}
                       {visibleMcpServers.length > 0 && (
-                        <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-                          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
-                            <span style={{ fontSize: 12, fontWeight: 600, color: "var(--text-1)" }}>
+                        <div className="flex flex-col gap-2">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-xs font-semibold text-[#1D1D1F]">
                               外部 MCP Server 授权
                             </span>
-                            <span style={{ fontSize: 11, color: "var(--text-3)" }}>
+                            <span className="text-[11px] text-[#86868B]">
                               经中心统一网关聚合下发，本机与边缘员工共用
                             </span>
                           </div>
-                          <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                          <div className="flex flex-col gap-1.5">
                             {visibleMcpServers.map((srv) => {
                               const isAutoAll = srv.mountMode === "all";
                               const isChecked = isAutoAll || mcpServerIds.includes(srv.id);
                               return (
                                 <label
                                   key={srv.id}
-                                  style={{
-                                    display: "flex",
-                                    alignItems: "center",
-                                    justifyContent: "space-between",
-                                    gap: 10,
-                                    padding: "8px 10px",
-                                    borderRadius: 9,
-                                    background: "var(--bg)",
-                                    border: "1px solid var(--border-soft)",
-                                    cursor: isAutoAll ? "default" : "pointer",
-                                  }}
+                                  className={`flex items-center justify-between gap-2.5 rounded-[9px] border border-[#E8E8ED] bg-white px-2.5 py-2 ${
+                                    isAutoAll ? "cursor-default" : "cursor-pointer"
+                                  }`}
                                 >
-                                  <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
+                                  <div className="flex min-w-0 items-center gap-2">
                                     <Checkbox
                                       checked={isChecked}
                                       disabled={isAutoAll}
@@ -1044,55 +931,25 @@ function BotModalContent({
                                         if (!isAutoAll) toggleMcpServerId(srv.id);
                                       }}
                                     />
-                                    <div style={{ minWidth: 0 }}>
-                                      <div
-                                        style={{
-                                          fontSize: 12.5,
-                                          fontWeight: 500,
-                                          color: "var(--text-0)",
-                                          display: "flex",
-                                          alignItems: "center",
-                                          gap: 6,
-                                        }}
-                                      >
+                                    <div className="min-w-0">
+                                      <div className="flex items-center gap-1.5 text-[12.5px] font-medium text-[#1D1D1F]">
                                         <span>{srv.name}</span>
-                                        <span
-                                          style={{
-                                            fontSize: 10,
-                                            fontFamily: "var(--mono)",
-                                            color: "var(--text-3)",
-                                          }}
-                                        >
-                                          {srv.transport.toUpperCase()} · {srv.runtime.toolCount} 工具
+                                        <span className="font-mono text-[10px] text-[#86868B]">
+                                          {srv.transport.toUpperCase()} · {srv.runtime.toolCount}{" "}
+                                          工具
                                         </span>
                                       </div>
                                       {srv.description && (
-                                        <div
-                                          style={{
-                                            fontSize: 11,
-                                            color: "var(--text-3)",
-                                            marginTop: 1,
-                                          }}
-                                        >
+                                        <div className="mt-0.5 text-[11px] text-[#6E6E73]">
                                           {srv.description}
                                         </div>
                                       )}
                                     </div>
                                   </div>
                                   {isAutoAll && (
-                                    <span
-                                      style={{
-                                        flexShrink: 0,
-                                        fontSize: 10.5,
-                                        fontWeight: 500,
-                                        padding: "2px 8px",
-                                        borderRadius: 980,
-                                        background: "#EEF5FE",
-                                        color: "#0066CC",
-                                      }}
-                                    >
+                                    <Badge variant="info" className="shrink-0 text-[10.5px]">
                                       全员自动挂载
-                                    </span>
+                                    </Badge>
                                   )}
                                 </label>
                               );
@@ -1101,41 +958,29 @@ function BotModalContent({
                         </div>
                       )}
                     </div>
-                  )}
-                </div>
+                  </CollapsibleContent>
+                </Collapsible>
               )}
             </div>
           )}
-        </div>
+        </DialogBody>
 
-        <div
-          style={{
-            padding: "14px 22px",
-            borderTop: "1px solid var(--border-soft)",
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "space-between",
-          }}
-        >
-          <button
+        <DialogFooter className="sm:justify-between">
+          <Button
             type="button"
+            variant="outline"
+            size="sm"
             onClick={step === 1 ? onClose : () => setStep(1)}
-            className="hoverable"
-            style={{
-              padding: "7px 14px",
-              borderRadius: 8,
-              fontSize: 12.5,
-              color: "var(--text-2)",
-              border: "1px solid var(--border-soft)",
-            }}
+            className="rounded-full px-4"
           >
             {step === 1 ? "取消" : "上一步"}
-          </button>
+          </Button>
 
-          <div style={{ display: "flex", gap: 8 }}>
+          <div className="flex items-center gap-2">
             {step === 1 ? (
-              <button
+              <Button
                 type="button"
+                size="sm"
                 onClick={() => {
                   if (!name.trim()) {
                     setError("请先填写 Bot 名称");
@@ -1143,56 +988,23 @@ function BotModalContent({
                   }
                   setStep(2);
                 }}
-                style={{
-                  padding: "7px 16px",
-                  borderRadius: 8,
-                  fontSize: 12.5,
-                  fontWeight: 500,
-                  color: "white",
-                  background: "var(--indigo)",
-                }}
+                className="rounded-full px-5"
               >
                 下一步
-              </button>
+              </Button>
             ) : (
-              <button
+              <Button
                 type="button"
+                size="sm"
                 onClick={handleSubmit}
-                style={{
-                  padding: "7px 18px",
-                  borderRadius: 980,
-                  fontSize: 12.5,
-                  fontWeight: 600,
-                  color: "white",
-                  background: "var(--blue)",
-                }}
+                className="rounded-full px-5"
               >
                 {initialBot ? "保存修改" : "完成创建"}
-              </button>
+              </Button>
             )}
           </div>
-        </div>
-        </DialogPrimitive.Content>
-      </DialogPrimitive.Portal>
-    </DialogPrimitive.Root>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
   );
 }
-
-const labelStyle: React.CSSProperties = {
-  display: "block",
-  fontSize: 11.5,
-  color: "var(--text-2)",
-  marginBottom: 6,
-  fontWeight: 500,
-};
-
-const inputStyle: React.CSSProperties = {
-  width: "100%",
-  padding: "9px 11px",
-  borderRadius: 9,
-  background: "var(--bg-1)",
-  border: "1px solid var(--border)",
-  color: "var(--text-0)",
-  fontSize: 13,
-  outline: "none",
-};
