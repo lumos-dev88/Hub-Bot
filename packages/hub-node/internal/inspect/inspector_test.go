@@ -353,3 +353,33 @@ func TestInspectChangesReportsLocalBehindAndAheadCounts(t *testing.T) {
 		})
 	}
 }
+
+func TestInspectorRejectsUNCNetworkPathsWith400(t *testing.T) {
+	ins := New(gitclient.NewClient("builtin"))
+	ctx := context.Background()
+	validDir := t.TempDir()
+
+	uncCases := []string{
+		`\\evil.com\share`,
+		`//10.0.0.1/c$`,
+		`%5C%5Cevil%5Cs`,
+		`\\?\UNC\evil\share`,
+	}
+	for _, unc := range uncCases {
+		// UNC as workingDir
+		_, err := ins.ReadFile(ctx, "nbot-1", unc, "a.txt", 0, 0)
+		var appErr *domain.AppError
+		if !errors.As(err, &appErr) || appErr.Status != 400 || appErr.Code != domain.ErrValidation {
+			t.Fatalf("expected 400 VALIDATION_ERROR for UNC workingDir %q, got %v", unc, err)
+		}
+		// UNC as relPath
+		_, err = ins.ReadFile(ctx, "nbot-1", validDir, unc, 0, 0)
+		if !errors.As(err, &appErr) || appErr.Status != 400 || appErr.Code != domain.ErrValidation {
+			t.Fatalf("expected 400 VALIDATION_ERROR for UNC relPath %q, got %v", unc, err)
+		}
+		_, err = ins.GrepFiles(ctx, "nbot-1", validDir, "hello", unc, 10)
+		if !errors.As(err, &appErr) || appErr.Status != 400 || appErr.Code != domain.ErrValidation {
+			t.Fatalf("expected 400 VALIDATION_ERROR for UNC grep path %q, got %v", unc, err)
+		}
+	}
+}

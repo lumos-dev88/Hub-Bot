@@ -181,14 +181,49 @@ func TestRESTEnvelopeAuthAndSPAIsolation(t *testing.T) {
 		t.Fatalf("expected ROUTE_NOT_FOUND, got %+v", errObj)
 	}
 
-	// SPA serves index.html on / and client routes
-	spaResp, err := http.Get(ts.URL + "/bots/settings")
-	if err != nil {
-		t.Fatalf("GET SPA: %v", err)
+	// SPA serves index.html on / and client routes with HUB-32 no-cache headers, and /assets/* with immutable cache headers
+	if err := os.MkdirAll(filepath.Join(webDist, "assets"), 0o700); err != nil {
+		t.Fatalf("mkdir assets: %v", err)
 	}
-	defer spaResp.Body.Close()
-	if spaResp.StatusCode != http.StatusOK || !strings.Contains(spaResp.Header.Get("Content-Type"), "text/html") {
-		t.Fatalf("expected SPA HTML 200, got %d %q", spaResp.StatusCode, spaResp.Header.Get("Content-Type"))
+	if err := os.WriteFile(filepath.Join(webDist, "assets", "app-abc123.js"), []byte("console.log('ok');"), 0o600); err != nil {
+		t.Fatalf("write asset js: %v", err)
+	}
+
+	for _, htmlPath := range []string{"/", "/index.html", "/bots/settings"} {
+		spaResp, err := http.Get(ts.URL + htmlPath)
+		if err != nil {
+			t.Fatalf("GET SPA %s: %v", htmlPath, err)
+		}
+		spaResp.Body.Close()
+		if spaResp.StatusCode != http.StatusOK || !strings.Contains(spaResp.Header.Get("Content-Type"), "text/html") {
+			t.Fatalf("expected SPA HTML 200 for %s, got %d %q", htmlPath, spaResp.StatusCode, spaResp.Header.Get("Content-Type"))
+		}
+		if cc := spaResp.Header.Get("Cache-Control"); cc != "no-cache, no-store, must-revalidate" {
+			t.Fatalf("expected no-cache Cache-Control on %s, got %q", htmlPath, cc)
+		}
+		if spaResp.Header.Get("Pragma") != "no-cache" || spaResp.Header.Get("Expires") != "0" {
+			t.Fatalf("expected Pragma=no-cache & Expires=0 on %s, got pragma=%q expires=%q", htmlPath, spaResp.Header.Get("Pragma"), spaResp.Header.Get("Expires"))
+		}
+	}
+
+	assetResp, err := http.Get(ts.URL + "/assets/app-abc123.js")
+	if err != nil {
+		t.Fatalf("GET asset: %v", err)
+	}
+	assetResp.Body.Close()
+	if assetResp.StatusCode != http.StatusOK || assetResp.Header.Get("Cache-Control") != "public, max-age=31536000, immutable" {
+		t.Fatalf("expected immutable Cache-Control on /assets/*, got %d %q", assetResp.StatusCode, assetResp.Header.Get("Cache-Control"))
+	}
+
+	// Creating a Bot with a Windows UNC workingDir must be rejected with 400 VALIDATION_ERROR
+	rUNC, envUNC := doJSON(t, http.MethodPost, ts.URL+"/api/bots", map[string]any{
+		"name":       "UNCBot",
+		"framework":  "custom",
+		"command":    "/usr/bin/true",
+		"workingDir": `\\evil.com\share`,
+	}, authHdr)
+	if rUNC.StatusCode != http.StatusBadRequest || envUNC["error"].(map[string]any)["code"] != string(domain.ErrValidation) {
+		t.Fatalf("expected 400 VALIDATION_ERROR on UNC workingDir, got %d %+v", rUNC.StatusCode, envUNC)
 	}
 
 	// PUT /api/node/config + POST /api/node/uplink/reconnect

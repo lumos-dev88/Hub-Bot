@@ -103,6 +103,8 @@ type uplinkSession struct {
 	conn       *websocket.Conn
 	handler    CommandHandler
 	logFn      func(domain.LogLevel, string)
+	onDrop     func()
+	onPong     func()
 	sendCh     chan []byte
 	writeErrCh chan error
 	writeDone  chan struct{}
@@ -115,11 +117,13 @@ type uplinkSession struct {
 	pendingMCP map[string]chan mcpResponseResult
 }
 
-func newUplinkSession(conn *websocket.Conn, handler CommandHandler, logFn func(domain.LogLevel, string)) *uplinkSession {
+func newUplinkSession(conn *websocket.Conn, handler CommandHandler, logFn func(domain.LogLevel, string), onDrop func(), onPong func()) *uplinkSession {
 	return &uplinkSession{
 		conn:       conn,
 		handler:    handler,
 		logFn:      logFn,
+		onDrop:     onDrop,
+		onPong:     onPong,
 		sendCh:     make(chan []byte, uplinkSendBuffer),
 		writeErrCh: make(chan error, 1),
 		writeDone:  make(chan struct{}),
@@ -171,6 +175,9 @@ func (s *uplinkSession) enqueue(frame any) bool {
 		return true
 	default:
 		s.mu.Unlock()
+		if s.onDrop != nil {
+			s.onDrop()
+		}
 		return false
 	}
 }
@@ -345,7 +352,9 @@ func (s *uplinkSession) handleFrame(ctx context.Context, raw []byte) {
 		})
 
 	case "pong":
-		// Application-level heartbeat acknowledged.
+		if s.onPong != nil {
+			s.onPong()
+		}
 
 	case "sub_bot":
 		s.handleSubBot(strings.TrimSpace(frame.BotID))

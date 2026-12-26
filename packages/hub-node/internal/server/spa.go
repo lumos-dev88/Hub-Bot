@@ -41,6 +41,11 @@ func spaHandler(distDir string) http.Handler {
 		}
 
 		if info, err := os.Stat(candidate); err == nil && !info.IsDir() {
+			if strings.HasPrefix(p, "/assets/") {
+				w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+			} else if strings.EqualFold(filepath.Base(candidate), "index.html") {
+				setNoCacheHTMLHeaders(w)
+			}
 			http.ServeFile(w, r, candidate)
 			return
 		}
@@ -48,11 +53,18 @@ func spaHandler(distDir string) http.Handler {
 		// SPA fallback to index.html
 		indexPath := filepath.Join(cleanedRoot, "index.html")
 		if info, err := os.Stat(indexPath); err == nil && !info.IsDir() {
+			setNoCacheHTMLHeaders(w)
 			http.ServeFile(w, r, indexPath)
 			return
 		}
 		writeError(w, r, domain.RouteNotFoundError(p))
 	})
+}
+
+func setNoCacheHTMLHeaders(w http.ResponseWriter) {
+	w.Header().Set("Cache-Control", "no-cache, no-store, must-revalidate")
+	w.Header().Set("Pragma", "no-cache")
+	w.Header().Set("Expires", "0")
 }
 
 func isWithinRoot(root, target string) bool {

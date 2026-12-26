@@ -52,6 +52,7 @@ type Adapter struct {
 
 	mu              sync.Mutex
 	cmd             *exec.Cmd
+	procGroup       *procGroupHandle
 	stdin           io.WriteCloser
 	waitCh          chan error
 	status          domain.BotStatus
@@ -184,9 +185,14 @@ func (a *Adapter) Start(ctx context.Context, opts domain.RunnerStartOptions) err
 		return fmt.Errorf("spawn acp process: %w", err)
 	}
 
+	pg := attachProcGroup(cmd, func(msg string) {
+		a.emitLog(domain.LogWarn, fmt.Sprintf("[acp:%s] %s", a.cfg.Framework, msg))
+	})
+
 	waitCh := make(chan error, 1)
 	a.mu.Lock()
 	a.cmd = cmd
+	a.procGroup = pg
 	a.stdin = stdin
 	a.waitCh = waitCh
 	a.pid = cmd.Process.Pid
@@ -194,7 +200,7 @@ func (a *Adapter) Start(ctx context.Context, opts domain.RunnerStartOptions) err
 
 	go a.pumpStdout(cmd, stdout)
 	go a.pumpStderr(stderr)
-	go a.watchExit(cmd, waitCh)
+	go a.watchExit(cmd, pg, waitCh)
 
 	initCtx, cancelInit := context.WithTimeout(ctx, a.cfg.InitTimeout)
 	defer cancelInit()
@@ -456,9 +462,11 @@ func (a *Adapter) SetModel(ctx context.Context, modelID string) error {
 func (a *Adapter) Stop(_ context.Context) error {
 	a.mu.Lock()
 	cmd := a.cmd
+	pg := a.procGroup
 	stdin := a.stdin
 	waitCh := a.waitCh
 	a.cmd = nil
+	a.procGroup = nil
 	a.stdin = nil
 	a.waitCh = nil
 	a.pid = 0
@@ -470,6 +478,7 @@ func (a *Adapter) Stop(_ context.Context) error {
 	a.rejectAllPending(errors.New("acp adapter stopped"))
 
 	if cmd == nil {
+		releaseProcGroup(pg)
 		return nil
 	}
 
@@ -478,7 +487,7 @@ func (a *Adapter) Stop(_ context.Context) error {
 	}
 
 	// Give the child process a short window to exit cleanly on stdin EOF,
-	// then always sweep the process group so orphaned grandchildren cannot survive.
+	// then always sweep the process group / Windows Job Object so orphaned grandchildren cannot survive.
 	eofTimer := time.NewTimer(stdinEOFGrace)
 	select {
 	case <-waitCh:
@@ -486,7 +495,7 @@ func (a *Adapter) Stop(_ context.Context) error {
 	}
 	eofTimer.Stop()
 
-	terminateProcessTree(cmd, waitCh, a.cfg.StopGrace)
+	terminateProcessTree(cmd, pg, waitCh, a.cfg.StopGrace)
 	return nil
 }
 
@@ -670,14 +679,16 @@ func (a *Adapter) pumpStderr(r io.Reader) {
 	}
 }
 
-func (a *Adapter) watchExit(cmd *exec.Cmd, waitCh chan error) {
+func (a *Adapter) watchExit(cmd *exec.Cmd, pg *procGroupHandle, waitCh chan error) {
 	err := cmd.Wait()
+	releaseProcGroup(pg)
 	waitCh <- err
 	close(waitCh)
 
 	a.mu.Lock()
 	if a.cmd == cmd {
 		a.cmd = nil
+		a.procGroup = nil
 		a.stdin = nil
 		a.pid = 0
 		if a.status == domain.BotStatusRunning || a.status == domain.BotStatusStarting {

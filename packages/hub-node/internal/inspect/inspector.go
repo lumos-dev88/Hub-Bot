@@ -79,6 +79,9 @@ func sanitizeRelPath(raw string, allowEmpty bool) (string, error) {
 	if strings.ContainsRune(trimmed, 0) {
 		return "", domain.ForbiddenErrorWithDetails("path contains NUL byte", map[string]any{"field": "path"})
 	}
+	if domain.IsUNCNetworkPath(trimmed) {
+		return "", domain.ValidationError("UNC network paths are forbidden", map[string]any{"field": "path"})
+	}
 	norm := strings.ReplaceAll(trimmed, "\\", "/")
 	if strings.HasPrefix(norm, "/") || filepath.IsAbs(trimmed) {
 		return "", domain.ForbiddenErrorWithDetails("absolute paths are forbidden", map[string]any{"field": "path"})
@@ -124,6 +127,9 @@ func mapRootOpenErr(relPath string, err error) error {
 
 // InspectChanges inspects changed files in Git mode (with --no-ext-diff) or snapshot mode (no .git).
 func (ins *Inspector) InspectChanges(ctx context.Context, botID, workingDir string, req domain.InspectChangesRequest) (domain.InspectChangesResult, error) {
+	if domain.IsUNCNetworkPath(workingDir) {
+		return domain.InspectChangesResult{}, domain.ValidationError("UNC network paths are forbidden", map[string]any{"field": "workingDir"})
+	}
 	selectedPath, err := sanitizeRelPath(req.Path, true)
 	if err != nil {
 		return domain.InspectChangesResult{}, err
@@ -488,6 +494,9 @@ func scanDirSnapshot(workingDir string) (map[string]snapshotEntry, int, bool, er
 
 // ListFiles lists directory contents confined strictly inside workingDir via os.OpenRoot.
 func (ins *Inspector) ListFiles(_ context.Context, botID, workingDir, relPath string, maxDepth int) (domain.ListFilesResult, error) {
+	if domain.IsUNCNetworkPath(workingDir) {
+		return domain.ListFilesResult{}, domain.ValidationError("UNC network paths are forbidden", map[string]any{"field": "workingDir"})
+	}
 	cleaned, err := sanitizeRelPath(relPath, true)
 	if err != nil {
 		return domain.ListFilesResult{}, err
@@ -603,6 +612,9 @@ func (ins *Inspector) ListFiles(_ context.Context, botID, workingDir, relPath st
 
 // ReadFile reads a text file (or line range) confined inside workingDir via os.OpenRoot, capped at 128 KB.
 func (ins *Inspector) ReadFile(_ context.Context, botID, workingDir, relPath string, startLine, endLine int) (domain.ReadFileResult, error) {
+	if domain.IsUNCNetworkPath(workingDir) {
+		return domain.ReadFileResult{}, domain.ValidationError("UNC network paths are forbidden", map[string]any{"field": "workingDir"})
+	}
 	cleaned, err := sanitizeRelPath(relPath, false)
 	if err != nil {
 		return domain.ReadFileResult{}, err
@@ -731,6 +743,9 @@ func (ins *Inspector) ReadFile(_ context.Context, botID, workingDir, relPath str
 // GrepFiles performs case-insensitive literal substring search inside workingDir via os.OpenRoot,
 // strictly bounded by a 5s timeout and 200 matches.
 func (ins *Inspector) GrepFiles(ctx context.Context, botID, workingDir, query, relPath string, maxResults int) (domain.GrepFilesResult, error) {
+	if domain.IsUNCNetworkPath(workingDir) {
+		return domain.GrepFilesResult{}, domain.ValidationError("UNC network paths are forbidden", map[string]any{"field": "workingDir"})
+	}
 	trimmedQuery := strings.TrimSpace(query)
 	if trimmedQuery == "" {
 		return domain.GrepFilesResult{}, domain.ValidationError("query is required", map[string]any{"field": "query"})

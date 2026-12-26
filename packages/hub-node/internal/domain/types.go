@@ -172,6 +172,8 @@ type HubUplinkView struct {
 	Status           UplinkStatus `json:"status"`
 	LastError        string       `json:"lastError,omitempty"`
 	LastConnectedAt  string       `json:"lastConnectedAt,omitempty"`
+	LastPongAt       string       `json:"lastPongAt,omitempty"`
+	DroppedFrames    int64        `json:"droppedFrames"`
 }
 
 // DetectedFramework reports local ACP CLI availability.

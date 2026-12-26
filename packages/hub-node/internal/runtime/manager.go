@@ -1478,6 +1478,9 @@ func validateWorkingDir(raw string) (string, error) {
 	if trimmed == "" {
 		return "", domain.ValidationError("workingDir is required", map[string]any{"field": "workingDir"})
 	}
+	if domain.IsUNCNetworkPath(trimmed) {
+		return "", domain.ValidationError("UNC network paths are forbidden", map[string]any{"field": "workingDir"})
+	}
 	if trimmed == "~" {
 		home, err := os.UserHomeDir()
 		if err != nil {

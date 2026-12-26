@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/coder/websocket"
@@ -17,9 +18,11 @@ import (
 
 const (
 	defaultHeartbeatInterval = 25 * time.Second
+	defaultPongTimeout       = 10 * time.Second
 	defaultInitialBackoff    = 1 * time.Second
 	defaultMaxBackoff        = 30 * time.Second
 	dialTimeout              = 10 * time.Second
+	dropWarnThrottle         = 5 * time.Second
 	maxUplinkReadBytes       = MaxMCPPayloadBytes + 64*1024
 )
 
@@ -46,6 +49,7 @@ type Options struct {
 	OnStatusChange    func(domain.HubUplinkView)
 	Log               func(level domain.LogLevel, msg string)
 	HeartbeatInterval time.Duration
+	PongTimeout       time.Duration
 	InitialBackoff    time.Duration
 	MaxBackoff        time.Duration
 }
@@ -60,8 +64,12 @@ type Client struct {
 	status          domain.UplinkStatus
 	lastError       string
 	lastConnectedAt string
+	lastPongAt      string
 	connCancel      context.CancelFunc
 	activeSession   *uplinkSession
+
+	droppedFrames   atomic.Int64
+	lastDropLogNano atomic.Int64
 
 	wakeCh chan struct{}
 	stopCh chan struct{}
@@ -75,6 +83,9 @@ type Client struct {
 func NewClient(opts Options) *Client {
 	if opts.HeartbeatInterval <= 0 {
 		opts.HeartbeatInterval = defaultHeartbeatInterval
+	}
+	if opts.PongTimeout <= 0 {
+		opts.PongTimeout = defaultPongTimeout
 	}
 	if opts.InitialBackoff <= 0 {
 		opts.InitialBackoff = defaultInitialBackoff
@@ -160,7 +171,26 @@ func (c *Client) View() domain.HubUplinkView {
 		Status:           c.status,
 		LastError:        c.lastError,
 		LastConnectedAt:  c.lastConnectedAt,
+		LastPongAt:       c.lastPongAt,
+		DroppedFrames:    c.droppedFrames.Load(),
 	}
+}
+
+func (c *Client) recordDroppedFrame() {
+	total := c.droppedFrames.Add(1)
+	nowNano := time.Now().UnixNano()
+	prev := c.lastDropLogNano.Load()
+	if prev == 0 || nowNano-prev >= int64(dropWarnThrottle) {
+		if c.lastDropLogNano.CompareAndSwap(prev, nowNano) {
+			c.log(domain.LogWarn, fmt.Sprintf("uplink send buffer full; dropped outbound frame (totalDropped=%d)", total))
+		}
+	}
+}
+
+func (c *Client) recordPong() {
+	c.mu.Lock()
+	c.lastPongAt = time.Now().UTC().Format(time.RFC3339Nano)
+	c.mu.Unlock()
 }
 
 // SendMCPRequest tunnels an MCP JSON-RPC HTTP request from a local edge ACP subprocess
@@ -207,6 +237,8 @@ func (c *Client) setStatus(status domain.UplinkStatus, lastErr string, connected
 		Status:           c.status,
 		LastError:        c.lastError,
 		LastConnectedAt:  c.lastConnectedAt,
+		LastPongAt:       c.lastPongAt,
+		DroppedFrames:    c.droppedFrames.Load(),
 	}
 	c.mu.Unlock()
 
@@ -352,10 +384,11 @@ func (c *Client) connectAndServe(ctx context.Context, targetURL string, token st
 	conn.SetReadLimit(maxUplinkReadBytes)
 
 	sessionCtx, cancelSession := context.WithCancel(ctx)
-	session := newUplinkSession(conn, c.opts.Handler, c.log)
+	session := newUplinkSession(conn, c.opts.Handler, c.log, c.recordDroppedFrame, c.recordPong)
 	readDone := make(chan struct{})
 	readerStarted := false
 	writerStarted := false
+	var pingWG sync.WaitGroup
 	defer func() {
 		c.mu.Lock()
 		if c.activeSession == session {
@@ -367,6 +400,7 @@ func (c *Client) connectAndServe(ctx context.Context, targetURL string, token st
 		if readerStarted {
 			<-readDone
 		}
+		pingWG.Wait()
 		session.cleanup()
 		session.rpcWG.Wait()
 		if writerStarted {
@@ -431,6 +465,9 @@ func (c *Client) connectAndServe(ctx context.Context, targetURL string, token st
 	ticker := time.NewTicker(c.opts.HeartbeatInterval)
 	defer ticker.Stop()
 
+	pingErrCh := make(chan error, 1)
+	var pingInFlight atomic.Bool
+
 	for {
 		select {
 		case <-ctx.Done():
@@ -441,11 +478,32 @@ func (c *Client) connectAndServe(ctx context.Context, targetURL string, token st
 			return true, rErr
 		case wErr := <-session.writeErrCh:
 			return true, fmt.Errorf("uplink write: %w", wErr)
+		case pErr := <-pingErrCh:
+			return true, fmt.Errorf("heartbeat pong timeout: %w", pErr)
 		case <-ticker.C:
+			// Keep application-level JSON ping so Center Hub refreshes session.lastSeenAt.
 			session.enqueue(map[string]any{
 				"type": "ping",
 				"ts":   time.Now().UTC().Format(time.RFC3339Nano),
 			})
+			if pingInFlight.CompareAndSwap(false, true) {
+				pingWG.Add(1)
+				go func() {
+					defer pingWG.Done()
+					defer pingInFlight.Store(false)
+					pingCtx, cancelPing := context.WithTimeout(sessionCtx, c.opts.PongTimeout)
+					err := conn.Ping(pingCtx)
+					cancelPing()
+					if err != nil {
+						select {
+						case pingErrCh <- err:
+						default:
+						}
+						return
+					}
+					c.recordPong()
+				}()
+			}
 		}
 	}
 }

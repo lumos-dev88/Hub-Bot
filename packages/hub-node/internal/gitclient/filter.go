@@ -160,6 +160,9 @@ func ResolveRepoURL(repoURL string, hubUplinkURL string) (cleanURL string, sameO
 	if trimmed == "" {
 		return "", false, domain.ValidationError("repoUrl is required", map[string]any{"field": "repoUrl"})
 	}
+	if domain.IsUNCNetworkPath(trimmed) {
+		return "", false, domain.ValidationError("UNC network paths are forbidden", map[string]any{"field": "repoUrl"})
+	}
 
 	var hubBase *url.URL
 	if strings.TrimSpace(hubUplinkURL) != "" {

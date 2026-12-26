@@ -472,3 +472,21 @@ func TestSyncRepoLocalConfigFFOnlyDirtySkipCheckoutBranchAndLocalBehindCount(t *
 		})
 	}
 }
+
+func TestGitClientRejectsUNCPathsWith400(t *testing.T) {
+	ctx := context.Background()
+	for _, engine := range []string{"system", "builtin"} {
+		c := NewClient(engine)
+		for _, unc := range []string{`\\evil.com\share`, `//10.0.0.1/c$`, `%5C%5Cevil%5Cs`, `\\?\UNC\evil\share`} {
+			_, err := c.Status(ctx, unc)
+			var appErr *domain.AppError
+			if !errors.As(err, &appErr) || appErr.Status != 400 || appErr.Code != domain.ErrValidation {
+				t.Fatalf("%s Status(%q): expected 400 VALIDATION_ERROR, got %v", engine, unc, err)
+			}
+			_, _, err = ResolveRepoURL(unc, "ws://127.0.0.1:9900/ws/node")
+			if !errors.As(err, &appErr) || appErr.Status != 400 || appErr.Code != domain.ErrValidation {
+				t.Fatalf("ResolveRepoURL(%q): expected 400 VALIDATION_ERROR, got %v", unc, err)
+			}
+		}
+	}
+}

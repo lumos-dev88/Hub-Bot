@@ -91,6 +91,9 @@ func (c *SystemClient) runGit(ctx context.Context, dir string, timeout time.Dura
 }
 
 func (c *SystemClient) Status(ctx context.Context, dir string) (StatusSummary, error) {
+	if domain.IsUNCNetworkPath(dir) {
+		return StatusSummary{}, domain.ValidationError("UNC network paths are forbidden", map[string]any{"field": "workingDir"})
+	}
 	if !c.IsGitRepo(dir) {
 		return StatusSummary{IsGitRepo: false}, nil
 	}
@@ -239,6 +242,9 @@ func mapPorcelainStatus(x, y byte) string {
 }
 
 func (c *SystemClient) FileDiff(ctx context.Context, dir string, relPath string, maxBytes int) (string, bool, bool, error) {
+	if domain.IsUNCNetworkPath(dir) || domain.IsUNCNetworkPath(relPath) {
+		return "", false, false, domain.ValidationError("UNC network paths are forbidden", nil)
+	}
 	if !c.IsGitRepo(dir) {
 		return "", false, false, domain.ValidationError("directory is not a git repository", nil)
 	}
@@ -275,6 +281,9 @@ func (c *SystemClient) ensureRemote(ctx context.Context, dir, remoteName, cleanU
 }
 
 func (c *SystemClient) Sync(ctx context.Context, dir string, req domain.GitSyncRequest, auth AuthContext) (domain.GitSyncResult, error) {
+	if domain.IsUNCNetworkPath(dir) {
+		return domain.GitSyncResult{}, domain.ValidationError("UNC network paths are forbidden", map[string]any{"field": "workingDir"})
+	}
 	remoteName, err := ValidateRemoteName(req.RemoteName)
 	if err != nil {
 		return domain.GitSyncResult{}, err
@@ -428,6 +437,9 @@ func (c *SystemClient) Sync(ctx context.Context, dir string, req domain.GitSyncR
 }
 
 func (c *SystemClient) PushBranch(ctx context.Context, dir string, botID string, req domain.GitPushBranchRequest, auth AuthContext) (domain.GitPushBranchResult, error) {
+	if domain.IsUNCNetworkPath(dir) {
+		return domain.GitPushBranchResult{}, domain.ValidationError("UNC network paths are forbidden", map[string]any{"field": "workingDir"})
+	}
 	remoteName, err := ValidateRemoteName(req.RemoteName)
 	if err != nil {
 		return domain.GitPushBranchResult{}, err

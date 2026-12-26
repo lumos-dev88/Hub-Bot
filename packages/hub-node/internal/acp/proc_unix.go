@@ -9,11 +9,19 @@ import (
 	"time"
 )
 
+type procGroupHandle struct{}
+
 func configureProcGroup(cmd *exec.Cmd) {
 	cmd.SysProcAttr = &syscall.SysProcAttr{
 		Setpgid: true,
 	}
 }
+
+func attachProcGroup(_ *exec.Cmd, _ func(string)) *procGroupHandle {
+	return nil
+}
+
+func releaseProcGroup(_ *procGroupHandle) {}
 
 func procGroupAlive(pgid int) bool {
 	err := syscall.Kill(-pgid, 0)
@@ -23,7 +31,7 @@ func procGroupAlive(pgid int) bool {
 // terminateProcessTree signals the entire Unix process group (-pgid) with SIGTERM,
 // escalating to SIGKILL after grace so neither the direct child nor any stubborn
 // grandchildren can survive or become zombies.
-func terminateProcessTree(cmd *exec.Cmd, waitCh <-chan error, grace time.Duration) {
+func terminateProcessTree(cmd *exec.Cmd, _ *procGroupHandle, waitCh <-chan error, grace time.Duration) {
 	if cmd == nil || cmd.Process == nil {
 		return
 	}

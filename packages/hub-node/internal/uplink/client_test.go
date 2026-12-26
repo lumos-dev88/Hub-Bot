@@ -1103,3 +1103,132 @@ func TestUplinkMCPTunnelRoundTripDisconnectAndTimeout(t *testing.T) {
 		t.Fatalf("disconnect rejection took too long: %s", time.Since(start))
 	}
 }
+
+func TestUplinkPongTimeoutTriggersReconnectAndRecordsLastPongAt(t *testing.T) {
+	var (
+		mu          sync.Mutex
+		connCount   int
+		releaseConn1 = make(chan struct{})
+	)
+	conn2Ready := make(chan struct{}, 1)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
+		if err != nil {
+			return
+		}
+		defer conn.Close(websocket.StatusNormalClosure, "")
+
+		// Read node_hello on both connections
+		if _, _, err := conn.Read(r.Context()); err != nil {
+			return
+		}
+
+		mu.Lock()
+		connCount++
+		n := connCount
+		mu.Unlock()
+
+		if n == 1 {
+			// Connection 1 simulates a half-open frozen peer: stop reading so RFC 6455 Ping never gets a Pong!
+			select {
+			case <-releaseConn1:
+			case <-r.Context().Done():
+			case <-time.After(5 * time.Second):
+			}
+			return
+		}
+
+		// Connection 2 reads normally so coder/websocket automatically replies to Ping with Pong.
+		select {
+		case conn2Ready <- struct{}{}:
+		default:
+		}
+		for {
+			if _, _, err := conn.Read(r.Context()); err != nil {
+				return
+			}
+		}
+	}))
+	defer func() {
+		close(releaseConn1)
+		srv.Close()
+	}()
+
+	c := NewClient(Options{
+		InitialConfig: domain.HubUplinkConfig{
+			Enabled:   true,
+			HubURL:    "ws" + strings.TrimPrefix(srv.URL, "http"),
+			NodeToken: "hn_pongtest123",
+		},
+		HelloProvider:     func() HelloPayload { return HelloPayload{NodeID: "node-pong", Name: "pong-node"} },
+		HeartbeatInterval: 30 * time.Millisecond,
+		PongTimeout:       70 * time.Millisecond,
+		InitialBackoff:    30 * time.Millisecond,
+		MaxBackoff:        100 * time.Millisecond,
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	c.Start(ctx)
+	defer c.Stop()
+
+	// Must automatically disconnect connection 1 due to pong timeout and establish connection 2!
+	select {
+	case <-conn2Ready:
+	case <-time.After(4 * time.Second):
+		t.Fatalf("expected pong timeout to trigger reconnect to conn 2; view=%+v", c.View())
+	}
+
+	// On connection 2, heartbeat ping succeeds and updates LastPongAt.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		v := c.View()
+		if v.Status == domain.UplinkStatusConnected && v.LastPongAt != "" {
+			return
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	t.Fatalf("expected LastPongAt to be recorded after healthy ping/pong, got %+v", c.View())
+}
+
+func TestUplinkFullQueueDroppedFramesCounter(t *testing.T) {
+	var (
+		mu       sync.Mutex
+		warnLogs []string
+	)
+	c := NewClient(Options{
+		InitialConfig: domain.HubUplinkConfig{Enabled: false},
+		Log: func(level domain.LogLevel, msg string) {
+			if level == domain.LogWarn {
+				mu.Lock()
+				warnLogs = append(warnLogs, msg)
+				mu.Unlock()
+			}
+		},
+	})
+
+	// Construct a session without starting the writer so sendCh fills deterministically.
+	sess := newUplinkSession(nil, nil, c.log, c.recordDroppedFrame, c.recordPong)
+	for i := 0; i < uplinkSendBuffer; i++ {
+		if !sess.enqueue(map[string]any{"type": "pong", "seq": i}) {
+			t.Fatalf("expected enqueue %d to succeed before buffer full", i)
+		}
+	}
+	for i := 0; i < 5; i++ {
+		if sess.enqueue(map[string]any{"type": "pong", "overflow": i}) {
+			t.Fatalf("expected overflow enqueue %d to be dropped", i)
+		}
+	}
+
+	v := c.View()
+	if v.DroppedFrames != 5 {
+		t.Fatalf("expected DroppedFrames=5, got %d", v.DroppedFrames)
+	}
+	mu.Lock()
+	warnCount := len(warnLogs)
+	mu.Unlock()
+	if warnCount != 1 {
+		t.Fatalf("expected throttled warn log count=1 for rapid burst, got %d", warnCount)
+	}
+}
