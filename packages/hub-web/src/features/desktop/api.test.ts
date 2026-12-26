@@ -926,4 +926,52 @@ describe("Desktop control-plane REST API client", () => {
     expect(useDesktopStore.getState().counts.unreadActionCount).toBe(7);
     expect(useDesktopStore.getState().actionsPreview.map((a) => a.id)).toEqual(["act-new"]);
   });
+
+  test("6) HUB-43: apiPutProjectTable passes ownerLeaderBotId for bind and null unbind", async () => {
+    const putBodies: Array<Record<string, unknown>> = [];
+    const baseSchema = sampleTableSchema("roadmap");
+
+    mockFetch((url, init) => {
+      expect(url).toBe("/api/workspaces/ws-hub/tables/roadmap");
+      expect(init?.method).toBe("PUT");
+      const parsed = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+      putBodies.push(parsed);
+
+      if (parsed.ownerLeaderBotId === "bot-l1") {
+        return envelopeOk({
+          table: {
+            ...baseSchema,
+            ownerLeaderBotId: "bot-l1",
+            ownerLeaderName: "项目架构师",
+          },
+        });
+      }
+      return envelopeOk({
+        table: {
+          ...baseSchema,
+          ownerLeaderBotId: undefined,
+          ownerLeaderName: undefined,
+        },
+      });
+    });
+
+    const bound = await apiPutProjectTable("ws-hub", "roadmap", {
+      name: "需求研发表",
+      ownerLeaderBotId: "bot-l1",
+    });
+    expect(bound.ownerLeaderBotId).toBe("bot-l1");
+    expect(bound.ownerLeaderName).toBe("项目架构师");
+
+    const unbound = await apiPutProjectTable("ws-hub", "roadmap", {
+      name: "需求研发表",
+      ownerLeaderBotId: null,
+    });
+    expect(unbound.ownerLeaderBotId).toBeUndefined();
+    expect(unbound.ownerLeaderName).toBeUndefined();
+
+    expect(putBodies).toEqual([
+      { name: "需求研发表", ownerLeaderBotId: "bot-l1" },
+      { name: "需求研发表", ownerLeaderBotId: null },
+    ]);
+  });
 });

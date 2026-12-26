@@ -10,6 +10,8 @@
 
 import { useCallback, useMemo, useState } from "react";
 import { LayoutList, Plus, X } from "lucide-react";
+import { DEFAULT_WORKSPACE_ID } from "@/features/bots/catalog";
+import { useBotsStore } from "@/features/bots/useBotsStore";
 import type {
   ProjectTableCellValue,
   ProjectTableColumn,
@@ -47,6 +49,7 @@ export function ProjectTablesView({
   onOpenBlackboard,
 }: ProjectTablesViewProps) {
   const tables = useDesktopStore((s) => s.tables);
+  const serverViews = useBotsStore((s) => s.serverViews);
   const selectedTableId = useDesktopStore((s) => s.selectedTableId);
   const selectedTableSchema = useDesktopStore((s) => s.selectedTableSchema);
   const selectedTableRows = useDesktopStore((s) => s.selectedTableRows);
@@ -99,6 +102,18 @@ export function ProjectTablesView({
 
   const activeTableId = selectedTableId ?? tables[0]?.table.id ?? null;
   const schema = selectedTableSchema;
+
+  const leaderBots = useMemo(
+    () =>
+      serverViews
+        .filter(
+          (v) =>
+            (v.bot.workspaceId || DEFAULT_WORKSPACE_ID) === workspaceId &&
+            v.bot.tier === "leader",
+        )
+        .map((v) => ({ id: v.bot.id, name: v.bot.name })),
+    [serverViews, workspaceId],
+  );
 
   const effectiveGroupBy = useMemo(
     () => resolveEffectiveGroupBy(schema, groupByMode),
@@ -515,6 +530,7 @@ export function ProjectTablesView({
         open={schemaModal.open}
         mode={schemaModal.mode}
         initialSchema={schemaModal.mode === "edit" ? schema : null}
+        leaderBots={leaderBots}
         onClose={() => setSchemaModal((prev) => ({ ...prev, open: false }))}
         onSave={async (tableId, input) => {
           await saveTableSchema(workspaceId, tableId, input);

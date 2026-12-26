@@ -21,6 +21,7 @@ import {
   Trash2,
   X,
 } from "lucide-react";
+import { Badge } from "@/components/ui/badge";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import {
@@ -299,6 +300,24 @@ export function TableToolbar({
                 ? `${totalRowCount} 条记录`
                 : `显示 ${filteredRowCount} / ${totalRowCount} 条`}
             </span>
+
+            {schema.ownerLeaderBotId ? (
+              <Badge
+                variant="secondary"
+                title="归属该 L1 部门及下属可变更，跨部门只读"
+                className="max-w-[180px] truncate text-[11px] font-medium"
+              >
+                归属 · {schema.ownerLeaderName || schema.ownerLeaderBotId}
+              </Badge>
+            ) : (
+              <Badge
+                variant="secondary"
+                title="未绑定部门，所有 L1 可写；点「表设置」可指定归属 L1"
+                className="text-[11px] font-medium"
+              >
+                公共表
+              </Badge>
+            )}
           </div>
 
           <div className="flex items-center gap-2">
@@ -322,7 +341,7 @@ export function TableToolbar({
                   )}
                 </button>
               </PopoverTrigger>
-              <PopoverContent align="end" className="w-72 space-y-3.5">
+              <PopoverContent align="end" className="flex w-72 flex-col gap-3.5">
                 <div>
                   <div className="mb-2 text-[11px] font-medium text-[#86868B]">按状态筛选</div>
                   <div className="flex flex-wrap gap-1.5">
@@ -425,7 +444,7 @@ export function TableToolbar({
                   <span>{viewMode === "board" ? "排序" : "分组与排序"}</span>
                 </button>
               </PopoverTrigger>
-              <PopoverContent align="end" className="w-64 space-y-3">
+              <PopoverContent align="end" className="flex w-64 flex-col gap-3">
                 {viewMode === "table" && (
                   <div>
                     <div className="mb-1.5 text-[11px] font-medium text-[#86868B]">分组依据</div>
@@ -516,7 +535,7 @@ export function TableToolbar({
                   </span>
                 </button>
               </PopoverTrigger>
-              <PopoverContent align="end" className="w-60 space-y-2.5">
+              <PopoverContent align="end" className="flex w-60 flex-col gap-2.5">
                 <div className="flex items-center justify-between">
                   <span className="text-[11px] font-medium text-[#86868B]">显示自定义列</span>
                   <span className="num font-mono text-[10.5px] text-[#86868B]">
@@ -527,7 +546,7 @@ export function TableToolbar({
                 {schema.columns.length === 0 ? (
                   <div className="py-2 text-xs text-[#86868B]">暂无自定义列</div>
                 ) : (
-                  <div className="max-h-52 space-y-0.5 overflow-y-auto">
+                  <div className="flex max-h-52 flex-col gap-0.5 overflow-y-auto">
                     {schema.columns.map((c) => {
                       const autoHiddenByGroup =
                         viewMode === "table" &&

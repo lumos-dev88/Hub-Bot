@@ -7,7 +7,7 @@
  *   - Apple Blue `#0071E3` pill primary button
  */
 
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import { Plus, Trash2 } from "lucide-react";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { ConfirmDialog } from "@/components/ui/alert-dialog";
@@ -39,6 +39,7 @@ import type {
 } from "./api";
 
 const GROUP_BY_STATUS_SENTINEL = "__status__";
+const UNASSIGNED_LEADER = "__unassigned__";
 
 const COLUMN_TYPE_OPTIONS: Array<{ value: ProjectColumnType; label: string }> = [
   { value: "single_select", label: "单选 (single_select)" },
@@ -85,6 +86,7 @@ export interface TableSchemaModalProps {
   open: boolean;
   mode: "create" | "edit";
   initialSchema?: ProjectTableSchema | null;
+  leaderBots?: Array<{ id: string; name: string }>;
   onClose: () => void;
   onSave: (tableId: string, input: DefineProjectTableInput) => Promise<void>;
   onDeleteTable?: (tableId: string) => Promise<void>;
@@ -92,7 +94,7 @@ export interface TableSchemaModalProps {
 
 export function TableSchemaModal(props: TableSchemaModalProps) {
   if (!props.open) return null;
-  const key = `${props.mode}:${props.initialSchema?.id ?? "new"}:${props.initialSchema?.schemaVersion ?? 0}`;
+  const key = `${props.mode}:${props.initialSchema?.id ?? "new"}:${props.initialSchema?.schemaVersion ?? 0}:${props.initialSchema?.ownerLeaderBotId ?? ""}`;
   return <TableSchemaModalBody key={key} {...props} />;
 }
 
@@ -100,6 +102,7 @@ function TableSchemaModalBody({
   open,
   mode,
   initialSchema,
+  leaderBots,
   onClose,
   onSave,
   onDeleteTable,
@@ -108,6 +111,9 @@ function TableSchemaModalBody({
   const [name, setName] = useState(initialSchema?.name ?? "");
   const [description, setDescription] = useState(initialSchema?.description ?? "");
   const [codePrefix, setCodePrefix] = useState(initialSchema?.codePrefix ?? "ITEM");
+  const [selectedLeaderId, setSelectedLeaderId] = useState(
+    () => initialSchema?.ownerLeaderBotId?.trim() || UNASSIGNED_LEADER,
+  );
   const [defaultGroupBy, setDefaultGroupBy] = useState(initialSchema?.defaultGroupBy ?? "");
   const [columns, setColumns] = useState<DraftColumn[]>(() =>
     initialSchema ? toDraftColumns(initialSchema.columns) : [],
@@ -198,6 +204,8 @@ function TableSchemaModalBody({
         statusOptions: initialSchema?.statusOptions ?? DEFAULT_STATUS_OPTIONS,
         columns: builtColumns,
         defaultGroupBy: cleanGroupBy,
+        ownerLeaderBotId:
+          selectedLeaderId === UNASSIGNED_LEADER ? null : selectedLeaderId,
       });
       onClose();
     } catch (err) {
@@ -225,6 +233,18 @@ function TableSchemaModalBody({
   const validGroupByValue = singleSelectCols.some((c) => c.key === defaultGroupBy)
     ? defaultGroupBy
     : GROUP_BY_STATUS_SENTINEL;
+
+  const leaderOptions = useMemo(() => {
+    const list = leaderBots ? [...leaderBots] : [];
+    const existingOwnerId = initialSchema?.ownerLeaderBotId?.trim();
+    if (existingOwnerId && !list.some((b) => b.id === existingOwnerId)) {
+      list.push({
+        id: existingOwnerId,
+        name: initialSchema?.ownerLeaderName?.trim() || existingOwnerId,
+      });
+    }
+    return list;
+  }, [leaderBots, initialSchema?.ownerLeaderBotId, initialSchema?.ownerLeaderName]);
 
   return (
     <>
@@ -302,6 +322,34 @@ function TableSchemaModalBody({
                   </label>
                 </div>
               )}
+
+              <div className="flex flex-col gap-1">
+                <span className="text-xs font-medium text-[#424245]">
+                  归属部门 (L1 负责人)
+                </span>
+                <Select value={selectedLeaderId} onValueChange={setSelectedLeaderId}>
+                  <SelectTrigger
+                    aria-label="归属部门 (L1 负责人)"
+                    className="h-9 w-full rounded-xl border border-[#D2D2D7] bg-white px-3 text-xs hover:bg-white"
+                  >
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value={UNASSIGNED_LEADER}>
+                      未绑定（项目公共 · 所有 L1 可写）
+                    </SelectItem>
+                    {leaderOptions.length > 0 && <SelectSeparator />}
+                    {leaderOptions.map((leader) => (
+                      <SelectItem key={leader.id} value={leader.id}>
+                        {leader.name}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+                <span className="text-[11px] leading-relaxed text-[#86868B]">
+                  同 L1 部门及下属员工可变更行数据，其他部门仅可只读；结构调整仅归属 L1 与管理员可改。
+                </span>
+              </div>
 
               <div className="flex flex-col gap-2.5">
                 <div className="flex items-center justify-between">

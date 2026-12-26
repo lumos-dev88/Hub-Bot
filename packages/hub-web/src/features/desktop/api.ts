@@ -409,6 +409,8 @@ export interface ProjectTableSchema {
   statusOptions: ProjectStatusOption[];
   columns: ProjectTableColumn[];
   defaultGroupBy?: string;
+  ownerLeaderBotId?: string;
+  ownerLeaderName?: string;
   createdByBotId: string;
   createdByName: string;
   createdAt: string;
@@ -485,6 +487,7 @@ export interface DefineProjectTableInput {
   statusOptions?: ProjectStatusOption[];
   columns?: ProjectTableColumn[];
   defaultGroupBy?: string | null;
+  ownerLeaderBotId?: string | null;
 }
 
 export interface QueryProjectTableRowsParams {
