@@ -41,6 +41,7 @@ import type {
   BotDraftInput,
   BotMessageImageInputRef,
   DirectChatPolicy,
+  HubGlobalEvent,
   SwarmTaskStatus,
   WsBotSocketData,
 } from "../bots/types.js";
@@ -1219,15 +1220,23 @@ export async function handleBotRoutes(
   }
 }
 
-// ── Per-Bot WebSocket Handlers (`/ws?bot=<botId>`) ──────────────────────────
+// ── Multiplexed & Per-Bot WebSocket Handlers (`/ws`, `/ws?bot=<botId>`) ────
 
 export const MAX_BOT_WS_BUFFERED_BYTES = 2 * 1024 * 1024;
 
 const botsWsLogger = createLogger({ module: "bots" });
 const activeBotSockets = new Set<ServerWebSocket<WsBotSocketData>>();
 
-function detachBotWs(ws: ServerWebSocket<WsBotSocketData>): void {
-  activeBotSockets.delete(ws);
+export function matchesWorkspaceEventFilter(ev: HubGlobalEvent, filterWorkspaceId?: string): boolean {
+  if (!filterWorkspaceId) return true;
+  if (ev.type === "connected") return true;
+  if ((ev.type === "todo_updated" || ev.type === "timer_updated") && ev.scope === "personal") {
+    return true;
+  }
+  return ev.workspaceId === filterWorkspaceId;
+}
+
+function unsubscribeBotOnly(ws: ServerWebSocket<WsBotSocketData>): void {
   if (ws.data?.unsubscribeBot) {
     try {
       ws.data.unsubscribeBot();
@@ -1236,6 +1245,23 @@ function detachBotWs(ws: ServerWebSocket<WsBotSocketData>): void {
     }
     ws.data.unsubscribeBot = undefined;
   }
+}
+
+function unsubscribeWorkspaceOnly(ws: ServerWebSocket<WsBotSocketData>): void {
+  if (ws.data?.unsubscribeWorkspace) {
+    try {
+      ws.data.unsubscribeWorkspace();
+    } catch {
+      // ignore unsubscribe error
+    }
+    ws.data.unsubscribeWorkspace = undefined;
+  }
+}
+
+function detachBotWs(ws: ServerWebSocket<WsBotSocketData>): void {
+  activeBotSockets.delete(ws);
+  unsubscribeBotOnly(ws);
+  unsubscribeWorkspaceOnly(ws);
 }
 
 export function safeSendBotWs(
@@ -1247,6 +1273,7 @@ export function safeSendBotWs(
   if (buffered > maxBufferedBytes) {
     botsWsLogger.warn("Bot WebSocket 慢客户端触发背压断流，已踢出连接", {
       botId: ws.data?.botId,
+      ...(ws.data?.workspaceId ? { workspaceId: ws.data.workspaceId } : {}),
       bufferedBytes: buffered,
       limitBytes: maxBufferedBytes,
     });
@@ -1286,16 +1313,13 @@ export function closeAllBotWebSockets(): number {
   return snapshot.length;
 }
 
-export function handleBotWsOpen(
+function bindBotSubscription(
   ws: ServerWebSocket<WsBotSocketData>,
-  manager: BotRuntimeManager = getBotManager(),
-): void {
-  const botId = ws.data.botId;
-  if (!botId) {
-    ws.close(1008, "missing botId");
-    return;
-  }
-  activeBotSockets.add(ws);
+  botId: string,
+  manager: BotRuntimeManager,
+): boolean {
+  unsubscribeBotOnly(ws);
+  ws.data.botId = botId;
   const queueState = manager.getBotQueueState(botId);
   const sent = safeSendBotWs(ws, {
     type: "connected",
@@ -1306,22 +1330,99 @@ export function handleBotWsOpen(
     seq: manager.getStreamSeq(botId),
   });
   if (!sent) {
-    return;
+    return false;
   }
   ws.data.unsubscribeBot = manager.subscribeEvents(botId, (ev) => {
     safeSendBotWs(ws, ev);
   });
+  return true;
 }
+
+function bindWorkspaceSubscription(
+  ws: ServerWebSocket<WsBotSocketData>,
+  workspaceId: string | undefined,
+  manager: BotRuntimeManager,
+): boolean {
+  unsubscribeWorkspaceOnly(ws);
+  ws.data.workspaceId = workspaceId;
+  const connectedEvent: HubGlobalEvent = {
+    type: "connected",
+    ts: manager.now().toISOString(),
+    ...(workspaceId ? { workspaceId } : {}),
+  };
+  const sent = safeSendBotWs(ws, {
+    type: "workspace_event",
+    event: connectedEvent,
+  });
+  if (!sent) {
+    return false;
+  }
+  ws.data.unsubscribeWorkspace = manager.subscribeGlobalEvents((ev) => {
+    if (!matchesWorkspaceEventFilter(ev, workspaceId)) return;
+    safeSendBotWs(ws, {
+      type: "workspace_event",
+      event: ev,
+    });
+  });
+  return true;
+}
+
+export function handleBotWsOpen(
+  ws: ServerWebSocket<WsBotSocketData>,
+  manager: BotRuntimeManager = getBotManager(),
+): void {
+  const botId = ws.data?.botId?.trim() || "";
+  const workspaceId = ws.data?.workspaceId?.trim() || undefined;
+  ws.data.botId = botId;
+  ws.data.workspaceId = workspaceId;
+
+  activeBotSockets.add(ws);
+
+  // Legacy single-bot handshake (`/ws?bot=<id>` without workspaceId): 100% backward compatible
+  if (botId && !workspaceId) {
+    bindBotSubscription(ws, botId, manager);
+    return;
+  }
+
+  // Multiplex handshake (`/ws`, `/ws?workspaceId=<id>`, or `/ws?workspaceId=<id>&bot=<id>`)
+  const ackSent = safeSendBotWs(ws, {
+    type: "ws_connected",
+    ts: manager.now().toISOString(),
+    ...(workspaceId ? { workspaceId } : {}),
+  });
+  if (!ackSent) {
+    return;
+  }
+
+  if (workspaceId) {
+    if (!bindWorkspaceSubscription(ws, workspaceId, manager)) {
+      return;
+    }
+  }
+
+  if (botId) {
+    bindBotSubscription(ws, botId, manager);
+  }
+}
+
+const BOT_UPLINK_COMMAND_TYPES = new Set([
+  "send",
+  "interrupt",
+  "queue_cancel",
+  "queue_clear",
+  "queue_resume",
+  "queue_send_now",
+]);
 
 export function handleBotWsMessage(
   ws: ServerWebSocket<WsBotSocketData>,
   rawMsg: string | Buffer,
   manager: BotRuntimeManager = getBotManager(),
 ): void {
-  const botId = ws.data.botId;
-  if (!botId) return;
   let parsed: {
     type?: string;
+    botId?: string;
+    workspaceId?: string;
     text?: string;
     deliveryMode?: "queue" | "steer";
     directPolicy?: DirectChatPolicy;
@@ -1330,16 +1431,14 @@ export function handleBotWsMessage(
   };
   try {
     const text = typeof rawMsg === "string" ? rawMsg : rawMsg.toString("utf-8");
-    parsed = JSON.parse(text) as {
-      type?: string;
-      text?: string;
-      deliveryMode?: "queue" | "steer";
-      directPolicy?: DirectChatPolicy;
-      images?: unknown;
-      queueId?: string;
-    };
+    parsed = JSON.parse(text) as typeof parsed;
   } catch {
-    safeSendBotWs(ws, { type: "error", botId, code: "INVALID_JSON", message: "无法解析 WebSocket 消息" });
+    safeSendBotWs(ws, {
+      type: "error",
+      botId: ws.data?.botId ?? "",
+      code: "INVALID_JSON",
+      message: "无法解析 WebSocket 消息",
+    });
     return;
   }
 
@@ -1347,25 +1446,81 @@ export function handleBotWsMessage(
     safeSendBotWs(ws, { type: "pong" });
     return;
   }
+
+  if (parsed.type === "sub_workspace") {
+    const nextWsId =
+      typeof parsed.workspaceId === "string" && parsed.workspaceId.trim()
+        ? parsed.workspaceId.trim()
+        : undefined;
+    bindWorkspaceSubscription(ws, nextWsId, manager);
+    return;
+  }
+
+  if (parsed.type === "unsub_workspace") {
+    unsubscribeWorkspaceOnly(ws);
+    ws.data.workspaceId = undefined;
+    return;
+  }
+
+  if (parsed.type === "sub_bot") {
+    const nextBotId = typeof parsed.botId === "string" ? parsed.botId.trim() : "";
+    if (!nextBotId || !manager.getBotView(nextBotId)) {
+      safeSendBotWs(ws, {
+        type: "error",
+        botId: nextBotId,
+        code: "BOT_NOT_FOUND",
+        message: `Bot 不存在: ${nextBotId || "(空)"}`,
+      });
+      return;
+    }
+    bindBotSubscription(ws, nextBotId, manager);
+    return;
+  }
+
+  if (parsed.type === "unsub_bot") {
+    const reqBotId = typeof parsed.botId === "string" ? parsed.botId.trim() : "";
+    if (!reqBotId || reqBotId === ws.data.botId) {
+      unsubscribeBotOnly(ws);
+      ws.data.botId = "";
+    }
+    return;
+  }
+
+  if (!parsed.type || !BOT_UPLINK_COMMAND_TYPES.has(parsed.type)) {
+    return;
+  }
+
+  const targetBotId =
+    (typeof parsed.botId === "string" ? parsed.botId.trim() : "") || ws.data?.botId?.trim() || "";
+  if (!targetBotId) {
+    safeSendBotWs(ws, {
+      type: "error",
+      botId: "",
+      code: "VALIDATION_ERROR",
+      message: "未订阅目标 Bot",
+    });
+    return;
+  }
+
   if (parsed.type === "interrupt") {
-    void manager.interruptBot(botId).catch(() => {});
+    void manager.interruptBot(targetBotId).catch(() => {});
     return;
   }
   if (parsed.type === "queue_cancel" && parsed.queueId) {
-    manager.cancelQueuedMessage(botId, parsed.queueId);
+    manager.cancelQueuedMessage(targetBotId, parsed.queueId);
     return;
   }
   if (parsed.type === "queue_clear") {
-    manager.clearQueuedMessages(botId);
+    manager.clearQueuedMessages(targetBotId);
     return;
   }
   if (parsed.type === "queue_resume") {
     try {
-      manager.resumeQueuedMessages(botId);
+      manager.resumeQueuedMessages(targetBotId);
     } catch (err) {
       safeSendBotWs(ws, {
         type: "error",
-        botId,
+        botId: targetBotId,
         code: "BOT_ERROR",
         message: err instanceof Error ? err.message : String(err),
       });
@@ -1373,10 +1528,10 @@ export function handleBotWsMessage(
     return;
   }
   if (parsed.type === "queue_send_now" && parsed.queueId) {
-    void manager.sendQueuedMessageNow(botId, parsed.queueId).catch((err) => {
+    void manager.sendQueuedMessageNow(targetBotId, parsed.queueId).catch((err) => {
       safeSendBotWs(ws, {
         type: "error",
-        botId,
+        botId: targetBotId,
         code: "BOT_ERROR",
         message: err instanceof Error ? err.message : String(err),
       });
@@ -1391,7 +1546,7 @@ export function handleBotWsMessage(
       if (!check.success) {
         safeSendBotWs(ws, {
           type: "error",
-          botId,
+          botId: targetBotId,
           code: "VALIDATION_ERROR",
           message: check.error.issues[0]?.message || "图片参数格式不合法",
         });
@@ -1400,7 +1555,12 @@ export function handleBotWsMessage(
       imageRefs = check.data ?? [];
     }
     if (!text && imageRefs.length === 0) {
-      safeSendBotWs(ws, { type: "error", botId, code: "EMPTY_MESSAGE", message: "消息内容不能为空" });
+      safeSendBotWs(ws, {
+        type: "error",
+        botId: targetBotId,
+        code: "EMPTY_MESSAGE",
+        message: "消息内容不能为空",
+      });
       return;
     }
     const mode = parsed.deliveryMode === "steer" ? "steer" : "queue";
@@ -1410,23 +1570,30 @@ export function handleBotWsMessage(
         : undefined;
     if (imageRefs.length === 0) {
       try {
-        manager.enqueueDashboardMessage(botId, text, mode, "dashboard-user", directPolicy);
+        manager.enqueueDashboardMessage(targetBotId, text, mode, "dashboard-user", directPolicy);
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
-        safeSendBotWs(ws, { type: "error", botId, code: "BOT_ERROR", message: msg });
+        safeSendBotWs(ws, { type: "error", botId: targetBotId, code: "BOT_ERROR", message: msg });
       }
       return;
     }
     void manager
-      .resolveBotMessageImages(botId, imageRefs)
+      .resolveBotMessageImages(targetBotId, imageRefs)
       .then((resolved) => {
         const publicImages = stripImageFilePaths(resolved);
-        manager.enqueueDashboardMessage(botId, text, mode, "dashboard-user", directPolicy, publicImages);
+        manager.enqueueDashboardMessage(
+          targetBotId,
+          text,
+          mode,
+          "dashboard-user",
+          directPolicy,
+          publicImages,
+        );
       })
       .catch((err) => {
         const code = err instanceof AppError ? err.code : "BOT_ERROR";
         const msg = err instanceof Error ? err.message : String(err);
-        safeSendBotWs(ws, { type: "error", botId, code, message: msg });
+        safeSendBotWs(ws, { type: "error", botId: targetBotId, code, message: msg });
       });
   }
 }

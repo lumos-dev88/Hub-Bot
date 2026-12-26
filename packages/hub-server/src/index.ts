@@ -23,7 +23,6 @@ import { resolveDevTailorPort, resolveHubHost, resolveHubPort } from "./core/env
 import { drainQueuedWrites } from "./core/write-queue.js";
 import { startHttpServer } from "./http-server.js";
 import { closeAllBotWebSockets } from "./routes/bots.js";
-import { closeAllEventStreams } from "./routes/events.js";
 import { getBotManager } from "./bots/manager.js";
 
 function loadServerConfig(): HubServerConfig {
@@ -120,10 +119,9 @@ async function main() {
       }, 12_000);
       hardExitTimer.unref?.();
       try {
-        const closedSse = closeAllEventStreams();
         const closedWs = closeAllBotWebSockets();
-        if (closedSse > 0 || closedWs > 0) {
-          log(`已主动关闭活跃实时流连接 (SSE=${closedSse}, WS=${closedWs})`);
+        if (closedWs > 0) {
+          log(`已主动关闭活跃实时流连接 (WS=${closedWs})`);
         }
         await manager.stopAll();
         httpServer.stop();

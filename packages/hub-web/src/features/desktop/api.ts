@@ -1,19 +1,17 @@
 /**
- * Hub-Bot Web — Desktop Control-Plane HTTP API & Global SSE Client
+ * Hub-Bot Web — Desktop Control-Plane HTTP API & Multiplexed WS Event Subscription
  *
  * Strictly reuses `@/lib/auth-api` (`apiUrl`, `authHeaders`, `credentialsMode`,
- * `unwrapApiResponse`) so all calls unwrap `ApiEnvelope<T>` and dispatch
- * `HUB_AUTH_EVENT` on HTTP 401.
+ * `unwrapApiResponse`) and `@/lib/hub-ws` (single tab-wide `/ws` connection).
  */
 
 import {
-  HubApiClientError,
   apiUrl,
   authHeaders,
-  computeBackoffWithJitter,
   credentialsMode,
   unwrapApiResponse,
 } from "@/lib/auth-api";
+import { hubWs } from "@/lib/hub-ws";
 import type { BotRoleTier, SwarmTaskRecord, SwarmTaskStatus } from "@/features/bots/catalog";
 
 // ── Shared Table Reference ──────────────────────────────────────────────────
@@ -808,7 +806,7 @@ export function tokenizeGroupMessageText(
   return segments;
 }
 
-// ── Global Real-Time SSE Events (`/api/events`) ─────────────────────────────
+// ── Global Real-Time Events (Multiplexed over `/ws` `workspace_event`) ─────
 
 export type HubGlobalEvent =
   | { type: "connected"; ts: string; workspaceId?: string }
@@ -887,6 +885,8 @@ export interface GlobalEventsHandle {
 export interface ConnectGlobalEventsOptions {
   onEvent: (event: HubGlobalEvent) => void;
   onConnectionChange?: (state: GlobalEventsConnectionState) => void;
+  onReconnect?: () => void;
+  onAuthError?: () => void;
   onError?: (error: unknown) => void;
   baseRetryMs?: number;
   maxRetryMs?: number;
@@ -1451,152 +1451,23 @@ export async function apiCloseGroupTopic(
   return unwrapApiResponse<CloseGroupTopicResult>(res);
 }
 
-// ── Global SSE Stream (`GET /api/events?workspaceId=<id>`) ──────────────────
-
-function parseSseDataBlock(block: string): HubGlobalEvent | null {
-  const dataLines: string[] = [];
-  for (const rawLine of block.split(/\r?\n/)) {
-    const line = rawLine.trimEnd();
-    if (!line || line.startsWith(":")) continue;
-    if (line.startsWith("data:")) {
-      dataLines.push(line.slice(5).trimStart());
-    }
-  }
-  if (dataLines.length === 0) return null;
-  try {
-    const parsed = JSON.parse(dataLines.join("\n")) as HubGlobalEvent;
-    if (parsed && typeof parsed === "object" && typeof parsed.type === "string") {
-      return parsed;
-    }
-  } catch {
-    // ignore malformed SSE frame
-  }
-  return null;
-}
+// ── Global Workspace Events (Multiplexed over shared singleton `/ws`) ───────
 
 /**
- * Connects to `GET /api/events?workspaceId=<id>` over fetch-based SSE so both
- * HttpOnly Dashboard Cookies and `Authorization: Bearer` headers work cleanly,
- * HTTP 401 dispatches `HUB_AUTH_EVENT`, and transient disconnects back off
- * exponentially until `close()` is called.
+ * Subscribes to workspace-scoped `HubGlobalEvent` frames over the shared
+ * singleton WebSocket (`/ws` via `sub_workspace` / `workspace_event`).
  */
 export function connectGlobalEvents(
   workspaceId: string | undefined,
   options: ConnectGlobalEventsOptions,
 ): GlobalEventsHandle {
-  const baseRetryMs = Math.max(20, options.baseRetryMs ?? 1_000);
-  const maxRetryMs = Math.max(baseRetryMs, options.maxRetryMs ?? 15_000);
-  const random = options.random ?? Math.random;
-
-  let closed = false;
-  let attempt = 0;
-  let retryTimer: ReturnType<typeof setTimeout> | null = null;
-  let activeController: AbortController | null = null;
-
-  const scheduleReconnect = () => {
-    if (closed) return;
-    attempt += 1;
-    options.onConnectionChange?.("reconnecting");
-    const delay = computeBackoffWithJitter(baseRetryMs, maxRetryMs, attempt, random);
-    retryTimer = setTimeout(() => {
-      retryTimer = null;
-      void openStream();
-    }, delay);
-  };
-
-  const openStream = async () => {
-    if (closed) return;
-    options.onConnectionChange?.(attempt === 0 ? "connecting" : "reconnecting");
-
-    const controller = new AbortController();
-    activeController = controller;
-
-    try {
-      const qs = buildQuery({ workspaceId });
-      const res = await fetch(apiUrl(`/events${qs}`), {
-        method: "GET",
-        credentials: credentialsMode(),
-        headers: authHeaders({ Accept: "text/event-stream" }),
-        signal: controller.signal,
-      });
-
-      if (!res.ok) {
-        try {
-          await unwrapApiResponse<never>(res);
-        } catch (err) {
-          options.onError?.(err);
-          if (err instanceof HubApiClientError && (err.status === 401 || err.code === "UNAUTHORIZED")) {
-            closed = true;
-            options.onConnectionChange?.("closed");
-            return;
-          }
-        }
-        scheduleReconnect();
-        return;
-      }
-
-      attempt = 0;
-      options.onConnectionChange?.("connected");
-
-      if (!res.body) {
-        scheduleReconnect();
-        return;
-      }
-
-      const reader = res.body.getReader();
-      const decoder = new TextDecoder();
-      let buffer = "";
-
-      while (!closed) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        buffer += decoder.decode(value, { stream: true });
-
-        const blocks = buffer.split(/\r?\n\r?\n/);
-        buffer = blocks.pop() ?? "";
-
-        for (const block of blocks) {
-          const ev = parseSseDataBlock(block);
-          if (ev && !closed) {
-            options.onEvent(ev);
-          }
-        }
-      }
-
-      const trailing = parseSseDataBlock(buffer);
-      if (trailing && !closed) {
-        options.onEvent(trailing);
-      }
-
-      if (!closed) {
-        scheduleReconnect();
-      }
-    } catch (err) {
-      if (closed || controller.signal.aborted) {
-        return;
-      }
-      options.onError?.(err);
-      scheduleReconnect();
-    } finally {
-      if (activeController === controller) {
-        activeController = null;
-      }
-    }
-  };
-
-  void openStream();
-
-  return {
-    close() {
-      if (closed) return;
-      closed = true;
-      if (retryTimer !== null) {
-        clearTimeout(retryTimer);
-        retryTimer = null;
-      }
-      activeController?.abort();
-      activeController = null;
-      options.onConnectionChange?.("closed");
-    },
-  };
+  return hubWs.subscribeWorkspace(workspaceId, {
+    onEvent: options.onEvent,
+    onConnectionChange: options.onConnectionChange,
+    onReconnect: options.onReconnect,
+    onAuthError: options.onAuthError,
+    baseRetryMs: options.baseRetryMs,
+    maxRetryMs: options.maxRetryMs,
+    random: options.random,
+  });
 }

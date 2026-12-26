@@ -1,0 +1,508 @@
+/**
+ * Hub-Bot Web — Global Singleton Multiplexed WebSocket Client (`contract/hub-23-multiplex-ws-v1`)
+ *
+ * Maintains at most ONE full-duplex `WebSocket` (`/ws`) per browser tab, multiplexing:
+ *   - Workspace global events (`sub_workspace` / `unsub_workspace` -> `workspace_event` frames)
+ *   - Active Bot realtime chat stream (`sub_bot` / `unsub_bot` + uplink commands with `botId`)
+ *
+ * Key guarantees:
+ *   - Switching Bots sends `sub_bot` over the existing open socket (zero disconnect/reconnect)
+ *   - Drops stale in-flight frames whose `botId` does not match the active bot subscription
+ *   - Single 25s ping heartbeat, single exponential backoff + ±25% jitter reconnect loop
+ *   - Single terminal `4001/4401` auth halt + `HUB_AUTH_EVENT` (`required: false`) auto self-heal
+ *   - Automatically re-sends active `sub_workspace` + `sub_bot` on reconnect and triggers `onReconnect`
+ */
+
+import {
+  HUB_AUTH_EVENT,
+  computeBackoffWithJitter,
+  emitAuthState,
+  getAuthEventTarget,
+  getDashboardBearerToken,
+  isAuthRequired,
+} from "./auth-api";
+import type { BotWsEvent } from "@/features/bots/api";
+import type { HubGlobalEvent } from "@/features/desktop/api";
+
+export type HubWsConnectionState =
+  | "idle"
+  | "connecting"
+  | "connected"
+  | "reconnecting"
+  | "closed";
+
+export interface HubWsWorkspaceSubscriptionOptions {
+  onEvent: (event: HubGlobalEvent) => void;
+  onConnectionChange?: (state: HubWsConnectionState) => void;
+  onReconnect?: () => void;
+  onAuthError?: () => void;
+  baseRetryMs?: number;
+  maxRetryMs?: number;
+  random?: () => number;
+}
+
+export interface HubWsBotSubscriptionOptions {
+  onEvent: (event: BotWsEvent) => void;
+  onConnectionChange?: (state: "connecting" | "connected" | "reconnecting" | "closed") => void;
+  onReconnect?: () => void;
+  onSeqGap?: (expectedSeq: number, receivedSeq: number) => void;
+  onAuthError?: () => void;
+  baseRetryMs?: number;
+  maxRetryMs?: number;
+  random?: () => number;
+}
+
+export interface HubWsWorkspaceHandle {
+  close: () => void;
+}
+
+export interface HubWsBotSubscriptionHandle {
+  transmit: (payload: Record<string, unknown>) => boolean;
+  close: () => void;
+}
+
+interface WorkspaceSubSlot {
+  workspaceId?: string;
+  options: HubWsWorkspaceSubscriptionOptions;
+  closed: boolean;
+}
+
+interface BotSubSlot {
+  botId: string;
+  options: HubWsBotSubscriptionOptions;
+  lastSeq: number | null;
+  closed: boolean;
+}
+
+const TERMINAL_WS_CLOSE_CODES = new Set([4001, 4004, 4401, 4404]);
+const AUTH_WS_CLOSE_CODES = new Set([4001, 4401]);
+const DEFAULT_PING_INTERVAL_MS = 25_000;
+const DEFAULT_BASE_RETRY_MS = 1_000;
+const DEFAULT_MAX_RETRY_MS = 15_000;
+
+function buildHubWsUrl(): string {
+  const isHttps = typeof window !== "undefined" && window.location.protocol === "https:";
+  const isFile = typeof window !== "undefined" && window.location.protocol === "file:";
+  const protocol = isHttps ? "wss:" : "ws:";
+  const host =
+    typeof window === "undefined" || isFile || !window.location.host
+      ? "localhost:9900"
+      : window.location.host;
+  const token = getDashboardBearerToken();
+  if (token) {
+    const params = new URLSearchParams({ token });
+    return `${protocol}//${host}/ws?${params.toString()}`;
+  }
+  return `${protocol}//${host}/ws`;
+}
+
+class HubMultiplexWsClient {
+  private socket: WebSocket | null = null;
+  private state: HubWsConnectionState = "idle";
+  private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private pingTimer: ReturnType<typeof setInterval> | null = null;
+  private reconnectAttempt = 0;
+  private haltedOnAuth = false;
+
+  private workspaceSub: WorkspaceSubSlot | null = null;
+  private botSub: BotSubSlot | null = null;
+
+  private idleCheckScheduled = false;
+  private pendingUnsubWorkspace = false;
+  private pendingUnsubBotId: string | null = null;
+
+  private authListenerAttached = false;
+  private readonly handleAuthEvent = (ev: Event) => {
+    const detail = (ev as CustomEvent<{ required?: boolean }>).detail;
+    if (
+      detail?.required === false &&
+      (this.haltedOnAuth || this.state === "closed") &&
+      (this.workspaceSub || this.botSub)
+    ) {
+      this.haltedOnAuth = false;
+      this.reconnectAttempt = 0;
+      this.openSocket();
+      this.workspaceSub?.options.onReconnect?.();
+      this.botSub?.options.onReconnect?.();
+    }
+  };
+
+  private ensureAuthListener(): void {
+    if (this.authListenerAttached) return;
+    const target = getAuthEventTarget();
+    if (!target) return;
+    target.addEventListener(HUB_AUTH_EVENT, this.handleAuthEvent);
+    this.authListenerAttached = true;
+  }
+
+  private detachAuthListener(): void {
+    if (!this.authListenerAttached) return;
+    const target = getAuthEventTarget();
+    target?.removeEventListener(HUB_AUTH_EVENT, this.handleAuthEvent);
+    this.authListenerAttached = false;
+  }
+
+  private clearTimers(): void {
+    if (this.pingTimer !== null) {
+      clearInterval(this.pingTimer);
+      this.pingTimer = null;
+    }
+    if (this.reconnectTimer !== null) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+  }
+
+  private sendRaw(payload: object): boolean {
+    if (!this.socket || this.socket.readyState !== WebSocket.OPEN) {
+      return false;
+    }
+    this.socket.send(JSON.stringify(payload));
+    return true;
+  }
+
+  private sendSubWorkspace(slot: WorkspaceSubSlot): void {
+    this.sendRaw({
+      type: "sub_workspace",
+      ...(slot.workspaceId ? { workspaceId: slot.workspaceId } : {}),
+    });
+  }
+
+  private sendSubBot(slot: BotSubSlot): void {
+    slot.lastSeq = null;
+    this.sendRaw({
+      type: "sub_bot",
+      botId: slot.botId,
+    });
+  }
+
+  private resolveRetryConfig(): {
+    baseRetryMs: number;
+    maxRetryMs: number;
+    random: () => number;
+  } {
+    const baseRetryMs = Math.max(
+      10,
+      this.botSub?.options.baseRetryMs ??
+        this.workspaceSub?.options.baseRetryMs ??
+        DEFAULT_BASE_RETRY_MS,
+    );
+    const maxRetryMs = Math.max(
+      baseRetryMs,
+      this.botSub?.options.maxRetryMs ??
+        this.workspaceSub?.options.maxRetryMs ??
+        DEFAULT_MAX_RETRY_MS,
+    );
+    const random =
+      this.botSub?.options.random ?? this.workspaceSub?.options.random ?? Math.random;
+    return { baseRetryMs, maxRetryMs, random };
+  }
+
+  private setState(next: HubWsConnectionState): void {
+    this.state = next;
+    if (this.workspaceSub && !this.workspaceSub.closed) {
+      this.workspaceSub.options.onConnectionChange?.(next);
+    }
+    if (this.botSub && !this.botSub.closed && next !== "idle") {
+      this.botSub.options.onConnectionChange?.(next);
+    }
+  }
+
+  private stopAsTerminal(isAuthFailure: boolean): void {
+    this.clearTimers();
+    this.socket = null;
+    this.haltedOnAuth = isAuthFailure;
+    this.setState("closed");
+    if (isAuthFailure) {
+      emitAuthState(true, "会话已过期，请重新登录");
+      this.workspaceSub?.options.onAuthError?.();
+      this.botSub?.options.onAuthError?.();
+    }
+  }
+
+  private closeSocketForIdle(): void {
+    this.clearTimers();
+    this.detachAuthListener();
+    const current = this.socket;
+    this.socket = null;
+    this.state = "idle";
+    this.reconnectAttempt = 0;
+    this.haltedOnAuth = false;
+    this.pendingUnsubWorkspace = false;
+    this.pendingUnsubBotId = null;
+    current?.close();
+  }
+
+  private scheduleIdleCheck(): void {
+    if (this.idleCheckScheduled) return;
+    this.idleCheckScheduled = true;
+    queueMicrotask(() => {
+      this.idleCheckScheduled = false;
+      if (!this.workspaceSub && !this.botSub) {
+        this.closeSocketForIdle();
+        return;
+      }
+      if (this.pendingUnsubWorkspace && !this.workspaceSub) {
+        this.pendingUnsubWorkspace = false;
+        this.sendRaw({ type: "unsub_workspace" });
+      }
+      if (this.pendingUnsubBotId && !this.botSub) {
+        const botId = this.pendingUnsubBotId;
+        this.pendingUnsubBotId = null;
+        this.sendRaw({ type: "unsub_bot", botId });
+      }
+    });
+  }
+
+  private openSocket(): void {
+    if (typeof WebSocket === "undefined") return;
+    if (!this.workspaceSub && !this.botSub) return;
+
+    if (isAuthRequired()) {
+      this.stopAsTerminal(true);
+      return;
+    }
+
+    if (this.reconnectTimer !== null) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+
+    this.ensureAuthListener();
+    this.setState(this.reconnectAttempt > 0 ? "reconnecting" : "connecting");
+
+    const currentSocket = new WebSocket(buildHubWsUrl());
+    this.socket = currentSocket;
+
+    currentSocket.onopen = () => {
+      if (this.socket !== currentSocket) return;
+      if (!this.workspaceSub && !this.botSub) {
+        this.closeSocketForIdle();
+        return;
+      }
+
+      const wasReconnect = this.reconnectAttempt > 0;
+      this.reconnectAttempt = 0;
+      this.haltedOnAuth = false;
+      this.pendingUnsubWorkspace = false;
+      this.pendingUnsubBotId = null;
+
+      if (this.workspaceSub && !this.workspaceSub.closed) {
+        this.sendSubWorkspace(this.workspaceSub);
+      }
+      if (this.botSub && !this.botSub.closed) {
+        this.sendSubBot(this.botSub);
+      }
+
+      this.setState("connected");
+
+      if (wasReconnect) {
+        this.workspaceSub?.options.onReconnect?.();
+        this.botSub?.options.onReconnect?.();
+      }
+
+      if (this.pingTimer !== null) clearInterval(this.pingTimer);
+      this.pingTimer = setInterval(() => {
+        this.sendRaw({ type: "ping" });
+      }, DEFAULT_PING_INTERVAL_MS);
+    };
+
+    currentSocket.onmessage = (message) => {
+      if (this.socket !== currentSocket) return;
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(String(message.data));
+      } catch {
+        return;
+      }
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return;
+
+      const frame = parsed as Record<string, unknown>;
+      const type = frame.type;
+      if (type === "pong" || type === "ws_connected") {
+        return;
+      }
+
+      if (type === "workspace_event") {
+        const inner = frame.event;
+        if (
+          inner &&
+          typeof inner === "object" &&
+          !Array.isArray(inner) &&
+          typeof (inner as { type?: unknown }).type === "string"
+        ) {
+          if (this.workspaceSub && !this.workspaceSub.closed) {
+            this.workspaceSub.options.onEvent(inner as HubGlobalEvent);
+          }
+        }
+        return;
+      }
+
+      const activeBot = this.botSub;
+      if (!activeBot || activeBot.closed) return;
+
+      const botEvent = parsed as BotWsEvent;
+      // Drop stale in-flight frames from a previously subscribed bot
+      if ("botId" in botEvent && typeof botEvent.botId === "string" && botEvent.botId) {
+        if (botEvent.botId !== activeBot.botId) {
+          return;
+        }
+      }
+
+      if (
+        botEvent.type !== "pong" &&
+        "seq" in botEvent &&
+        typeof botEvent.seq === "number" &&
+        Number.isFinite(botEvent.seq)
+      ) {
+        if (activeBot.lastSeq !== null && botEvent.seq > activeBot.lastSeq + 1) {
+          activeBot.options.onSeqGap?.(activeBot.lastSeq + 1, botEvent.seq);
+        }
+        if (activeBot.lastSeq === null || botEvent.seq > activeBot.lastSeq) {
+          activeBot.lastSeq = botEvent.seq;
+        }
+      }
+
+      activeBot.options.onEvent(botEvent);
+    };
+
+    currentSocket.onerror = () => {
+      if (this.socket === currentSocket) {
+        currentSocket.close();
+      }
+    };
+
+    currentSocket.onclose = (ev) => {
+      if (this.socket !== currentSocket) return;
+      if (this.pingTimer !== null) {
+        clearInterval(this.pingTimer);
+        this.pingTimer = null;
+      }
+      this.socket = null;
+
+      if (!this.workspaceSub && !this.botSub) {
+        this.state = "idle";
+        return;
+      }
+
+      const closeCode = typeof ev?.code === "number" ? ev.code : 0;
+      if (TERMINAL_WS_CLOSE_CODES.has(closeCode)) {
+        this.stopAsTerminal(AUTH_WS_CLOSE_CODES.has(closeCode));
+        return;
+      }
+
+      if (isAuthRequired()) {
+        this.stopAsTerminal(true);
+        return;
+      }
+
+      this.reconnectAttempt += 1;
+      this.setState("reconnecting");
+      const { baseRetryMs, maxRetryMs, random } = this.resolveRetryConfig();
+      const delay = computeBackoffWithJitter(baseRetryMs, maxRetryMs, this.reconnectAttempt, random);
+      this.reconnectTimer = setTimeout(() => {
+        this.reconnectTimer = null;
+        this.openSocket();
+      }, delay);
+    };
+  }
+
+  subscribeWorkspace(
+    workspaceId: string | undefined,
+    options: HubWsWorkspaceSubscriptionOptions,
+  ): HubWsWorkspaceHandle {
+    this.pendingUnsubWorkspace = false;
+    if (this.workspaceSub && !this.workspaceSub.closed) {
+      this.workspaceSub.closed = true;
+      this.workspaceSub.options.onConnectionChange?.("closed");
+    }
+
+    const slot: WorkspaceSubSlot = {
+      workspaceId: workspaceId?.trim() || undefined,
+      options,
+      closed: false,
+    };
+    this.workspaceSub = slot;
+    this.ensureAuthListener();
+
+    if (this.socket && this.socket.readyState === WebSocket.OPEN) {
+      this.sendSubWorkspace(slot);
+      slot.options.onConnectionChange?.("connected");
+    } else if (!this.socket && this.reconnectTimer === null) {
+      this.openSocket();
+    } else if (this.state !== "idle") {
+      slot.options.onConnectionChange?.(this.state);
+    }
+
+    return {
+      close: () => {
+        if (slot.closed) return;
+        slot.closed = true;
+        slot.options.onConnectionChange?.("closed");
+        if (this.workspaceSub === slot) {
+          this.workspaceSub = null;
+          this.pendingUnsubWorkspace = true;
+          this.scheduleIdleCheck();
+        }
+      },
+    };
+  }
+
+  subscribeBot(
+    botId: string,
+    options: HubWsBotSubscriptionOptions,
+  ): HubWsBotSubscriptionHandle {
+    this.pendingUnsubBotId = null;
+    if (this.botSub && !this.botSub.closed) {
+      this.botSub.closed = true;
+      this.botSub.options.onConnectionChange?.("closed");
+    }
+
+    const slot: BotSubSlot = {
+      botId,
+      options,
+      lastSeq: null,
+      closed: false,
+    };
+    this.botSub = slot;
+    this.ensureAuthListener();
+
+    if (this.socket && this.socket.readyState === WebSocket.OPEN) {
+      this.sendSubBot(slot);
+      slot.options.onConnectionChange?.("connected");
+    } else if (!this.socket && this.reconnectTimer === null) {
+      this.openSocket();
+    } else if (this.state !== "idle") {
+      slot.options.onConnectionChange?.(this.state);
+    }
+
+    return {
+      transmit: (payload) => {
+        if (slot.closed || this.botSub !== slot) return false;
+        return this.sendRaw({ ...payload, botId: slot.botId });
+      },
+      close: () => {
+        if (slot.closed) return;
+        slot.closed = true;
+        slot.options.onConnectionChange?.("closed");
+        if (this.botSub === slot) {
+          this.botSub = null;
+          this.pendingUnsubBotId = slot.botId;
+          this.scheduleIdleCheck();
+        }
+      },
+    };
+  }
+
+  resetForTests(): void {
+    this.workspaceSub = null;
+    this.botSub = null;
+    this.closeSocketForIdle();
+  }
+}
+
+export const hubWs = new HubMultiplexWsClient();
+
+export function resetHubWsForTests(): void {
+  hubWs.resetForTests();
+}

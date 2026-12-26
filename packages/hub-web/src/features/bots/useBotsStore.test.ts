@@ -1,9 +1,14 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import {
+  connectGlobalEvents,
+  type HubGlobalEvent,
+} from "@/features/desktop/api";
+import {
   computeBackoffWithJitter,
   emitAuthState,
   resetAuthEventState,
 } from "@/lib/auth-api";
+import { resetHubWsForTests } from "@/lib/hub-ws";
 import { connectBotWs, type ServerBotView } from "./api";
 import { buildOrgSidebarTree } from "./catalog";
 import { markLiveWrite } from "./threadLedger";
@@ -403,7 +408,7 @@ class MockWebSocket {
   }
 }
 
-describe("HUB-15 — connectBotWs resilience, single-slot teardown, refetch reconciliation & 401 self-heal", () => {
+describe("HUB-15 / HUB-23 — multiplexed hubWs resilience, zero-disconnect switch, refetch reconciliation & 401 self-heal", () => {
   const originalFetch = globalThis.fetch;
   const originalWebSocket = globalThis.WebSocket;
   const originalRaf = globalThis.requestAnimationFrame;
@@ -411,6 +416,7 @@ describe("HUB-15 — connectBotWs resilience, single-slot teardown, refetch reco
 
   beforeEach(() => {
     MockWebSocket.instances = [];
+    resetHubWsForTests();
     resetAuthEventState();
     useBotsStore.getState().reset();
     (globalThis as unknown as { WebSocket: typeof WebSocket }).WebSocket =
@@ -419,6 +425,7 @@ describe("HUB-15 — connectBotWs resilience, single-slot teardown, refetch reco
 
   afterEach(() => {
     useBotsStore.getState().reset();
+    resetHubWsForTests();
     resetAuthEventState();
     globalThis.fetch = originalFetch;
     globalThis.WebSocket = originalWebSocket;
@@ -488,7 +495,7 @@ describe("HUB-15 — connectBotWs resilience, single-slot teardown, refetch reco
     handle.close();
   });
 
-  test("useBotsStore closes previous slot, flushes pending rAF delta on cleanup, reconciles out-of-order refetch, and self-heals WS after re-auth", async () => {
+  test("useBotsStore switches bots with zero WS disconnect, flushes pending rAF delta on cleanup, reconciles out-of-order refetch, and self-heals WS after re-auth", async () => {
     const rafQueue: Array<() => void> = [];
     globalThis.requestAnimationFrame = ((cb: FrameRequestCallback) => {
       rafQueue.push(() => cb(0));
@@ -531,11 +538,14 @@ describe("HUB-15 — connectBotWs resilience, single-slot teardown, refetch reco
     // 1. Connect bot-a (fetch #1 is in-flight slow)
     const cleanupA = store.connectSelectedBot("bot-a");
     expect(MockWebSocket.instances).toHaveLength(1);
-    const wsA = MockWebSocket.instances[0]!;
-    wsA.open();
+    const ws = MockWebSocket.instances[0]!;
+    expect(ws.url.endsWith("/ws")).toBe(true);
+    expect(ws.url).not.toContain("bot=");
+    ws.open();
+    expect(ws.sent.map((s) => JSON.parse(s))).toEqual([{ type: "sub_bot", botId: "bot-a" }]);
 
     // Live message arrives on WS while slow fetch #1 is still in-flight!
-    wsA.receive({
+    ws.receive({
       type: "turn_end",
       botId: "bot-a",
       seq: 1,
@@ -576,26 +586,113 @@ describe("HUB-15 — connectBotWs resilience, single-slot teardown, refetch reco
     ]);
 
     // 2. Buffer a delta in rAF, then switch directly to bot-b WITHOUT manually calling cleanupA:
-    //    connectSelectedBot("bot-b") must auto-close bot-a AND flush the buffered delta first!
-    wsA.receive({ type: "delta", botId: "bot-a", text: "尾部缓冲字", seq: 2 });
+    //    connectSelectedBot("bot-b") must flush bot-a's buffered delta, mark bot-a closed,
+    //    and send sub_bot(bot-b) over the SAME open WS with zero disconnect!
+    ws.receive({ type: "delta", botId: "bot-a", text: "尾部缓冲字", seq: 2 });
     const cleanupB = store.connectSelectedBot("bot-b");
-    expect(wsA.closeCalls).toBe(1);
+    expect(ws.closeCalls).toBe(0);
+    expect(MockWebSocket.instances).toHaveLength(1);
     expect(useBotsStore.getState().connectionStateByBot["bot-a"]).toBe("closed");
+    expect(useBotsStore.getState().connectionStateByBot["bot-b"]).toBe("connected");
     expect(useBotsStore.getState().streamStateByBot["bot-a"]?.text).toBe("尾部缓冲字");
+    expect(ws.sent.map((s) => JSON.parse(s))).toEqual([
+      { type: "sub_bot", botId: "bot-a" },
+      { type: "sub_bot", botId: "bot-b" },
+    ]);
+
+    // Stale in-flight bot-a frame must be dropped and never pollute bot-b
+    ws.receive({ type: "delta", botId: "bot-a", text: "迟到旧帧", seq: 3 });
+    expect(useBotsStore.getState().streamStateByBot["bot-b"]?.text ?? "").toBe("");
 
     // 3. On bot-b, simulate 4001 auth close -> connection becomes "closed", then re-auth heals automatically!
-    const wsB1 = MockWebSocket.instances[1]!;
-    wsB1.open();
-    wsB1.triggerClose(4001);
+    ws.triggerClose(4001);
     expect(useBotsStore.getState().connectionStateByBot["bot-b"]).toBe("closed");
 
     const fetchBeforeHeal = fetchCount;
     emitAuthState(false);
-    expect(MockWebSocket.instances).toHaveLength(3);
+    expect(MockWebSocket.instances).toHaveLength(2);
+    const wsHealed = MockWebSocket.instances[1]!;
+    wsHealed.open();
+    expect(wsHealed.sent.map((s) => JSON.parse(s))).toEqual([{ type: "sub_bot", botId: "bot-b" }]);
     expect(fetchCount).toBeGreaterThan(fetchBeforeHeal);
 
     cleanupA();
     cleanupB();
     expect(useBotsStore.getState().connectionStateByBot["bot-b"]).toBe("closed");
+    await Promise.resolve();
+    expect(wsHealed.closeCalls).toBe(1);
+  });
+
+  test("multiplexes workspace events and bot streams on one WS, sends botId on uplink commands, and cleanly unsubscribes", async () => {
+    const wsEvents: HubGlobalEvent[] = [];
+    const botAEvents: string[] = [];
+    const botBEvents: string[] = [];
+
+    const workspaceHandle = connectGlobalEvents("ws-hub", {
+      onEvent: (ev) => wsEvents.push(ev),
+    });
+    const botAHandle = connectBotWs("bot-a", {
+      onEvent: (ev) => botAEvents.push(`${ev.type}:${ev.botId}`),
+    });
+
+    // Strictly 1 WebSocket shared by workspace + bot
+    expect(MockWebSocket.instances).toHaveLength(1);
+    const ws = MockWebSocket.instances[0]!;
+    ws.open();
+
+    expect(ws.sent.map((s) => JSON.parse(s))).toEqual([
+      { type: "sub_workspace", workspaceId: "ws-hub" },
+      { type: "sub_bot", botId: "bot-a" },
+    ]);
+
+    // Uplink commands explicitly carry botId
+    botAHandle.send("hello", "queue", "report_first");
+    botAHandle.interrupt();
+    expect(ws.sent.slice(2).map((s) => JSON.parse(s))).toEqual([
+      {
+        type: "send",
+        botId: "bot-a",
+        text: "hello",
+        deliveryMode: "queue",
+        directPolicy: "report_first",
+      },
+      { type: "interrupt", botId: "bot-a" },
+    ]);
+
+    // Switch Bot A -> Bot B without closing the shared WebSocket
+    botAHandle.close();
+    const botBHandle = connectBotWs("bot-b", {
+      onEvent: (ev) => botBEvents.push(`${ev.type}:${ev.botId}`),
+    });
+    await Promise.resolve();
+    expect(ws.closeCalls).toBe(0);
+    expect(MockWebSocket.instances).toHaveLength(1);
+    expect(JSON.parse(ws.sent.at(-1)!)).toEqual({ type: "sub_bot", botId: "bot-b" });
+
+    // Multiplexed dispatch: workspace_event + bot-b delivered; stale bot-a dropped; ws_connected ignored
+    ws.receive({ type: "ws_connected", ts: "2026-12-26T12:00:00.000Z", workspaceId: "ws-hub" });
+    ws.receive({
+      type: "workspace_event",
+      event: { type: "group_message_created", workspaceId: "ws-hub", seq: 7 },
+    });
+    ws.receive({ type: "delta", botId: "bot-a", text: "stale", seq: 1 });
+    ws.receive({ type: "delta", botId: "bot-b", text: "fresh", seq: 1 });
+
+    expect(wsEvents).toEqual([
+      { type: "group_message_created", workspaceId: "ws-hub", seq: 7 },
+    ]);
+    expect(botAEvents).toEqual([]);
+    expect(botBEvents).toEqual(["delta:bot-b"]);
+
+    // Closing bot-b sends unsub_bot while keeping socket open for workspace subscription
+    botBHandle.close();
+    await Promise.resolve();
+    expect(ws.closeCalls).toBe(0);
+    expect(JSON.parse(ws.sent.at(-1)!)).toEqual({ type: "unsub_bot", botId: "bot-b" });
+
+    // Closing the last subscriber tears down the underlying socket
+    workspaceHandle.close();
+    await Promise.resolve();
+    expect(ws.closeCalls).toBe(1);
   });
 });

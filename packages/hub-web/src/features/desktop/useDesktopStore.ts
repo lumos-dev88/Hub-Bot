@@ -6,11 +6,10 @@
  *   - Workspace-scoped L0 sidebar badge counts (unread actions, open todos, active table rows)
  *   - Slice 2 interactive state: Actions filter/search/detail, My Day / Auto-Quadrant, Timers, Quiet Hours
  *   - Slice 3 interactive state: AI Multi-Dimensional Tables, row CRUD, row detail modal, comments & schema updates
- *   - Global real-time SSE (`GET /api/events?workspaceId=<id>`) with automatic refresh & cleanup
+ *   - Global real-time events multiplexed over singleton `/ws` (`workspace_event`) with auto-refresh & cleanup
  */
 
 import { create } from "zustand";
-import { HUB_AUTH_EVENT, getAuthEventTarget } from "@/lib/auth-api";
 import {
   apiAddProjectTableRowComment,
   apiCloseGroupTopic,
@@ -1100,64 +1099,38 @@ export const useDesktopStore = create<DesktopStore>((set, get) => ({
     }
 
     let disposed = false;
-    let currentHandle: GlobalEventsHandle | null = null;
     void get().refreshWorkspaceOverview(workspaceId);
 
-    const openEventsStream = () => {
-      if (disposed) return;
-      currentHandle?.close();
-      const handle = connectGlobalEvents(workspaceId, {
-        baseRetryMs: callbacks?.baseRetryMs,
-        maxRetryMs: callbacks?.maxRetryMs,
-        onConnectionChange: (connState) => {
-          if (!disposed) {
-            set({ eventsConnectionState: connState });
-          }
-        },
-        onEvent: (event) => {
-          if (disposed) return;
-          get().handleGlobalEvent(workspaceId, event, callbacks);
-        },
-      });
-      currentHandle = handle;
-      if (activeEventsRef?.cleanup === cleanup) {
-        activeEventsRef.handle = handle;
-      }
-    };
-
-    // Self-heal SSE stream automatically after re-authentication following a 401 halt
-    const authTarget = getAuthEventTarget();
-    const onAuthState = (ev: Event) => {
-      if (disposed) return;
-      const detail = (ev as CustomEvent<{ required?: boolean }>).detail;
-      if (
-        detail?.required === false &&
-        get().activeWorkspaceId === workspaceId &&
-        get().eventsConnectionState === "closed"
-      ) {
-        openEventsStream();
-        void get().refreshWorkspaceOverview(workspaceId);
-      }
-    };
-    authTarget?.addEventListener(HUB_AUTH_EVENT, onAuthState);
+    const handle = connectGlobalEvents(workspaceId, {
+      baseRetryMs: callbacks?.baseRetryMs,
+      maxRetryMs: callbacks?.maxRetryMs,
+      onConnectionChange: (connState) => {
+        if (!disposed) {
+          set({ eventsConnectionState: connState });
+        }
+      },
+      onReconnect: () => {
+        if (!disposed && get().activeWorkspaceId === workspaceId) {
+          void get().refreshWorkspaceOverview(workspaceId);
+        }
+      },
+      onEvent: (event) => {
+        if (disposed) return;
+        get().handleGlobalEvent(workspaceId, event, callbacks);
+      },
+    });
 
     const cleanup = () => {
       if (disposed) return;
       disposed = true;
-      authTarget?.removeEventListener(HUB_AUTH_EVENT, onAuthState);
-      const handleToClose = currentHandle;
-      currentHandle = null;
-      handleToClose?.close();
+      handle.close();
       set({ eventsConnectionState: "closed" });
       if (activeEventsRef?.cleanup === cleanup) {
         activeEventsRef = null;
       }
     };
 
-    const placeholderHandle: GlobalEventsHandle = { close: () => {} };
-    activeEventsRef = { workspaceId, handle: placeholderHandle, cleanup };
-    openEventsStream();
-
+    activeEventsRef = { workspaceId, handle, cleanup };
     return cleanup;
   },
 

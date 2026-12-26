@@ -1,5 +1,4 @@
 import { create } from "zustand";
-import { HUB_AUTH_EVENT, getAuthEventTarget } from "@/lib/auth-api";
 import {
   apiActivateBotProject,
   apiAddBotProject,
@@ -860,7 +859,6 @@ export const useBotsStore = create<BotsStore>((set, get) => ({
     }
 
     let cancelled = false;
-    let currentHandle: BotWsHandle | null = null;
     void get().refetchMessages(botId);
 
     // Frame-level coalescing for high-frequency delta chunks (Orca 16ms rAF paint alignment)
@@ -899,81 +897,59 @@ export const useBotsStore = create<BotsStore>((set, get) => ({
       }
     };
 
-    const openBotSocket = () => {
-      if (cancelled) return;
-      currentHandle?.close();
-      const handle = connectBotWs(botId, {
-        onConnectionChange: (connState) => {
-          if (!cancelled) {
-            set((state) => ({
-              connectionStateByBot: { ...state.connectionStateByBot, [botId]: connState },
-            }));
+    const handle = connectBotWs(botId, {
+      onConnectionChange: (connState) => {
+        if (!cancelled) {
+          set((state) => ({
+            connectionStateByBot: { ...state.connectionStateByBot, [botId]: connState },
+          }));
+        }
+      },
+      onReconnect: () => {
+        if (!cancelled) {
+          void get().refetchMessages(botId);
+        }
+      },
+      onSeqGap: () => {
+        if (!cancelled) {
+          void get().refetchMessages(botId);
+        }
+      },
+      onAuthError: () => {
+        if (!cancelled) {
+          set((state) => ({
+            connectionStateByBot: { ...state.connectionStateByBot, [botId]: "closed" },
+          }));
+        }
+      },
+      onEvent: (event) => {
+        if (cancelled) return;
+        if (event.type === "delta" || event.type === "reasoning_delta") {
+          if (pendingKind && pendingKind !== event.type) {
+            flushPending();
           }
-        },
-        onReconnect: () => {
-          if (!cancelled) {
-            void get().refetchMessages(botId);
-          }
-        },
-        onSeqGap: () => {
-          if (!cancelled) {
-            void get().refetchMessages(botId);
-          }
-        },
-        onAuthError: () => {
-          if (!cancelled) {
-            set((state) => ({
-              connectionStateByBot: { ...state.connectionStateByBot, [botId]: "closed" },
-            }));
-          }
-        },
-        onEvent: (event) => {
-          if (cancelled) return;
-          if (event.type === "delta" || event.type === "reasoning_delta") {
-            if (pendingKind && pendingKind !== event.type) {
-              flushPending();
-            }
-            pendingKind = event.type;
-            pendingText += event.text;
-            scheduleFlush();
-            return;
-          }
-          flushPending();
-          get().applyWsEvent(botId, event);
-        },
-      });
-      currentHandle = handle;
-      if (activeWsRef?.cleanup === cleanup) {
-        activeWsRef.handle = handle;
-      }
-    };
-
-    const authTarget = getAuthEventTarget();
-    const onAuthState = (ev: Event) => {
-      if (cancelled) return;
-      const detail = (ev as CustomEvent<{ required?: boolean }>).detail;
-      if (detail?.required === false && get().connectionStateByBot[botId] === "closed") {
-        openBotSocket();
-        void get().refetchMessages(botId);
-      }
-    };
-    authTarget?.addEventListener(HUB_AUTH_EVENT, onAuthState);
+          pendingKind = event.type;
+          pendingText += event.text;
+          scheduleFlush();
+          return;
+        }
+        flushPending();
+        get().applyWsEvent(botId, event);
+      },
+    });
 
     const cleanup = () => {
       if (cancelled) return;
       // Flush buffered deltas before flipping cancelled so no streamed chunk is silently lost
       flushPending();
       cancelled = true;
-      authTarget?.removeEventListener(HUB_AUTH_EVENT, onAuthState);
       if (rafId !== null && typeof cancelAnimationFrame === "function") {
         cancelAnimationFrame(rafId);
       }
       rafId = null;
       pendingKind = null;
       pendingText = "";
-      const handleToClose = currentHandle;
-      currentHandle = null;
-      handleToClose?.close();
+      handle.close();
       set((state) => ({
         connectionStateByBot: { ...state.connectionStateByBot, [botId]: "closed" },
       }));
@@ -982,17 +958,7 @@ export const useBotsStore = create<BotsStore>((set, get) => ({
       }
     };
 
-    const placeholderHandle: BotWsHandle = {
-      send: () => false,
-      interrupt: () => false,
-      cancelQueue: () => false,
-      clearQueue: () => false,
-      resumeQueue: () => false,
-      sendQueueNow: () => false,
-      close: () => {},
-    };
-    activeWsRef = { botId, handle: placeholderHandle, cleanup };
-    openBotSocket();
+    activeWsRef = { botId, handle, cleanup };
     return cleanup;
   },
 

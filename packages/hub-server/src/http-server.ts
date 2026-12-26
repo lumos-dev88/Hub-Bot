@@ -21,7 +21,6 @@ import { handleProjectTableRoutes } from "./routes/tables.js";
 import { handleTimerRoutes } from "./routes/timers.js";
 import { handleActionRoutes } from "./routes/actions.js";
 import { handleTodoRoutes } from "./routes/todos.js";
-import { handleEventRoutes } from "./routes/events.js";
 import { handleSettingsRoutes } from "./routes/settings.js";
 import { handleTtsRoutes } from "./routes/tts.js";
 import { getBotManager, type BotRuntimeManager } from "./bots/manager.js";
@@ -54,7 +53,6 @@ function isIdempotencyBypassPath(routePath: string): boolean {
     routePath === "/mcp" ||
     routePath.startsWith("/mcp/") ||
     routePath === "/ws" ||
-    routePath === "/events" ||
     routePath === "/lock" ||
     routePath === "/unlock" ||
     routePath === "/dashboard-auth" ||
@@ -150,18 +148,26 @@ export function startHttpServer(
 
       // ── Routes ──────────────────────────────────────────────────────────
       try {
-        // Per-Bot WebSocket (`/ws?bot=<botId>`)
+        // Multiplexed or Per-Bot WebSocket (`/ws`, `/ws?workspaceId=<id>`, `/ws?bot=<botId>`)
         if (isWsUpgrade) {
-          const botId = url.searchParams.get("bot")?.trim();
-          if (!botId) {
-            return finish(apiError(requestId, 400, "VALIDATION_ERROR", "缺少 bot 查询参数", { field: "bot" }));
-          }
-          if (!manager.getBotView(botId)) {
+          const botId = url.searchParams.get("bot")?.trim() || "";
+          const workspaceId = url.searchParams.get("workspaceId")?.trim() || undefined;
+          if (botId && !manager.getBotView(botId)) {
             return finish(apiError(requestId, 404, "BOT_NOT_FOUND", `Bot 不存在: ${botId}`));
           }
-          const ok = srv.upgrade(req, { data: { botId } });
+          const ok = srv.upgrade(req, {
+            data: {
+              botId,
+              ...(workspaceId ? { workspaceId } : {}),
+            },
+          });
           if (ok) {
-            httpLogger.info(`WebSocket upgraded`, { requestId, botId, path: url.pathname });
+            httpLogger.info(`WebSocket upgraded`, {
+              requestId,
+              ...(botId ? { botId } : { mode: "multiplex" }),
+              ...(workspaceId ? { workspaceId } : {}),
+              path: url.pathname,
+            });
             return undefined as unknown as Response;
           }
           return finish(apiError(requestId, 500, "INTERNAL_ERROR", "WebSocket 升级失败"));
@@ -225,9 +231,6 @@ export function startHttpServer(
 
           const ttsRes = await handleTtsRoutes(req, routePath, manager, requestId);
           if (ttsRes) return ttsRes;
-
-          const eventsRes = handleEventRoutes(req, routePath, manager, requestId);
-          if (eventsRes) return eventsRes;
 
           const botRes = await handleBotRoutes(req, routePath, manager, requestId);
           if (botRes) return botRes;

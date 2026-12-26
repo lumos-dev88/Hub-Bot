@@ -181,7 +181,7 @@ export function BotsWorkbench({
     }
   }, [activeView]);
 
-  // Connect workspace-scoped global SSE (`GET /api/events?workspaceId=<id>`)
+  // Connect workspace-scoped global events over shared singleton `/ws` (`sub_workspace`)
   useEffect(
     () =>
       connectWorkspaceEvents(effectiveWorkspaceId, {

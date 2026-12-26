@@ -2,11 +2,10 @@ import { afterEach, describe, expect, it } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { AppError } from "../core/http.js";
 import { BotRuntimeManager } from "./manager.js";
 import { BotStore } from "./store.js";
 import type { HubGlobalEvent } from "./types.js";
-import { AppError } from "../core/http.js";
-import { handleEventRoutes } from "../routes/events.js";
 
 const tempDirs: string[] = [];
 
@@ -27,117 +26,7 @@ afterEach(() => {
   }
 });
 
-async function readNextSseText(reader: ReadableStreamDefaultReader<Uint8Array>): Promise<string> {
-  const decoder = new TextDecoder();
-  const { value, done } = await reader.read();
-  if (done || !value) return "";
-  return decoder.decode(value);
-}
-
-describe("Global SSE Event Stream (/api/events) & Workspace Summary / Safe Cascade Delete", () => {
-  it("streams connected frame, filters by workspaceId while passing through personal events, sends heartbeat, and cleans up on abort", async () => {
-    const dir = makeTempDir("hub-events-sse-");
-    const store = new BotStore(dir);
-    const wsA = store.resolveWorkspaceOrThrow();
-    const wsB = store.createWorkspace({ name: "项目 B" });
-
-    const manager = new BotRuntimeManager({
-      store,
-      isHubLocked: () => false,
-      timerOptions: { now: () => new Date("2026-12-25T10:00:00.000Z") },
-      log: () => {},
-      logError: () => {},
-    });
-
-    try {
-      const ac = new AbortController();
-      const res = handleEventRoutes(
-        new Request(`http://127.0.0.1/api/events?workspaceId=${wsA.id}`, {
-          method: "GET",
-          signal: ac.signal,
-        }),
-        "/events",
-        manager,
-        "req_sse_1",
-        { heartbeatIntervalMs: 80 },
-      );
-
-      expect(res).not.toBeNull();
-      expect(res!.status).toBe(200);
-      expect(res!.headers.get("Content-Type")).toContain("text/event-stream");
-      expect(res!.headers.get("X-Request-Id")).toBe("req_sse_1");
-      expect(manager.getGlobalEventSubscriberCount()).toBe(1);
-
-      const reader = res!.body!.getReader();
-
-      // 1. Initial `connected` frame
-      const firstChunk = await readNextSseText(reader);
-      expect(firstChunk).toContain("data: ");
-      const connectedEv = JSON.parse(firstChunk.replace(/^data:\s*/, "").trim()) as HubGlobalEvent;
-      expect(connectedEv).toMatchObject({ type: "connected", workspaceId: wsA.id });
-
-      // 2. Emit wsB event (must be filtered out), personal todo event (must pass through!), and wsA action event (must pass through!)
-      manager.actions.pushAction({
-        workspaceId: wsB.id,
-        category: "notice",
-        fromBotId: "bot-b",
-        fromBotName: "B",
-        fromTier: "worker",
-        subject: "B项目通知",
-        body: "不应推送给 wsA 订阅者",
-      });
-      const personalTodo = manager.todos.createTodo({
-        scope: "personal",
-        title: "个人全局待办",
-      });
-      const wsAAction = manager.actions.pushAction({
-        workspaceId: wsA.id,
-        category: "decision",
-        fromBotId: "bot-a",
-        fromBotName: "A",
-        fromTier: "leader",
-        subject: "A项目决策",
-        body: "应推送给 wsA 订阅者",
-      });
-
-      const received: HubGlobalEvent[] = [];
-      let sawHeartbeat = false;
-      const deadline = Date.now() + 1_000;
-      while ((received.length < 2 || !sawHeartbeat) && Date.now() < deadline) {
-        const chunk = await readNextSseText(reader);
-        for (const frame of chunk.split("\n\n").filter(Boolean)) {
-          if (frame.startsWith(": ping")) {
-            sawHeartbeat = true;
-          } else if (frame.startsWith("data: ")) {
-            received.push(JSON.parse(frame.slice(6)) as HubGlobalEvent);
-          }
-        }
-      }
-
-      expect(received).toHaveLength(2);
-      expect(received[0]).toMatchObject({
-        type: "todo_updated",
-        scope: "personal",
-        todoId: personalTodo.id,
-        reason: "created",
-      });
-      expect(received[1]).toMatchObject({
-        type: "action_updated",
-        workspaceId: wsA.id,
-        actionId: wsAAction.id,
-        reason: "pushed",
-      });
-      expect(sawHeartbeat).toBe(true);
-
-      // 3. Client disconnect -> immediately cleans up listener & timer
-      ac.abort();
-      await reader.cancel().catch(() => {});
-      expect(manager.getGlobalEventSubscriberCount()).toBe(0);
-    } finally {
-      await manager.stopAll();
-    }
-  });
-
+describe("Workspace Summary Counts & Safe Cascade Delete", () => {
   it("aggregates WorkspaceSummary counts accurately and cascade-purges workspace artifacts on deleteWorkspace without touching personal data", async () => {
     const dir = makeTempDir("hub-ws-cascade-");
     const store = new BotStore(dir);
@@ -258,7 +147,9 @@ describe("Global SSE Event Stream (/api/events) & Workspace Summary / Safe Casca
       // wsA untouched!
       expect(manager.actions.listActions({ workspaceId: wsA.id }).counts.unread).toBe(1);
       // workspace_updated(deleted) emitted!
-      expect(wsEvents.some((e) => e.type === "workspace_updated" && e.workspaceId === wsB.id && e.reason === "deleted")).toBe(true);
+      expect(
+        wsEvents.some((e) => e.type === "workspace_updated" && e.workspaceId === wsB.id && e.reason === "deleted"),
+      ).toBe(true);
     } finally {
       unsub();
       await manager.stopAll();

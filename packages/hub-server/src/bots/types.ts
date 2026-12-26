@@ -1077,7 +1077,9 @@ export interface HubServerConfig {
 
 export interface WsBotSocketData {
   botId: string;
+  workspaceId?: string;
   unsubscribeBot?: () => void;
+  unsubscribeWorkspace?: () => void;
 }
 
 import type { GroupDiscussionStatus } from "./group-chat.js";

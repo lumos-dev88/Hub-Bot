@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import {
   HUB_AUTH_EVENT,
   HubApiClientError,
@@ -6,6 +6,8 @@ import {
   resetAuthEventState,
   setDashboardBearerToken,
 } from "@/lib/auth-api";
+import { resetHubWsForTests } from "@/lib/hub-ws";
+import { connectBotWs } from "@/features/bots/api";
 import {
   apiAddProjectTableRowComment,
   apiCreateProjectTableRow,
@@ -48,6 +50,53 @@ import {
 import { computeActiveTableRowCount, useDesktopStore } from "./useDesktopStore";
 
 const originalFetch = globalThis.fetch;
+const originalWebSocket = globalThis.WebSocket;
+
+class MockWebSocket {
+  static OPEN = 1;
+  static CLOSED = 3;
+  static instances: MockWebSocket[] = [];
+
+  readonly url: string;
+  readyState = 0;
+  onopen: (() => void) | null = null;
+  onmessage: ((ev: { data: string }) => void) | null = null;
+  onerror: (() => void) | null = null;
+  onclose: ((ev: { code: number }) => void) | null = null;
+  sent: string[] = [];
+  closeCalls = 0;
+
+  constructor(url: string) {
+    this.url = url;
+    MockWebSocket.instances.push(this);
+  }
+
+  open(): void {
+    this.readyState = MockWebSocket.OPEN;
+    this.onopen?.();
+  }
+
+  receive(payload: object): void {
+    this.onmessage?.({ data: JSON.stringify(payload) });
+  }
+
+  triggerClose(code = 1006): void {
+    this.readyState = MockWebSocket.CLOSED;
+    this.onclose?.({ code });
+  }
+
+  send(data: string): void {
+    this.sent.push(data);
+  }
+
+  close(code = 1000): void {
+    this.closeCalls += 1;
+    if (this.readyState !== MockWebSocket.CLOSED) {
+      this.readyState = MockWebSocket.CLOSED;
+      this.onclose?.({ code });
+    }
+  }
+}
 
 function envelopeOk<T>(data: T, status = 200, requestId = "req_desktop_001"): Response {
   return Response.json(
@@ -228,29 +277,20 @@ function sampleAnnouncement(key = "onboarding/hub-bot-rules"): WorkspaceAnnounce
   };
 }
 
-function makeSseStreamResponse(chunks: string[], keepOpen = false): Response {
-  const encoder = new TextEncoder();
-  const stream = new ReadableStream<Uint8Array>({
-    start(controller) {
-      for (const chunk of chunks) {
-        controller.enqueue(encoder.encode(chunk));
-      }
-      if (!keepOpen) {
-        controller.close();
-      }
-    },
-  });
-  return new Response(stream, {
-    status: 200,
-    headers: { "Content-Type": "text/event-stream; charset=utf-8" },
-  });
-}
+beforeEach(() => {
+  MockWebSocket.instances = [];
+  resetHubWsForTests();
+  (globalThis as unknown as { WebSocket: typeof WebSocket }).WebSocket =
+    MockWebSocket as unknown as typeof WebSocket;
+});
 
 afterEach(() => {
+  useDesktopStore.getState().reset();
+  resetHubWsForTests();
   globalThis.fetch = originalFetch;
+  globalThis.WebSocket = originalWebSocket;
   setDashboardBearerToken("");
   resetAuthEventState();
-  useDesktopStore.getState().reset();
 });
 
 describe("Desktop control-plane REST API client", () => {
@@ -523,93 +563,108 @@ describe("Desktop control-plane REST API client", () => {
     }
   });
 
-  test("3) connectGlobalEvents parses SSE frames, ignores heartbeats, reconnects on drop, and halts on 401", async () => {
-    let fetchCount = 0;
+  test("3) HUB-23: connectGlobalEvents multiplexes over /ws (zero /api/events), unwraps workspace_event, reconnects & re-subscribes, and halts on 4401", async () => {
+    const fetchUrls: string[] = [];
+    mockFetch((url) => {
+      fetchUrls.push(url);
+      throw new Error(`Unexpected fetch during WS-only test: ${url}`);
+    });
+
     const received: HubGlobalEvent[] = [];
     const states: string[] = [];
-
-    mockFetch((url) => {
-      fetchCount += 1;
-      expect(url).toBe("/api/events?workspaceId=ws-hub");
-      if (fetchCount === 1) {
-        return makeSseStreamResponse([
-          `: ping\n\n`,
-          `data: {"type":"connected","ts":"2026-12-25T08:00:00.000Z","workspaceId":"ws-hub"}\n\n`,
-          `data: {"type":"action_updated","ts":"2026-12-25T08:00:01.000Z","workspaceId":"ws-hub","actionId":"act-1","reason":"pushed"}\n\n`,
-        ]);
-      }
-      return makeSseStreamResponse(
-        [
-          `data: {"type":"table_updated","ts":"2026-12-25T08:00:02.000Z","workspaceId":"ws-hub","tableId":"roadmap","rowId":"row-5","reason":"row_updated"}\n\n`,
-        ],
-        true,
-      );
-    });
+    let reconnectCount = 0;
 
     const handle = connectGlobalEvents("ws-hub", {
-      baseRetryMs: 25,
-      maxRetryMs: 50,
+      baseRetryMs: 15,
+      maxRetryMs: 30,
+      random: () => 0.5,
       onEvent: (ev) => received.push(ev),
       onConnectionChange: (s) => states.push(s),
+      onReconnect: () => {
+        reconnectCount += 1;
+      },
     });
 
-    await new Promise((r) => setTimeout(r, 120));
-    handle.close();
+    expect(MockWebSocket.instances).toHaveLength(1);
+    const ws1 = MockWebSocket.instances[0]!;
+    expect(ws1.url).toBe("ws://localhost:9900/ws");
+    ws1.open();
+    expect(ws1.sent.map((s) => JSON.parse(s))).toEqual([
+      { type: "sub_workspace", workspaceId: "ws-hub" },
+    ]);
+    expect(reconnectCount).toBe(0);
 
-    expect(fetchCount).toBeGreaterThanOrEqual(2);
-    expect(received.map((e) => e.type)).toEqual(["connected", "action_updated", "table_updated"]);
-    expect(states).toContain("connected");
-    expect(states).toContain("reconnecting");
-    expect(states.at(-1)).toBe("closed");
+    // Internal ws_connected & pong ignored; workspace_event unwrapped cleanly
+    ws1.receive({ type: "ws_connected", ts: "2026-12-25T08:00:00.000Z" });
+    ws1.receive({ type: "pong" });
+    ws1.receive({
+      type: "workspace_event",
+      event: { type: "connected", ts: "2026-12-25T08:00:00.000Z", workspaceId: "ws-hub" },
+    });
+    ws1.receive({
+      type: "workspace_event",
+      event: {
+        type: "action_updated",
+        ts: "2026-12-25T08:00:01.000Z",
+        workspaceId: "ws-hub",
+        actionId: "act-1",
+        reason: "pushed",
+      },
+    });
 
-    // Verify HTTP 401 stops reconnecting immediately and emits HUB_AUTH_EVENT
+    // Drop connection -> reconnects automatically, re-sends sub_workspace & fires onReconnect
+    ws1.triggerClose(1006);
+    await new Promise((r) => setTimeout(r, 35));
+    expect(MockWebSocket.instances).toHaveLength(2);
+    const ws2 = MockWebSocket.instances[1]!;
+    ws2.open();
+    expect(ws2.sent.map((s) => JSON.parse(s))).toEqual([
+      { type: "sub_workspace", workspaceId: "ws-hub" },
+    ]);
+    expect(reconnectCount).toBe(1);
+
+    ws2.receive({
+      type: "workspace_event",
+      event: {
+        type: "table_updated",
+        ts: "2026-12-25T08:00:02.000Z",
+        workspaceId: "ws-hub",
+        tableId: "roadmap",
+        rowId: "row-5",
+        reason: "row_updated",
+      },
+    });
+
+    // Verify 4401 terminal close stops reconnecting immediately and emits HUB_AUTH_EVENT
     const capture = captureAuthEvents();
-    let unauthorizedCalls = 0;
     try {
-      mockFetch(() => {
-        unauthorizedCalls += 1;
-        return envelopeError(401, "UNAUTHORIZED", "需要认证", "req_sse_401");
-      });
-
-      const unauthStates: string[] = [];
-      const h2 = connectGlobalEvents("ws-hub", {
-        baseRetryMs: 20,
-        maxRetryMs: 40,
-        onEvent: () => {},
-        onConnectionChange: (s) => unauthStates.push(s),
-      });
-
-      await new Promise((r) => setTimeout(r, 80));
-      h2.close();
-
-      expect(unauthorizedCalls).toBe(1);
-      expect(unauthStates.at(-1)).toBe("closed");
+      ws2.triggerClose(4401);
+      await new Promise((r) => setTimeout(r, 45));
+      expect(MockWebSocket.instances).toHaveLength(2);
+      expect(states.at(-1)).toBe("closed");
       expect(capture.events).toHaveLength(1);
     } finally {
       capture.dispose();
     }
+
+    handle.close();
+    expect(fetchUrls).toEqual([]);
+    expect(received.map((e) => e.type)).toEqual(["connected", "action_updated", "table_updated"]);
+    expect(states).toContain("connected");
+    expect(states).toContain("reconnecting");
   });
 
-  test("4) useDesktopStore refreshes overview and routes global SSE events to targeted slices", async () => {
+  test("4) useDesktopStore refreshes overview and routes workspace_event frames over shared /ws (zero /api/events)", async () => {
     let actionsUnread = 2;
     let workspaceUpdatedCalls = 0;
     const schema = sampleTableSchema();
     const row = sampleTableRow();
 
     mockFetch((url) => {
-      if (url.startsWith("/api/events")) {
-        return makeSseStreamResponse(
-          [
-            `data: {"type":"connected","ts":"2026-12-25T08:00:00.000Z","workspaceId":"ws-hub"}\n\n`,
-            `data: {"type":"action_updated","ts":"2026-12-25T08:00:01.000Z","workspaceId":"ws-hub","reason":"pushed"}\n\n`,
-            `data: {"type":"workspace_updated","ts":"2026-12-25T08:00:02.000Z","workspaceId":"ws-hub","reason":"updated"}\n\n`,
-          ],
-          true,
-        );
-      }
+      expect(url.startsWith("/api/events")).toBe(false);
       if (url.startsWith("/api/actions")) {
         const currentUnread = actionsUnread;
-        actionsUnread = 4; // Next fetch triggered by SSE will return 4
+        actionsUnread = 4; // Next fetch triggered by workspace_event will return 4
         return envelopeOk({
           workspaceId: "ws-hub",
           items: [sampleAction()],
@@ -659,6 +714,15 @@ describe("Desktop control-plane REST API client", () => {
       if (url.startsWith("/api/workspaces/ws-hub/announcements")) {
         return envelopeOk({ workspaceId: "ws-hub", announcements: [sampleAnnouncement()] });
       }
+      if (url.startsWith("/api/workspaces/ws-hub/group/messages")) {
+        return envelopeOk({
+          workspaceId: "ws-hub",
+          latestSeq: 0,
+          messages: [],
+          members: [],
+          activeTopics: [],
+        });
+      }
       if (url === "/api/settings/quiet-hours") {
         return envelopeOk({
           quietHours: { enabled: false, startHour: 23, endHour: 8, timezoneOffsetMinutes: 480 },
@@ -674,7 +738,39 @@ describe("Desktop control-plane REST API client", () => {
       },
     });
 
-    await new Promise((r) => setTimeout(r, 80));
+    // Also attach a bot stream simultaneously -> MUST reuse the exact same single WebSocket!
+    const botHandle = connectBotWs("bot-1", { onEvent: () => {} });
+    expect(MockWebSocket.instances).toHaveLength(1);
+
+    const ws = MockWebSocket.instances[0]!;
+    ws.open();
+    expect(ws.sent.map((s) => JSON.parse(s))).toEqual([
+      { type: "sub_workspace", workspaceId: "ws-hub" },
+      { type: "sub_bot", botId: "bot-1" },
+    ]);
+
+    await new Promise((r) => setTimeout(r, 20));
+    ws.receive({
+      type: "workspace_event",
+      event: {
+        type: "action_updated",
+        ts: "2026-12-25T08:00:01.000Z",
+        workspaceId: "ws-hub",
+        reason: "pushed",
+      },
+    });
+    ws.receive({
+      type: "workspace_event",
+      event: {
+        type: "workspace_updated",
+        ts: "2026-12-25T08:00:02.000Z",
+        workspaceId: "ws-hub",
+        reason: "updated",
+      },
+    });
+
+    await new Promise((r) => setTimeout(r, 30));
+    botHandle.close();
     cleanup();
 
     const state = useDesktopStore.getState();
@@ -688,21 +784,11 @@ describe("Desktop control-plane REST API client", () => {
     expect(workspaceUpdatedCalls).toBe(1);
   });
 
-  test("5) HUB-15: self-heals SSE after 401 re-authentication and discards out-of-order slow slice refreshes", async () => {
-    let sseAttempts = 0;
+  test("5) HUB-23 + HUB-15: self-heals WS after 4001 re-auth, refetches overview on reconnect, and discards stale slow slice refreshes", async () => {
     let allowAuth = false;
 
     mockFetch((url) => {
-      if (url.startsWith("/api/events")) {
-        sseAttempts += 1;
-        if (!allowAuth) {
-          return envelopeError(401, "UNAUTHORIZED", "登录已失效", "req_sse_401_heal");
-        }
-        return makeSseStreamResponse(
-          [`data: {"type":"connected","ts":"2026-12-25T20:10:00.000Z","workspaceId":"ws-hub"}\n\n`],
-          true,
-        );
-      }
+      expect(url.startsWith("/api/events")).toBe(false);
       if (!allowAuth) {
         return envelopeError(401, "UNAUTHORIZED", "登录已失效", "req_rest_401");
       }
@@ -740,6 +826,15 @@ describe("Desktop control-plane REST API client", () => {
       if (url.startsWith("/api/workspaces/ws-hub/announcements")) {
         return envelopeOk({ workspaceId: "ws-hub", announcements: [] });
       }
+      if (url.startsWith("/api/workspaces/ws-hub/group/messages")) {
+        return envelopeOk({
+          workspaceId: "ws-hub",
+          latestSeq: 0,
+          messages: [],
+          members: [],
+          activeTopics: [],
+        });
+      }
       if (url === "/api/settings/quiet-hours") {
         return envelopeOk({
           quietHours: { enabled: false, startHour: 23, endHour: 8, timezoneOffsetMinutes: 480 },
@@ -752,18 +847,24 @@ describe("Desktop control-plane REST API client", () => {
       baseRetryMs: 20,
       maxRetryMs: 40,
     });
-    await new Promise((r) => setTimeout(r, 60));
+    expect(MockWebSocket.instances).toHaveLength(1);
+    const ws1 = MockWebSocket.instances[0]!;
+    ws1.open();
+    ws1.triggerClose(4001);
+    await new Promise((r) => setTimeout(r, 40));
 
-    // Halted cleanly on 401 without looping
-    expect(sseAttempts).toBe(1);
+    // Halted cleanly on 4001 without looping
+    expect(MockWebSocket.instances).toHaveLength(1);
     expect(useDesktopStore.getState().eventsConnectionState).toBe("closed");
 
-    // Re-authentication emits HUB_AUTH_EVENT { required: false } -> SSE automatically heals!
+    // Re-authentication emits HUB_AUTH_EVENT { required: false } -> WS heals & refetches overview!
     allowAuth = true;
     emitAuthState(false);
-    await new Promise((r) => setTimeout(r, 60));
+    expect(MockWebSocket.instances).toHaveLength(2);
+    const ws2 = MockWebSocket.instances[1]!;
+    ws2.open();
+    await new Promise((r) => setTimeout(r, 40));
 
-    expect(sseAttempts).toBe(2);
     expect(useDesktopStore.getState().eventsConnectionState).toBe("connected");
     expect(useDesktopStore.getState().counts.unreadActionCount).toBe(1);
     cleanup();
