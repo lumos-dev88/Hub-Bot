@@ -1,13 +1,17 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
 import {
   HubApiClientError,
   resetAuthEventState,
   setDashboardBearerToken,
 } from "@/lib/auth-api";
-import type { BotMessage } from "@/features/bots/catalog";
+import type { BotConfig, BotMessage } from "@/features/bots/catalog";
 import { resolveMessageEvent } from "@/features/native-chat/messageClassification";
 import {
+  GLOBAL_GROUP_CHANNEL_ID,
   apiCloseGroupTopic,
+  apiFetchGroupChannels,
   apiFetchGroupMessages,
   apiPostGroupMessage,
   apiSummarizeGroupTopic,
@@ -18,9 +22,16 @@ import {
   isGroupMentionAllQuery,
   tokenizeGroupMessageText,
   type GroupBotCursorStatus,
+  type GroupChannelSummary,
   type GroupDiscussionTopic,
   type GroupMessageRecord,
 } from "./api";
+import {
+  deriveGroupChannels,
+  getChannelScopedBots,
+  resolveBotDepartmentLeaderId,
+} from "./group-channels";
+import { ProjectGroupView } from "./ProjectGroupView";
 import { useDesktopStore } from "./useDesktopStore";
 
 const originalFetch = globalThis.fetch;
@@ -537,5 +548,482 @@ describe("HUB-18 — Project Sync Group REST API, @mention helpers, SSE badge & 
         (r) => r.method === "POST" && r.url === "/api/workspaces/ws-hub/group/topics/topic-1/close",
       ),
     ).toBe(true);
+  });
+
+  test("7) HUB-45 — apiFetchGroupChannels & channelId query/body passthrough across group REST APIs", async () => {
+    const seen: Array<{ method: string; url: string; body?: unknown }> = [];
+    const channels: GroupChannelSummary[] = [
+      {
+        id: GLOBAL_GROUP_CHANNEL_ID,
+        scope: "global",
+        name: "项目大群",
+        description: "项目公共频道",
+        memberCount: 4,
+        latestSeq: 5,
+        activeTopicCount: 0,
+      },
+      {
+        id: "dept:bot-l1",
+        scope: "department",
+        name: "项目架构师 · 部门群",
+        description: "研发部门群",
+        leaderBotId: "bot-l1",
+        leaderName: "项目架构师",
+        memberCount: 2,
+        latestSeq: 3,
+        activeTopicCount: 1,
+      },
+    ];
+    const deptTopic: GroupDiscussionTopic = {
+      id: "topic-dept-1",
+      workspaceId: "ws-hub",
+      channelId: "dept:bot-l1",
+      title: "部门排期评审",
+      openingMessageId: "grp-dept-3",
+      openingSeq: 3,
+      initiatorType: "human",
+      initiatorId: "human",
+      initiatorName: "老板",
+      moderatorBotId: "bot-l1",
+      moderatorBotName: "项目架构师",
+      round: 1,
+      maxRounds: 1,
+      participantBotIds: ["bot-fe"],
+      participantNames: ["hub前端"],
+      respondedBotIds: [],
+      status: "open",
+      createdAt: "2026-12-26T14:50:00.000Z",
+      updatedAt: "2026-12-26T14:50:00.000Z",
+      deadlineAt: "2026-12-26T14:51:30.000Z",
+    };
+
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url =
+        typeof input === "string"
+          ? input
+          : input instanceof URL
+            ? input.toString()
+            : input.url;
+      const method = init?.method ?? "GET";
+      const body = typeof init?.body === "string" ? JSON.parse(init.body) : undefined;
+      seen.push({ method, url, body });
+
+      if (url === "/api/workspaces/ws-hub/group/channels" && method === "GET") {
+        return envelopeOk({ workspaceId: "ws-hub", channels });
+      }
+      if (
+        url === "/api/workspaces/ws-hub/group/messages?channelId=dept%3Abot-l1&sinceSeq=2&limit=20" &&
+        method === "GET"
+      ) {
+        return envelopeOk({
+          workspaceId: "ws-hub",
+          channelId: "dept:bot-l1",
+          channelName: "项目架构师 · 部门群",
+          channelScope: "department",
+          leaderBotId: "bot-l1",
+          channels,
+          latestSeq: 3,
+          messages: [sampleGroupMessage(3, { channelId: "dept:bot-l1", text: "部门同步" })],
+          members: [sampleMember("bot-l1", "项目架构师", 0)],
+          activeTopics: [deptTopic],
+        });
+      }
+      if (url === "/api/workspaces/ws-hub/group/messages" && method === "POST") {
+        return envelopeOk(
+          {
+            channelId: "dept:bot-l1",
+            channelName: "项目架构师 · 部门群",
+            message: sampleGroupMessage(4, { channelId: "dept:bot-l1", text: "仅部门可见" }),
+            latestSeq: 4,
+            wokenBotIds: ["bot-fe"],
+            wakeSkipped: [],
+          },
+          201,
+        );
+      }
+      if (url === "/api/workspaces/ws-hub/group/topics/topic-dept-1/summarize" && method === "POST") {
+        return envelopeOk({ topic: { ...deptTopic, status: "summarizing" }, triggered: true });
+      }
+      if (url === "/api/workspaces/ws-hub/group/topics/topic-dept-1/close" && method === "POST") {
+        return envelopeOk({ topic: { ...deptTopic, status: "closed" } });
+      }
+      throw new Error(`Unexpected request: ${method} ${url}`);
+    }) as typeof fetch;
+
+    const chRes = await apiFetchGroupChannels("ws-hub");
+    expect(chRes.channels).toHaveLength(2);
+    expect(chRes.channels[1]?.id).toBe("dept:bot-l1");
+
+    const listRes = await apiFetchGroupMessages("ws-hub", {
+      channelId: "dept:bot-l1",
+      sinceSeq: 2,
+      limit: 20,
+    });
+    expect(listRes.channelId).toBe("dept:bot-l1");
+    expect(listRes.channels).toHaveLength(2);
+
+    const postRes = await apiPostGroupMessage("ws-hub", {
+      channelId: "dept:bot-l1",
+      text: "仅部门可见",
+      kind: "update",
+    });
+    expect(postRes.channelId).toBe("dept:bot-l1");
+
+    const sumRes = await apiSummarizeGroupTopic("ws-hub", "topic-dept-1", "dept:bot-l1");
+    expect(sumRes.topic.status).toBe("summarizing");
+
+    const closeRes = await apiCloseGroupTopic("ws-hub", "topic-dept-1", "dept:bot-l1");
+    expect(closeRes.topic.status).toBe("closed");
+
+    expect(seen).toEqual([
+      { method: "GET", url: "/api/workspaces/ws-hub/group/channels", body: undefined },
+      {
+        method: "GET",
+        url: "/api/workspaces/ws-hub/group/messages?channelId=dept%3Abot-l1&sinceSeq=2&limit=20",
+        body: undefined,
+      },
+      {
+        method: "POST",
+        url: "/api/workspaces/ws-hub/group/messages",
+        body: { channelId: "dept:bot-l1", text: "仅部门可见", kind: "update" },
+      },
+      {
+        method: "POST",
+        url: "/api/workspaces/ws-hub/group/topics/topic-dept-1/summarize",
+        body: { channelId: "dept:bot-l1" },
+      },
+      {
+        method: "POST",
+        url: "/api/workspaces/ws-hub/group/topics/topic-dept-1/close",
+        body: { channelId: "dept:bot-l1" },
+      },
+    ]);
+  });
+
+  test("8) HUB-45 — Per-channel unread counts, channel switch clearing, cross-channel WS isolation, race guard & workspace reset", async () => {
+    let resolveSlowGlobal: ((res: Response) => void) | null = null;
+    let holdNextGlobal = false;
+
+    const channels: GroupChannelSummary[] = [
+      {
+        id: GLOBAL_GROUP_CHANNEL_ID,
+        scope: "global",
+        name: "项目大群",
+        description: "项目大群",
+        memberCount: 4,
+        latestSeq: 1,
+        activeTopicCount: 1,
+      },
+      {
+        id: "dept:bot-l1",
+        scope: "department",
+        name: "架构部 · 部门群",
+        description: "架构部",
+        leaderBotId: "bot-l1",
+        leaderName: "架构师",
+        memberCount: 2,
+        latestSeq: 2,
+        activeTopicCount: 0,
+      },
+      {
+        id: "dept:bot-l2",
+        scope: "department",
+        name: "增长部 · 部门群",
+        description: "增长部",
+        leaderBotId: "bot-l2",
+        leaderName: "增长负责人",
+        memberCount: 2,
+        latestSeq: 1,
+        activeTopicCount: 0,
+      },
+    ];
+
+    const globalTopic: GroupDiscussionTopic = {
+      id: "topic-global-1",
+      workspaceId: "ws-hub",
+      channelId: GLOBAL_GROUP_CHANNEL_ID,
+      title: "大群圆桌",
+      openingMessageId: "grp-g-1",
+      openingSeq: 1,
+      initiatorType: "human",
+      initiatorId: "human",
+      initiatorName: "老板",
+      moderatorBotId: "bot-l1",
+      round: 1,
+      maxRounds: 1,
+      participantBotIds: ["bot-l1", "bot-l2"],
+      participantNames: ["架构师", "增长负责人"],
+      respondedBotIds: [],
+      status: "open",
+      createdAt: "2026-12-26T14:50:00.000Z",
+      updatedAt: "2026-12-26T14:50:00.000Z",
+      deadlineAt: "2026-12-26T14:51:30.000Z",
+    };
+
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      const url =
+        typeof input === "string"
+          ? input
+          : input instanceof URL
+            ? input.toString()
+            : input.url;
+
+      if (url.includes("/group/messages")) {
+        const parsed = new URL(url, "http://localhost");
+        const ch = parsed.searchParams.get("channelId") ?? GLOBAL_GROUP_CHANNEL_ID;
+        if (ch === GLOBAL_GROUP_CHANNEL_ID && holdNextGlobal) {
+          holdNextGlobal = false;
+          return await new Promise<Response>((resolve) => {
+            resolveSlowGlobal = resolve;
+          });
+        }
+        if (ch === "dept:bot-l1") {
+          return envelopeOk({
+            workspaceId: "ws-hub",
+            channelId: "dept:bot-l1",
+            channels,
+            latestSeq: 2,
+            messages: [sampleGroupMessage(2, { channelId: "dept:bot-l1", text: "架构部消息 #2" })],
+            members: [sampleMember("bot-l1", "架构师", 0)],
+            activeTopics: [],
+          });
+        }
+        return envelopeOk({
+          workspaceId: "ws-hub",
+          channelId: GLOBAL_GROUP_CHANNEL_ID,
+          channels,
+          latestSeq: 1,
+          messages: [sampleGroupMessage(1, { channelId: GLOBAL_GROUP_CHANNEL_ID, text: "大群消息 #1" })],
+          members: [sampleMember("bot-l1", "架构师", 0), sampleMember("bot-l2", "增长负责人", 0)],
+          activeTopics: [globalTopic],
+        });
+      }
+      // Minimal overview stubs for workspace switch check
+      if (url.startsWith("/api/actions")) {
+        return envelopeOk({
+          workspaceId: "ws-next",
+          items: [],
+          total: 0,
+          counts: { all: 0, unread: 0, decision: 0, review: 0, notice: 0, archived: 0, starred: 0, snoozed: 0 },
+        });
+      }
+      if (url.startsWith("/api/todos")) {
+        return envelopeOk({
+          date: "2026-12-26",
+          today: [],
+          overdue: [],
+          starred: [],
+          upcoming: [],
+          completed: [],
+          counts: { open: 0, overdue: 0, completedToday: 0, total: 0 },
+        });
+      }
+      if (url.startsWith("/api/timers")) return envelopeOk({ timers: [] });
+      if (url.includes("/tables")) return envelopeOk({ workspaceId: "ws-next", tables: [] });
+      if (url.includes("/announcements")) return envelopeOk({ workspaceId: "ws-next", announcements: [] });
+      if (url.includes("/settings/quiet-hours")) {
+        return envelopeOk({
+          quietHours: { enabled: false, start: "23:00", end: "08:00", timezone: "Asia/Shanghai" },
+        });
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    }) as typeof fetch;
+
+    useDesktopStore.setState({
+      activeWorkspaceId: "ws-hub",
+      activeView: "chat",
+      activeGroupChannelId: GLOBAL_GROUP_CHANNEL_ID,
+      activeTopics: [globalTopic],
+    });
+
+    // 1. Events across global + 2 department channels accumulate independently while outside group view
+    useDesktopStore.getState().handleGlobalEvent("ws-hub", {
+      type: "group_message_created",
+      ts: "2026-12-26T14:51:00.000Z",
+      workspaceId: "ws-hub",
+      channelId: GLOBAL_GROUP_CHANNEL_ID,
+      messageId: "m-g-1",
+      seq: 1,
+      senderName: "架构师",
+      mentions: [],
+    });
+    useDesktopStore.getState().handleGlobalEvent("ws-hub", {
+      type: "group_message_created",
+      ts: "2026-12-26T14:51:01.000Z",
+      workspaceId: "ws-hub",
+      channelId: "dept:bot-l1",
+      messageId: "m-d1-1",
+      seq: 1,
+      senderName: "hub前端",
+      mentions: [],
+    });
+    useDesktopStore.getState().handleGlobalEvent("ws-hub", {
+      type: "group_message_created",
+      ts: "2026-12-26T14:51:02.000Z",
+      workspaceId: "ws-hub",
+      channelId: "dept:bot-l1",
+      messageId: "m-d1-2",
+      seq: 2,
+      senderName: "hub后端",
+      mentions: [],
+    });
+    useDesktopStore.getState().handleGlobalEvent("ws-hub", {
+      type: "group_message_created",
+      ts: "2026-12-26T14:51:03.000Z",
+      workspaceId: "ws-hub",
+      channelId: "dept:bot-l2",
+      messageId: "m-d2-1",
+      seq: 1,
+      senderName: "增长负责人",
+      mentions: [],
+    });
+
+    expect(useDesktopStore.getState().groupUnreadByChannel).toEqual({
+      global: 1,
+      "dept:bot-l1": 2,
+      "dept:bot-l2": 1,
+    });
+    expect(useDesktopStore.getState().groupUnreadCount).toBe(4);
+    expect(useDesktopStore.getState().counts.groupUnreadCount).toBe(4);
+
+    // 2. Entering group view clears ONLY the active channel ("global"), keeping department unreads
+    useDesktopStore.getState().setActiveView("group");
+    await new Promise((r) => setTimeout(r, 15));
+    expect(useDesktopStore.getState().groupUnreadByChannel).toEqual({
+      "dept:bot-l1": 2,
+      "dept:bot-l2": 1,
+    });
+    expect(useDesktopStore.getState().counts.groupUnreadCount).toBe(3);
+
+    // 3. While viewing "global", incoming message in "dept:bot-l1" increments dept badge only & preserves global messages
+    useDesktopStore.getState().handleGlobalEvent("ws-hub", {
+      type: "group_message_created",
+      ts: "2026-12-26T14:51:10.000Z",
+      workspaceId: "ws-hub",
+      channelId: "dept:bot-l1",
+      messageId: "m-d1-3",
+      seq: 3,
+      senderName: "hub前端",
+      mentions: [],
+    });
+    expect(useDesktopStore.getState().groupUnreadByChannel["dept:bot-l1"]).toBe(3);
+    expect(useDesktopStore.getState().counts.groupUnreadCount).toBe(4);
+    expect(useDesktopStore.getState().groupMessages[0]?.text).toBe("大群消息 #1");
+
+    // 4. Cross-channel group_topic_updated must NOT overwrite activeTopics of "global"
+    useDesktopStore.getState().handleGlobalEvent("ws-hub", {
+      type: "group_topic_updated",
+      ts: "2026-12-26T14:51:15.000Z",
+      workspaceId: "ws-hub",
+      channelId: "dept:bot-l1",
+      topicId: "topic-global-1",
+      status: "closed",
+      round: 9,
+    });
+    expect(useDesktopStore.getState().activeTopics[0]?.status).toBe("open");
+    expect(useDesktopStore.getState().activeTopics[0]?.round).toBe(1);
+
+    // 5. Fast channel switch race guard: slow "global" refresh must NOT clobber "dept:bot-l1"
+    holdNextGlobal = true;
+    const slowGlobalRefresh = useDesktopStore
+      .getState()
+      .refreshGroupMessages("ws-hub", GLOBAL_GROUP_CHANNEL_ID);
+    await useDesktopStore.getState().setActiveGroupChannel("ws-hub", "dept:bot-l1");
+
+    expect(useDesktopStore.getState().activeGroupChannelId).toBe("dept:bot-l1");
+    expect(useDesktopStore.getState().groupUnreadByChannel).toEqual({ "dept:bot-l2": 1 });
+    expect(useDesktopStore.getState().counts.groupUnreadCount).toBe(1);
+    expect(useDesktopStore.getState().groupMessages[0]?.text).toBe("架构部消息 #2");
+
+    resolveSlowGlobal!(
+      envelopeOk({
+        workspaceId: "ws-hub",
+        channelId: GLOBAL_GROUP_CHANNEL_ID,
+        channels,
+        latestSeq: 99,
+        messages: [sampleGroupMessage(99, { text: "迟到的大群旧响应" })],
+        members: [],
+      }),
+    );
+    await slowGlobalRefresh;
+    expect(useDesktopStore.getState().activeGroupChannelId).toBe("dept:bot-l1");
+    expect(useDesktopStore.getState().groupMessages[0]?.text).toBe("架构部消息 #2");
+
+    // 6. Workspace switch resets activeGroupChannelId to "global" and clears per-channel unreads
+    await useDesktopStore.getState().refreshWorkspaceOverview("ws-next");
+    expect(useDesktopStore.getState().activeGroupChannelId).toBe(GLOBAL_GROUP_CHANNEL_ID);
+    expect(useDesktopStore.getState().groupUnreadByChannel).toEqual({});
+    expect(useDesktopStore.getState().groupUnreadCount).toBe(0);
+    expect(useDesktopStore.getState().counts.groupUnreadCount).toBe(0);
+  });
+
+  test("9) HUB-45 — Fallback channel derivation, department @ candidate isolation & tablist SSR render", () => {
+    const mkBot = (
+      id: string,
+      name: string,
+      tier: BotConfig["tier"],
+      reportsTo?: string,
+    ): BotConfig => ({
+      id,
+      name,
+      description: "",
+      tier,
+      reportsTo,
+      framework: "antigravity",
+      frameworkConfig: {},
+      avatarSeed: 10,
+      avatarShape: "circle",
+      status: "running",
+      channels: [],
+      projects: [],
+      messages: [],
+    });
+
+    const bots: BotConfig[] = [
+      mkBot("l1-eng", "项目架构师", "leader"),
+      mkBot("l2-fe", "前端组长", "lead", "l1-eng"),
+      mkBot("l3-fe", "hub前端", "worker", "l2-fe"),
+      mkBot("l1-ops", "运维负责人", "leader"),
+      mkBot("l3-ops", "运维专员", "worker", "l1-ops"),
+      mkBot("l3-free", "未分配员工", "worker"),
+    ];
+
+    expect(resolveBotDepartmentLeaderId(bots, "l3-fe")).toBe("l1-eng");
+    expect(resolveBotDepartmentLeaderId(bots, "l3-ops")).toBe("l1-ops");
+    expect(resolveBotDepartmentLeaderId(bots, "l3-free")).toBeNull();
+
+    const fallbackChannels = deriveGroupChannels([], bots, 7);
+    expect(fallbackChannels.map((c) => ({ id: c.id, count: c.memberCount }))).toEqual([
+      { id: "global", count: 6 },
+      { id: "dept:l1-eng", count: 3 },
+      { id: "dept:l1-ops", count: 2 },
+    ]);
+
+    const engDeptChannel = fallbackChannels[1]!;
+    const scopedEngBots = getChannelScopedBots(engDeptChannel, bots, []);
+    expect(scopedEngBots.map((b) => b.id)).toEqual(["l1-eng", "l2-fe", "l3-fe"]);
+    expect(scopedEngBots.some((b) => b.id === "l3-ops" || b.id === "l3-free")).toBe(false);
+
+    // SSR smoke check for two-tier channel switcher bar + unread badge
+    useDesktopStore.setState({
+      activeWorkspaceId: "ws-hub",
+      activeView: "group",
+      activeGroupChannelId: GLOBAL_GROUP_CHANNEL_ID,
+      groupChannels: fallbackChannels,
+      groupUnreadByChannel: { "dept:l1-eng": 3 },
+      groupUnreadCount: 3,
+    });
+    const html = renderToStaticMarkup(
+      createElement(ProjectGroupView, {
+        workspaceId: "ws-hub",
+        workspaceName: "默认项目",
+        bots,
+      }),
+    );
+    expect(html).toContain('role="tablist"');
+    expect(html).toContain("项目大群");
+    expect(html).toContain("项目架构师 部门群");
+    expect(html).toContain("运维负责人 部门群");
+    expect(html).toContain(">3<");
   });
 });

@@ -20,6 +20,8 @@ import {
   apiDeleteTodo,
   apiDeleteWorkspaceAnnouncement,
   apiFetchActions,
+  apiFetchGroupChannels,
+  apiFetchGroupMessages,
   apiFetchProjectTableRows,
   apiFetchProjectTables,
   apiFetchQuietHours,
@@ -31,6 +33,7 @@ import {
   apiGetAction,
   apiGetProjectTableRow,
   apiPatchProjectTableRow,
+  apiPostGroupMessage,
   apiPutProjectTable,
   apiPutWorkspaceAnnouncement,
   apiReplyAction,
@@ -973,5 +976,105 @@ describe("Desktop control-plane REST API client", () => {
       { name: "需求研发表", ownerLeaderBotId: "bot-l1" },
       { name: "需求研发表", ownerLeaderBotId: null },
     ]);
+  });
+
+  test("7) HUB-45: apiFetchGroupChannels & group messages channelId query/body contract", async () => {
+    const calls: Array<{ method: string; url: string; body?: unknown }> = [];
+
+    mockFetch((url, init) => {
+      const method = init?.method ?? "GET";
+      const body = typeof init?.body === "string" ? JSON.parse(init.body) : undefined;
+      calls.push({ method, url, body });
+
+      if (url === "/api/workspaces/ws-hub/group/channels" && method === "GET") {
+        return envelopeOk({
+          workspaceId: "ws-hub",
+          channels: [
+            {
+              id: "global",
+              scope: "global",
+              name: "项目大群",
+              description: "项目大群",
+              memberCount: 3,
+              latestSeq: 2,
+              activeTopicCount: 0,
+            },
+            {
+              id: "dept:bot-l1",
+              scope: "department",
+              name: "项目架构师 · 部门群",
+              description: "部门内部群",
+              leaderBotId: "bot-l1",
+              leaderName: "项目架构师",
+              memberCount: 2,
+              latestSeq: 1,
+              activeTopicCount: 0,
+            },
+          ],
+        });
+      }
+
+      if (
+        url === "/api/workspaces/ws-hub/group/messages?channelId=dept%3Abot-l1&limit=50" &&
+        method === "GET"
+      ) {
+        return envelopeOk({
+          workspaceId: "ws-hub",
+          channelId: "dept:bot-l1",
+          channelName: "项目架构师 · 部门群",
+          channelScope: "department",
+          leaderBotId: "bot-l1",
+          latestSeq: 1,
+          messages: [],
+          members: [],
+        });
+      }
+
+      if (url === "/api/workspaces/ws-hub/group/messages" && method === "POST") {
+        return envelopeOk(
+          {
+            channelId: "dept:bot-l1",
+            channelName: "项目架构师 · 部门群",
+            message: {
+              id: "grp-1",
+              seq: 1,
+              workspaceId: "ws-hub",
+              channelId: "dept:bot-l1",
+              senderType: "human",
+              senderId: "human",
+              senderName: "老板",
+              kind: "update",
+              text: "部门进度",
+              mentions: [],
+              mentionNames: [],
+              hopCount: 1,
+              ts: "2026-12-26T14:55:00.000Z",
+            },
+            latestSeq: 1,
+            wokenBotIds: [],
+            wakeSkipped: [],
+          },
+          201,
+        );
+      }
+
+      throw new Error(`Unexpected request: ${method} ${url}`);
+    });
+
+    const ch = await apiFetchGroupChannels("ws-hub");
+    expect(ch.channels.map((c) => c.id)).toEqual(["global", "dept:bot-l1"]);
+
+    const msgs = await apiFetchGroupMessages("ws-hub", {
+      channelId: "dept:bot-l1",
+      limit: 50,
+    });
+    expect(msgs.channelScope).toBe("department");
+
+    const posted = await apiPostGroupMessage("ws-hub", {
+      channelId: "dept:bot-l1",
+      text: "部门进度",
+    });
+    expect(posted.channelId).toBe("dept:bot-l1");
+    expect(calls[2]?.body).toEqual({ channelId: "dept:bot-l1", text: "部门进度" });
   });
 });

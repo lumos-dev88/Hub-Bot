@@ -571,7 +571,32 @@ export interface CommentProjectTableRowResult {
   comment: ProjectRowComment;
 }
 
-// ── Workspace Project Sync Group (`/api/workspaces/:wsId/group/messages`) ───
+// ── Workspace Project Sync Group (`/api/workspaces/:wsId/group/*`) ──────────
+
+export const GLOBAL_GROUP_CHANNEL_ID = "global" as const;
+export type GroupChannelScope = "global" | "department";
+
+export interface GroupChannelSummary {
+  id: string; // "global" | "dept:<leaderBotId>"
+  scope: GroupChannelScope;
+  name: string; // "项目大群" | "<L1名称> · 部门群"
+  description: string;
+  leaderBotId?: string;
+  leaderName?: string;
+  memberCount: number;
+  latestSeq: number;
+  activeTopicCount: number;
+}
+
+export interface ListGroupChannelsResult {
+  workspaceId: string;
+  channels: GroupChannelSummary[];
+}
+
+export function normalizeGroupChannelId(channelId?: string | null): string {
+  const trimmed = channelId?.trim();
+  return trimmed ? trimmed : GLOBAL_GROUP_CHANNEL_ID;
+}
 
 export type GroupMessageSenderType = "human" | "bot" | "system";
 export type GroupMessageKind = "update" | "decision" | "question" | "notice" | "discussion";
@@ -586,6 +611,7 @@ export interface GroupMessageRecord {
   id: string;
   seq: number;
   workspaceId: string;
+  channelId?: string;
   senderType: GroupMessageSenderType;
   senderId: string;
   senderName: string;
@@ -606,6 +632,7 @@ export interface GroupMessageRecord {
 export interface GroupDiscussionTopic {
   id: string;
   workspaceId: string;
+  channelId?: string;
   title: string;
   openingMessageId: string;
   openingSeq: number;
@@ -640,6 +667,11 @@ export interface GroupBotCursorStatus {
 
 export interface ListGroupMessagesResult {
   workspaceId: string;
+  channelId?: string;
+  channelName?: string;
+  channelScope?: GroupChannelScope;
+  leaderBotId?: string;
+  channels?: GroupChannelSummary[];
   latestSeq: number;
   messages: GroupMessageRecord[];
   members: GroupBotCursorStatus[];
@@ -647,6 +679,7 @@ export interface ListGroupMessagesResult {
 }
 
 export interface PostGroupMessageInput {
+  channelId?: string;
   text: string;
   kind?: GroupMessageKind;
   mentions?: string[];
@@ -659,6 +692,8 @@ export interface PostGroupMessageInput {
 }
 
 export interface PostGroupMessageResult {
+  channelId?: string;
+  channelName?: string;
   message: GroupMessageRecord;
   latestSeq: number;
   wokenBotIds: string[];
@@ -866,6 +901,7 @@ export type HubGlobalEvent =
       type: "group_message_created";
       ts: string;
       workspaceId: string;
+      channelId?: string;
       messageId: string;
       seq: number;
       senderName: string;
@@ -875,6 +911,7 @@ export type HubGlobalEvent =
       type: "group_topic_updated";
       ts: string;
       workspaceId: string;
+      channelId?: string;
       topicId: string;
       status: GroupDiscussionStatus;
       round: number;
@@ -1410,11 +1447,25 @@ export async function apiDeleteProjectTableRow(
 
 // ── Workspace Project Sync Group REST API ───────────────────────────────────
 
+export async function apiFetchGroupChannels(
+  workspaceId: string,
+): Promise<ListGroupChannelsResult> {
+  const res = await fetch(
+    apiUrl(`/workspaces/${encodeURIComponent(workspaceId)}/group/channels`),
+    {
+      credentials: credentialsMode(),
+      headers: authHeaders(),
+    },
+  );
+  return unwrapApiResponse<ListGroupChannelsResult>(res);
+}
+
 export async function apiFetchGroupMessages(
   workspaceId: string,
-  opts?: { sinceSeq?: number; limit?: number },
+  opts?: { channelId?: string; sinceSeq?: number; limit?: number },
 ): Promise<ListGroupMessagesResult> {
   const qs = buildQuery({
+    channelId: opts?.channelId,
     sinceSeq: opts?.sinceSeq,
     limit: opts?.limit,
   });
@@ -1447,7 +1498,9 @@ export async function apiPostGroupMessage(
 export async function apiSummarizeGroupTopic(
   workspaceId: string,
   topicId: string,
+  channelId?: string,
 ): Promise<SummarizeGroupTopicResult> {
+  const trimmedChannelId = channelId?.trim();
   const res = await fetch(
     apiUrl(
       `/workspaces/${encodeURIComponent(workspaceId)}/group/topics/${encodeURIComponent(topicId)}/summarize`,
@@ -1455,7 +1508,10 @@ export async function apiSummarizeGroupTopic(
     {
       method: "POST",
       credentials: credentialsMode(),
-      headers: authHeaders(),
+      headers: trimmedChannelId
+        ? authHeaders({ "Content-Type": "application/json" })
+        : authHeaders(),
+      ...(trimmedChannelId ? { body: JSON.stringify({ channelId: trimmedChannelId }) } : {}),
     },
   );
   return unwrapApiResponse<SummarizeGroupTopicResult>(res);
@@ -1464,7 +1520,9 @@ export async function apiSummarizeGroupTopic(
 export async function apiCloseGroupTopic(
   workspaceId: string,
   topicId: string,
+  channelId?: string,
 ): Promise<CloseGroupTopicResult> {
+  const trimmedChannelId = channelId?.trim();
   const res = await fetch(
     apiUrl(
       `/workspaces/${encodeURIComponent(workspaceId)}/group/topics/${encodeURIComponent(topicId)}/close`,
@@ -1472,7 +1530,10 @@ export async function apiCloseGroupTopic(
     {
       method: "POST",
       credentials: credentialsMode(),
-      headers: authHeaders(),
+      headers: trimmedChannelId
+        ? authHeaders({ "Content-Type": "application/json" })
+        : authHeaders(),
+      ...(trimmedChannelId ? { body: JSON.stringify({ channelId: trimmedChannelId }) } : {}),
     },
   );
   return unwrapApiResponse<CloseGroupTopicResult>(res);

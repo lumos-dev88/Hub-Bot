@@ -18,6 +18,7 @@ import {
   Users,
 } from "lucide-react";
 import { Avatar } from "@/icons";
+import { Badge } from "@/components/ui/badge";
 import type { BotConfig, BotRoleTier } from "@/features/bots/catalog";
 import { MessageSpeakControl } from "@/features/native-chat/MessageSpeakControl";
 import { globalTtsPlayer } from "@/features/native-chat/useTtsPlayer";
@@ -34,6 +35,11 @@ import {
   type GroupMessageKind,
   type GroupMessageRecord,
 } from "./api";
+import {
+  deriveGroupChannels,
+  getChannelScopedBots,
+  resolveActiveGroupChannel,
+} from "./group-channels";
 import { useDesktopStore } from "./useDesktopStore";
 
 export interface ProjectGroupViewProps {
@@ -92,11 +98,12 @@ function formatGroupTime(iso: string): string {
 }
 
 /**
- * HUB-18 / HUB-20 `# 项目同步群` — Apple `suzhe-ui` Light-First Workspace Sync Group View.
- *   - 48px frosted top bar + compact Listener Sync Strip (click pill to insert `@BotName `)
- *   - Active roundtable discussion progress strip (`#F5F5F7`, shown strictly when open/summarizing)
+ * HUB-18 / HUB-20 / HUB-45 `# 项目群聊` — Apple `suzhe-ui` Light-First Two-Tier Group View.
+ *   - 48px frosted top bar + compact Listener Sync Strip (scoped to active channel)
+ *   - Compact Apple two-tier channel switcher bar (`# 项目大群` + L1 `# <名称> · 部门群`) with member counts & per-channel unread badges
+ *   - Active roundtable discussion progress strip (`#F5F5F7`, shown strictly when open/summarizing in active channel)
  *   - Clean timeline with tier badges, kind pills (`讨论`), `#seq`, `@全员` `#0071E3` highlights, and clickable `blackboardRefs`
- *   - Bottom composer with kind switcher (`讨论`), `@` frosted popover pinning `@全员`, live wake preview, and `hubLocked` guard
+ *   - Bottom composer with kind switcher (`讨论`), channel-scoped `@` frosted popover pinning `@全员`, live wake preview, and `hubLocked` guard
  */
 export function ProjectGroupView({
   workspaceId,
@@ -107,18 +114,34 @@ export function ProjectGroupView({
   onNavigateToBot,
   onOpenTtsSettings,
 }: ProjectGroupViewProps) {
+  const activeGroupChannelId = useDesktopStore((s) => s.activeGroupChannelId);
+  const groupChannels = useDesktopStore((s) => s.groupChannels);
+  const groupUnreadByChannel = useDesktopStore((s) => s.groupUnreadByChannel);
   const groupMessages = useDesktopStore((s) => s.groupMessages);
   const groupLatestSeq = useDesktopStore((s) => s.groupLatestSeq);
   const groupMembers = useDesktopStore((s) => s.groupMembers);
   const activeTopics = useDesktopStore((s) => s.activeTopics);
   const loadingGroup = useDesktopStore((s) => s.loadingGroup);
+  const setActiveGroupChannel = useDesktopStore((s) => s.setActiveGroupChannel);
   const refreshGroupMessages = useDesktopStore((s) => s.refreshGroupMessages);
   const postGroupMessage = useDesktopStore((s) => s.postGroupMessage);
   const summarizeGroupTopic = useDesktopStore((s) => s.summarizeGroupTopic);
   const closeGroupTopic = useDesktopStore((s) => s.closeGroupTopic);
 
-  const [draftState, setDraftState] = useState<{ wsId: string; text: string }>({
-    wsId: workspaceId,
+  const channels = useMemo(
+    () => deriveGroupChannels(groupChannels, bots, groupLatestSeq),
+    [groupChannels, bots, groupLatestSeq],
+  );
+
+  const activeChannel = useMemo(
+    () => resolveActiveGroupChannel(channels, activeGroupChannelId),
+    [channels, activeGroupChannelId],
+  );
+  const isDepartmentChannel = activeChannel.scope === "department";
+
+  const draftScopeKey = `${workspaceId}:${activeChannel.id}`;
+  const [draftState, setDraftState] = useState<{ scopeKey: string; text: string }>({
+    scopeKey: draftScopeKey,
     text: "",
   });
   const [kind, setKind] = useState<GroupMessageKind>("update");
@@ -134,19 +157,24 @@ export function ProjectGroupView({
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
 
-  const draft = draftState.wsId === workspaceId ? draftState.text : "";
+  const draft = draftState.scopeKey === draftScopeKey ? draftState.text : "";
 
   const botById = useMemo(() => new Map(bots.map((b) => [b.id, b])), [bots]);
 
-  const enabledBots = useMemo(
-    () => bots.filter((b) => b.enabled !== false && b.status !== "paused"),
-    [bots],
+  const channelBots = useMemo(
+    () => getChannelScopedBots(activeChannel, bots, groupMembers),
+    [activeChannel, bots, groupMembers],
   );
 
-  // Merge backend cursor statuses with local workspace bots so listener strip stays visible even before first message
+  const enabledBots = useMemo(
+    () => channelBots.filter((b) => b.enabled !== false && b.status !== "paused"),
+    [channelBots],
+  );
+
+  // Merge backend cursor statuses with channel-scoped workspace bots so listener strip stays visible even before first message
   const listenerStatuses = useMemo<GroupBotCursorStatus[]>(() => {
     if (groupMembers.length > 0) return groupMembers;
-    return bots.map((b) => ({
+    return channelBots.map((b) => ({
       botId: b.id,
       botName: b.name,
       tier: b.tier,
@@ -155,7 +183,7 @@ export function ProjectGroupView({
       unreadCount: 0,
       synced: true,
     }));
-  }, [groupMembers, bots, groupLatestSeq]);
+  }, [groupMembers, channelBots, groupLatestSeq]);
 
   // Only show live discussion strip when there is an open or summarizing topic (zero placeholder when idle)
   const liveTopics = useMemo(
@@ -171,14 +199,14 @@ export function ProjectGroupView({
     el.style.height = `${Math.min(160, Math.max(40, el.scrollHeight))}px`;
   }, [draft]);
 
-  // Stop global TTS playback when switching workspaces or leaving the sync group view
+  // Stop global TTS playback when switching workspaces, channels, or leaving the group view
   useEffect(() => {
     return () => {
       globalTtsPlayer.stop();
     };
-  }, [workspaceId]);
+  }, [workspaceId, activeChannel.id]);
 
-  // Keep scrolled to latest message when new messages arrive or workspace changes
+  // Keep scrolled to latest message when new messages arrive or channel/workspace changes
   useEffect(() => {
     const el = scrollRef.current;
     if (!el) return;
@@ -186,7 +214,7 @@ export function ProjectGroupView({
       el.scrollTop = el.scrollHeight;
     });
     return () => cancelAnimationFrame(raf);
-  }, [workspaceId, groupMessages.length]);
+  }, [workspaceId, activeChannel.id, groupMessages.length]);
 
   const mentionTrigger = useMemo(
     () => detectGroupMentionTrigger(draft, cursorPos),
@@ -224,7 +252,16 @@ export function ProjectGroupView({
   );
 
   function setDraftText(nextText: string) {
-    setDraftState({ wsId: workspaceId, text: nextText });
+    setDraftState({ scopeKey: draftScopeKey, text: nextText });
+  }
+
+  function handleSelectChannel(channelId: string) {
+    if (channelId === activeChannel.id) return;
+    setSubmitError(null);
+    setTopicActionError(null);
+    setCursorPos(0);
+    setMenuIdx(0);
+    void setActiveGroupChannel(workspaceId, channelId);
   }
 
   function insertBotMention(botName: string) {
@@ -300,6 +337,7 @@ export function ProjectGroupView({
     setSubmitError(null);
     try {
       await postGroupMessage(workspaceId, {
+        channelId: activeChannel.id,
         text: trimmed,
         kind,
         ...(!draftHasMentionAll && resolvedMentions.length > 0
@@ -321,7 +359,7 @@ export function ProjectGroupView({
     setTopicActionError(null);
     setTopicActionBusy((prev) => ({ ...prev, [topic.id]: "summarize" }));
     try {
-      await summarizeGroupTopic(workspaceId, topic.id);
+      await summarizeGroupTopic(workspaceId, topic.id, activeChannel.id);
     } catch (err) {
       setTopicActionError(
         err instanceof Error && err.message ? err.message : "触发主持人总结失败",
@@ -340,7 +378,7 @@ export function ProjectGroupView({
     setTopicActionError(null);
     setTopicActionBusy((prev) => ({ ...prev, [topic.id]: "close" }));
     try {
-      await closeGroupTopic(workspaceId, topic.id);
+      await closeGroupTopic(workspaceId, topic.id, activeChannel.id);
     } catch (err) {
       setTopicActionError(err instanceof Error && err.message ? err.message : "结束讨论失败");
     } finally {
@@ -389,11 +427,13 @@ export function ProjectGroupView({
         <div className="flex shrink-0 items-baseline gap-2">
           <span className="inline-flex items-center gap-1 text-[15px] font-semibold text-[#1D1D1F]">
             <Hash className="size-4 text-[#0071E3]" />
-            <span>项目同步群</span>
+            <span>{activeChannel.name}</span>
           </span>
           <span className="text-[13px] text-[#6E6E73]">{workspaceName}</span>
           <span className="hidden text-[11.5px] text-[#86868B] lg:inline">
-            · 默认闭麦省 Token · @点名开麦
+            {isDepartmentChannel
+              ? "· 本部门协作 · 跨部门只读零噪音"
+              : "· 默认闭麦省 Token · @点名开麦"}
           </span>
         </div>
 
@@ -401,7 +441,7 @@ export function ProjectGroupView({
 
         {/* Listener Cursor Sync Strip */}
         <div
-          aria-label="成员同步状态"
+          aria-label={isDepartmentChannel ? "部门成员同步状态" : "成员同步状态"}
           className="flex min-w-0 items-center gap-1.5 overflow-x-auto py-1"
         >
           {listenerStatuses.map((member) => {
@@ -436,13 +476,64 @@ export function ProjectGroupView({
           type="button"
           disabled={loadingGroup}
           aria-label="刷新群消息"
-          title="刷新群消息与游标状态"
-          onClick={() => void refreshGroupMessages(workspaceId)}
+          title="刷新当前频道消息与游标状态"
+          onClick={() => void refreshGroupMessages(workspaceId, activeChannel.id)}
           className="grid size-7 shrink-0 place-items-center rounded-full text-[#6E6E73] transition-colors hover:bg-[#F5F5F7] hover:text-[#1D1D1F] disabled:opacity-45"
         >
           <RefreshCw className={`size-3.5 ${loadingGroup ? "animate-spin" : ""}`} />
         </button>
       </header>
+
+      {/* HUB-45 Two-Tier Channel Switcher Bar (`# 项目大群` + L1 `# 部门群`) */}
+      <div className="shrink-0 border-b border-[#E8E8ED] bg-[#F5F5F7]/70 px-6 py-2">
+        <div
+          role="tablist"
+          aria-label="群聊频道切换"
+          className="flex items-center gap-1.5 overflow-x-auto"
+        >
+          {channels.map((channel) => {
+            const selected = channel.id === activeChannel.id;
+            const unread = groupUnreadByChannel[channel.id] ?? 0;
+            const label =
+              channel.scope === "global"
+                ? "项目大群"
+                : channel.leaderName
+                  ? `${channel.leaderName} 部门群`
+                  : channel.name;
+
+            return (
+              <button
+                key={channel.id}
+                type="button"
+                role="tab"
+                aria-selected={selected}
+                onClick={() => handleSelectChannel(channel.id)}
+                title={channel.description}
+                className={`inline-flex h-8 shrink-0 items-center gap-1.5 rounded-full px-3 text-[12.5px] transition-all ${
+                  selected
+                    ? "bg-white font-semibold text-[#1D1D1F] shadow-[var(--sh-card)]"
+                    : "font-medium text-[#6E6E73] hover:bg-black/[.04] hover:text-[#1D1D1F]"
+                }`}
+              >
+                <Hash
+                  className={`size-3.5 shrink-0 ${
+                    selected ? "text-[#0071E3]" : "text-[#86868B]"
+                  }`}
+                />
+                <span className="max-w-[168px] truncate">{label}</span>
+                <span className="tabular-nums text-[11px] font-normal text-[#86868B]">
+                  {channel.memberCount}
+                </span>
+                {unread > 0 && (
+                  <Badge variant="info" className="tabular-nums px-1.5 py-0.5 text-[10px]">
+                    {unread}
+                  </Badge>
+                )}
+              </button>
+            );
+          })}
+        </div>
+      </div>
 
       {/* Active Roundtable Discussion Progress Strip (zero DOM when idle) */}
       {liveTopics.length > 0 && (
@@ -543,18 +634,34 @@ export function ProjectGroupView({
                 <Hash className="size-5" />
               </div>
               <p className="mt-3 text-[16px] font-semibold text-[#1D1D1F]">
-                # {workspaceName} · 项目同步群
+                # {workspaceName} · {activeChannel.name}
               </p>
               <p className="mx-auto mt-1.5 max-w-md text-[13px] leading-relaxed text-[#6E6E73]">
-                普通发言默认全员闭麦零 Token 消耗，所有成员下次被唤醒时自动按游标增量同频；输入{" "}
-                <span className="rounded bg-[#EEF5FE] px-1.5 py-0.5 font-mono text-[12px] text-[#0066CC]">
-                  @Bot名
-                </span>{" "}
-                点名开麦，或切至「讨论」并{" "}
-                <span className="rounded-full bg-[#0071E3] px-2 py-0.5 text-[11.5px] font-medium text-white">
-                  @全员
-                </span>{" "}
-                开启有限轮次圆桌讨论。
+                {isDepartmentChannel ? (
+                  <>
+                    仅 {activeChannel.leaderName ?? "本部门"} 及其汇报树成员可在此频道发帖与被{" "}
+                    <span className="rounded bg-[#EEF5FE] px-1.5 py-0.5 font-mono text-[12px] text-[#0066CC]">
+                      @点名
+                    </span>{" "}
+                    唤醒（跨部门只读零噪音）；切至「讨论」并{" "}
+                    <span className="rounded-full bg-[#0071E3] px-2 py-0.5 text-[11.5px] font-medium text-white">
+                      @全员
+                    </span>{" "}
+                    仅在本部门内开启有限轮次圆桌。
+                  </>
+                ) : (
+                  <>
+                    承载项目级里程碑、上线通告与跨部门圆桌，普通发言默认全员闭麦零 Token 消耗；输入{" "}
+                    <span className="rounded bg-[#EEF5FE] px-1.5 py-0.5 font-mono text-[12px] text-[#0066CC]">
+                      @Bot名
+                    </span>{" "}
+                    点名开麦，或切至「讨论」并{" "}
+                    <span className="rounded-full bg-[#0071E3] px-2 py-0.5 text-[11.5px] font-medium text-white">
+                      @全员
+                    </span>{" "}
+                    开启有限轮次圆桌讨论。
+                  </>
+                )}
               </p>
               {enabledBots.length > 0 && !hubLocked && (
                 <div className="mt-5 flex flex-wrap items-center justify-center gap-2">
@@ -713,11 +820,13 @@ export function ProjectGroupView({
           {mentionCandidates.length > 0 && !hubLocked && (
             <div
               role="listbox"
-              aria-label="点名项目成员"
+              aria-label={isDepartmentChannel ? "点名本部门成员" : "点名项目成员"}
               className="absolute bottom-full left-0 z-30 mb-2 w-80 max-w-full overflow-hidden rounded-[12px] border border-[#E8E8ED] bg-white/95 p-1.5 shadow-[var(--sh-popover)] backdrop-blur-xl"
             >
               <div className="px-2 py-1 text-[10.5px] font-medium text-[#86868B]">
-                点名开麦（↑↓ 选择 · Enter / Tab 确认）
+                {isDepartmentChannel
+                  ? "点名本部门成员（↑↓ 选择 · Enter / Tab 确认）"
+                  : "点名开麦（↑↓ 选择 · Enter / Tab 确认）"}
               </div>
               {mentionCandidates.map((candidate, idx) =>
                 candidate.kind === "all" ? (
@@ -741,7 +850,9 @@ export function ProjectGroupView({
                     </span>
                     <span className="shrink-0 font-semibold">@全员</span>
                     <span className="ml-auto truncate text-[11px] tabular-nums text-[#86868B]">
-                      全员广播 · 唤醒全部已启用成员 ({enabledBots.length})
+                      {isDepartmentChannel
+                        ? `本部门广播 · 仅唤醒本部门成员 (${enabledBots.length})`
+                        : `大群广播 · 唤醒项目已启用成员 (${enabledBots.length})`}
                     </span>
                   </button>
                 ) : (
@@ -817,7 +928,11 @@ export function ProjectGroupView({
                   type="button"
                   disabled={hubLocked || sending || enabledBots.length === 0}
                   onClick={triggerAtPopover}
-                  title="点名同项目成员或 @全员 开麦发言"
+                  title={
+                    isDepartmentChannel
+                      ? "点名本部门成员或 @全员 开麦发言"
+                      : "点名同项目成员或 @全员 开麦发言"
+                  }
                   className="ml-1 inline-flex h-6 items-center gap-1 rounded-full px-2 text-[11.5px] font-medium text-[#0066CC] transition-colors hover:bg-black/[.05] disabled:opacity-40"
                 >
                   <AtSign className="size-3" />
@@ -848,8 +963,10 @@ export function ProjectGroupView({
                 hubLocked
                   ? "Hub 已锁定，暂不可发言…"
                   : kind === "discussion"
-                    ? `输入圆桌议题并 @全员 或 @成员表态（Enter 发送，Shift+Enter 换行）…`
-                    : `在 #${workspaceName} 同步群发言，输入 @ 点名成员开麦（Enter 发送，Shift+Enter 换行）…`
+                    ? `输入${isDepartmentChannel ? "部门" : "项目"}圆桌议题并 @全员 或 @成员表态（Enter 发送，Shift+Enter 换行）…`
+                    : isDepartmentChannel
+                      ? `在 #${activeChannel.name} 发言，输入 @ 仅点名本部门成员（Enter 发送，Shift+Enter 换行）…`
+                      : `在 #${workspaceName} 项目大群发言，输入 @ 点名成员开麦（Enter 发送，Shift+Enter 换行）…`
               }
               className="block max-h-[160px] w-full resize-none bg-transparent text-[14px] leading-[1.55] text-[#1D1D1F] placeholder:text-[#86868B] focus:outline-none"
             />
@@ -862,11 +979,15 @@ export function ProjectGroupView({
               <div className="min-w-0 truncate text-[11.5px]">
                 {kind === "discussion" ? (
                   <span className="font-medium text-[#0066CC]">
-                    圆桌讨论 · 默认 1 轮表态，全员说完后自动唤醒架构师总结
+                    {isDepartmentChannel
+                      ? `部门圆桌 · 仅本部门参与，说完后由 ${activeChannel.leaderName ?? "部门负责人"} 总结`
+                      : "项目圆桌 · 默认 1 轮表态，全员说完后自动唤醒主持人总结"}
                   </span>
                 ) : draftHasMentionAll ? (
                   <span className="font-medium text-[#0071E3] tabular-nums">
-                    将广播唤醒全员（{enabledBots.length} 位已启用成员）
+                    {isDepartmentChannel
+                      ? `将仅广播唤醒本部门成员（${enabledBots.length} 位已启用）`
+                      : `将广播唤醒全员（${enabledBots.length} 位已启用成员）`}
                   </span>
                 ) : resolvedMentions.length > 0 ? (
                   <span className="font-medium text-[#0066CC]">
@@ -874,7 +995,9 @@ export function ProjectGroupView({
                   </span>
                 ) : (
                   <span className="text-[#86868B]">
-                    全员静默倾听 · 下次唤醒自动增量同频
+                    {isDepartmentChannel
+                      ? "本部门静默倾听 · 下次唤醒自动增量同频（跨部门零打扰）"
+                      : "全员静默倾听 · 下次唤醒自动增量同频"}
                   </span>
                 )}
               </div>

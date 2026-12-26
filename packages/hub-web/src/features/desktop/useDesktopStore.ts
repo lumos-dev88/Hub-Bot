@@ -10,9 +10,11 @@
  */
 
 import { create } from "zustand";
+import { HubApiClientError } from "@/lib/auth-api";
 import { useMcpStore } from "@/features/mcp/useMcpStore";
 import { useNodesStore } from "@/features/nodes/useNodesStore";
 import {
+  GLOBAL_GROUP_CHANNEL_ID,
   apiAddProjectTableRowComment,
   apiCloseGroupTopic,
   apiCreateProjectTableRow,
@@ -23,6 +25,7 @@ import {
   apiDeleteProjectTableRow,
   apiDeleteTodo,
   apiFetchActions,
+  apiFetchGroupChannels,
   apiFetchGroupMessages,
   apiFetchProjectTableRows,
   apiFetchProjectTables,
@@ -43,6 +46,7 @@ import {
   apiUpdateTimer,
   apiUpdateTodo,
   connectGlobalEvents,
+  normalizeGroupChannelId,
   type ActionItemRecord,
   type ActionQueueCounts,
   type CloseGroupTopicResult,
@@ -54,6 +58,7 @@ import {
   type GlobalEventsConnectionState,
   type GlobalEventsHandle,
   type GroupBotCursorStatus,
+  type GroupChannelSummary,
   type GroupDiscussionTopic,
   type GroupMessageRecord,
   type HubGlobalEvent,
@@ -119,11 +124,14 @@ export interface DesktopDataSlice {
 
   counts: DesktopSidebarCounts;
 
-  // Project Sync Group (`# 项目同步群` · HUB-18 / HUB-20)
+  // Project Sync Group (`# 项目大群` + L1 `# 部门群` · HUB-18 / HUB-20 / HUB-45)
+  activeGroupChannelId: string;
+  groupChannels: GroupChannelSummary[];
   groupMessages: GroupMessageRecord[];
   groupLatestSeq: number;
   groupMembers: GroupBotCursorStatus[];
   activeTopics: GroupDiscussionTopic[];
+  groupUnreadByChannel: Record<string, number>;
   groupUnreadCount: number;
 
   // Screen 02 / 02b — Actions
@@ -228,8 +236,10 @@ export interface DesktopStore extends DesktopDataSlice {
   ) => Promise<ProjectTableSchema>;
   deleteTable: (workspaceId: string, tableId: string) => Promise<void>;
 
-  // Project Sync Group (HUB-18 / HUB-20)
-  refreshGroupMessages: (workspaceId: string) => Promise<void>;
+  // Project Sync Group (HUB-18 / HUB-20 / HUB-45)
+  setActiveGroupChannel: (workspaceId: string, channelId: string) => Promise<void>;
+  refreshGroupChannels: (workspaceId: string) => Promise<void>;
+  refreshGroupMessages: (workspaceId: string, channelId?: string) => Promise<void>;
   postGroupMessage: (
     workspaceId: string,
     input: PostGroupMessageInput,
@@ -237,10 +247,12 @@ export interface DesktopStore extends DesktopDataSlice {
   summarizeGroupTopic: (
     workspaceId: string,
     topicId: string,
+    channelId?: string,
   ) => Promise<SummarizeGroupTopicResult>;
   closeGroupTopic: (
     workspaceId: string,
     topicId: string,
+    channelId?: string,
   ) => Promise<CloseGroupTopicResult>;
 
   // Overview & SSE
@@ -286,10 +298,13 @@ const INITIAL_STATE: DesktopDataSlice = {
   loadingGroup: false,
   lastError: null,
   counts: { ...EMPTY_COUNTS },
+  activeGroupChannelId: GLOBAL_GROUP_CHANNEL_ID,
+  groupChannels: [],
   groupMessages: [],
   groupLatestSeq: 0,
   groupMembers: [],
   activeTopics: [],
+  groupUnreadByChannel: {},
   groupUnreadCount: 0,
   actionsFilter: "all",
   actionsSearchQuery: "",
@@ -373,6 +388,7 @@ interface DesktopSliceGenerations {
   actionDetail: number;
   rowDetail: number;
   group: number;
+  groupChannels: number;
 }
 
 const sliceGen: DesktopSliceGenerations = {
@@ -387,6 +403,7 @@ const sliceGen: DesktopSliceGenerations = {
   actionDetail: 0,
   rowDetail: 0,
   group: 0,
+  groupChannels: 0,
 };
 
 function resetSliceGenerations(): void {
@@ -401,6 +418,29 @@ function resetSliceGenerations(): void {
   sliceGen.actionDetail = 0;
   sliceGen.rowDetail = 0;
   sliceGen.group = 0;
+  sliceGen.groupChannels = 0;
+}
+
+function sumChannelUnread(map: Record<string, number>): number {
+  let total = 0;
+  for (const count of Object.values(map)) {
+    if (Number.isFinite(count) && count > 0) {
+      total += Math.floor(count);
+    }
+  }
+  return total;
+}
+
+function clearChannelUnread(
+  map: Record<string, number>,
+  channelId: string,
+): { nextByChannel: Record<string, number>; nextTotal: number } {
+  if (!(channelId in map)) {
+    return { nextByChannel: map, nextTotal: sumChannelUnread(map) };
+  }
+  const nextByChannel = { ...map };
+  delete nextByChannel[channelId];
+  return { nextByChannel, nextTotal: sumChannelUnread(nextByChannel) };
 }
 
 export const useDesktopStore = create<DesktopStore>((set, get) => ({
@@ -409,13 +449,21 @@ export const useDesktopStore = create<DesktopStore>((set, get) => ({
   setActiveView: (view) => {
     if (view === "group") {
       const wsId = get().activeWorkspaceId;
-      set((state) => ({
-        activeView: view,
-        groupUnreadCount: 0,
-        counts: { ...state.counts, groupUnreadCount: 0 },
-      }));
+      const activeChannelId = normalizeGroupChannelId(get().activeGroupChannelId);
+      set((state) => {
+        const { nextByChannel, nextTotal } = clearChannelUnread(
+          state.groupUnreadByChannel,
+          activeChannelId,
+        );
+        return {
+          activeView: view,
+          groupUnreadByChannel: nextByChannel,
+          groupUnreadCount: nextTotal,
+          counts: { ...state.counts, groupUnreadCount: nextTotal },
+        };
+      });
       if (wsId) {
-        void get().refreshGroupMessages(wsId);
+        void get().refreshGroupMessages(wsId, activeChannelId);
       }
       return;
     }
@@ -945,22 +993,95 @@ export const useDesktopStore = create<DesktopStore>((set, get) => ({
     }
   },
 
-  refreshGroupMessages: async (workspaceId) => {
+  setActiveGroupChannel: async (workspaceId, channelId) => {
+    const targetChannelId = normalizeGroupChannelId(channelId);
+    const prevChannelId = normalizeGroupChannelId(get().activeGroupChannelId);
+    const changed = prevChannelId !== targetChannelId;
+    set((state) => {
+      const { nextByChannel, nextTotal } = clearChannelUnread(
+        state.groupUnreadByChannel,
+        targetChannelId,
+      );
+      return {
+        activeGroupChannelId: targetChannelId,
+        groupUnreadByChannel: nextByChannel,
+        groupUnreadCount: nextTotal,
+        counts: { ...state.counts, groupUnreadCount: nextTotal },
+        ...(changed
+          ? {
+              groupMessages: [],
+              groupLatestSeq: 0,
+              groupMembers: [],
+              activeTopics: [],
+            }
+          : {}),
+      };
+    });
+    await get().refreshGroupMessages(workspaceId, targetChannelId);
+  },
+
+  refreshGroupChannels: async (workspaceId) => {
+    const gen = ++sliceGen.groupChannels;
+    try {
+      const res = await apiFetchGroupChannels(workspaceId);
+      if (sliceGen.groupChannels !== gen) return;
+      if (get().activeWorkspaceId && get().activeWorkspaceId !== workspaceId) return;
+      set({ groupChannels: res.channels });
+    } catch (err) {
+      if (sliceGen.groupChannels !== gen) return;
+      set({ lastError: err instanceof Error ? err.message : String(err) });
+    }
+  },
+
+  refreshGroupMessages: async (workspaceId, channelId) => {
+    const targetChannelId = normalizeGroupChannelId(channelId ?? get().activeGroupChannelId);
     const gen = ++sliceGen.group;
     set({ loadingGroup: true });
     try {
-      const res = await apiFetchGroupMessages(workspaceId, { limit: 100 });
+      const res = await apiFetchGroupMessages(workspaceId, {
+        channelId: targetChannelId,
+        limit: 100,
+      });
       if (sliceGen.group !== gen) return;
       if (get().activeWorkspaceId && get().activeWorkspaceId !== workspaceId) return;
-      set({
-        loadingGroup: false,
-        groupMessages: res.messages,
-        groupLatestSeq: res.latestSeq,
-        groupMembers: res.members,
-        activeTopics: res.activeTopics ?? [],
+      if (normalizeGroupChannelId(get().activeGroupChannelId) !== targetChannelId) return;
+      set((state) => {
+        const shouldClearActiveUnread =
+          state.activeView === "group" &&
+          (state.groupUnreadByChannel[targetChannelId] ?? 0) > 0;
+        const unreadPatch = shouldClearActiveUnread
+          ? (() => {
+              const { nextByChannel, nextTotal } = clearChannelUnread(
+                state.groupUnreadByChannel,
+                targetChannelId,
+              );
+              return {
+                groupUnreadByChannel: nextByChannel,
+                groupUnreadCount: nextTotal,
+                counts: { ...state.counts, groupUnreadCount: nextTotal },
+              };
+            })()
+          : {};
+        return {
+          loadingGroup: false,
+          groupMessages: res.messages,
+          groupLatestSeq: res.latestSeq,
+          groupMembers: res.members,
+          activeTopics: res.activeTopics ?? [],
+          ...(Array.isArray(res.channels) ? { groupChannels: res.channels } : {}),
+          ...unreadPatch,
+        };
       });
     } catch (err) {
       if (sliceGen.group !== gen) return;
+      if (
+        targetChannelId !== GLOBAL_GROUP_CHANNEL_ID &&
+        err instanceof HubApiClientError &&
+        err.status === 404
+      ) {
+        await get().setActiveGroupChannel(workspaceId, GLOBAL_GROUP_CHANNEL_ID);
+        return;
+      }
       set({
         loadingGroup: false,
         lastError: err instanceof Error ? err.message : String(err),
@@ -969,40 +1090,58 @@ export const useDesktopStore = create<DesktopStore>((set, get) => ({
   },
 
   postGroupMessage: async (workspaceId, input) => {
-    const res = await apiPostGroupMessage(workspaceId, input);
-    set((state) => {
-      const exists = state.groupMessages.some((m) => m.id === res.message.id);
-      const nextMessages = exists
-        ? state.groupMessages.map((m) => (m.id === res.message.id ? res.message : m))
-        : [...state.groupMessages, res.message].sort((a, b) => a.seq - b.seq);
-      const nextTopics = res.topic
-        ? [res.topic, ...state.activeTopics.filter((t) => t.id !== res.topic!.id)]
-        : state.activeTopics;
-      return {
-        groupMessages: nextMessages,
-        groupLatestSeq: Math.max(state.groupLatestSeq, res.latestSeq),
-        activeTopics: nextTopics,
-      };
+    const targetChannelId = normalizeGroupChannelId(
+      input.channelId ?? get().activeGroupChannelId,
+    );
+    const res = await apiPostGroupMessage(workspaceId, {
+      ...input,
+      channelId: targetChannelId,
     });
-    void get().refreshGroupMessages(workspaceId);
+    if (normalizeGroupChannelId(get().activeGroupChannelId) === targetChannelId) {
+      set((state) => {
+        const exists = state.groupMessages.some((m) => m.id === res.message.id);
+        const nextMessages = exists
+          ? state.groupMessages.map((m) => (m.id === res.message.id ? res.message : m))
+          : [...state.groupMessages, res.message].sort((a, b) => a.seq - b.seq);
+        const nextTopics = res.topic
+          ? [res.topic, ...state.activeTopics.filter((t) => t.id !== res.topic!.id)]
+          : state.activeTopics;
+        return {
+          groupMessages: nextMessages,
+          groupLatestSeq: Math.max(state.groupLatestSeq, res.latestSeq),
+          activeTopics: nextTopics,
+        };
+      });
+      void get().refreshGroupMessages(workspaceId, targetChannelId);
+    }
     return res;
   },
 
-  summarizeGroupTopic: async (workspaceId, topicId) => {
-    const res = await apiSummarizeGroupTopic(workspaceId, topicId);
-    set((state) => ({
-      activeTopics: [res.topic, ...state.activeTopics.filter((t) => t.id !== res.topic.id)],
-    }));
-    void get().refreshGroupMessages(workspaceId);
+  summarizeGroupTopic: async (workspaceId, topicId, channelId) => {
+    const targetChannelId = normalizeGroupChannelId(
+      channelId ?? get().activeGroupChannelId,
+    );
+    const res = await apiSummarizeGroupTopic(workspaceId, topicId, targetChannelId);
+    if (normalizeGroupChannelId(get().activeGroupChannelId) === targetChannelId) {
+      set((state) => ({
+        activeTopics: [res.topic, ...state.activeTopics.filter((t) => t.id !== res.topic.id)],
+      }));
+      void get().refreshGroupMessages(workspaceId, targetChannelId);
+    }
     return res;
   },
 
-  closeGroupTopic: async (workspaceId, topicId) => {
-    const res = await apiCloseGroupTopic(workspaceId, topicId);
-    set((state) => ({
-      activeTopics: [res.topic, ...state.activeTopics.filter((t) => t.id !== res.topic.id)],
-    }));
-    void get().refreshGroupMessages(workspaceId);
+  closeGroupTopic: async (workspaceId, topicId, channelId) => {
+    const targetChannelId = normalizeGroupChannelId(
+      channelId ?? get().activeGroupChannelId,
+    );
+    const res = await apiCloseGroupTopic(workspaceId, topicId, targetChannelId);
+    if (normalizeGroupChannelId(get().activeGroupChannelId) === targetChannelId) {
+      set((state) => ({
+        activeTopics: [res.topic, ...state.activeTopics.filter((t) => t.id !== res.topic.id)],
+      }));
+      void get().refreshGroupMessages(workspaceId, targetChannelId);
+    }
     return res;
   },
 
@@ -1022,10 +1161,13 @@ export const useDesktopStore = create<DesktopStore>((set, get) => ({
             selectedTableRows: [],
             selectedRowId: null,
             selectedRowDetail: null,
+            activeGroupChannelId: GLOBAL_GROUP_CHANNEL_ID,
+            groupChannels: [],
             groupMessages: [],
             groupLatestSeq: 0,
             groupMembers: [],
             activeTopics: [],
+            groupUnreadByChannel: {},
             groupUnreadCount: 0,
             counts: { ...state.counts, groupUnreadCount: 0 },
           }
@@ -1073,20 +1215,42 @@ export const useDesktopStore = create<DesktopStore>((set, get) => ({
     }
     if (event.type === "group_message_created") {
       if (event.workspaceId !== workspaceId) return;
-      if (get().activeView !== "group") {
+      const eventChannelId = normalizeGroupChannelId(event.channelId);
+      const currentChannelId = normalizeGroupChannelId(get().activeGroupChannelId);
+      const isViewingChannel =
+        get().activeView === "group" && currentChannelId === eventChannelId;
+
+      if (!isViewingChannel) {
         set((state) => {
-          const nextUnread = state.groupUnreadCount + 1;
+          const nextByChannel = {
+            ...state.groupUnreadByChannel,
+            [eventChannelId]: (state.groupUnreadByChannel[eventChannelId] ?? 0) + 1,
+          };
+          const nextTotal = sumChannelUnread(nextByChannel);
           return {
-            groupUnreadCount: nextUnread,
-            counts: { ...state.counts, groupUnreadCount: nextUnread },
+            groupUnreadByChannel: nextByChannel,
+            groupUnreadCount: nextTotal,
+            counts: { ...state.counts, groupUnreadCount: nextTotal },
+            groupChannels: state.groupChannels.map((ch) =>
+              ch.id === eventChannelId
+                ? { ...ch, latestSeq: Math.max(ch.latestSeq, event.seq) }
+                : ch,
+            ),
           };
         });
       }
-      void get().refreshGroupMessages(workspaceId);
+
+      if (currentChannelId === eventChannelId) {
+        void get().refreshGroupMessages(workspaceId, eventChannelId);
+      }
       return;
     }
     if (event.type === "group_topic_updated") {
       if (event.workspaceId !== workspaceId) return;
+      const eventChannelId = normalizeGroupChannelId(event.channelId);
+      if (normalizeGroupChannelId(get().activeGroupChannelId) !== eventChannelId) {
+        return;
+      }
       set((state) => ({
         activeTopics: state.activeTopics.map((t) =>
           t.id === event.topicId
@@ -1094,7 +1258,7 @@ export const useDesktopStore = create<DesktopStore>((set, get) => ({
             : t,
         ),
       }));
-      void get().refreshGroupMessages(workspaceId);
+      void get().refreshGroupMessages(workspaceId, eventChannelId);
       return;
     }
     if (event.type === "edge_node_updated") {

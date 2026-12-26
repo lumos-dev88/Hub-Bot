@@ -152,4 +152,18 @@ describe("HUB-22 — Global ⌘K Command Palette search, ranking & defaults", ()
     // Non-matching query returns empty list
     expect(filterCommandPaletteItems(items, "zzz-no-match-999")).toEqual([]);
   });
+
+  test("4) HUB-45: Group chat entry uses 项目群聊 title and matches 部门群 / 大群 / dept keywords", () => {
+    const items = buildCommandPaletteItems({
+      workspaceName: "hub-bot",
+      bots,
+      tableRows: rows,
+    });
+
+    for (const q of ["部门群", "大群", "dept", "项目群聊"]) {
+      const hits = filterCommandPaletteItems(items, q);
+      expect(hits[0]?.action).toEqual({ type: "view", view: "group" });
+      expect(hits[0]?.title).toBe("项目群聊");
+    }
+  });
 });
