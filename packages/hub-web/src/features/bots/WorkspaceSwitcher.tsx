@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { Suspense, lazy, useEffect, useRef, useState } from "react";
 import {
   Check,
   ChevronsUpDown,
@@ -10,8 +10,11 @@ import {
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { FolderPickerModal } from "./FolderPickerModal";
 import type { WorkspaceDraft, WorkspaceRecord, WorkspaceSummary } from "./catalog";
+
+const FolderPickerModal = lazy(() =>
+  import("./FolderPickerModal").then((m) => ({ default: m.FolderPickerModal })),
+);
 
 interface WorkspaceSwitcherProps {
   workspaces: WorkspaceSummary[];
@@ -373,18 +376,22 @@ function WorkspaceModalBody({
         </div>
       </form>
 
-      <FolderPickerModal
-        open={folderPickerOpen}
-        initialPath={rootDir || "~/代码"}
-        onClose={() => setFolderPickerOpen(false)}
-        onConfirm={(proj) => {
-          setRootDir(proj.workingDir);
-          if (!name.trim() && proj.name) {
-            setName(proj.name);
-          }
-          setFolderPickerOpen(false);
-        }}
-      />
+      {folderPickerOpen && (
+        <Suspense fallback={null}>
+          <FolderPickerModal
+            open={folderPickerOpen}
+            initialPath={rootDir || "~/代码"}
+            onClose={() => setFolderPickerOpen(false)}
+            onConfirm={(proj) => {
+              setRootDir(proj.workingDir);
+              if (!name.trim() && proj.name) {
+                setName(proj.name);
+              }
+              setFolderPickerOpen(false);
+            }}
+          />
+        </Suspense>
+      )}
     </div>
   );
 }

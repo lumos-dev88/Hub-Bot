@@ -19,6 +19,8 @@ import {
 } from "lucide-react";
 import { Avatar } from "@/icons";
 import type { BotConfig, BotRoleTier } from "@/features/bots/catalog";
+import { MessageSpeakControl } from "@/features/native-chat/MessageSpeakControl";
+import { globalTtsPlayer } from "@/features/native-chat/useTtsPlayer";
 import {
   MAX_GROUP_MESSAGE_LEN,
   applyGroupMentionSelection,
@@ -41,6 +43,7 @@ export interface ProjectGroupViewProps {
   hubLocked?: boolean;
   onOpenBlackboard?: () => void;
   onNavigateToBot?: (botId: string) => void;
+  onOpenTtsSettings?: () => void;
 }
 
 type MentionCandidate =
@@ -102,6 +105,7 @@ export function ProjectGroupView({
   hubLocked = false,
   onOpenBlackboard,
   onNavigateToBot,
+  onOpenTtsSettings,
 }: ProjectGroupViewProps) {
   const groupMessages = useDesktopStore((s) => s.groupMessages);
   const groupLatestSeq = useDesktopStore((s) => s.groupLatestSeq);
@@ -166,6 +170,13 @@ export function ProjectGroupView({
     el.style.height = "auto";
     el.style.height = `${Math.min(160, Math.max(40, el.scrollHeight))}px`;
   }, [draft]);
+
+  // Stop global TTS playback when switching workspaces or leaving the sync group view
+  useEffect(() => {
+    return () => {
+      globalTtsPlayer.stop();
+    };
+  }, [workspaceId]);
 
   // Keep scrolled to latest message when new messages arrive or workspace changes
   useEffect(() => {
@@ -522,7 +533,7 @@ export function ProjectGroupView({
         className="min-h-0 flex-1 overflow-y-auto overscroll-contain"
       >
         <div
-          className={`mx-auto flex w-full max-w-[760px] flex-col px-6 pt-6 ${
+          className={`mx-auto flex w-full max-w-[740px] flex-col px-6 pt-6 ${
             groupMessages.length === 0 ? "min-h-full justify-center pb-8" : "gap-3 pb-6"
           }`}
         >
@@ -638,6 +649,14 @@ export function ProjectGroupView({
                     </div>
 
                     <div className="flex shrink-0 items-center gap-2 text-[11px] tabular-nums text-[#86868B]">
+                      {msg.text.trim().length > 0 && (
+                        <MessageSpeakControl
+                          messageId={`group:${msg.id}`}
+                          text={msg.text}
+                          idleLabel="朗读消息"
+                          onOpenTtsSettings={onOpenTtsSettings}
+                        />
+                      )}
                       <span className="font-mono">#{msg.seq}</span>
                       <span>{formatGroupTime(msg.ts)}</span>
                     </div>
@@ -688,8 +707,8 @@ export function ProjectGroupView({
       </div>
 
       {/* Bottom @Mention Composer (16px bottom margin aligned with WorkspaceSwitcher) */}
-      <div className="shrink-0 bg-[#FFFFFF] px-6 pt-1 pb-4">
-        <div className="relative mx-auto w-full max-w-[760px]">
+      <div className="shrink-0 bg-[#FFFFFF] px-6 pt-2 pb-4">
+        <div className="relative mx-auto w-full max-w-[740px]">
           {/* Apple Frosted `@` Mention Autocomplete Popover (`@全员` pinned at top) */}
           {mentionCandidates.length > 0 && !hubLocked && (
             <div
@@ -766,7 +785,7 @@ export function ProjectGroupView({
 
           {/* Inset #F5F5F7 Card (no drop shadow on white, crisp 2px Apple Blue focus ring) */}
           <div
-            className={`rounded-[18px] bg-[#F5F5F7] px-3.5 pt-2.5 pb-2.5 transition-shadow ${
+            className={`rounded-[18px] bg-[#F5F5F7] px-4 py-3 transition-shadow ${
               hubLocked
                 ? "opacity-60"
                 : "focus-within:ring-2 focus-within:ring-[#0071E3]"

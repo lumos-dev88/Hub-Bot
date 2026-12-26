@@ -1,13 +1,40 @@
-import type { HighlighterCore, ThemedToken } from "shiki/core";
-import type { BundledLanguage } from "shiki/langs";
+import type { HighlighterCore, LanguageInput, ThemedToken } from "shiki/core";
 
-const LANG_ALIASES: Record<string, BundledLanguage> = {
+export type SupportedHighlightLang =
+  | "javascript"
+  | "typescript"
+  | "tsx"
+  | "jsx"
+  | "json"
+  | "jsonc"
+  | "shellscript"
+  | "python"
+  | "go"
+  | "rust"
+  | "css"
+  | "scss"
+  | "html"
+  | "xml"
+  | "sql"
+  | "yaml"
+  | "markdown"
+  | "diff"
+  | "dockerfile"
+  | "toml"
+  | "c"
+  | "cpp"
+  | "java"
+  | "swift";
+
+const LANG_ALIASES: Record<string, SupportedHighlightLang> = {
   js: "javascript",
   mjs: "javascript",
   cjs: "javascript",
+  javascript: "javascript",
   ts: "typescript",
   mts: "typescript",
   cts: "typescript",
+  typescript: "typescript",
   tsx: "tsx",
   jsx: "jsx",
   json: "json",
@@ -44,11 +71,43 @@ const LANG_ALIASES: Record<string, BundledLanguage> = {
   cxx: "cpp",
   java: "java",
   swift: "swift",
-  javascript: "javascript",
-  typescript: "typescript",
 };
 
-export function normalizeHighlightLang(raw?: string): BundledLanguage | null {
+/**
+ * Curated on-demand grammar loaders for the 24 most common dev languages.
+ * Avoids pulling all 200+ Shiki bundled languages into `dist/assets/`.
+ */
+const LANG_LOADERS: Record<
+  SupportedHighlightLang,
+  () => Promise<{ default: LanguageInput }>
+> = {
+  javascript: () => import("shiki/dist/langs/javascript.mjs"),
+  typescript: () => import("shiki/dist/langs/typescript.mjs"),
+  tsx: () => import("shiki/dist/langs/tsx.mjs"),
+  jsx: () => import("shiki/dist/langs/jsx.mjs"),
+  json: () => import("shiki/dist/langs/json.mjs"),
+  jsonc: () => import("shiki/dist/langs/jsonc.mjs"),
+  shellscript: () => import("shiki/dist/langs/shellscript.mjs"),
+  python: () => import("shiki/dist/langs/python.mjs"),
+  go: () => import("shiki/dist/langs/go.mjs"),
+  rust: () => import("shiki/dist/langs/rust.mjs"),
+  css: () => import("shiki/dist/langs/css.mjs"),
+  scss: () => import("shiki/dist/langs/scss.mjs"),
+  html: () => import("shiki/dist/langs/html.mjs"),
+  xml: () => import("shiki/dist/langs/xml.mjs"),
+  sql: () => import("shiki/dist/langs/sql.mjs"),
+  yaml: () => import("shiki/dist/langs/yaml.mjs"),
+  markdown: () => import("shiki/dist/langs/markdown.mjs"),
+  diff: () => import("shiki/dist/langs/diff.mjs"),
+  dockerfile: () => import("shiki/dist/langs/dockerfile.mjs"),
+  toml: () => import("shiki/dist/langs/toml.mjs"),
+  c: () => import("shiki/dist/langs/c.mjs"),
+  cpp: () => import("shiki/dist/langs/cpp.mjs"),
+  java: () => import("shiki/dist/langs/java.mjs"),
+  swift: () => import("shiki/dist/langs/swift.mjs"),
+};
+
+export function normalizeHighlightLang(raw?: string): SupportedHighlightLang | null {
   if (!raw) return null;
   const cleaned = raw.trim().toLowerCase().replace(/^language-/, "");
   if (!cleaned) return null;
@@ -56,8 +115,8 @@ export function normalizeHighlightLang(raw?: string): BundledLanguage | null {
 }
 
 let highlighterPromise: Promise<HighlighterCore> | null = null;
-const loadedLangs = new Set<BundledLanguage>();
-const loadingLangs = new Map<BundledLanguage, Promise<void>>();
+const loadedLangs = new Set<SupportedHighlightLang>();
+const loadingLangs = new Map<SupportedHighlightLang, Promise<void>>();
 
 const MAX_TOKEN_CACHE = 64;
 const tokenCache = new Map<string, ThemedToken[][]>();
@@ -71,33 +130,29 @@ async function getHighlighter(): Promise<HighlighterCore> {
     highlighterPromise = Promise.all([
       import("shiki/core"),
       import("shiki/engine/javascript"),
-      import("shiki/themes"),
-    ]).then(async ([core, jsEngine, themes]) => {
-      const githubLight = await themes.bundledThemes["github-light"]();
-      return core.createHighlighterCore({
+      import("shiki/dist/themes/github-light.mjs"),
+    ]).then(([core, jsEngine, githubLight]) =>
+      core.createHighlighterCore({
         themes: [githubLight.default],
         langs: [],
         engine: jsEngine.createJavaScriptRegexEngine(),
-      });
-    });
+      }),
+    );
   }
   return highlighterPromise;
 }
 
 async function ensureLanguageLoaded(
   highlighter: HighlighterCore,
-  lang: BundledLanguage,
+  lang: SupportedHighlightLang,
 ): Promise<boolean> {
   if (loadedLangs.has(lang)) return true;
 
   let pending = loadingLangs.get(lang);
   if (!pending) {
-    pending = import("shiki/langs")
-      .then((langs) => {
-        const loader = langs.bundledLanguages[lang];
-        if (!loader) return;
-        return loader().then((mod) => highlighter.loadLanguage(mod.default));
-      })
+    const loader = LANG_LOADERS[lang];
+    pending = loader()
+      .then((mod) => highlighter.loadLanguage(mod.default))
       .then(() => {
         loadedLangs.add(lang);
       })
@@ -112,7 +167,7 @@ async function ensureLanguageLoaded(
 
 /**
  * Highlights a code snippet into Shiki token lines using the pure-JS regex engine
- * and lazy-loaded grammars. Returns `null` when language is unsupported or too large.
+ * and curated lazy-loaded grammars. Returns `null` when language is unsupported or too large.
  */
 export async function highlightCodeLines(
   code: string,

@@ -153,7 +153,7 @@ export function TableToolbar({
           <h1 className="sr-only">项目规划</h1>
 
           <div
-            className="flex min-w-0 items-center gap-1 overflow-x-auto"
+            className="-ml-2 flex min-w-0 items-center gap-1 overflow-x-auto"
             role="tablist"
             aria-label="项目规划多表切换"
           >
@@ -166,7 +166,7 @@ export function TableToolbar({
                   role="tab"
                   aria-selected={active}
                   onClick={() => onSelectTable(summary.table.id)}
-                  className={`relative flex h-12 shrink-0 items-center gap-1.5 px-2.5 text-[13.5px] transition-colors ${
+                  className={`relative flex h-12 shrink-0 items-center gap-1.5 px-2 text-[13.5px] transition-colors ${
                     active
                       ? "font-semibold text-[#1D1D1F]"
                       : "text-[#6E6E73] hover:text-[#1D1D1F]"
@@ -586,7 +586,7 @@ export function TableToolbar({
           aria-label="批量操作条"
           className="flex flex-wrap items-center justify-between gap-3 border-b border-[#DCEBFC] bg-[#EEF5FE] px-6 py-2 text-xs"
         >
-          <div className="flex flex-wrap items-center gap-2.5">
+          <div className="flex flex-wrap items-center gap-3">
             <span className="num font-semibold text-[#0071E3]">已选中 {selectedCount} 项</span>
             <span className="h-3.5 w-px bg-[#C7DFF9]" />
 
@@ -690,7 +690,7 @@ export function TableToolbar({
       {schema && newRowOpen && (
         <form
           onSubmit={onSubmitNewRow}
-          className="flex items-center gap-2 border-b border-[#EBEBF0] bg-[#F5F5F7]/70 px-6 py-2.5"
+          className="flex items-center gap-2 border-b border-[#EBEBF0] bg-[#F5F5F7]/70 px-6 py-2"
         >
           <Plus className="size-4 shrink-0 text-[#0071E3]" />
           <input

@@ -43,6 +43,7 @@ interface Props {
   onSelect: (id: string) => void;
   onCreate: () => void;
   onOpenContextMenu: (bot: BotConfig, x: number, y: number) => void;
+  onOpenCommandPalette?: () => void;
 }
 
 export function BotSidebar({
@@ -64,6 +65,7 @@ export function BotSidebar({
   onSelect,
   onCreate,
   onOpenContextMenu,
+  onOpenCommandPalette,
 }: Props) {
   const [query, setQuery] = useState("");
   const [searchOpen, setSearchOpen] = useState(false);
@@ -165,7 +167,7 @@ export function BotSidebar({
           e.preventDefault();
           onOpenContextMenu(bot, e.clientX, e.clientY);
         }}
-        className={`group relative flex w-full cursor-pointer items-center gap-2.5 rounded-xl px-3 ${
+        className={`group relative flex w-full cursor-pointer items-center gap-3 rounded-xl px-3 ${
           opts?.compact ? "py-1.5" : "py-2"
         } text-left transition-all ${
           selected
@@ -302,9 +304,13 @@ export function BotSidebar({
         <div className="flex shrink-0 items-center gap-1">
           <button
             type="button"
-            title="搜索成员"
-            aria-label="搜索岗位或成员"
+            title={onOpenCommandPalette ? "快速搜索与跳转 (⌘K)" : "搜索成员"}
+            aria-label={onOpenCommandPalette ? "打开命令面板 (⌘K)" : "搜索岗位或成员"}
             onClick={() => {
+              if (onOpenCommandPalette) {
+                onOpenCommandPalette();
+                return;
+              }
               setSearchOpen((prev) => {
                 if (prev) setQuery("");
                 return !prev;
@@ -372,10 +378,12 @@ export function BotSidebar({
                   : "font-medium text-[#424245] hover:bg-black/[.04] hover:text-[#1D1D1F]"
               }`}
             >
-              <span className="flex items-center gap-2.5">
-                <Icon
-                  className={`size-4 shrink-0 ${active ? "text-[#0071E3]" : "text-[#6E6E73]"}`}
-                />
+              <span className="flex items-center gap-3">
+                <span className="grid w-6 shrink-0 place-items-center">
+                  <Icon
+                    className={`size-4 ${active ? "text-[#0071E3]" : "text-[#6E6E73]"}`}
+                  />
+                </span>
                 <span>{item.label}</span>
               </span>
               {item.count > 0 && (

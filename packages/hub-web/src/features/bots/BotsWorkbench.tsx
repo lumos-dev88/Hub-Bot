@@ -1,18 +1,12 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { Suspense, lazy, useCallback, useEffect, useMemo, useState } from "react";
 import { Check, FolderGit2, Layers, PanelRight, Plus, Volume2 } from "lucide-react";
 import { Avatar } from "@/icons";
-import { ActionsView } from "@/features/desktop/ActionsView";
-import { MyDayView } from "@/features/desktop/MyDayView";
-import { ProjectGroupView } from "@/features/desktop/ProjectGroupView";
-import { ProjectTablesView } from "@/features/desktop/ProjectTablesView";
 import { useDesktopStore } from "@/features/desktop/useDesktopStore";
 import { BotContextDrawer } from "@/features/native-chat/BotContextDrawer";
 import { HubStatusBar } from "@/features/native-chat/HubStatusBar";
 import { NativeChatView } from "@/features/native-chat/NativeChatView";
-import { TtsSettingsModal } from "@/features/native-chat/TtsSettingsModal";
 import { globalTtsPlayer } from "@/features/native-chat/useTtsPlayer";
 import { apiUpdateBot } from "./api";
-import { BlackboardModal } from "./BlackboardModal";
 import {
   BotContextMenu,
   BotInspectorModal,
@@ -31,7 +25,6 @@ import {
   type WorkspaceDraft,
   type WorkspaceRecord,
 } from "./catalog";
-import { FolderPickerModal } from "./FolderPickerModal";
 import { WorkspaceModal } from "./WorkspaceSwitcher";
 import {
   deriveBotsFromViews,
@@ -40,6 +33,46 @@ import {
   resolveSelectedWorkspaceId,
   useBotsStore,
 } from "./useBotsStore";
+
+// Lazy-loaded L0 Views & Modals for fast initial bundle (HUB-22)
+const ActionsView = lazy(() =>
+  import("@/features/desktop/ActionsView").then((m) => ({ default: m.ActionsView })),
+);
+const MyDayView = lazy(() =>
+  import("@/features/desktop/MyDayView").then((m) => ({ default: m.MyDayView })),
+);
+const ProjectTablesView = lazy(() =>
+  import("@/features/desktop/ProjectTablesView").then((m) => ({
+    default: m.ProjectTablesView,
+  })),
+);
+const ProjectGroupView = lazy(() =>
+  import("@/features/desktop/ProjectGroupView").then((m) => ({ default: m.ProjectGroupView })),
+);
+const CommandPaletteModal = lazy(() =>
+  import("@/features/desktop/CommandPaletteModal").then((m) => ({
+    default: m.CommandPaletteModal,
+  })),
+);
+const BlackboardModal = lazy(() =>
+  import("./BlackboardModal").then((m) => ({ default: m.BlackboardModal })),
+);
+const FolderPickerModal = lazy(() =>
+  import("./FolderPickerModal").then((m) => ({ default: m.FolderPickerModal })),
+);
+const TtsSettingsModal = lazy(() =>
+  import("@/features/native-chat/TtsSettingsModal").then((m) => ({
+    default: m.TtsSettingsModal,
+  })),
+);
+
+function ViewLoadingFallback() {
+  return (
+    <div className="flex h-full items-center justify-center bg-[#FFFFFF] text-xs text-[#86868B]">
+      加载视图中…
+    </div>
+  );
+}
 
 export interface BotsWorkbenchProps {
   hubVersion: string;
@@ -59,6 +92,7 @@ export function BotsWorkbench({
   const [quickPickerOpen, setQuickPickerOpen] = useState(false);
   const [blackboardOpen, setBlackboardOpen] = useState(false);
   const [ttsSettingsOpen, setTtsSettingsOpen] = useState(false);
+  const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
   const [contextDrawerOpen, setContextDrawerOpen] = useState(false);
   const [contextMenu, setContextMenu] = useState<AgentContextMenuTarget | null>(null);
   const [inspectorBotId, setInspectorBotId] = useState<string | null>(null);
@@ -98,6 +132,20 @@ export function BotsWorkbench({
   const activeView = useDesktopStore((s) => s.activeView);
   const setActiveView = useDesktopStore((s) => s.setActiveView);
   const desktopCounts = useDesktopStore((s) => s.counts);
+  const selectedTableRows = useDesktopStore((s) => s.selectedTableRows);
+
+  // Global ⌘K / Ctrl+K shortcut for Command Palette (ignores IME composition)
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.isComposing) return;
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        setCommandPaletteOpen((prev) => !prev);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
   const actionsPreview = useDesktopStore((s) => s.actionsPreview);
   const selectTable = useDesktopStore((s) => s.selectTable);
   const openTableRowDetail = useDesktopStore((s) => s.openTableRowDetail);
@@ -278,52 +326,62 @@ export function BotsWorkbench({
         }}
         onCreate={onOpenCreate}
         onOpenContextMenu={(targetBot, x, y) => setContextMenu({ bot: targetBot, x, y })}
+        onOpenCommandPalette={() => setCommandPaletteOpen(true)}
       />
 
       <main className="flex min-w-0 flex-1 flex-col bg-[#FFFFFF]">
         {activeView === "actions" ? (
-          <ActionsView
-            workspaceId={effectiveWorkspaceId}
-            workspaceName={activeWorkspace?.name ?? "当前项目"}
-            onNavigateToTable={(tableId) => {
-              void selectTable(effectiveWorkspaceId, tableId);
-              setActiveView("tables");
-            }}
-          />
+          <Suspense fallback={<ViewLoadingFallback />}>
+            <ActionsView
+              workspaceId={effectiveWorkspaceId}
+              workspaceName={activeWorkspace?.name ?? "当前项目"}
+              onNavigateToTable={(tableId) => {
+                void selectTable(effectiveWorkspaceId, tableId);
+                setActiveView("tables");
+              }}
+            />
+          </Suspense>
         ) : activeView === "my-day" ? (
-          <MyDayView
-            workspaceId={effectiveWorkspaceId}
-            workspaceName={activeWorkspace?.name ?? "当前项目"}
-            onOpenAction={(actionId) => {
-              void openActionDetail(effectiveWorkspaceId, actionId);
-            }}
-            onNavigateToBot={(botId) => {
-              selectBot(botId);
-              setActiveView("chat");
-            }}
-          />
+          <Suspense fallback={<ViewLoadingFallback />}>
+            <MyDayView
+              workspaceId={effectiveWorkspaceId}
+              workspaceName={activeWorkspace?.name ?? "当前项目"}
+              onOpenAction={(actionId) => {
+                void openActionDetail(effectiveWorkspaceId, actionId);
+              }}
+              onNavigateToBot={(botId) => {
+                selectBot(botId);
+                setActiveView("chat");
+              }}
+            />
+          </Suspense>
         ) : activeView === "tables" ? (
-          <ProjectTablesView
-            workspaceId={effectiveWorkspaceId}
-            workspaceName={activeWorkspace?.name ?? "当前项目"}
-            onNavigateToBot={(botId) => {
-              selectBot(botId);
-              setActiveView("chat");
-            }}
-            onOpenBlackboard={() => setBlackboardOpen(true)}
-          />
+          <Suspense fallback={<ViewLoadingFallback />}>
+            <ProjectTablesView
+              workspaceId={effectiveWorkspaceId}
+              workspaceName={activeWorkspace?.name ?? "当前项目"}
+              onNavigateToBot={(botId) => {
+                selectBot(botId);
+                setActiveView("chat");
+              }}
+              onOpenBlackboard={() => setBlackboardOpen(true)}
+            />
+          </Suspense>
         ) : activeView === "group" ? (
-          <ProjectGroupView
-            workspaceId={effectiveWorkspaceId}
-            workspaceName={activeWorkspace?.name ?? "当前项目"}
-            bots={bots}
-            hubLocked={hubLocked}
-            onOpenBlackboard={() => setBlackboardOpen(true)}
-            onNavigateToBot={(botId) => {
-              selectBot(botId);
-              setActiveView("chat");
-            }}
-          />
+          <Suspense fallback={<ViewLoadingFallback />}>
+            <ProjectGroupView
+              workspaceId={effectiveWorkspaceId}
+              workspaceName={activeWorkspace?.name ?? "当前项目"}
+              bots={bots}
+              hubLocked={hubLocked}
+              onOpenBlackboard={() => setBlackboardOpen(true)}
+              onOpenTtsSettings={() => setTtsSettingsOpen(true)}
+              onNavigateToBot={(botId) => {
+                selectBot(botId);
+                setActiveView("chat");
+              }}
+            />
+          </Suspense>
         ) : !bot ? (
           <div className="flex h-full flex-col items-center justify-center gap-3 px-6 text-center">
             <div className="text-[15px] font-semibold text-[#1D1D1F]">
@@ -514,12 +572,16 @@ export function BotsWorkbench({
               )}
             </div>
 
-            <FolderPickerModal
-              open={quickPickerOpen}
-              initialPath={bot.frameworkConfig.workingDir || "~/代码"}
-              onClose={() => setQuickPickerOpen(false)}
-              onConfirm={(proj) => addProject(bot.id, proj)}
-            />
+            {quickPickerOpen && (
+              <Suspense fallback={null}>
+                <FolderPickerModal
+                  open={quickPickerOpen}
+                  initialPath={bot.frameworkConfig.workingDir || "~/代码"}
+                  onClose={() => setQuickPickerOpen(false)}
+                  onConfirm={(proj) => addProject(bot.id, proj)}
+                />
+              </Suspense>
+            )}
           </>
         )}
       </main>
@@ -536,24 +598,58 @@ export function BotsWorkbench({
         shortcutHint={activeView === "chat" ? "Enter 发送/排队 · ⌘Enter 插队" : undefined}
       />
 
-      <TtsSettingsModal
-        open={ttsSettingsOpen}
-        onClose={() => setTtsSettingsOpen(false)}
-      />
+      {commandPaletteOpen && (
+        <Suspense fallback={null}>
+          <CommandPaletteModal
+            open={commandPaletteOpen}
+            workspaceName={activeWorkspace?.name ?? "当前项目"}
+            bots={bots}
+            tableRows={selectedTableRows}
+            onClose={() => setCommandPaletteOpen(false)}
+            onExecute={(action) => {
+              if (action.type === "view") {
+                setActiveView(action.view);
+              } else if (action.type === "bot") {
+                selectBot(action.botId);
+                setActiveView("chat");
+              } else if (action.type === "row") {
+                void selectTable(effectiveWorkspaceId, action.tableId);
+                void openTableRowDetail(effectiveWorkspaceId, action.tableId, action.rowId);
+                setActiveView("tables");
+              } else if (action.type === "blackboard") {
+                setBlackboardOpen(true);
+              }
+            }}
+          />
+        </Suspense>
+      )}
 
-      <BlackboardModal
-        open={blackboardOpen}
-        workspaceId={effectiveWorkspaceId}
-        currentBot={bot}
-        allBots={bots}
-        onClose={() => setBlackboardOpen(false)}
-        onAfterCollab={async () => {
-          await refreshBots();
-          if (bot) {
-            await refetchMessages(bot.id);
-          }
-        }}
-      />
+      {ttsSettingsOpen && (
+        <Suspense fallback={null}>
+          <TtsSettingsModal
+            open={ttsSettingsOpen}
+            onClose={() => setTtsSettingsOpen(false)}
+          />
+        </Suspense>
+      )}
+
+      {blackboardOpen && (
+        <Suspense fallback={null}>
+          <BlackboardModal
+            open={blackboardOpen}
+            workspaceId={effectiveWorkspaceId}
+            currentBot={bot}
+            allBots={bots}
+            onClose={() => setBlackboardOpen(false)}
+            onAfterCollab={async () => {
+              await refreshBots();
+              if (bot) {
+                await refetchMessages(bot.id);
+              }
+            }}
+          />
+        </Suspense>
+      )}
 
       <WorkspaceModal
         open={workspaceModalOpen}

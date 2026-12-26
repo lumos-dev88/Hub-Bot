@@ -95,7 +95,7 @@ export function TableBoardView({
           <section
             key={statusOpt.id}
             aria-label={`${statusOpt.label} 列`}
-            className="flex w-[300px] shrink-0 flex-col rounded-[16px] bg-[#F5F5F7] p-3"
+            className="flex w-[304px] shrink-0 flex-col rounded-[16px] bg-[#F5F5F7] p-3"
           >
             {/* Column Header */}
             <div className="mb-3 flex items-center justify-between px-1">
@@ -124,7 +124,7 @@ export function TableBoardView({
             </div>
 
             {/* Cards List */}
-            <div className="flex-1 space-y-2.5 overflow-y-auto pr-0.5">
+            <div className="flex-1 space-y-3 overflow-y-auto pr-0.5">
               {colRows.length === 0 && !isCreatingHere ? (
                 <div className="rounded-[12px] border border-dashed border-[#D2D2D7] px-3 py-6 text-center text-xs text-[#86868B]">
                   暂无记录
@@ -146,7 +146,7 @@ export function TableBoardView({
                     <article
                       key={item.id}
                       onClick={() => onOpenRow(item.id)}
-                      className="group cursor-pointer rounded-[12px] bg-white p-3.5 shadow-[var(--sh-card)] transition-shadow hover:shadow-[var(--sh-card-hover)]"
+                      className="group cursor-pointer rounded-[12px] bg-white p-4 shadow-[var(--sh-card)] transition-shadow hover:shadow-[var(--sh-card-hover)]"
                     >
                       {/* Top Meta Row: Code + Priority Pill + Quick Status Select */}
                       <div className="flex items-center justify-between gap-2">
@@ -206,7 +206,7 @@ export function TableBoardView({
 
                       {/* Footer Meta: Linked Tasks + Comments + Owner */}
                       <div className="mt-3 flex items-center justify-between gap-2 text-[11px] text-[#86868B]">
-                        <div className="flex items-center gap-2.5">
+                        <div className="flex items-center gap-3">
                           {item.linkedTasksSummary.total > 0 && (
                             <span className="num">
                               子单 {item.linkedTasksSummary.completed}/
@@ -231,7 +231,7 @@ export function TableBoardView({
             </div>
 
             {/* Column Footer: Inline Quick Create */}
-            <div className="mt-2.5">
+            <div className="mt-3">
               {isCreatingHere ? (
                 <form
                   onSubmit={(e) => void handleQuickCreate(e, statusOpt.id)}

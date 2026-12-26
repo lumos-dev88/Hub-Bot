@@ -321,14 +321,14 @@ export function TableGridView({
                   <tr className="h-10 border-b border-[#EBEBF0] bg-[#FAFAFC]">
                     <td colSpan={totalColSpan} className="px-6">
                       <div className="flex items-center justify-between gap-3">
-                        <div className="flex items-center gap-2.5">
+                        <div className="flex items-center gap-2">
                           <button
                             type="button"
                             aria-label={
                               collapsed ? `展开分组 ${group.label}` : `折叠分组 ${group.label}`
                             }
                             onClick={() => onToggleGroupCollapse(overrideKey, !collapsed)}
-                            className="grid size-5 place-items-center rounded text-[#6E6E73] hover:bg-black/[.05]"
+                            className="-ml-1 grid size-5 place-items-center rounded text-[#6E6E73] hover:bg-black/[.05]"
                           >
                             {collapsed ? (
                               <ChevronRight className="size-3.5" />

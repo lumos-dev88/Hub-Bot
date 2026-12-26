@@ -438,8 +438,8 @@ function ProjectRowModalBody({
             查看和编辑项目规划表记录详情、关联执行子单、多维属性与评审流转。
           </DialogPrimitive.Description>
 
-          {/* Top Modal Header (52px) */}
-          <header className="flex h-[52px] shrink-0 items-center justify-between gap-3 border-b border-[#EBEBF0] px-6">
+          {/* Top Modal Header (48px on 8px grid) */}
+          <header className="flex h-12 shrink-0 items-center justify-between gap-3 border-b border-[#EBEBF0] px-6">
             <div className="flex min-w-0 items-center gap-2 text-xs">
               <span className="truncate text-[#6E6E73]">{table.name}</span>
               <span className="text-[#D2D2D7]">/</span>
@@ -461,7 +461,7 @@ function ProjectRowModalBody({
                   type="button"
                   disabled={busyAction !== null}
                   onClick={() => setRejectMode((v) => !v)}
-                  className="h-8 rounded-full bg-[#E8E8ED] px-3.5 text-xs font-medium text-[#1D1D1F] transition-colors hover:bg-[#DEDEE3] disabled:opacity-40"
+                  className="h-8 rounded-full bg-[#E8E8ED] px-4 text-xs font-medium text-[#1D1D1F] transition-colors hover:bg-[#DEDEE3] disabled:opacity-40"
                 >
                   退回修改
                 </button>
@@ -519,7 +519,7 @@ function ProjectRowModalBody({
           {rejectMode && (
             <form
               onSubmit={(e) => void handleConfirmReject(e)}
-              className="flex items-center gap-2 border-b border-[#EBEBF0] bg-[#FFF4E5]/70 px-6 py-2.5"
+              className="flex items-center gap-2 border-b border-[#EBEBF0] bg-[#FFF4E5]/70 px-6 py-2"
             >
               <input
                 autoFocus
@@ -693,9 +693,9 @@ function ProjectRowModalBody({
                             onClose();
                             onNavigateToBot?.(task.assigneeBotId);
                           }}
-                          className="group flex w-full items-center justify-between gap-3 py-2.5 text-left transition-colors hover:bg-[#F5F5F7]/70"
+                          className="group flex w-full items-center justify-between gap-3 py-3 text-left transition-colors hover:bg-[#F5F5F7]/70"
                         >
-                          <div className="flex min-w-0 items-center gap-2.5">
+                          <div className="flex min-w-0 items-center gap-2">
                             <CheckCircle2
                               className={`size-4 shrink-0 ${
                                 task.status === "completed"
@@ -867,9 +867,9 @@ function ProjectRowModalBody({
               </div>
             </div>
 
-            {/* Right AI Multi-Dimensional Properties Rail (332px #F5F5F7/65) */}
-            <aside className="flex w-full shrink-0 flex-col border-t border-[#EBEBF0] bg-[#F5F5F7]/65 md:w-[332px] md:border-t-0 md:border-l">
-              <div className="flex-1 space-y-5 overflow-y-auto px-5 py-5">
+            {/* Right AI Multi-Dimensional Properties Rail (320px on 8px grid) */}
+            <aside className="flex w-full shrink-0 flex-col border-t border-[#EBEBF0] bg-[#F5F5F7]/65 md:w-[320px] md:border-t-0 md:border-l">
+              <div className="flex-1 space-y-6 overflow-y-auto px-6 py-5">
                 {/* Group 1: AI Dynamic Columns */}
                 <div>
                   <div className="mb-3 flex items-center justify-between">

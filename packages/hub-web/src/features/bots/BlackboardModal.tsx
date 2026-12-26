@@ -1,7 +1,15 @@
 import { useCallback, useEffect, useState } from "react";
+import { Dialog as DialogPrimitive } from "radix-ui";
 import { CheckCircle2, ClipboardList, Layers, Lock, Mail, RefreshCw, Send, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
 import {
   apiCreateSwarmTask,
   apiFetchBlackboard,
@@ -174,35 +182,36 @@ function BlackboardModalBody({
   const botNameById = new Map(allBots.map((b) => [b.id, b.name]));
 
   return (
-    <div
-      onClick={onClose}
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/25 p-4 backdrop-blur-sm"
+    <DialogPrimitive.Root
+      open
+      onOpenChange={(nextOpen) => {
+        if (!nextOpen) onClose();
+      }}
     >
-      <div
-        onClick={(e) => e.stopPropagation()}
-        className="flex max-h-[85vh] w-full max-w-2xl flex-col overflow-hidden rounded-[22px] bg-white text-[#1D1D1F] shadow-[var(--sh-modal)]"
-      >
-        <div className="flex items-center justify-between border-b border-border px-6 py-4">
-          <div>
-            <div className="text-base font-semibold">三层蜂群异步邮箱 & 任务看板</div>
-            <div className="mt-0.5 text-xs text-muted-foreground">
-              采用主流训练原生 `send_message` 异步收件箱 + 空闲自动唤醒（单链路 8 跳防乒乓上限）。
+      <DialogPrimitive.Portal>
+        <DialogPrimitive.Overlay className="fixed inset-0 z-50 bg-black/25 backdrop-blur-sm data-[state=open]:animate-in data-[state=closed]:animate-out data-[state=closed]:fade-out-0 data-[state=open]:fade-in-0" />
+        <DialogPrimitive.Content className="fixed left-1/2 top-1/2 z-50 flex max-h-[85vh] w-[min(672px,94vw)] -translate-x-1/2 -translate-y-1/2 flex-col overflow-hidden rounded-[22px] bg-white text-[#1D1D1F] shadow-[var(--sh-modal)] outline-none">
+          <div className="flex items-center justify-between border-b border-border px-6 py-4">
+            <div>
+              <DialogPrimitive.Title className="text-base font-semibold tracking-normal">
+                三层蜂群异步邮箱 & 任务看板
+              </DialogPrimitive.Title>
+              <DialogPrimitive.Description className="mt-0.5 text-xs text-muted-foreground">
+                采用主流训练原生 `send_message` 异步收件箱 + 空闲自动唤醒（单链路 8 跳防乒乓上限）。
+              </DialogPrimitive.Description>
+            </div>
+            <div className="flex items-center gap-1">
+              <Button variant="ghost" size="icon" onClick={() => void reloadAll()} title="刷新">
+                <RefreshCw className={`size-4 ${loading ? "animate-spin" : ""}`} />
+              </Button>
+              <DialogPrimitive.Close
+                aria-label="关闭"
+                className="p-1.5 text-muted-foreground transition-colors hover:text-foreground"
+              >
+                <X className="size-4" />
+              </DialogPrimitive.Close>
             </div>
           </div>
-          <div className="flex items-center gap-1">
-            <Button variant="ghost" size="icon" onClick={() => void reloadAll()} title="刷新">
-              <RefreshCw className={`size-4 ${loading ? "animate-spin" : ""}`} />
-            </Button>
-            <button
-              type="button"
-              onClick={onClose}
-              aria-label="关闭"
-              className="p-1.5 text-muted-foreground transition-colors hover:text-foreground"
-            >
-              <X className="size-4" />
-            </button>
-          </div>
-        </div>
 
         <div className="flex gap-1.5 border-b border-[#E8E8ED] bg-[#F5F5F7] px-6 py-2">
           <button
@@ -245,12 +254,12 @@ function BlackboardModalBody({
 
         <div className="flex-1 space-y-4 overflow-y-auto p-6">
           {error && (
-            <div className="rounded-xl bg-[#FFF0F1] px-3.5 py-2.5 text-xs text-[#D70015]">
+            <div className="rounded-xl bg-[#FFF0F1] px-4 py-3 text-xs text-[#D70015]">
               {error}
             </div>
           )}
           {feedback && (
-            <div className="rounded-xl bg-[#EEF5FE] px-3.5 py-2.5 text-xs text-[#0066CC]">
+            <div className="rounded-xl bg-[#EEF5FE] px-4 py-3 text-xs text-[#0066CC]">
               {feedback}
             </div>
           )}
@@ -263,30 +272,45 @@ function BlackboardModalBody({
                     从「{currentBot.name}」投递异步邮件（空闲自动唤醒目标岗位）
                   </div>
                   <div className="flex flex-wrap gap-2">
-                    <select
-                      aria-label="选择收件方 Bot"
-                      value={mailTo}
-                      onChange={(e) => setMailTo(e.target.value)}
-                      className="h-8 rounded-lg border border-border bg-background px-2.5 text-xs"
-                    >
-                      {peerBots.map((b) => (
-                        <option key={b.id} value={b.id}>
-                          {b.name} ({b.tier === "leader" ? "L1 领导人" : b.tier === "lead" ? "L2 负责人" : "L3 员工"})
-                        </option>
-                      ))}
-                    </select>
-                    <select
-                      aria-label="选择邮件类型"
+                    <Select value={mailTo} onValueChange={setMailTo}>
+                      <SelectTrigger
+                        aria-label="选择收件方 Bot"
+                        className="h-8 w-auto min-w-[148px] border border-border bg-white px-2.5 text-xs hover:bg-white"
+                      >
+                        <SelectValue placeholder="选择收件方" />
+                      </SelectTrigger>
+                      <SelectContent>
+                        {peerBots.map((b) => (
+                          <SelectItem key={b.id} value={b.id}>
+                            {b.name} (
+                            {b.tier === "leader"
+                              ? "L1 领导人"
+                              : b.tier === "lead"
+                                ? "L2 负责人"
+                                : "L3 员工"}
+                            )
+                          </SelectItem>
+                        ))}
+                      </SelectContent>
+                    </Select>
+                    <Select
                       value={mailKind}
-                      onChange={(e) => setMailKind(e.target.value as MailboxMessageKind)}
-                      className="h-8 rounded-lg border border-border bg-background px-2.5 text-xs"
+                      onValueChange={(val) => setMailKind(val as MailboxMessageKind)}
                     >
-                      <option value="assign">assign · 任务委派</option>
-                      <option value="ask">ask · 请求协助</option>
-                      <option value="proposal">proposal · 方案提案</option>
-                      <option value="report">report · 完工汇报</option>
-                      <option value="notice">notice · 通知备忘</option>
-                    </select>
+                      <SelectTrigger
+                        aria-label="选择邮件类型"
+                        className="h-8 w-auto min-w-[140px] border border-border bg-white px-2.5 text-xs hover:bg-white"
+                      >
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="assign">assign · 任务委派</SelectItem>
+                        <SelectItem value="ask">ask · 请求协助</SelectItem>
+                        <SelectItem value="proposal">proposal · 方案提案</SelectItem>
+                        <SelectItem value="report">report · 完工汇报</SelectItem>
+                        <SelectItem value="notice">notice · 通知备忘</SelectItem>
+                      </SelectContent>
+                    </Select>
                     <Input
                       value={mailSubject}
                       onChange={(e) => setMailSubject(e.target.value)}
@@ -322,7 +346,7 @@ function BlackboardModalBody({
                     <button
                       type="button"
                       onClick={() => void handleMarkAllRead()}
-                      className="inline-flex items-center gap-1 text-xs text-sky-400 hover:underline"
+                      className="inline-flex items-center gap-1 text-xs font-medium text-[#0066CC] hover:underline"
                     >
                       <CheckCircle2 className="size-3.5" />
                       全部标为已读
@@ -371,18 +395,21 @@ function BlackboardModalBody({
                 <div className="space-y-2 rounded-xl bg-[#F5F5F7] p-3.5">
                   <div className="text-xs font-semibold">创建并派发蜂群任务（自动邮件唤醒执行人）</div>
                   <div className="flex gap-2">
-                    <select
-                      aria-label="选择任务执行人"
-                      value={taskAssignee}
-                      onChange={(e) => setTaskAssignee(e.target.value)}
-                      className="h-8 rounded-lg border border-border bg-background px-2.5 text-xs"
-                    >
-                      {allBots.map((b) => (
-                        <option key={b.id} value={b.id}>
-                          {b.name} ({b.tier === "leader" ? "L1" : b.tier === "lead" ? "L2" : "L3"})
-                        </option>
-                      ))}
-                    </select>
+                    <Select value={taskAssignee} onValueChange={setTaskAssignee}>
+                      <SelectTrigger
+                        aria-label="选择任务执行人"
+                        className="h-8 w-auto min-w-[140px] border border-border bg-white px-2.5 text-xs hover:bg-white"
+                      >
+                        <SelectValue placeholder="选择执行人" />
+                      </SelectTrigger>
+                      <SelectContent>
+                        {allBots.map((b) => (
+                          <SelectItem key={b.id} value={b.id}>
+                            {b.name} ({b.tier === "leader" ? "L1" : b.tier === "lead" ? "L2" : "L3"})
+                          </SelectItem>
+                        ))}
+                      </SelectContent>
+                    </Select>
                     <Input
                       value={taskTitle}
                       onChange={(e) => setTaskTitle(e.target.value)}
@@ -437,7 +464,7 @@ function BlackboardModalBody({
                         </div>
                       )}
                       {t.resultSummary && (
-                        <div className="rounded-lg bg-[#EAF6ED] px-2.5 py-1.5 text-xs text-[#1D7D38]">
+                        <div className="rounded-lg bg-white px-3 py-2 text-xs text-[#424245] shadow-[var(--sh-card)]">
                           结论：{t.resultSummary}
                         </div>
                       )}
@@ -501,7 +528,8 @@ function BlackboardModalBody({
             </>
           )}
         </div>
-      </div>
-    </div>
+        </DialogPrimitive.Content>
+      </DialogPrimitive.Portal>
+    </DialogPrimitive.Root>
   );
 }

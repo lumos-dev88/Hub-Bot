@@ -6,6 +6,7 @@
  */
 
 import { useEffect, useRef, useState } from "react";
+import { Dialog as DialogPrimitive } from "radix-ui";
 import { Check, Loader2, Play, Square, Volume2, X } from "lucide-react";
 import {
   apiFetchTtsSettings,
@@ -135,18 +136,6 @@ function TtsSettingsModalInner({ onClose }: { onClose: () => void }) {
     };
   }, []);
 
-  // Close on Escape
-  useEffect(() => {
-    const onKeyDown = (e: globalThis.KeyboardEvent) => {
-      if (e.key === "Escape" && !saving) {
-        e.preventDefault();
-        onClose();
-      }
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [saving, onClose]);
-
   async function saveCurrentConfig(): Promise<boolean> {
     setSaving(true);
     setError(null);
@@ -236,38 +225,45 @@ function TtsSettingsModalInner({ onClose }: { onClose: () => void }) {
   const isPresetSelected = presets.some((p) => p.id === voice.trim());
 
   return (
-    <div
-      role="dialog"
-      aria-modal="true"
-      aria-label="语音朗读与模型设置"
-      onClick={() => {
-        if (!saving) onClose();
+    <DialogPrimitive.Root
+      open
+      onOpenChange={(nextOpen) => {
+        if (!nextOpen && !saving) onClose();
       }}
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/25 p-4 backdrop-blur-sm tracking-normal"
     >
-      <div
-        onClick={(e) => e.stopPropagation()}
-        className="w-full max-w-[520px] overflow-hidden rounded-[18px] border border-[#E8E8ED] bg-[#FFFFFF] shadow-[var(--sh-popover)]"
-      >
-        {/* Header */}
-        <div className="flex items-center justify-between border-b border-[#E8E8ED] px-5 py-3.5">
-          <div className="flex items-center gap-2">
-            <Volume2 className="size-4 text-[#0071E3]" />
-            <h2 className="text-[15px] font-semibold text-[#1D1D1F]">语音朗读与模型设置</h2>
+      <DialogPrimitive.Portal>
+        <DialogPrimitive.Overlay className="fixed inset-0 z-50 bg-black/25 backdrop-blur-sm data-[state=open]:animate-in data-[state=closed]:animate-out data-[state=closed]:fade-out-0 data-[state=open]:fade-in-0" />
+        <DialogPrimitive.Content
+          onEscapeKeyDown={(e) => {
+            if (saving) e.preventDefault();
+          }}
+          onInteractOutside={(e) => {
+            if (saving) e.preventDefault();
+          }}
+          className="fixed left-1/2 top-1/2 z-50 w-[min(520px,94vw)] -translate-x-1/2 -translate-y-1/2 overflow-hidden rounded-[22px] border border-[#E8E8ED] bg-[#FFFFFF] tracking-normal shadow-[var(--sh-modal)] outline-none"
+        >
+          {/* Header (48px on 8px grid) */}
+          <div className="flex h-12 items-center justify-between border-b border-[#E8E8ED] px-6">
+            <div className="flex items-center gap-2">
+              <Volume2 className="size-4 text-[#0071E3]" />
+              <DialogPrimitive.Title className="text-[15px] font-semibold text-[#1D1D1F]">
+                语音朗读与模型设置
+              </DialogPrimitive.Title>
+              <DialogPrimitive.Description className="sr-only">
+                配置内置语音合成服务、音色、语速与在线试听。
+              </DialogPrimitive.Description>
+            </div>
+            <DialogPrimitive.Close
+              disabled={saving}
+              aria-label="关闭语音设置"
+              className="p-1 text-[#86868B] transition-colors hover:text-[#1D1D1F] disabled:opacity-40"
+            >
+              <X className="size-4 stroke-[1.75]" />
+            </DialogPrimitive.Close>
           </div>
-          <button
-            type="button"
-            disabled={saving}
-            aria-label="关闭语音设置"
-            onClick={onClose}
-            className="p-1 text-[#86868B] transition-colors hover:text-[#1D1D1F] disabled:opacity-40"
-          >
-            <X className="size-4 stroke-[1.75]" />
-          </button>
-        </div>
 
         {/* Body */}
-        <form onSubmit={(e) => void handleSave(e)} className="max-h-[78vh] overflow-y-auto px-5 py-4">
+        <form onSubmit={(e) => void handleSave(e)} className="max-h-[78vh] overflow-y-auto px-6 py-4">
           {loading ? (
             <div className="flex items-center justify-center gap-2 py-10 text-[13px] text-[#6E6E73]">
               <Loader2 className="size-4 animate-spin text-[#0071E3]" />
@@ -276,7 +272,7 @@ function TtsSettingsModalInner({ onClose }: { onClose: () => void }) {
           ) : (
             <div className="space-y-4">
               {/* Enable toggle */}
-              <div className="flex items-center justify-between rounded-[12px] bg-[#F5F5F7] px-3.5 py-2.5">
+              <div className="flex items-center justify-between rounded-[12px] bg-[#F5F5F7] px-4 py-3">
                 <div>
                   <div className="text-[13px] font-medium text-[#1D1D1F]">启用内置语音合成</div>
                   <div className="text-[11.5px] text-[#6E6E73]">
@@ -493,12 +489,12 @@ function TtsSettingsModalInner({ onClose }: { onClose: () => void }) {
           )}
 
           {/* Footer actions */}
-          <div className="mt-5 flex items-center justify-between gap-2 border-t border-[#E8E8ED] pt-3.5">
+          <div className="mt-6 flex items-center justify-between gap-2 border-t border-[#E8E8ED] pt-4">
             <button
               type="button"
               disabled={loading || saving || (!hasApiKey && !apiKeyInput.trim())}
               onClick={() => void handleTestPreview()}
-              className="inline-flex h-8 items-center gap-1.5 rounded-full bg-[#F5F5F7] px-3.5 text-[12px] font-medium text-[#1D1D1F] transition-colors hover:bg-[#E8E8ED] disabled:opacity-45"
+              className="inline-flex h-8 items-center gap-2 rounded-full bg-[#F5F5F7] px-4 text-[12px] font-medium text-[#1D1D1F] transition-colors hover:bg-[#E8E8ED] disabled:opacity-45"
             >
               {testState === "loading" ? (
                 <>
@@ -538,7 +534,8 @@ function TtsSettingsModalInner({ onClose }: { onClose: () => void }) {
             </div>
           </div>
         </form>
-      </div>
-    </div>
+        </DialogPrimitive.Content>
+      </DialogPrimitive.Portal>
+    </DialogPrimitive.Root>
   );
 }

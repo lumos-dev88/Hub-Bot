@@ -1,4 +1,4 @@
-import React, { Component, useEffect, useMemo, useState } from "react";
+import React, { Component, Suspense, lazy, useEffect, useMemo, useState } from "react";
 import {
   HUB_AUTH_EVENT,
   authenticateDashboard,
@@ -6,10 +6,15 @@ import {
   setDashboardBearerToken,
   type HubHealthInfo,
 } from "@/lib/auth-api";
-import { BotModal } from "@/features/bots/BotModal";
 import { BotsWorkbench } from "@/features/bots/BotsWorkbench";
-import { ChannelBindModal } from "@/features/bots/ChannelBindModal";
 import type { BotChannelType, BotConfig } from "@/features/bots/catalog";
+
+const BotModal = lazy(() =>
+  import("@/features/bots/BotModal").then((m) => ({ default: m.BotModal })),
+);
+const ChannelBindModal = lazy(() =>
+  import("@/features/bots/ChannelBindModal").then((m) => ({ default: m.ChannelBindModal })),
+);
 import {
   deriveBotsFromViews,
   resolveSelectedBotId,
@@ -245,25 +250,33 @@ export default function App() {
         />
       </ErrorBoundary>
 
-      <BotModal
-        open={modalOpen}
-        initialBot={editingBot}
-        allBots={deriveBotsFromViews(workspaceViews, {})}
-        defaultWorkingDir={activeWorkspace?.rootDir}
-        initialStep={modalStep}
-        onClose={() => setModalOpen(false)}
-        onSave={(draft) => void saveBot(draft, editingBot?.id)}
-      />
+      {modalOpen && (
+        <Suspense fallback={null}>
+          <BotModal
+            open={modalOpen}
+            initialBot={editingBot}
+            allBots={deriveBotsFromViews(workspaceViews, {})}
+            defaultWorkingDir={activeWorkspace?.rootDir}
+            initialStep={modalStep}
+            onClose={() => setModalOpen(false)}
+            onSave={(draft) => void saveBot(draft, editingBot?.id)}
+          />
+        </Suspense>
+      )}
 
-      <ChannelBindModal
-        open={Boolean(bindTarget)}
-        botId={bindTarget?.bot.id ?? ""}
-        botName={bindTarget?.bot.name ?? ""}
-        channelType={bindTarget?.channelType ?? "wechat"}
-        channelSummary={activeChannelSummary}
-        onClose={() => setBindTarget(null)}
-        onUpdated={(view) => (view ? upsertServerView(view) : void refreshBots())}
-      />
+      {Boolean(bindTarget) && (
+        <Suspense fallback={null}>
+          <ChannelBindModal
+            open={Boolean(bindTarget)}
+            botId={bindTarget?.bot.id ?? ""}
+            botName={bindTarget?.bot.name ?? ""}
+            channelType={bindTarget?.channelType ?? "wechat"}
+            channelSummary={activeChannelSummary}
+            onClose={() => setBindTarget(null)}
+            onUpdated={(view) => (view ? upsertServerView(view) : void refreshBots())}
+          />
+        </Suspense>
+      )}
     </div>
   );
 }

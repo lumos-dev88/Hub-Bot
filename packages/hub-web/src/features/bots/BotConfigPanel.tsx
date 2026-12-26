@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { Suspense, lazy, useState } from "react";
 import { Check, FolderGit2, Link2, Plus, Settings, SlidersHorizontal, Trash2, Unlink } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -13,7 +13,10 @@ import {
   type BotConfig,
 } from "./catalog";
 import { getChannelIcon } from "./channelIcons";
-import { FolderPickerModal } from "./FolderPickerModal";
+
+const FolderPickerModal = lazy(() =>
+  import("./FolderPickerModal").then((m) => ({ default: m.FolderPickerModal })),
+);
 
 interface Props {
   bot: BotConfig;
@@ -334,13 +337,15 @@ export function BotConfigPanel({
         </Card>
       </div>
 
-      {onAddProject && (
-        <FolderPickerModal
-          open={pickerOpen}
-          initialPath={bot.frameworkConfig.workingDir || "~/代码"}
-          onClose={() => setPickerOpen(false)}
-          onConfirm={onAddProject}
-        />
+      {onAddProject && pickerOpen && (
+        <Suspense fallback={null}>
+          <FolderPickerModal
+            open={pickerOpen}
+            initialPath={bot.frameworkConfig.workingDir || "~/代码"}
+            onClose={() => setPickerOpen(false)}
+            onConfirm={onAddProject}
+          />
+        </Suspense>
       )}
     </div>
   );

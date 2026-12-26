@@ -1,4 +1,6 @@
 import React, { useEffect, useState } from "react";
+import { Dialog as DialogPrimitive } from "radix-ui";
+import { X } from "lucide-react";
 import {
   apiBindDingTalk,
   apiBindFeishu,
@@ -74,14 +76,6 @@ function ChannelBindModalContent({
   const [pairCode, setPairCode] = useState<DevTailorPairCodeResponse | null>(null);
   const [pairBaseDeviceIds, setPairBaseDeviceIds] = useState<Set<string>>(() => new Set());
   const [pairSuccessNote, setPairSuccessNote] = useState("");
-
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [onClose]);
 
   // Auto-poll WeChat QR status while pending/scanned
   useEffect(() => {
@@ -316,59 +310,55 @@ function ChannelBindModalContent({
   };
 
   return (
-    <div
-      onClick={onClose}
-      style={{
-        position: "fixed",
-        inset: 0,
-        zIndex: 110,
-        background: "rgba(0, 0, 0, 0.32)",
-        backdropFilter: "blur(8px)",
-        display: "flex",
-        alignItems: "center",
-        justifyContent: "center",
-        padding: 20,
+    <DialogPrimitive.Root
+      open
+      onOpenChange={(nextOpen) => {
+        if (!nextOpen) onClose();
       }}
     >
-      <div
-        onClick={(e) => e.stopPropagation()}
-        style={{
-          width: "min(540px, 100%)",
-          maxHeight: "88vh",
-          display: "flex",
-          flexDirection: "column",
-          borderRadius: 22,
-          background: "var(--bg)",
-          boxShadow: "var(--sh-modal)",
-          overflow: "hidden",
-        }}
-      >
-        <div
+      <DialogPrimitive.Portal>
+        <DialogPrimitive.Overlay className="fixed inset-0 z-50 bg-black/30 backdrop-blur-sm data-[state=open]:animate-in data-[state=closed]:animate-out data-[state=closed]:fade-out-0 data-[state=open]:fade-in-0" />
+        <DialogPrimitive.Content
           style={{
-            padding: "16px 20px",
-            borderBottom: "1px solid var(--border-soft)",
+            width: "min(540px, 94vw)",
+            maxHeight: "88vh",
             display: "flex",
-            alignItems: "center",
-            justifyContent: "space-between",
+            flexDirection: "column",
+            borderRadius: 22,
+            background: "var(--bg)",
+            boxShadow: "var(--sh-modal)",
+            overflow: "hidden",
           }}
+          className="fixed left-1/2 top-1/2 z-50 -translate-x-1/2 -translate-y-1/2 outline-none"
         >
-          <div>
-            <div style={{ fontSize: 15, fontWeight: 600, color: "var(--text-0)" }}>
-              {titleMap[channelType]}
-            </div>
-            <div style={{ fontSize: 11.5, color: "var(--text-3)", marginTop: 2 }}>
-              归属 Bot：{botName}（独立凭证，不与其他 Bot 共享）
-            </div>
-          </div>
-          <button
-            type="button"
-            onClick={onClose}
-            className="hoverable"
-            style={{ width: 28, height: 28, borderRadius: 7, color: "var(--text-3)", fontSize: 16 }}
+          <div
+            style={{
+              padding: "16px 20px",
+              borderBottom: "1px solid var(--border-soft)",
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+            }}
           >
-            ×
-          </button>
-        </div>
+            <div>
+              <DialogPrimitive.Title
+                style={{ fontSize: 15, fontWeight: 600, color: "var(--text-0)" }}
+              >
+                {titleMap[channelType]}
+              </DialogPrimitive.Title>
+              <DialogPrimitive.Description
+                style={{ fontSize: 11.5, color: "var(--text-3)", marginTop: 2 }}
+              >
+                归属 Bot：{botName}（独立凭证，不与其他 Bot 共享）
+              </DialogPrimitive.Description>
+            </div>
+            <DialogPrimitive.Close
+              aria-label="关闭"
+              className="p-1 text-[#86868B] transition-colors hover:text-[#1D1D1F]"
+            >
+              <X className="size-4" />
+            </DialogPrimitive.Close>
+          </div>
 
         <div
           style={{
@@ -808,8 +798,9 @@ function ChannelBindModalContent({
             </div>
           )}
         </div>
-      </div>
-    </div>
+        </DialogPrimitive.Content>
+      </DialogPrimitive.Portal>
+    </DialogPrimitive.Root>
   );
 }
 

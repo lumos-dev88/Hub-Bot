@@ -38,6 +38,13 @@ import type {
   TodoScope,
   TodoStepInput,
 } from "./api";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
 import { formatQuietHoursSummary } from "./helpers";
 import { QuietHoursPopover } from "./QuietHoursPopover";
 import { useDesktopStore, type TodoScopeFilter } from "./useDesktopStore";
@@ -580,19 +587,25 @@ export function MyDayView({
             </button>
           </div>
 
-          {/* Quiet Hours Popover Trigger */}
-          <button
-            type="button"
-            onClick={() => setQuietHoursOpen(true)}
-            className={`num inline-flex h-8 items-center gap-1.5 rounded-full px-3 text-xs font-medium transition-colors ${
-              quietHours?.enabled
-                ? "bg-[#EEF5FE] text-[#0066CC] hover:bg-[#DCEBFC]"
-                : "bg-[#F5F5F7] text-[#424245] hover:bg-[#E8E8ED]"
-            }`}
+          {/* Quiet Hours Radix Popover */}
+          <QuietHoursPopover
+            open={quietHoursOpen}
+            onOpenChange={setQuietHoursOpen}
+            config={quietHours}
+            onSave={saveQuietHours}
           >
-            <Moon className="size-3.5" />
-            <span>{formatQuietHoursSummary(quietHours)}</span>
-          </button>
+            <button
+              type="button"
+              className={`num inline-flex h-8 items-center gap-1.5 rounded-full px-3 text-xs font-medium transition-colors ${
+                quietHours?.enabled
+                  ? "bg-[#EEF5FE] text-[#0066CC] hover:bg-[#DCEBFC]"
+                  : "bg-[#F5F5F7] text-[#424245] hover:bg-[#E8E8ED]"
+              }`}
+            >
+              <Moon className="size-3.5" />
+              <span>{formatQuietHoursSummary(quietHours)}</span>
+            </button>
+          </QuietHoursPopover>
 
           <button
             type="button"
@@ -1263,26 +1276,38 @@ export function MyDayView({
                       aria-label="新建定时提醒标题"
                       className="h-8 min-w-[160px] flex-1 rounded-lg bg-white px-2.5 text-xs text-[#1D1D1F] placeholder:text-[#86868B] outline-none focus:ring-1 focus:ring-[#0071E3]"
                     />
-                    <select
-                      aria-label="提醒延迟时间"
-                      value={timerDelayMinutes}
-                      onChange={(e) => setTimerDelayMinutes(Number(e.target.value))}
-                      className="num h-8 rounded-lg bg-white px-2 text-xs text-[#1D1D1F] outline-none"
+                    <Select
+                      value={String(timerDelayMinutes)}
+                      onValueChange={(val) => setTimerDelayMinutes(Number(val))}
                     >
-                      <option value={15}>15 分钟后</option>
-                      <option value={30}>30 分钟后</option>
-                      <option value={60}>1 小时后</option>
-                      <option value={180}>3 小时后</option>
-                    </select>
-                    <select
-                      aria-label="提醒归属范围"
+                      <SelectTrigger
+                        aria-label="提醒延迟时间"
+                        className="num h-8 w-auto min-w-[104px] bg-white px-2.5 text-xs hover:bg-white"
+                      >
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="15">15 分钟后</SelectItem>
+                        <SelectItem value="30">30 分钟后</SelectItem>
+                        <SelectItem value="60">1 小时后</SelectItem>
+                        <SelectItem value="180">3 小时后</SelectItem>
+                      </SelectContent>
+                    </Select>
+                    <Select
                       value={timerScope}
-                      onChange={(e) => setTimerScope(e.target.value as TodoScope)}
-                      className="h-8 rounded-lg bg-white px-2 text-xs text-[#1D1D1F] outline-none"
+                      onValueChange={(val) => setTimerScope(val as TodoScope)}
                     >
-                      <option value="personal">个人</option>
-                      <option value="workspace">{workspaceName}</option>
-                    </select>
+                      <SelectTrigger
+                        aria-label="提醒归属范围"
+                        className="h-8 w-auto min-w-[84px] bg-white px-2.5 text-xs hover:bg-white"
+                      >
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="personal">个人</SelectItem>
+                        <SelectItem value="workspace">{workspaceName}</SelectItem>
+                      </SelectContent>
+                    </Select>
                     <button
                       type="submit"
                       disabled={creatingTimer || !timerTitle.trim()}
@@ -1328,12 +1353,6 @@ export function MyDayView({
         </div>
       )}
 
-      <QuietHoursPopover
-        open={quietHoursOpen}
-        config={quietHours}
-        onClose={() => setQuietHoursOpen(false)}
-        onSave={saveQuietHours}
-      />
     </div>
   );
 }

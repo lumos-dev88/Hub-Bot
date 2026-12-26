@@ -1,4 +1,14 @@
-import React, { useEffect, useState } from "react";
+import React, { useState } from "react";
+import { Dialog as DialogPrimitive } from "radix-ui";
+import { X } from "lucide-react";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectSeparator,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
 import { Avatar, IconCheck } from "@/icons";
 import {
   AGENT_FRAMEWORKS,
@@ -22,6 +32,8 @@ interface BotModalProps {
   onClose: () => void;
   onSave: (draft: BotDraft) => void;
 }
+
+const EMPTY_SELECT_SENTINEL = "__empty__";
 
 const PRESET_SEEDS = [162, 42, 215, 285, 340, 125];
 
@@ -81,14 +93,6 @@ function BotModalContent({
   });
   const [error, setError] = useState("");
 
-  useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [onClose]);
-
   function handleFrameworkSelect(next: AgentFrameworkId) {
     setFramework(next);
     const base = defaultFrameworkConfig(next);
@@ -126,27 +130,38 @@ function BotModalContent({
             </span>
           )}
         </label>
-        <select
-          value={modelSelectValue}
-          onChange={(e) => {
-            const val = e.target.value;
+        <Select
+          value={modelSelectValue || EMPTY_SELECT_SENTINEL}
+          onValueChange={(val) => {
             if (val === "__custom__") {
               setCustomModelMode(true);
             } else {
               setCustomModelMode(false);
-              setFrameworkConfig((prev) => ({ ...prev, model: val || undefined }));
+              setFrameworkConfig((prev) => ({
+                ...prev,
+                model: val === EMPTY_SELECT_SENTINEL ? undefined : val,
+              }));
             }
           }}
-          style={inputStyle}
         >
-          <option value="">跟随默认模型</option>
-          {modelOptions.map((opt) => (
-            <option key={opt.modelId} value={opt.modelId}>
-              {opt.name}
-            </option>
-          ))}
-          <option value="__custom__">自定义模型 ID…</option>
-        </select>
+          <SelectTrigger
+            aria-label="模型选择"
+            className="h-[38px] w-full rounded-[9px] border border-[#D2D2D7] bg-white px-3 text-[13px] hover:bg-white"
+          >
+            <SelectValue />
+          </SelectTrigger>
+          <SelectContent>
+            <SelectItem value={EMPTY_SELECT_SENTINEL}>跟随默认模型</SelectItem>
+            {modelOptions.length > 0 && <SelectSeparator />}
+            {modelOptions.map((opt) => (
+              <SelectItem key={opt.modelId} value={opt.modelId}>
+                {opt.name}
+              </SelectItem>
+            ))}
+            <SelectSeparator />
+            <SelectItem value="__custom__">自定义模型 ID…</SelectItem>
+          </SelectContent>
+        </Select>
         {customModelMode && (
           <input
             value={frameworkConfig.model ?? ""}
@@ -185,68 +200,55 @@ function BotModalContent({
   }
 
   return (
-    <div
-      onClick={onClose}
-      style={{
-        position: "fixed",
-        inset: 0,
-        zIndex: 100,
-        background: "rgba(0, 0, 0, 0.32)",
-        backdropFilter: "blur(8px)",
-        display: "flex",
-        alignItems: "center",
-        justifyContent: "center",
-        padding: 20,
+    <DialogPrimitive.Root
+      open
+      onOpenChange={(nextOpen) => {
+        if (!nextOpen) onClose();
       }}
     >
-      <div
-        onClick={(e) => e.stopPropagation()}
-        style={{
-          width: "min(640px, 100%)",
-          maxHeight: "88vh",
-          display: "flex",
-          flexDirection: "column",
-          borderRadius: 22,
-          background: "var(--bg)",
-          boxShadow: "var(--sh-modal)",
-          overflow: "hidden",
-        }}
-      >
-        <div
+      <DialogPrimitive.Portal>
+        <DialogPrimitive.Overlay className="fixed inset-0 z-50 bg-black/30 backdrop-blur-sm data-[state=open]:animate-in data-[state=closed]:animate-out data-[state=closed]:fade-out-0 data-[state=open]:fade-in-0" />
+        <DialogPrimitive.Content
           style={{
-            padding: "18px 22px 14px",
-            borderBottom: "1px solid var(--border-soft)",
+            width: "min(640px, 94vw)",
+            maxHeight: "88vh",
             display: "flex",
-            alignItems: "center",
-            justifyContent: "space-between",
+            flexDirection: "column",
+            borderRadius: 22,
+            background: "var(--bg)",
+            boxShadow: "var(--sh-modal)",
+            overflow: "hidden",
           }}
+          className="fixed left-1/2 top-1/2 z-50 -translate-x-1/2 -translate-y-1/2 outline-none"
         >
-          <div>
-            <div style={{ fontSize: 16, fontWeight: 600, color: "var(--text-0)" }}>
-              {initialBot ? `编辑 Bot · ${initialBot.name}` : "创建新 Bot"}
-            </div>
-            <div style={{ fontSize: 12, color: "var(--text-3)", marginTop: 2 }}>
-              定义 Bot 身份与 Agent 框架；创建完成后在详情页绑定专属微信 / 钉钉 / 飞书 / DevTailor 渠道
-            </div>
-          </div>
-          <button
-            type="button"
-            onClick={onClose}
-            className="hoverable"
+          <div
             style={{
-              width: 28,
-              height: 28,
-              borderRadius: 7,
-              color: "var(--text-3)",
-              fontSize: 16,
+              padding: "18px 22px 14px",
+              borderBottom: "1px solid var(--border-soft)",
               display: "flex",
               alignItems: "center",
-              justifyContent: "center",
+              justifyContent: "space-between",
             }}
           >
-            ×
-          </button>
-        </div>
+            <div>
+              <DialogPrimitive.Title
+                style={{ fontSize: 16, fontWeight: 600, color: "var(--text-0)" }}
+              >
+                {initialBot ? `编辑 Bot · ${initialBot.name}` : "创建新 Bot"}
+              </DialogPrimitive.Title>
+              <DialogPrimitive.Description
+                style={{ fontSize: 12, color: "var(--text-3)", marginTop: 2 }}
+              >
+                定义 Bot 身份与 Agent 框架；创建完成后在详情页绑定专属微信 / 钉钉 / 飞书 / DevTailor 渠道
+              </DialogPrimitive.Description>
+            </div>
+            <DialogPrimitive.Close
+              aria-label="关闭"
+              className="p-1 text-[#86868B] transition-colors hover:text-[#1D1D1F]"
+            >
+              <X className="size-4" />
+            </DialogPrimitive.Close>
+          </div>
 
         <div
           style={{
@@ -415,20 +417,36 @@ function BotModalContent({
                 {tier !== "leader" && (
                   <div>
                     <label style={labelStyle}>直属汇报上级（可选）</label>
-                    <select
-                      value={reportsTo}
-                      onChange={(e) => setReportsTo(e.target.value)}
-                      style={inputStyle}
+                    <Select
+                      value={reportsTo || EMPTY_SELECT_SENTINEL}
+                      onValueChange={(val) =>
+                        setReportsTo(val === EMPTY_SELECT_SENTINEL ? "" : val)
+                      }
                     >
-                      <option value="">未指定直属上级</option>
-                      {allBots
-                        .filter((b) => b.id !== initialBot?.id)
-                        .map((b) => (
-                          <option key={b.id} value={b.id}>
-                            {b.name} ({b.tier === "leader" ? "L1 领导人" : b.tier === "lead" ? "L2 负责人" : "L3 员工"})
-                          </option>
-                        ))}
-                    </select>
+                      <SelectTrigger
+                        aria-label="直属汇报上级"
+                        className="h-[38px] w-full rounded-[9px] border border-[#D2D2D7] bg-white px-3 text-[13px] hover:bg-white"
+                      >
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value={EMPTY_SELECT_SENTINEL}>未指定直属上级</SelectItem>
+                        {allBots.some((b) => b.id !== initialBot?.id) && <SelectSeparator />}
+                        {allBots
+                          .filter((b) => b.id !== initialBot?.id)
+                          .map((b) => (
+                            <SelectItem key={b.id} value={b.id}>
+                              {b.name} (
+                              {b.tier === "leader"
+                                ? "L1 领导人"
+                                : b.tier === "lead"
+                                  ? "L2 负责人"
+                                  : "L3 员工"}
+                              )
+                            </SelectItem>
+                          ))}
+                      </SelectContent>
+                    </Select>
                   </div>
                 )}
               </div>
@@ -566,19 +584,26 @@ function BotModalContent({
                     </div>
                     <div>
                       <label style={labelStyle}>审批策略</label>
-                      <select
+                      <Select
                         value={frameworkConfig.approvalMode ?? "ask"}
-                        onChange={(e) =>
+                        onValueChange={(val) =>
                           setFrameworkConfig((prev) => ({
                             ...prev,
-                            approvalMode: e.target.value as BotFrameworkConfig["approvalMode"],
+                            approvalMode: val as BotFrameworkConfig["approvalMode"],
                           }))
                         }
-                        style={inputStyle}
                       >
-                        <option value="ask">高风险操作需确认</option>
-                        <option value="auto">沙箱内自动执行</option>
-                      </select>
+                        <SelectTrigger
+                          aria-label="审批策略"
+                          className="h-[38px] w-full rounded-[9px] border border-[#D2D2D7] bg-white px-3 text-[13px] hover:bg-white"
+                        >
+                          <SelectValue />
+                        </SelectTrigger>
+                        <SelectContent>
+                          <SelectItem value="ask">高风险操作需确认</SelectItem>
+                          <SelectItem value="auto">沙箱内自动执行</SelectItem>
+                        </SelectContent>
+                      </Select>
                     </div>
                   </>
                 )}
@@ -681,8 +706,9 @@ function BotModalContent({
             )}
           </div>
         </div>
-      </div>
-    </div>
+        </DialogPrimitive.Content>
+      </DialogPrimitive.Portal>
+    </DialogPrimitive.Root>
   );
 }
 

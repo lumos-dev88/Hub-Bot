@@ -11,14 +11,11 @@ import {
   Clock,
   Copy,
   FileText,
-  Loader2,
   Mail,
   Megaphone,
   Reply,
   RotateCcw,
   SearchCheck,
-  Square,
-  Volume2,
   X,
 } from "lucide-react";
 import { useCopyToClipboard } from "@/hooks/use-copy-to-clipboard";
@@ -32,13 +29,10 @@ import {
   isHandoffMessage,
   resolveMessageEvent,
 } from "./messageClassification";
+import { MessageSpeakControl } from "./MessageSpeakControl";
 import { StreamingMarkdown } from "./StreamingMarkdown";
 import { LiveTurnWorkBar, SettledTurnWorkBar } from "./TurnWorkAccordion";
-import {
-  formatAudioTime,
-  useIsTtsMessageActive,
-  useTtsMessageState,
-} from "./useTtsPlayer";
+import { useIsTtsMessageActive } from "./useTtsPlayer";
 
 function formatUserDisplayText(message: BotMessage): string {
   const parts: string[] = [];
@@ -153,101 +147,6 @@ export interface TranscriptMessageRowProps {
   chainStart?: boolean;
   chainConnectsPrev?: boolean;
   chainConnectsNext?: boolean;
-}
-
-function MessageSpeakControl({
-  messageId,
-  text,
-  onOpenTtsSettings,
-}: {
-  messageId: string;
-  text: string;
-  onOpenTtsSettings?: () => void;
-}) {
-  const {
-    isActive: isMine,
-    status: myStatus,
-    currentTime,
-    duration,
-    segmentIndex,
-    segmentCount,
-    errorMessage,
-    errorCode,
-    toggleSpeak,
-  } = useTtsMessageState(messageId);
-
-  return (
-    <span className="inline-flex items-center gap-1.5">
-      <button
-        type="button"
-        title={
-          myStatus === "playing"
-            ? "停止朗读"
-            : myStatus === "loading"
-              ? "取消语音合成"
-              : "朗读回复"
-        }
-        aria-label={
-          myStatus === "playing"
-            ? "停止朗读"
-            : myStatus === "loading"
-              ? "取消语音合成"
-              : "朗读回复"
-        }
-        onClick={() => toggleSpeak(messageId, text)}
-        className={`inline-flex items-center gap-1 rounded-full transition-colors ${
-          myStatus === "playing"
-            ? "bg-[#EEF5FE] px-2 py-0.5 font-medium text-[#0066CC] hover:bg-[#DCEBFC]"
-            : myStatus === "loading"
-              ? "bg-[#F5F5F7] px-2 py-0.5 text-[#424245] hover:bg-[#E8E8ED]"
-              : "rounded-md px-1.5 py-1 hover:bg-[#F5F5F7] hover:text-[#1D1D1F]"
-        }`}
-      >
-        {myStatus === "loading" ? (
-          <>
-            <Loader2 className="size-3 animate-spin text-[#0071E3]" />
-            <span>
-              {segmentCount > 1 ? `缓冲 ${segmentIndex + 1}/${segmentCount}` : "合成中"}
-            </span>
-          </>
-        ) : myStatus === "playing" ? (
-          <>
-            <Square className="size-2.5 fill-current" />
-            <span>停止</span>
-            {segmentCount > 1 ? (
-              <span className="tabular-nums opacity-80">
-                {segmentIndex + 1}/{segmentCount}
-                {duration > 0 ? ` · ${formatAudioTime(currentTime)}` : ""}
-              </span>
-            ) : duration > 0 ? (
-              <span className="tabular-nums opacity-80">
-                {formatAudioTime(currentTime)} / {formatAudioTime(duration)}
-              </span>
-            ) : null}
-          </>
-        ) : (
-          <Volume2 className="size-3.5" />
-        )}
-      </button>
-
-      {isMine && myStatus === "error" && errorMessage && (
-        <span className="inline-flex items-center gap-1 text-[11px] text-[#D70015]">
-          <span className="max-w-[240px] truncate" title={errorMessage}>
-            {errorMessage}
-          </span>
-          {errorCode === "TTS_NOT_CONFIGURED" && onOpenTtsSettings && (
-            <button
-              type="button"
-              onClick={onOpenTtsSettings}
-              className="shrink-0 font-medium text-[#0066CC] underline-offset-2 hover:underline"
-            >
-              去配置
-            </button>
-          )}
-        </span>
-      )}
-    </span>
-  );
 }
 
 /**
