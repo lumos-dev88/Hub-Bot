@@ -6,6 +6,7 @@ import { HUB_VERSION } from "../core/env.js";
 import { createLogger } from "../core/logger.js";
 import { requestHubRestart, type HubRestartRequest, type HubRestartResponse } from "../bots/hub-restart.js";
 import { getBotManager, type BotRuntimeManager } from "../bots/manager.js";
+import { buildCollabChannelInstructions } from "../bots/prompt-builders.js";
 import { callToolForBot, listToolsForBot } from "./tool-groups.js";
 
 const MCP_PROTOCOL_VERSION = "2025-03-26";
@@ -65,12 +66,15 @@ export async function handleBotMcpRequest(
     case "initialize": {
       const bot = manager.store.getBot(botId);
       const workspaceId = bot?.workspaceId ?? manager.store.defaultWorkspaceId();
+      const workspaceBotCount = manager.store.listBots(workspaceId).length;
       const orgInstructions = manager.buildOrgMcpInstructions(botId);
+      const collabInstructions = bot ? buildCollabChannelInstructions(bot.tier, workspaceBotCount) : undefined;
       const scoutInstructions = manager.scout.buildMcpInstructions(workspaceId);
       const memoryInstructions =
         "你拥有私域长期记忆工具 memory_remember / memory_journal / memory_search / memory_forget，可跨会话沉淀长期偏好与工作日记，并按需检索复活归档记忆（严禁存入任何明文密钥）。";
       const instructions =
-        [orgInstructions, scoutInstructions, memoryInstructions].filter(Boolean).join("\n\n") || undefined;
+        [orgInstructions, collabInstructions, scoutInstructions, memoryInstructions].filter(Boolean).join("\n\n") ||
+        undefined;
       return jsonRpcOk(msg.id, {
         protocolVersion: MCP_PROTOCOL_VERSION,
         capabilities: { tools: {} },

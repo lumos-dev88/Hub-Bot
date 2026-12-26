@@ -238,20 +238,28 @@ describe("HUB-9 — Cross-tier direct chat sync protocol, MCP instructions, Code
         framework: "custom",
       });
 
-      // 1. Standalone worker & L1 leader without scout -> no org escalation or scout instructions (only baseline memory hint)
+      // 1. Standalone worker gets no org/collab/scout instructions (only memory hint);
+      //    L1 leader in a multi-bot team gets no org escalation contract, but does get collab channel boundary
       const soloInstr = (await mcpInit(soloBot.id)).result.instructions ?? "";
       const leaderInstr = (await mcpInit(leader.id)).result.instructions ?? "";
       expect(soloInstr).not.toContain("send_message");
+      expect(soloInstr).not.toContain("协作渠道分工");
       expect(soloInstr).not.toContain("scout_run");
       expect(soloInstr).toContain("memory_remember");
-      expect(leaderInstr).not.toContain("send_message");
+      expect(leaderInstr).not.toContain("组织协作与上报契约");
+      expect(leaderInstr).toContain("协作渠道分工");
+      expect(leaderInstr).toContain("publish_announcement");
       expect(leaderInstr).not.toContain("scout_run");
       expect(leaderInstr).toContain("memory_remember");
 
-      // 2. Worker with superior (scout unconfigured) -> org instructions present
+      // 2. Worker with superior (scout unconfigured) -> org escalation + worker collab boundary (no L1-only announcement)
       const workerInit1 = (await mcpInit(worker.id)).result.instructions;
+      expect(workerInit1).toContain("组织协作与上报契约");
       expect(workerInit1).toContain("总架构师");
       expect(workerInit1).toContain("send_message");
+      expect(workerInit1).toContain("协作渠道分工");
+      expect(workerInit1).toContain("post_group_message");
+      expect(workerInit1).not.toContain("publish_announcement");
 
       // 3. Configure scout -> worker initialize merges org + scout with "\n\n"
       manager.scout.saveConfig({

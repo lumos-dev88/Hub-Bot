@@ -58,7 +58,7 @@ const BLACKBOARD_WRITE_ZOD = defineZodMcpTool({
 const POST_GROUP_MESSAGE_ZOD = defineZodMcpTool({
   name: "post_group_message",
   description:
-    "向当前项目的「# 项目同步群」发送一条简短的进展同步、拍板结论或提问（≤2000 字，长文档请写共享黑板并通过 blackboardRefs 贴指针）。默认全员闭麦零消耗，仅正文中 @Bot名 或 mentions 指定的同项目 Bot 会被唤醒开麦，其余倾听者下次干活时按游标自动增量同频。",
+    "向当前项目的「# 项目同步群」发送全员可见的简短进展同步、拍板结论、上线通告、每日汇总或公开提问（≤2000 字，长文档请写共享黑板并通过 blackboardRefs 贴指针）。默认全员闭麦零消耗，仅正文中 @Bot名 或 mentions 指定的同项目 Bot 会被唤醒开麦，其余倾听者下次干活时按游标自动增量同频。不替代 1v1 派单、提交代码 review 或向直属上级上报（请用 send_message），同一事项严禁群聊与私信双发。",
   schema: z.object({
     text: requiredTrimmedString("text").describe("简短发言正文（≤2000 字；可内联 @Bot名 点名开麦）"),
     kind: z

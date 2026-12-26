@@ -1,5 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import {
+  buildCollabChannelInstructions,
   buildPassiveMailboxUpdatesBlock,
   buildWorkspaceScopeBlock,
   dirsOverlap,
@@ -50,6 +51,24 @@ describe("HUB-16 Wave 1 — prompt-builders & turn-blocks pure units", () => {
     ]);
     expect(passive).toContain('<passive_mailbox_updates count="1">');
     expect(passive).toContain("测试全绿");
+  });
+
+  it("tailors collab channel boundary instructions by role and omits them in solo workspaces", () => {
+    expect(buildCollabChannelInstructions("leader", 1)).toBeUndefined();
+    expect(buildCollabChannelInstructions("worker", 1)).toBeUndefined();
+
+    const leaderGuide = buildCollabChannelInstructions("leader", 3) ?? "";
+    expect(leaderGuide).toContain("协作渠道分工");
+    expect(leaderGuide).toContain("send_message");
+    expect(leaderGuide).toContain("post_group_message");
+    expect(leaderGuide).toContain("publish_announcement");
+    expect(leaderGuide).toContain("严禁群聊与私信重复双发");
+
+    const workerGuide = buildCollabChannelInstructions("worker", 3) ?? "";
+    expect(workerGuide).toContain("协作渠道分工");
+    expect(workerGuide).toContain("send_message");
+    expect(workerGuide).toContain("post_group_message");
+    expect(workerGuide).not.toContain("publish_announcement");
   });
 
   it("merges consecutive reasoning/text blocks, closes reasoning on tool/text, and finalizes running tools", () => {

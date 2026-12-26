@@ -20,7 +20,7 @@ import { cleanDirList, type BotMcpToolDefinition, type BotToolGroup } from "../t
 const SEND_MESSAGE_ZOD = defineZodMcpTool({
   name: "send_message",
   description:
-    "向团队内其他 Agent 发送异步消息（对齐 Claude Code Agent Teams SendMessage）。你的普通文本输出对其他 Agent 不可见，跨 Agent 沟通统一调用本工具；消息非阻塞写入对方收件箱并在对方空闲时自动唤醒。",
+    "向团队内指定单个 Agent 发送 1v1 点对点异步私信（用于任务派单、提交 review、向直属上级提案/静默报备或 1v1 私下讨论；需同步等待回复时配 wait_mailbox）。消息非阻塞写入对方收件箱并在空闲时自动唤醒；若为全项目公开进展、拍板、上线通告或多人公开 @点名对齐，请改用 post_group_message，严禁同一事项既发群聊又私信双发。",
   schema: z.object({
     to: requiredTrimmedString("to").describe("收件方 Agent Bot 的 ID（如 bot-xxx）或精确名称"),
     subject: z.string().optional().describe("可选：5-10 字简短摘要（展示在 UI 收件箱预览中）"),
@@ -29,7 +29,9 @@ const SEND_MESSAGE_ZOD = defineZodMcpTool({
     deliveryMode: z
       .enum(["wakeup", "passive"] as const)
       .optional()
-      .describe("可选：投递模式；wakeup（默认）空闲自动唤醒，passive 静默入箱随对方下次正常回合顺风搭车送达"),
+      .describe(
+        "可选：投递模式；wakeup（默认）空闲自动唤醒，passive 静默入箱随对方下次正常回合顺风搭车送达（仅用于单人/上级静默报备；全员同步请用不 @ 人的 post_group_message）",
+      ),
     taskId: z.string().optional().describe("可选：关联的任务单 ID（如 task-xxx）"),
     guidedDirs: z.array(z.string()).optional().describe("可选：引导对方本轮聚焦的文件夹列表"),
     autoWake: z.boolean().optional().describe("可选：是否自动唤醒空闲收件方（默认 true；未传 deliveryMode 时 false 等价 passive）"),
@@ -146,7 +148,7 @@ const ASSIGN_TEAM_ROLE_ZOD = defineZodMcpTool({
 const PUBLISH_ANNOUNCEMENT_ZOD = defineZodMcpTool({
   name: "publish_announcement",
   description:
-    "【仅 L1 领导人 leader 专属】在当前项目全局公告邮箱中按 key 幂等发布/更新项目级公告，或传 delete=true 下架公告。常驻新人欢迎信可设 pinnedForNewBots=true（每项目最多 5 条，正文上限 1500 字，长文档请写共享黑板并通过 blackboardRefs 引用）；默认静默入箱（autoWake=false，零空跑）。",
+    "【仅 L1 领导人 leader 专属】在当前项目置顶公告栏按 key 幂等维护长期静态须知与新人必读信（pinnedForNewBots=true，每项目最多 5 条，正文上限 1500 字，长文档请写共享黑板并通过 blackboardRefs 引用；传 delete=true 下架）。仅用于长期团队规范、环境红线与新人指引；日常进展、上线通告与每日汇总一律发项目同步群（post_group_message），不要拿公告写流水账；默认静默（autoWake=false）。",
   schema: z.object({
     key: requiredTrimmedString("key").describe("公告唯一 key（^[a-zA-Z0-9._:/-]{1,64}$，按 key 幂等覆盖更新）"),
     title: z.string().optional().describe("公告标题（发布/更新必填，最多 120 字符）"),

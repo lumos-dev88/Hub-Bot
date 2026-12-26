@@ -13,6 +13,7 @@ import { resolveWorkingDir } from "../adapters/acp-adapter.js";
 import type {
   BotMailboxMessage,
   BotRecord,
+  BotRoleTier,
   DirectChatPolicy,
   EscalationTargetView,
   WorkspaceAnnouncementRecord,
@@ -94,8 +95,8 @@ export function buildWorkspaceOnboardingBlock(params: {
     ...identityParts,
     bbSection,
     "建议摸底顺序：",
-    "1. 先阅读随本轮附带的项目全局公告、同步群动态及关键黑板契约（blackboard_read）。",
-    "2. 查阅团队组织架构与当前任务板（get_org_chart / list_team_tasks）；关键里程碑进展或跨端同步可发简短消息至项目同步群（post_group_message，默认闭麦仅 @ 点名开麦）。",
+    "1. 先阅读随本轮附带的项目置顶公告（长期规范）、同步群动态及关键黑板契约（blackboard_read）。",
+    "2. 查阅团队组织架构与当前任务板（get_org_chart / list_team_tasks）；1v1 派单/汇报走邮箱（send_message），全员公开里程碑或跨端 @点名对齐 发项目同步群（post_group_message），同一事项严禁双发。",
     step3,
     "注意：若本轮只是普通寒暄、简单问答或明确单点指令，请直接回复，无需主动扫描代码库。",
     `</workspace_onboarding>`,
@@ -225,4 +226,32 @@ export function buildPassiveMailboxUpdatesBlock(messages: BotMailboxMessage[]): 
     items,
     `</passive_mailbox_updates>`,
   ].join("\n");
+}
+
+/**
+ * Clarifies the boundary between 1v1 mailbox (`send_message`), project sync group
+ * (`post_group_message`), and pinned static announcements (`publish_announcement`)
+ * so agents in multi-bot workspaces choose one primary channel and never double-post.
+ * Returns undefined for single-bot solo workspaces to avoid unnecessary prompt noise.
+ */
+export function buildCollabChannelInstructions(
+  tier: BotRoleTier,
+  workspaceBotCount: number,
+): string | undefined {
+  if (workspaceBotCount < 2) return undefined;
+  if (tier === "leader") {
+    return (
+      "【协作渠道分工（严禁双发）】" +
+      "1v1 派单/review/定向沟通与 wait_mailbox 用点对点邮箱（send_message）；" +
+      "全项目公开进展、拍板、上线同步、每日汇总与公开 @点名 用项目同步群（post_group_message，默认闭麦零消耗）；" +
+      "长期置顶规章与新人必读才用公告（publish_announcement，按 key 覆写，不写流水账）。" +
+      "同一事项只选一个主渠道，严禁群聊与私信重复双发。"
+    );
+  }
+  return (
+    "【协作渠道分工（严禁双发）】" +
+    "1v1 任务交付、提交 review、向直属上级提案或静默报备（passive）用点对点邮箱（send_message）；" +
+    "全项目公开进展、拍板或跨端公开 @点名对齐 用项目同步群（post_group_message，默认闭麦零消耗）。" +
+    "同一事项只选一个主渠道，严禁群聊与私信重复双发。"
+  );
 }
