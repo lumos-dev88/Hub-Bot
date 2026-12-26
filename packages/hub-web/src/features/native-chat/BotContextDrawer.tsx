@@ -11,6 +11,9 @@ import {
   Unlink,
   X,
 } from "lucide-react";
+import { Badge } from "@/components/ui/badge";
+import { Empty, EmptyDescription, EmptyMedia, EmptyTitle } from "@/components/ui/empty";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { useDesktopStore } from "@/features/desktop/useDesktopStore";
 import type { ServerBotChannel } from "../bots/api";
 import {
@@ -91,7 +94,9 @@ export function BotContextDrawer({
 
   const botRows = useMemo(() => {
     const owned = selectedTableRows.filter((r) => r.ownerBotId === bot.id);
-    return owned.length > 0 ? owned : selectedTableRows.filter((r) => r.statusSemantic !== "done").slice(0, 8);
+    return owned.length > 0
+      ? owned
+      : selectedTableRows.filter((r) => r.statusSemantic !== "done").slice(0, 8);
   }, [selectedTableRows, bot.id]);
 
   const selectedDirSet = useMemo(
@@ -126,28 +131,28 @@ export function BotContextDrawer({
       aria-label={`${bot.name} 上下文面板`}
       className="flex h-full w-[336px] shrink-0 flex-col border-l border-[#E8E8ED] bg-[#F5F5F7]"
     >
-      {/* Header + Apple segmented control */}
-      <div className="flex h-12 shrink-0 items-center justify-between gap-2 border-b border-[#E8E8ED] px-3">
-        <div className="flex min-w-0 items-center rounded-[10px] bg-[#E8E8ED] p-0.5 text-[11.5px] font-medium">
-          {(
-            [
-              { id: "needs-you", label: "待处理", count: botActions.length },
-              { id: "roadmap", label: "规划", count: botRows.length },
-              { id: "memory", label: "记忆", count: 0 },
-              { id: "context", label: "详情", count: 0 },
-            ] as const
-          ).map((item) => {
-            const active = tab === item.id;
-            return (
-              <button
+      <Tabs
+        value={tab}
+        onValueChange={(next) =>
+          setManualTab({ tab: next as BotContextDrawerTab, reqSeq })
+        }
+        className="flex min-h-0 flex-1 flex-col gap-0"
+      >
+        {/* Header + Apple segmented control */}
+        <div className="flex h-12 shrink-0 items-center justify-between gap-2 border-b border-[#E8E8ED] px-3">
+          <TabsList className="min-w-0 text-[11.5px]">
+            {(
+              [
+                { id: "needs-you", label: "待处理", count: botActions.length },
+                { id: "roadmap", label: "规划", count: botRows.length },
+                { id: "memory", label: "记忆", count: 0 },
+                { id: "context", label: "详情", count: 0 },
+              ] as const
+            ).map((item) => (
+              <TabsTrigger
                 key={item.id}
-                type="button"
-                onClick={() => setManualTab({ tab: item.id, reqSeq })}
-                className={`inline-flex shrink-0 items-center justify-center gap-1 whitespace-nowrap rounded-[8px] px-2 py-1 transition-all ${
-                  active
-                    ? "bg-white text-[#1D1D1F] shadow-[var(--sh-card)]"
-                    : "text-[#6E6E73] hover:text-[#1D1D1F]"
-                }`}
+                value={item.id}
+                className="shrink-0 gap-1 px-2 py-1 text-[11.5px]"
               >
                 <span>{item.label}</span>
                 {item.count > 0 && (
@@ -159,26 +164,24 @@ export function BotContextDrawer({
                     {item.count}
                   </span>
                 )}
-              </button>
-            );
-          })}
+              </TabsTrigger>
+            ))}
+          </TabsList>
+
+          <button
+            type="button"
+            aria-label="收起上下文面板"
+            title="收起面板"
+            onClick={onClose}
+            className="shrink-0 cursor-pointer p-1 text-[#86868B] transition-colors hover:text-[#1D1D1F]"
+          >
+            <X className="size-4" />
+          </button>
         </div>
 
-        <button
-          type="button"
-          aria-label="收起上下文面板"
-          title="收起面板"
-          onClick={onClose}
-          className="shrink-0 p-1 text-[#86868B] transition-colors hover:text-[#1D1D1F]"
-        >
-          <X className="size-4" />
-        </button>
-      </div>
-
-      {/* Body */}
-      <div className="min-h-0 flex-1 space-y-3 overflow-y-auto p-3">
-        {tab === "needs-you" && (
-          <>
+        {/* Body */}
+        <div className="min-h-0 flex-1 overflow-y-auto p-3">
+          <TabsContent value="needs-you" className="mt-0 flex flex-col gap-3">
             <div className="flex items-center justify-between px-0.5 text-[11px] text-[#6E6E73]">
               <span>
                 {botActions.length > 0
@@ -188,20 +191,22 @@ export function BotContextDrawer({
               <button
                 type="button"
                 onClick={onNavigateToActions}
-                className="text-[#0066CC] hover:underline"
+                className="cursor-pointer text-[#0066CC] hover:underline"
               >
                 全部 →
               </button>
             </div>
 
             {displayedActions.length === 0 ? (
-              <div className="rounded-[12px] bg-white px-4 py-6 text-center shadow-[var(--sh-card)]">
-                <Inbox className="mx-auto size-5 text-[#86868B]" />
-                <p className="mt-2 text-[12.5px] font-medium text-[#1D1D1F]">暂无待处理项</p>
-                <p className="mt-0.5 text-[11.5px] text-[#6E6E73]">
+              <Empty className="rounded-[12px] border-none bg-white px-4 py-6 shadow-[var(--sh-card)]">
+                <EmptyMedia className="size-9 rounded-xl bg-[#F5F5F7]">
+                  <Inbox className="size-4 text-[#86868B]" />
+                </EmptyMedia>
+                <EmptyTitle className="text-[12.5px]">暂无待处理项</EmptyTitle>
+                <EmptyDescription className="text-[11.5px]">
                   需要你拍板或验收时会自动浮现于此。
-                </p>
-              </div>
+                </EmptyDescription>
+              </Empty>
             ) : (
               displayedActions.map((item) => {
                 const draft = replyDraftById[item.id] ?? "";
@@ -212,12 +217,12 @@ export function BotContextDrawer({
                     : item.category === "review"
                       ? "待验收"
                       : "知会";
-                const badgeClass =
+                const badgeVariant =
                   item.category === "decision"
-                    ? "bg-[#FFF4E5] text-[#B64400]"
+                    ? "warning"
                     : item.category === "review"
-                      ? "bg-[#EEF5FE] text-[#0066CC]"
-                      : "bg-[#F5F5F7] text-[#6E6E73]";
+                      ? "info"
+                      : "secondary";
 
                 return (
                   <div
@@ -225,10 +230,12 @@ export function BotContextDrawer({
                     className="rounded-[12px] bg-white p-3 shadow-[var(--sh-card)]"
                   >
                     <div className="flex items-center gap-1.5">
-                      <span className={`rounded-full px-2 py-0.5 text-[10px] font-medium ${badgeClass}`}>
+                      <Badge variant={badgeVariant} className="text-[10px]">
                         {badgeLabel}
+                      </Badge>
+                      <span className="truncate text-[11px] text-[#86868B]">
+                        {item.fromBotName}
                       </span>
-                      <span className="truncate text-[11px] text-[#86868B]">{item.fromBotName}</span>
                     </div>
                     <p className="mt-1.5 text-[13px] font-semibold leading-snug text-[#1D1D1F]">
                       {item.subject}
@@ -248,7 +255,7 @@ export function BotContextDrawer({
                             type="button"
                             disabled={busy}
                             onClick={() => void handleQuickReply(item.id, reply)}
-                            className="rounded-full bg-[#F5F5F7] px-2.5 py-1 text-[11.5px] font-medium text-[#1D1D1F] transition-colors hover:bg-[#0071E3] hover:text-white disabled:opacity-50"
+                            className="cursor-pointer rounded-full bg-[#F5F5F7] px-2.5 py-1 text-[11.5px] font-medium text-[#1D1D1F] transition-colors hover:bg-[#0071E3] hover:text-white disabled:opacity-50"
                           >
                             {reply}
                           </button>
@@ -276,7 +283,7 @@ export function BotContextDrawer({
                         type="submit"
                         disabled={busy || !draft.trim()}
                         aria-label="发送回复"
-                        className="grid size-7 shrink-0 place-items-center rounded-full bg-[#0071E3] text-white transition-colors hover:bg-[#0077ED] disabled:bg-[#D2D2D7]"
+                        className="grid size-7 shrink-0 cursor-pointer place-items-center rounded-full bg-[#0071E3] text-white transition-colors hover:bg-[#0077ED] disabled:bg-[#D2D2D7]"
                       >
                         <Send className="size-3" />
                       </button>
@@ -285,22 +292,22 @@ export function BotContextDrawer({
                 );
               })
             )}
-          </>
-        )}
+          </TabsContent>
 
-        {tab === "roadmap" && (
-          <>
+          <TabsContent value="roadmap" className="mt-0 flex flex-col gap-3">
             <div className="px-0.5 text-[11px] text-[#6E6E73]">
               关联多维规划条目（{botRows.length}）
             </div>
             {botRows.length === 0 ? (
-              <div className="rounded-[12px] bg-white px-4 py-6 text-center shadow-[var(--sh-card)]">
-                <LayoutList className="mx-auto size-5 text-[#86868B]" />
-                <p className="mt-2 text-[12.5px] font-medium text-[#1D1D1F]">暂无关联条目</p>
-                <p className="mt-0.5 text-[11.5px] text-[#6E6E73]">
+              <Empty className="rounded-[12px] border-none bg-white px-4 py-6 shadow-[var(--sh-card)]">
+                <EmptyMedia className="size-9 rounded-xl bg-[#F5F5F7]">
+                  <LayoutList className="size-4 text-[#86868B]" />
+                </EmptyMedia>
+                <EmptyTitle className="text-[12.5px]">暂无关联条目</EmptyTitle>
+                <EmptyDescription className="text-[11.5px]">
                   归属该 Agent 或由其承接子单的规划项会显示在这里。
-                </p>
-              </div>
+                </EmptyDescription>
+              </Empty>
             ) : (
               botRows.map((row) => (
                 <button
@@ -311,7 +318,7 @@ export function BotContextDrawer({
                       onNavigateToTableRow(selectedTableId, row.id);
                     }
                   }}
-                  className="block w-full rounded-[12px] bg-white p-3 text-left shadow-[var(--sh-card)] transition-shadow hover:shadow-[var(--sh-card-h)]"
+                  className="block w-full cursor-pointer rounded-[12px] bg-white p-3 text-left shadow-[var(--sh-card)] transition-shadow hover:shadow-[var(--sh-card-h)]"
                 >
                   <div className="flex items-center justify-between gap-2">
                     <span className="font-mono text-[11px] font-medium text-[#86868B]">
@@ -323,9 +330,9 @@ export function BotContextDrawer({
                           {row.linkedTasksSummary.completed}/{row.linkedTasksSummary.total} 子单
                         </span>
                       )}
-                      <span className="rounded-full bg-[#F5F5F7] px-1.5 py-0.5 text-[10px] text-[#6E6E73]">
+                      <Badge variant="secondary" className="px-1.5 text-[10px]">
                         {row.statusLabel}
-                      </span>
+                      </Badge>
                     </div>
                   </div>
                   <p className="mt-1 text-[13px] font-medium leading-snug text-[#1D1D1F]">
@@ -334,13 +341,13 @@ export function BotContextDrawer({
                 </button>
               ))
             )}
-          </>
-        )}
+          </TabsContent>
 
-        {tab === "memory" && <BotMemoryTab bot={bot} />}
+          <TabsContent value="memory" className="mt-0">
+            <BotMemoryTab bot={bot} />
+          </TabsContent>
 
-        {tab === "context" && (
-          <>
+          <TabsContent value="context" className="mt-0 flex flex-col gap-3">
             {/* Runtime & Model card */}
             <div className="rounded-[12px] bg-white p-3 shadow-[var(--sh-card)]">
               <div className="flex items-center justify-between">
@@ -348,13 +355,13 @@ export function BotContextDrawer({
                 <button
                   type="button"
                   onClick={onOpenEdit}
-                  className="inline-flex items-center gap-1 text-[11px] text-[#0066CC] hover:underline"
+                  className="inline-flex cursor-pointer items-center gap-1 text-[11px] text-[#0066CC] hover:underline"
                 >
                   <Settings2 className="size-3" />
                   <span>编辑</span>
                 </button>
               </div>
-              <div className="mt-2 space-y-1 text-[12px]">
+              <div className="mt-2 flex flex-col gap-1 text-[12px]">
                 <div className="flex justify-between gap-2">
                   <span className="text-[#6E6E73]">框架</span>
                   <span className="font-medium text-[#1D1D1F]">{fw.name}</span>
@@ -386,7 +393,7 @@ export function BotContextDrawer({
                       type="button"
                       title="清空已勾选目录并切回全局访问"
                       onClick={() => onSetSelectedProjects([])}
-                      className="text-[11px] text-[#6E6E73] transition-colors hover:text-[#1D1D1F]"
+                      className="cursor-pointer text-[11px] text-[#6E6E73] transition-colors hover:text-[#1D1D1F]"
                     >
                       清空
                     </button>
@@ -394,14 +401,14 @@ export function BotContextDrawer({
                   <button
                     type="button"
                     onClick={onOpenAddFolder}
-                    className="inline-flex items-center gap-0.5 text-[11px] text-[#0066CC] hover:underline"
+                    className="inline-flex cursor-pointer items-center gap-0.5 text-[11px] text-[#0066CC] hover:underline"
                   >
                     <Plus className="size-3" />
                     <span>添加</span>
                   </button>
                 </div>
               </div>
-              <div className="mt-2 space-y-1">
+              <div className="mt-2 flex flex-col gap-1">
                 {(bot.projects ?? []).length === 0 ? (
                   <p className="text-[11.5px] text-[#86868B]">未限定目录（默认全局访问）</p>
                 ) : (
@@ -419,7 +426,7 @@ export function BotContextDrawer({
                         <button
                           type="button"
                           onClick={() => onToggleProject(p.id)}
-                          className={`flex min-w-0 flex-1 items-center gap-2 px-2 py-1.5 text-left text-[12px] ${
+                          className={`flex min-w-0 flex-1 cursor-pointer items-center gap-2 px-2 py-1.5 text-left text-[12px] ${
                             checked ? "text-[#0066CC]" : "text-[#424245]"
                           }`}
                         >
@@ -441,7 +448,7 @@ export function BotContextDrawer({
                               e.stopPropagation();
                               onDeleteProject?.(p.id);
                             }}
-                            className="mr-1 grid size-6 shrink-0 place-items-center rounded-md text-[#86868B] transition-colors hover:bg-black/[0.06] hover:text-[#D70015]"
+                            className="mr-1 grid size-6 shrink-0 cursor-pointer place-items-center rounded-md text-[#86868B] transition-colors hover:bg-black/[0.06] hover:text-[#D70015]"
                           >
                             <Trash2 className="size-3" />
                           </button>
@@ -456,7 +463,7 @@ export function BotContextDrawer({
             {/* Bound Channels */}
             <div className="rounded-[12px] bg-white p-3 shadow-[var(--sh-card)]">
               <div className="text-[11px] font-semibold text-[#86868B]">专属渠道</div>
-              <div className="mt-2 space-y-1">
+              <div className="mt-2 flex flex-col gap-1">
                 {CHANNEL_CATALOG.map((ch) => {
                   const state = channelByType.get(ch.id);
                   const Icon = getChannelIcon(ch.id);
@@ -469,7 +476,7 @@ export function BotContextDrawer({
                       <button
                         type="button"
                         onClick={() => onOpenBindChannel(ch.id)}
-                        className="flex min-w-0 flex-1 items-center justify-between gap-2 px-2 py-1.5 text-left text-[12px]"
+                        className="flex min-w-0 flex-1 cursor-pointer items-center justify-between gap-2 px-2 py-1.5 text-left text-[12px]"
                       >
                         <span className="flex items-center gap-2 text-[#1D1D1F]">
                           <Icon size={13} />
@@ -496,7 +503,7 @@ export function BotContextDrawer({
                             e.stopPropagation();
                             onUnbindChannel(ch.id);
                           }}
-                          className="mr-1 grid size-6 shrink-0 place-items-center rounded-md text-[#86868B] transition-colors hover:bg-[#FFF0F1] hover:text-[#D70015]"
+                          className="mr-1 grid size-6 shrink-0 cursor-pointer place-items-center rounded-md text-[#86868B] transition-colors hover:bg-[#FFF0F1] hover:text-[#D70015]"
                         >
                           <Unlink className="size-3" />
                         </button>
@@ -506,9 +513,9 @@ export function BotContextDrawer({
                 })}
               </div>
             </div>
-          </>
-        )}
-      </div>
+          </TabsContent>
+        </div>
+      </Tabs>
     </aside>
   );
 }

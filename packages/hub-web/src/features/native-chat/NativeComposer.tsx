@@ -25,6 +25,13 @@ import {
   X,
   Zap,
 } from "lucide-react";
+import { Alert, AlertDescription } from "@/components/ui/alert";
+import {
+  Popover,
+  PopoverAnchor,
+  PopoverClose,
+  PopoverContent,
+} from "@/components/ui/popover";
 import { uploadBotImage } from "../bots/api";
 import {
   MAX_IMAGES_PER_MESSAGE,
@@ -193,7 +200,7 @@ export function NativeComposer({
 
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
-  const handoffPopoverRef = useRef<HTMLDivElement>(null);
+  const handoffAnchorRef = useRef<HTMLDivElement>(null);
   const dragDepthRef = useRef(0);
   const activeScopeKeyRef = useRef(botScopeKey);
   const scopeUrlsRef = useRef<Map<string, Set<string>>>(new Map());
@@ -216,31 +223,6 @@ export function NativeComposer({
     () => formatContextUsageBadge(contextUsage, { supportsCompact }),
     [contextUsage, supportsCompact],
   );
-
-  // Close `/new` popover on outside click or Escape key
-  useEffect(() => {
-    if (!isHandoffOpen) return;
-    const onMouseDown = (e: MouseEvent) => {
-      if (handoffBusyMode) return;
-      const el = handoffPopoverRef.current;
-      if (el && !el.contains(e.target as Node)) {
-        setHandoffPopoverState({ scopeKey: botScopeKey, open: false });
-      }
-    };
-    const onKeyDown = (e: globalThis.KeyboardEvent) => {
-      if (e.key === "Escape" && !handoffBusyMode) {
-        e.preventDefault();
-        e.stopPropagation();
-        setHandoffPopoverState({ scopeKey: botScopeKey, open: false });
-      }
-    };
-    document.addEventListener("mousedown", onMouseDown);
-    window.addEventListener("keydown", onKeyDown, true);
-    return () => {
-      document.removeEventListener("mousedown", onMouseDown);
-      window.removeEventListener("keydown", onKeyDown, true);
-    };
-  }, [isHandoffOpen, handoffBusyMode, botScopeKey]);
 
   async function handleRunContextReset(mode: BotHandoffMode) {
     if (!onResetContext || handoffBusyMode || isDisabled || isStreaming) return;
@@ -898,169 +880,199 @@ export function NativeComposer({
             )}
 
             {onResetContext ? (
-              <div ref={handoffPopoverRef} className="relative flex items-center gap-1.5">
-                {contextBadge && (
-                  <button
-                    type="button"
-                    disabled={isDisabled || isStreaming}
-                    aria-expanded={isHandoffOpen}
-                    aria-haspopup="dialog"
-                    aria-label={contextBadge.tooltip}
-                    title={contextBadge.tooltip}
-                    onClick={() => {
-                      setHandoffErrorState({ scopeKey: botScopeKey, message: null });
-                      setHandoffPopoverState({
-                        scopeKey: botScopeKey,
-                        open: !isHandoffOpen,
-                      });
-                    }}
-                    className={`inline-flex h-6 shrink-0 items-center rounded-full px-2 tabular-nums text-[11px] transition-colors disabled:opacity-50 ${
-                      contextBadge.isHigh
-                        ? "bg-[#FFF4E5] font-medium text-[#B64400] hover:bg-[#FFEAD0]"
-                        : "bg-black/[.04] text-[#6E6E73] hover:bg-black/[.08] hover:text-[#1D1D1F]"
-                    }`}
-                  >
-                    {contextBadge.label}
-                  </button>
-                )}
-
-                <button
-                  type="button"
-                  disabled={isDisabled || isStreaming}
-                  aria-expanded={isHandoffOpen}
-                  aria-haspopup="dialog"
-                  title="新开上下文或生成规范交接文档 (/new)"
-                  onClick={() => {
+              <Popover
+                open={isHandoffOpen}
+                onOpenChange={(nextOpen) => {
+                  if (handoffBusyMode) return;
+                  if (nextOpen) {
                     setHandoffErrorState({ scopeKey: botScopeKey, message: null });
-                    setHandoffPopoverState({
-                      scopeKey: botScopeKey,
-                      open: !isHandoffOpen,
-                    });
-                  }}
-                  className={`inline-flex h-6 shrink-0 items-center gap-1 whitespace-nowrap rounded-full px-2 text-[11px] transition-colors disabled:opacity-40 ${
-                    isHandoffOpen
-                      ? "bg-white font-medium text-[#1D1D1F] shadow-[var(--sh-card)]"
-                      : "text-[#6E6E73] hover:bg-black/[.05] hover:text-[#1D1D1F]"
-                  }`}
-                >
-                  <RotateCcw className="size-3 shrink-0" />
-                  <span>新开上下文</span>
-                  <ChevronDown className="size-2.5 shrink-0 opacity-65" />
-                </button>
-
-                {isHandoffOpen && (
-                  <div
-                    role="dialog"
-                    aria-label="新开上下文与会话交接"
-                    className="absolute right-0 bottom-full z-30 mb-2 w-[320px] max-w-[calc(100vw-3rem)] rounded-[14px] border border-[#E8E8ED] bg-white/95 p-3 text-left tracking-normal shadow-[var(--sh-popover)] backdrop-blur-xl"
-                  >
-                    <div className="flex items-start justify-between gap-2">
-                      <div className="flex items-center gap-1.5 text-[12.5px] font-semibold text-[#1D1D1F]">
-                        <FileText className="size-3.5 text-[#0071E3]" />
-                        <span>新开上下文</span>
-                      </div>
+                  }
+                  setHandoffPopoverState({ scopeKey: botScopeKey, open: nextOpen });
+                }}
+              >
+                <PopoverAnchor asChild>
+                  <div ref={handoffAnchorRef} className="flex items-center gap-1.5">
+                    {contextBadge && (
                       <button
                         type="button"
-                        disabled={Boolean(handoffBusyMode)}
-                        aria-label="关闭浮层"
-                        onClick={() =>
-                          setHandoffPopoverState({ scopeKey: botScopeKey, open: false })
-                        }
-                        className="p-0.5 text-[#86868B] transition-colors hover:text-[#1D1D1F] disabled:opacity-40"
+                        disabled={isDisabled || isStreaming}
+                        aria-expanded={isHandoffOpen}
+                        aria-haspopup="dialog"
+                        aria-label={contextBadge.tooltip}
+                        title={contextBadge.tooltip}
+                        onClick={() => {
+                          if (handoffBusyMode) return;
+                          setHandoffErrorState({ scopeKey: botScopeKey, message: null });
+                          setHandoffPopoverState({
+                            scopeKey: botScopeKey,
+                            open: !isHandoffOpen,
+                          });
+                        }}
+                        className={`inline-flex h-6 shrink-0 cursor-pointer items-center rounded-full px-2 tabular-nums text-[11px] transition-colors disabled:opacity-50 ${
+                          contextBadge.isHigh
+                            ? "bg-[#FFF4E5] font-medium text-[#B64400] hover:bg-[#FFEAD0]"
+                            : "bg-black/[.04] text-[#6E6E73] hover:bg-black/[.08] hover:text-[#1D1D1F]"
+                        }`}
                       >
-                        <X className="size-3.5" />
+                        {contextBadge.label}
                       </button>
-                    </div>
+                    )}
 
-                    {contextBadge?.isHigh && (
-                      <div className="mt-2 rounded-[10px] bg-[#FFF4E5] px-2.5 py-1.5 text-[11.5px] leading-snug text-[#B64400]">
-                        当前上下文已达 <span className="tabular-nums font-medium">{contextBadge.label}</span>
+                    <button
+                      type="button"
+                      disabled={isDisabled || isStreaming}
+                      aria-expanded={isHandoffOpen}
+                      aria-haspopup="dialog"
+                      title="新开上下文或生成规范交接文档 (/new)"
+                      onClick={() => {
+                        if (handoffBusyMode) return;
+                        setHandoffErrorState({ scopeKey: botScopeKey, message: null });
+                        setHandoffPopoverState({
+                          scopeKey: botScopeKey,
+                          open: !isHandoffOpen,
+                        });
+                      }}
+                      className={`inline-flex h-6 shrink-0 cursor-pointer items-center gap-1 whitespace-nowrap rounded-full px-2 text-[11px] transition-colors disabled:opacity-40 ${
+                        isHandoffOpen
+                          ? "bg-white font-medium text-[#1D1D1F] shadow-[var(--sh-card)]"
+                          : "text-[#6E6E73] hover:bg-black/[.05] hover:text-[#1D1D1F]"
+                      }`}
+                    >
+                      <RotateCcw className="size-3 shrink-0" />
+                      <span>新开上下文</span>
+                      <ChevronDown className="size-2.5 shrink-0 opacity-65" />
+                    </button>
+                  </div>
+                </PopoverAnchor>
+
+                <PopoverContent
+                  side="top"
+                  align="end"
+                  sideOffset={8}
+                  aria-label="新开上下文与会话交接"
+                  onEscapeKeyDown={(e) => {
+                    if (handoffBusyMode) e.preventDefault();
+                  }}
+                  onPointerDownOutside={(e) => {
+                    if (
+                      handoffBusyMode ||
+                      handoffAnchorRef.current?.contains(e.target as Node)
+                    ) {
+                      e.preventDefault();
+                    }
+                  }}
+                  onInteractOutside={(e) => {
+                    if (handoffBusyMode) e.preventDefault();
+                  }}
+                  className="w-[320px] max-w-[calc(100vw-3rem)] text-left tracking-normal"
+                >
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="flex items-center gap-1.5 text-[12.5px] font-semibold text-[#1D1D1F]">
+                      <FileText className="size-3.5 text-[#0071E3]" />
+                      <span>新开上下文</span>
+                    </div>
+                    <PopoverClose
+                      disabled={Boolean(handoffBusyMode)}
+                      aria-label="关闭浮层"
+                      className="cursor-pointer p-0.5 text-[#86868B] transition-colors hover:text-[#1D1D1F] disabled:opacity-40"
+                    >
+                      <X className="size-3.5" />
+                    </PopoverClose>
+                  </div>
+
+                  {contextBadge?.isHigh && (
+                    <Alert variant="warning" className="mt-2 px-2.5 py-1.5 text-[11.5px]">
+                      <AlertDescription className="text-[11.5px]">
+                        当前上下文已达{" "}
+                        <span className="tabular-nums font-medium">{contextBadge.label}</span>
                         ，建议生成交接文档并新开上下文
                         {supportsCompact && onCompactContext ? "，或执行 /compact 压缩" : ""}。
-                      </div>
-                    )}
+                      </AlertDescription>
+                    </Alert>
+                  )}
 
-                    <p className="mt-1.5 text-[11.5px] leading-relaxed text-[#6E6E73]">
-                      生成规范交接文档并开启全新上下文，保留左侧聊天记录与长期记忆。
-                    </p>
+                  <p className="mt-1.5 text-[11.5px] leading-relaxed text-[#6E6E73]">
+                    生成规范交接文档并开启全新上下文，保留左侧聊天记录与长期记忆。
+                  </p>
 
-                    <input
-                      type="text"
-                      value={handoffNote}
-                      disabled={Boolean(handoffBusyMode)}
-                      onChange={(e) =>
-                        setHandoffNoteState({ scopeKey: botScopeKey, value: e.target.value })
+                  <input
+                    type="text"
+                    value={handoffNote}
+                    disabled={Boolean(handoffBusyMode)}
+                    onChange={(e) =>
+                      setHandoffNoteState({ scopeKey: botScopeKey, value: e.target.value })
+                    }
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" && !e.nativeEvent.isComposing) {
+                        e.preventDefault();
+                        void handleRunContextReset("handoff");
                       }
-                      onKeyDown={(e) => {
-                        if (e.key === "Enter" && !e.nativeEvent.isComposing) {
-                          e.preventDefault();
-                          void handleRunContextReset("handoff");
-                        }
-                      }}
-                      placeholder="可选：指定交接重点或下一步方向…"
-                      className="mt-2.5 h-8 w-full rounded-[10px] bg-[#F5F5F7] px-2.5 text-[12px] text-[#1D1D1F] placeholder:text-[#86868B] outline-none focus:ring-2 focus:ring-[#0071E3] disabled:opacity-60"
-                    />
+                    }}
+                    placeholder="可选：指定交接重点或下一步方向…"
+                    className="mt-2.5 h-8 w-full rounded-[10px] bg-[#F5F5F7] px-2.5 text-[12px] text-[#1D1D1F] placeholder:text-[#86868B] outline-none focus:ring-2 focus:ring-[#0071E3] disabled:opacity-60"
+                  />
 
-                    {handoffError && (
-                      <div className="mt-2 rounded-[8px] bg-[#FFF0F1] px-2.5 py-1.5 text-[11.5px] leading-snug text-[#D70015]">
+                  {handoffError && (
+                    <Alert variant="destructive" className="mt-2 px-2.5 py-1.5 text-[11.5px]">
+                      <AlertDescription className="text-[11.5px]">
                         {handoffError}
-                      </div>
-                    )}
+                      </AlertDescription>
+                    </Alert>
+                  )}
 
-                    <div className="mt-2.5 flex flex-col gap-1.5">
+                  <div className="mt-2.5 flex flex-col gap-1.5">
+                    <button
+                      type="button"
+                      disabled={Boolean(handoffBusyMode)}
+                      onClick={() => void handleRunContextReset("handoff")}
+                      className="inline-flex h-8 w-full cursor-pointer items-center justify-center gap-1.5 rounded-full bg-[#0071E3] px-3 text-[12px] font-medium text-white transition-colors hover:bg-[#0077ED] disabled:opacity-60"
+                    >
+                      {handoffBusyMode === "handoff" && (
+                        <Loader2 className="size-3.5 animate-spin" />
+                      )}
+                      <span>
+                        {handoffBusyMode === "handoff"
+                          ? "正在生成交接文档…"
+                          : "生成交接文档并开新"}
+                      </span>
+                    </button>
+
+                    <button
+                      type="button"
+                      disabled={Boolean(handoffBusyMode)}
+                      onClick={() => void handleRunContextReset("clean")}
+                      className="inline-flex h-8 w-full cursor-pointer items-center justify-center gap-1.5 rounded-full bg-[#F5F5F7] px-3 text-[12px] font-medium text-[#1D1D1F] transition-colors hover:bg-[#E8E8ED] disabled:opacity-60"
+                    >
+                      {handoffBusyMode === "clean" && (
+                        <Loader2 className="size-3.5 animate-spin text-[#0071E3]" />
+                      )}
+                      <span>
+                        {handoffBusyMode === "clean"
+                          ? "正在重置…"
+                          : "纯空白重置（仅留长期记忆）"}
+                      </span>
+                    </button>
+
+                    {supportsCompact && onCompactContext && (
                       <button
                         type="button"
                         disabled={Boolean(handoffBusyMode)}
-                        onClick={() => void handleRunContextReset("handoff")}
-                        className="inline-flex h-8 w-full items-center justify-center gap-1.5 rounded-full bg-[#0071E3] px-3 text-[12px] font-medium text-white transition-colors hover:bg-[#0077ED] disabled:opacity-60"
+                        onClick={() => void handleRunContextCompact()}
+                        className="inline-flex h-8 w-full cursor-pointer items-center justify-center gap-1.5 rounded-full border border-[#E8E8ED] bg-white px-3 text-[12px] font-medium text-[#424245] transition-colors hover:bg-[#F5F5F7] disabled:opacity-60"
                       >
-                        {handoffBusyMode === "handoff" && (
-                          <Loader2 className="size-3.5 animate-spin" />
-                        )}
-                        <span>
-                          {handoffBusyMode === "handoff"
-                            ? "正在生成交接文档…"
-                            : "生成交接文档并开新"}
-                        </span>
-                      </button>
-
-                      <button
-                        type="button"
-                        disabled={Boolean(handoffBusyMode)}
-                        onClick={() => void handleRunContextReset("clean")}
-                        className="inline-flex h-8 w-full items-center justify-center gap-1.5 rounded-full bg-[#F5F5F7] px-3 text-[12px] font-medium text-[#1D1D1F] transition-colors hover:bg-[#E8E8ED] disabled:opacity-60"
-                      >
-                        {handoffBusyMode === "clean" && (
+                        {handoffBusyMode === "compact" && (
                           <Loader2 className="size-3.5 animate-spin text-[#0071E3]" />
                         )}
                         <span>
-                          {handoffBusyMode === "clean"
-                            ? "正在重置…"
-                            : "纯空白重置（仅留长期记忆）"}
+                          {handoffBusyMode === "compact"
+                            ? "正在压缩上下文…"
+                            : "压缩当前上下文 (/compact)"}
                         </span>
                       </button>
-
-                      {supportsCompact && onCompactContext && (
-                        <button
-                          type="button"
-                          disabled={Boolean(handoffBusyMode)}
-                          onClick={() => void handleRunContextCompact()}
-                          className="inline-flex h-8 w-full items-center justify-center gap-1.5 rounded-full border border-[#E8E8ED] bg-white px-3 text-[12px] font-medium text-[#424245] transition-colors hover:bg-[#F5F5F7] disabled:opacity-60"
-                        >
-                          {handoffBusyMode === "compact" && (
-                            <Loader2 className="size-3.5 animate-spin text-[#0071E3]" />
-                          )}
-                          <span>
-                            {handoffBusyMode === "compact"
-                              ? "正在压缩上下文…"
-                              : "压缩当前上下文 (/compact)"}
-                          </span>
-                        </button>
-                      )}
-                    </div>
+                    )}
                   </div>
-                )}
-              </div>
+                </PopoverContent>
+              </Popover>
             ) : (
               contextBadge && (
                 <span

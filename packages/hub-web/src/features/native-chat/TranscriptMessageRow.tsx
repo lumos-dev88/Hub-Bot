@@ -1,5 +1,4 @@
-import { memo, useEffect, useMemo, useState, type ReactNode } from "react";
-import { createPortal } from "react-dom";
+import { memo, useMemo, useState, type ReactNode } from "react";
 import {
   AlertTriangle,
   ArrowRightLeft,
@@ -18,6 +17,13 @@ import {
   SearchCheck,
   X,
 } from "lucide-react";
+import {
+  Dialog,
+  DialogClose,
+  DialogContent,
+  DialogDescription,
+  DialogTitle,
+} from "@/components/ui/dialog";
 import { useCopyToClipboard } from "@/hooks/use-copy-to-clipboard";
 import type { BotMessage, BotMessageImage, BotWakeSource } from "../bots/catalog";
 import { useBotsStore } from "../bots/useBotsStore";
@@ -168,15 +174,6 @@ export const TranscriptMessageRow = memo(function TranscriptMessageRow({
   const [expanded, setExpanded] = useState(false);
   const [lightboxImage, setLightboxImage] = useState<BotMessageImage | null>(null);
   const isActiveTtsRow = useIsTtsMessageActive(message.id);
-
-  useEffect(() => {
-    if (!lightboxImage) return;
-    const onKeyDown = (e: globalThis.KeyboardEvent) => {
-      if (e.key === "Escape") setLightboxImage(null);
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [lightboxImage]);
 
   const timeLabel = useMemo(() => formatMessageTime(message), [message]);
   const isHandoff = useMemo(() => isHandoffMessage(message), [message]);
@@ -527,46 +524,48 @@ export const TranscriptMessageRow = memo(function TranscriptMessageRow({
           </div>
         </div>
 
-        {lightboxImage &&
-          typeof document !== "undefined" &&
-          createPortal(
-            <div
-              role="dialog"
-              aria-modal="true"
-              aria-label={lightboxImage.name ? `图片预览：${lightboxImage.name}` : "图片预览"}
-              onClick={() => setLightboxImage(null)}
-              className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-6 backdrop-blur-md"
+        {lightboxImage && (
+          <Dialog
+            open
+            onOpenChange={(nextOpen) => {
+              if (!nextOpen) setLightboxImage(null);
+            }}
+          >
+            <DialogContent
+              showCloseButton={false}
+              overlayClassName="bg-black/65 backdrop-blur-md"
+              className="max-h-[94vh] w-auto max-w-[92vw] overflow-visible rounded-none border-none bg-transparent p-0 shadow-none"
             >
-              <button
-                type="button"
-                aria-label="关闭图片预览"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  setLightboxImage(null);
-                }}
-                className="fixed top-5 right-5 z-10 p-2 text-white/80 transition-colors hover:text-white focus:outline-none"
-              >
-                <X className="size-6 stroke-[1.75]" />
-              </button>
-              <div
-                onClick={(e) => e.stopPropagation()}
-                className="flex max-h-full max-w-full flex-col items-center"
-              >
+              <DialogTitle className="sr-only">
+                {lightboxImage.name ? `图片预览：${lightboxImage.name}` : "图片预览"}
+              </DialogTitle>
+              <DialogDescription className="sr-only">
+                点击遮罩或按 Escape 关闭图片预览
+              </DialogDescription>
+              <div className="flex flex-col items-center gap-3">
+                <div className="flex w-full items-center justify-end">
+                  <DialogClose
+                    aria-label="关闭图片预览"
+                    className="cursor-pointer p-1.5 text-white/80 transition-colors hover:text-white outline-none focus-visible:ring-2 focus-visible:ring-white/60"
+                  >
+                    <X className="size-6 stroke-[1.75]" />
+                  </DialogClose>
+                </div>
                 <BotMediaImage
                   url={lightboxImage.url}
                   alt={lightboxImage.name ?? "图片预览"}
                   loading="eager"
-                  className="max-h-[86vh] max-w-[90vw] rounded-[12px] object-contain"
+                  className="max-h-[82vh] max-w-[90vw] rounded-[12px] object-contain"
                 />
                 {lightboxImage.name && (
-                  <span className="mt-3 max-w-[80vw] truncate text-[12px] text-white/80">
+                  <span className="max-w-[80vw] truncate text-[12px] text-white/85">
                     {lightboxImage.name}
                   </span>
                 )}
               </div>
-            </div>,
-            document.body,
-          )}
+            </DialogContent>
+          </Dialog>
+        )}
       </ThreadContinuityWrapper>
     );
   }

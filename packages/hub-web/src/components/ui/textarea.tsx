@@ -1,22 +1,18 @@
-import * as React from "react"
+import * as React from "react";
 
-import { cn } from "@/lib/utils"
+import { cn } from "@/lib/utils";
 
-const Textarea = React.forwardRef<
-  HTMLTextAreaElement,
-  React.ComponentProps<"textarea">
->(({ className, ...props }, ref) => {
+function Textarea({ className, ...props }: React.ComponentProps<"textarea">) {
   return (
     <textarea
+      data-slot="textarea"
       className={cn(
-        "flex min-h-[60px] w-full rounded-md border border-input bg-transparent px-3 py-2 text-base shadow-sm placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50 md:text-sm",
-        className
+        "flex min-h-[72px] w-full rounded-lg border border-[#D2D2D7] bg-white px-3 py-2 text-[13px] leading-relaxed text-[#1D1D1F] outline-none transition-colors placeholder:text-[#86868B] focus-visible:border-[#0071E3] focus-visible:ring-2 focus-visible:ring-[#0071E3]/20 aria-invalid:border-[#FF3B30] aria-invalid:ring-[#FF3B30]/20 disabled:cursor-not-allowed disabled:bg-[#F5F5F7] disabled:opacity-50",
+        className,
       )}
-      ref={ref}
       {...props}
     />
-  )
-})
-Textarea.displayName = "Textarea"
+  );
+}
 
-export { Textarea }
+export { Textarea };

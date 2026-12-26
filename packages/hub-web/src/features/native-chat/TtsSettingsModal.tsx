@@ -6,8 +6,20 @@
  */
 
 import { useEffect, useRef, useState } from "react";
-import { Dialog as DialogPrimitive } from "radix-ui";
-import { Check, Loader2, Play, Square, Volume2, X } from "lucide-react";
+import { Check, Loader2, Play, Square, Volume2 } from "lucide-react";
+import { Alert, AlertDescription } from "@/components/ui/alert";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import {
+  Dialog,
+  DialogBody,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
+import { Switch } from "@/components/ui/switch";
 import {
   apiFetchTtsSettings,
   apiSaveTtsSettings,
@@ -225,276 +237,257 @@ function TtsSettingsModalInner({ onClose }: { onClose: () => void }) {
   const isPresetSelected = presets.some((p) => p.id === voice.trim());
 
   return (
-    <DialogPrimitive.Root
+    <Dialog
       open
       onOpenChange={(nextOpen) => {
         if (!nextOpen && !saving) onClose();
       }}
     >
-      <DialogPrimitive.Portal>
-        <DialogPrimitive.Overlay className="fixed inset-0 z-50 bg-black/25 backdrop-blur-sm data-[state=open]:animate-in data-[state=closed]:animate-out data-[state=closed]:fade-out-0 data-[state=open]:fade-in-0" />
-        <DialogPrimitive.Content
-          onEscapeKeyDown={(e) => {
-            if (saving) e.preventDefault();
-          }}
-          onInteractOutside={(e) => {
-            if (saving) e.preventDefault();
-          }}
-          className="fixed left-1/2 top-1/2 z-50 w-[min(520px,94vw)] -translate-x-1/2 -translate-y-1/2 overflow-hidden rounded-[22px] border border-[#E8E8ED] bg-[#FFFFFF] tracking-normal shadow-[var(--sh-modal)] outline-none"
-        >
-          {/* Header (48px on 8px grid) */}
-          <div className="flex h-12 items-center justify-between border-b border-[#E8E8ED] px-6">
-            <div className="flex items-center gap-2">
-              <Volume2 className="size-4 text-[#0071E3]" />
-              <DialogPrimitive.Title className="text-[15px] font-semibold text-[#1D1D1F]">
-                语音朗读与模型设置
-              </DialogPrimitive.Title>
-              <DialogPrimitive.Description className="sr-only">
-                配置内置语音合成服务、音色、语速与在线试听。
-              </DialogPrimitive.Description>
-            </div>
-            <DialogPrimitive.Close
-              disabled={saving}
-              aria-label="关闭语音设置"
-              className="p-1 text-[#86868B] transition-colors hover:text-[#1D1D1F] disabled:opacity-40"
-            >
-              <X className="size-4 stroke-[1.75]" />
-            </DialogPrimitive.Close>
-          </div>
+      <DialogContent
+        closeDisabled={saving}
+        onEscapeKeyDown={(e) => {
+          if (saving) e.preventDefault();
+        }}
+        onInteractOutside={(e) => {
+          if (saving) e.preventDefault();
+        }}
+        className="max-h-[86vh] w-[min(520px,94vw)] border border-[#E8E8ED] tracking-normal"
+      >
+        {/* Header (48px on 8px grid) */}
+        <DialogHeader className="h-12 flex-row items-center gap-2 py-0 pr-12">
+          <Volume2 className="size-4 shrink-0 text-[#0071E3]" />
+          <DialogTitle className="text-[15px]">语音朗读与模型设置</DialogTitle>
+          <DialogDescription className="sr-only">
+            配置内置语音合成服务、音色、语速与在线试听。
+          </DialogDescription>
+        </DialogHeader>
 
-        {/* Body */}
-        <form onSubmit={(e) => void handleSave(e)} className="max-h-[78vh] overflow-y-auto px-6 py-4">
-          {loading ? (
-            <div className="flex items-center justify-center gap-2 py-10 text-[13px] text-[#6E6E73]">
-              <Loader2 className="size-4 animate-spin text-[#0071E3]" />
-              <span>正在加载语音配置…</span>
-            </div>
-          ) : (
-            <div className="space-y-4">
-              {/* Enable toggle */}
-              <div className="flex items-center justify-between rounded-[12px] bg-[#F5F5F7] px-4 py-3">
-                <div>
-                  <div className="text-[13px] font-medium text-[#1D1D1F]">启用内置语音合成</div>
-                  <div className="text-[11.5px] text-[#6E6E73]">
-                    用于 Chat 消息朗读与微信、钉钉、飞书语音发送
-                  </div>
-                </div>
-                <button
-                  type="button"
-                  role="switch"
-                  aria-checked={enabled}
-                  onClick={() => setEnabled((v) => !v)}
-                  className={`relative inline-flex h-6 w-10 shrink-0 items-center rounded-full transition-colors ${
-                    enabled ? "bg-[#0071E3]" : "bg-[#D2D2D7]"
-                  }`}
-                >
-                  <span
-                    className={`inline-block size-5 rounded-full bg-white shadow-sm transition-transform ${
-                      enabled ? "translate-x-[18px]" : "translate-x-[2px]"
-                    }`}
-                  />
-                </button>
+        {/* Body & Footer */}
+        <form onSubmit={(e) => void handleSave(e)} className="flex min-h-0 flex-1 flex-col">
+          <DialogBody className="py-4">
+            {loading ? (
+              <div className="flex items-center justify-center gap-2 py-10 text-[13px] text-[#6E6E73]">
+                <Loader2 className="size-4 animate-spin text-[#0071E3]" />
+                <span>正在加载语音配置…</span>
               </div>
+            ) : (
+              <div className="flex flex-col gap-4">
+                {/* Enable toggle */}
+                <div className="flex items-center justify-between gap-3 rounded-[12px] bg-[#F5F5F7] px-4 py-3">
+                  <div className="flex flex-col gap-0.5">
+                    <div className="text-[13px] font-medium text-[#1D1D1F]">
+                      启用内置语音合成
+                    </div>
+                    <div className="text-[11.5px] text-[#6E6E73]">
+                      用于 Chat 消息朗读与微信、钉钉、飞书语音发送
+                    </div>
+                  </div>
+                  <Switch
+                    checked={enabled}
+                    onCheckedChange={setEnabled}
+                    aria-label="启用内置语音合成"
+                  />
+                </div>
 
-              {/* Provider protocol */}
-              <div>
-                <label className="mb-1.5 block text-[12px] font-medium text-[#424245]">
-                  接口协议
-                </label>
-                <div className="grid grid-cols-2 gap-2">
-                  {(
-                    [
-                      {
-                        id: "dashscope" as const,
-                        label: "阿里云百炼 DashScope",
-                        hint: "自动适配 SpeechSynthesizer",
-                      },
-                      {
-                        id: "openai" as const,
-                        label: "OpenAI 兼容",
-                        hint: "标准 /audio/speech",
-                      },
-                    ] as const
-                  ).map((opt) => {
-                    const active = providerType === opt.id;
-                    return (
-                      <button
-                        key={opt.id}
-                        type="button"
-                        onClick={() => setProviderType(opt.id)}
-                        className={`rounded-[12px] border px-3 py-2 text-left transition-colors ${
-                          active
-                            ? "border-[#0071E3] bg-[#EEF5FE]"
-                            : "border-[#E8E8ED] bg-[#FFFFFF] hover:bg-[#F5F5F7]"
-                        }`}
-                      >
-                        <div
-                          className={`text-[12.5px] font-medium ${
-                            active ? "text-[#0066CC]" : "text-[#1D1D1F]"
+                {/* Provider protocol */}
+                <div className="flex flex-col gap-1.5">
+                  <label className="text-[12px] font-medium text-[#424245]">接口协议</label>
+                  <div className="grid grid-cols-2 gap-2">
+                    {(
+                      [
+                        {
+                          id: "dashscope" as const,
+                          label: "阿里云百炼 DashScope",
+                          hint: "自动适配 SpeechSynthesizer",
+                        },
+                        {
+                          id: "openai" as const,
+                          label: "OpenAI 兼容",
+                          hint: "标准 /audio/speech",
+                        },
+                      ] as const
+                    ).map((opt) => {
+                      const active = providerType === opt.id;
+                      return (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() => setProviderType(opt.id)}
+                          className={`cursor-pointer rounded-[12px] border px-3 py-2 text-left transition-colors ${
+                            active
+                              ? "border-[#0071E3] bg-[#EEF5FE]"
+                              : "border-[#E8E8ED] bg-[#FFFFFF] hover:bg-[#F5F5F7]"
                           }`}
                         >
-                          {opt.label}
-                        </div>
-                        <div className="mt-0.5 text-[11px] text-[#6E6E73]">{opt.hint}</div>
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-
-              {/* Base URL & Model */}
-              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                <div>
-                  <label className="mb-1 block text-[12px] font-medium text-[#424245]">
-                    接口地址 (Base URL)
-                  </label>
-                  <input
-                    type="url"
-                    required
-                    value={baseUrl}
-                    onChange={(e) => setBaseUrl(e.target.value)}
-                    placeholder="https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1"
-                    className="h-9 w-full rounded-[10px] bg-[#F5F5F7] px-3 text-[12.5px] text-[#1D1D1F] placeholder:text-[#86868B] outline-none focus:ring-2 focus:ring-[#0071E3]"
-                  />
-                </div>
-                <div>
-                  <label className="mb-1 block text-[12px] font-medium text-[#424245]">
-                    语音模型 ID
-                  </label>
-                  <input
-                    type="text"
-                    required
-                    value={model}
-                    onChange={(e) => setModel(e.target.value)}
-                    placeholder="qwen-audio-3.0-tts-plus"
-                    className="h-9 w-full rounded-[10px] bg-[#F5F5F7] px-3 font-mono text-[12.5px] text-[#1D1D1F] placeholder:text-[#86868B] outline-none focus:ring-2 focus:ring-[#0071E3]"
-                  />
-                </div>
-              </div>
-
-              {/* API Key (redacted display, optional overwrite) */}
-              <div>
-                <div className="mb-1 flex items-center justify-between gap-2">
-                  <label className="text-[12px] font-medium text-[#424245]">API Key</label>
-                  {hasApiKey && (
-                    <span className="font-mono text-[11px] text-[#6E6E73]">
-                      已配置 {apiKeyPreview || "***"}（留空保持不变）
-                    </span>
-                  )}
-                </div>
-                <input
-                  type="password"
-                  autoComplete="off"
-                  value={apiKeyInput}
-                  onChange={(e) => setApiKeyInput(e.target.value)}
-                  placeholder={
-                    hasApiKey
-                      ? "如需更换请输入新的 API Key，留空保留现有密钥"
-                      : "输入语音服务 API Key（仅本机 0600 存储）"
-                  }
-                  className="h-9 w-full rounded-[10px] bg-[#F5F5F7] px-3 font-mono text-[12.5px] text-[#1D1D1F] placeholder:font-sans placeholder:text-[#86868B] outline-none focus:ring-2 focus:ring-[#0071E3]"
-                />
-              </div>
-
-              {/* Voice Presets + Custom Voice */}
-              <div>
-                <label className="mb-1.5 block text-[12px] font-medium text-[#424245]">
-                  朗读音色
-                </label>
-                <div className="grid grid-cols-2 gap-2">
-                  {presets.map((preset) => {
-                    const selected = voice.trim() === preset.id;
-                    return (
-                      <button
-                        key={preset.id}
-                        type="button"
-                        onClick={() => setVoice(preset.id)}
-                        className={`rounded-[12px] border px-3 py-2 text-left transition-colors ${
-                          selected
-                            ? "border-[#0071E3] bg-[#EEF5FE]"
-                            : "border-[#E8E8ED] bg-[#FFFFFF] hover:bg-[#F5F5F7]"
-                        }`}
-                      >
-                        <div className="flex items-center justify-between gap-1.5">
-                          <span
+                          <div
                             className={`text-[12.5px] font-medium ${
-                              selected ? "text-[#0066CC]" : "text-[#1D1D1F]"
+                              active ? "text-[#0066CC]" : "text-[#1D1D1F]"
                             }`}
                           >
-                            {preset.name}
-                          </span>
-                          {preset.recommended && (
-                            <span className="rounded-full bg-white/80 px-1.5 py-0.5 text-[10px] font-medium text-[#0066CC]">
-                              推荐
-                            </span>
-                          )}
-                        </div>
-                        <div className="mt-0.5 line-clamp-1 text-[11px] text-[#6E6E73]">
-                          {preset.description}
-                        </div>
-                      </button>
-                    );
-                  })}
+                            {opt.label}
+                          </div>
+                          <div className="mt-0.5 text-[11px] text-[#6E6E73]">{opt.hint}</div>
+                        </button>
+                      );
+                    })}
+                  </div>
                 </div>
-                <div className="mt-2 flex items-center gap-2">
-                  <span className="shrink-0 text-[11.5px] text-[#6E6E73]">自定义音色 ID：</span>
+
+                {/* Base URL & Model */}
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                  <div className="flex flex-col gap-1">
+                    <label className="text-[12px] font-medium text-[#424245]">
+                      接口地址 (Base URL)
+                    </label>
+                    <input
+                      type="url"
+                      required
+                      value={baseUrl}
+                      onChange={(e) => setBaseUrl(e.target.value)}
+                      placeholder="https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1"
+                      className="h-9 w-full rounded-[10px] bg-[#F5F5F7] px-3 text-[12.5px] text-[#1D1D1F] placeholder:text-[#86868B] outline-none focus:ring-2 focus:ring-[#0071E3]"
+                    />
+                  </div>
+                  <div className="flex flex-col gap-1">
+                    <label className="text-[12px] font-medium text-[#424245]">语音模型 ID</label>
+                    <input
+                      type="text"
+                      required
+                      value={model}
+                      onChange={(e) => setModel(e.target.value)}
+                      placeholder="qwen-audio-3.0-tts-plus"
+                      className="h-9 w-full rounded-[10px] bg-[#F5F5F7] px-3 font-mono text-[12.5px] text-[#1D1D1F] placeholder:text-[#86868B] outline-none focus:ring-2 focus:ring-[#0071E3]"
+                    />
+                  </div>
+                </div>
+
+                {/* API Key (redacted display, optional overwrite) */}
+                <div className="flex flex-col gap-1">
+                  <div className="flex items-center justify-between gap-2">
+                    <label className="text-[12px] font-medium text-[#424245]">API Key</label>
+                    {hasApiKey && (
+                      <span className="font-mono text-[11px] text-[#6E6E73]">
+                        已配置 {apiKeyPreview || "***"}（留空保持不变）
+                      </span>
+                    )}
+                  </div>
                   <input
-                    type="text"
-                    value={voice}
-                    onChange={(e) => setVoice(e.target.value)}
-                    placeholder="如 longanlingxin 或其他兼容音色 ID"
-                    className={`h-8 flex-1 rounded-[9px] bg-[#F5F5F7] px-2.5 font-mono text-[12px] text-[#1D1D1F] outline-none focus:ring-2 focus:ring-[#0071E3] ${
-                      !isPresetSelected ? "ring-1 ring-[#0071E3]/40" : ""
-                    }`}
+                    type="password"
+                    autoComplete="off"
+                    value={apiKeyInput}
+                    onChange={(e) => setApiKeyInput(e.target.value)}
+                    placeholder={
+                      hasApiKey
+                        ? "如需更换请输入新的 API Key，留空保留现有密钥"
+                        : "输入语音服务 API Key（仅本机 0600 存储）"
+                    }
+                    className="h-9 w-full rounded-[10px] bg-[#F5F5F7] px-3 font-mono text-[12.5px] text-[#1D1D1F] placeholder:font-sans placeholder:text-[#86868B] outline-none focus:ring-2 focus:ring-[#0071E3]"
                   />
                 </div>
-              </div>
 
-              {/* Speech Rate Slider */}
-              <div>
-                <div className="mb-1 flex items-center justify-between text-[12px]">
-                  <label className="font-medium text-[#424245]">朗读语速</label>
-                  <span className="tabular-nums font-mono text-[#1D1D1F]">
-                    {speechRate.toFixed(1)}x
-                  </span>
+                {/* Voice Presets + Custom Voice */}
+                <div className="flex flex-col gap-2">
+                  <label className="text-[12px] font-medium text-[#424245]">朗读音色</label>
+                  <div className="grid grid-cols-2 gap-2">
+                    {presets.map((preset) => {
+                      const selected = voice.trim() === preset.id;
+                      return (
+                        <button
+                          key={preset.id}
+                          type="button"
+                          onClick={() => setVoice(preset.id)}
+                          className={`cursor-pointer rounded-[12px] border px-3 py-2 text-left transition-colors ${
+                            selected
+                              ? "border-[#0071E3] bg-[#EEF5FE]"
+                              : "border-[#E8E8ED] bg-[#FFFFFF] hover:bg-[#F5F5F7]"
+                          }`}
+                        >
+                          <div className="flex items-center justify-between gap-1.5">
+                            <span
+                              className={`text-[12.5px] font-medium ${
+                                selected ? "text-[#0066CC]" : "text-[#1D1D1F]"
+                              }`}
+                            >
+                              {preset.name}
+                            </span>
+                            {preset.recommended && (
+                              <Badge
+                                variant="info"
+                                className="bg-white/80 px-1.5 text-[10px]"
+                              >
+                                推荐
+                              </Badge>
+                            )}
+                          </div>
+                          <div className="mt-0.5 line-clamp-1 text-[11px] text-[#6E6E73]">
+                            {preset.description}
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <span className="shrink-0 text-[11.5px] text-[#6E6E73]">自定义音色 ID：</span>
+                    <input
+                      type="text"
+                      value={voice}
+                      onChange={(e) => setVoice(e.target.value)}
+                      placeholder="如 longanlingxin 或其他兼容音色 ID"
+                      className={`h-8 flex-1 rounded-[9px] bg-[#F5F5F7] px-2.5 font-mono text-[12px] text-[#1D1D1F] outline-none focus:ring-2 focus:ring-[#0071E3] ${
+                        !isPresetSelected ? "ring-1 ring-[#0071E3]/40" : ""
+                      }`}
+                    />
+                  </div>
                 </div>
-                <input
-                  type="range"
-                  min={0.7}
-                  max={1.5}
-                  step={0.1}
-                  value={speechRate}
-                  onChange={(e) => setSpeechRate(Number(e.target.value))}
-                  className="h-1.5 w-full cursor-pointer accent-[#0071E3]"
-                />
-                <div className="mt-0.5 flex justify-between text-[10.5px] tabular-nums text-[#86868B]">
-                  <span>0.7x 舒缓</span>
-                  <span>1.0x 标准</span>
-                  <span>1.5x 紧凑</span>
-                </div>
-              </div>
 
-              {error && (
-                <div className="rounded-[10px] bg-[#FFF0F1] px-3 py-2 text-[12px] leading-snug text-[#D70015]">
-                  {error}
+                {/* Speech Rate Slider */}
+                <div className="flex flex-col gap-1">
+                  <div className="flex items-center justify-between text-[12px]">
+                    <label className="font-medium text-[#424245]">朗读语速</label>
+                    <span className="tabular-nums font-mono text-[#1D1D1F]">
+                      {speechRate.toFixed(1)}x
+                    </span>
+                  </div>
+                  <input
+                    type="range"
+                    min={0.7}
+                    max={1.5}
+                    step={0.1}
+                    value={speechRate}
+                    onChange={(e) => setSpeechRate(Number(e.target.value))}
+                    className="h-1.5 w-full cursor-pointer accent-[#0071E3]"
+                  />
+                  <div className="flex justify-between text-[10.5px] tabular-nums text-[#86868B]">
+                    <span>0.7x 舒缓</span>
+                    <span>1.0x 标准</span>
+                    <span>1.5x 紧凑</span>
+                  </div>
                 </div>
-              )}
-              {savedNotice && (
-                <div className="flex items-center gap-1.5 rounded-[10px] bg-[#EEF5FE] px-3 py-2 text-[12px] text-[#0066CC]">
-                  <Check className="size-3.5 shrink-0" />
-                  <span>{savedNotice}</span>
-                </div>
-              )}
-            </div>
-          )}
+
+                {error && (
+                  <Alert variant="destructive">
+                    <AlertDescription>{error}</AlertDescription>
+                  </Alert>
+                )}
+                {savedNotice && (
+                  <Alert variant="info" className="flex items-center gap-1.5">
+                    <Check className="size-3.5 shrink-0" />
+                    <AlertDescription>{savedNotice}</AlertDescription>
+                  </Alert>
+                )}
+              </div>
+            )}
+          </DialogBody>
 
           {/* Footer actions */}
-          <div className="mt-6 flex items-center justify-between gap-2 border-t border-[#E8E8ED] pt-4">
-            <button
+          <DialogFooter className="justify-between">
+            <Button
               type="button"
+              variant="secondary"
+              size="sm"
               disabled={loading || saving || (!hasApiKey && !apiKeyInput.trim())}
               onClick={() => void handleTestPreview()}
-              className="inline-flex h-8 items-center gap-2 rounded-full bg-[#F5F5F7] px-4 text-[12px] font-medium text-[#1D1D1F] transition-colors hover:bg-[#E8E8ED] disabled:opacity-45"
+              className="rounded-full px-4"
             >
               {testState === "loading" ? (
                 <>
@@ -512,30 +505,32 @@ function TtsSettingsModalInner({ onClose }: { onClose: () => void }) {
                   <span>试听一下</span>
                 </>
               )}
-            </button>
+            </Button>
 
             <div className="flex items-center gap-2">
-              <button
+              <Button
                 type="button"
+                variant="ghost"
+                size="sm"
                 disabled={saving}
                 onClick={onClose}
-                className="inline-flex h-8 items-center rounded-full px-3.5 text-[12px] font-medium text-[#6E6E73] transition-colors hover:bg-[#F5F5F7] hover:text-[#1D1D1F] disabled:opacity-45"
+                className="rounded-full px-3.5"
               >
                 取消
-              </button>
-              <button
+              </Button>
+              <Button
                 type="submit"
+                size="sm"
                 disabled={loading || saving}
-                className="inline-flex h-8 items-center gap-1.5 rounded-full bg-[#0071E3] px-4 text-[12px] font-medium text-white transition-colors hover:bg-[#0077ED] disabled:opacity-50"
+                className="rounded-full px-4"
               >
                 {saving && <Loader2 className="size-3.5 animate-spin" />}
                 <span>{saving ? "保存中…" : "保存配置"}</span>
-              </button>
+              </Button>
             </div>
-          </div>
+          </DialogFooter>
         </form>
-        </DialogPrimitive.Content>
-      </DialogPrimitive.Portal>
-    </DialogPrimitive.Root>
+      </DialogContent>
+    </Dialog>
   );
 }

@@ -1,5 +1,20 @@
-import { createContext, useContext, useState, type HTMLAttributes, type ButtonHTMLAttributes } from "react";
-const Ctx = createContext({ open: false, toggle: () => {} });
-export function Collapsible({ defaultOpen = false, children, ...props }: HTMLAttributes<HTMLDivElement> & { defaultOpen?: boolean }) { const [open, setOpen] = useState(defaultOpen); return <Ctx.Provider value={{ open, toggle: () => setOpen(v => !v) }}><div {...props}>{children}</div></Ctx.Provider>; }
-export function CollapsibleTrigger(props: ButtonHTMLAttributes<HTMLButtonElement>) { const { toggle } = useContext(Ctx); return <button type="button" {...props} onClick={(event) => { props.onClick?.(event); toggle(); }} />; }
-export function CollapsibleContent(props: HTMLAttributes<HTMLDivElement>) { const { open } = useContext(Ctx); return open ? <div {...props} /> : null; }
+import * as React from "react";
+import { Collapsible as CollapsiblePrimitive } from "radix-ui";
+
+function Collapsible(props: React.ComponentProps<typeof CollapsiblePrimitive.Root>) {
+  return <CollapsiblePrimitive.Root data-slot="collapsible" {...props} />;
+}
+
+function CollapsibleTrigger(
+  props: React.ComponentProps<typeof CollapsiblePrimitive.Trigger>,
+) {
+  return <CollapsiblePrimitive.Trigger data-slot="collapsible-trigger" {...props} />;
+}
+
+function CollapsibleContent(
+  props: React.ComponentProps<typeof CollapsiblePrimitive.Content>,
+) {
+  return <CollapsiblePrimitive.Content data-slot="collapsible-content" {...props} />;
+}
+
+export { Collapsible, CollapsibleTrigger, CollapsibleContent };

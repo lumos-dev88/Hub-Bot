@@ -1,7 +1,6 @@
-import { useEffect, useRef, useState } from "react";
+import { useState } from "react";
 import {
   Check,
-  ChevronRight,
   Copy,
   FolderInput,
   Layers,
@@ -12,6 +11,17 @@ import {
   SlidersHorizontal,
   Trash2,
 } from "lucide-react";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuLabel,
+  DropdownMenuSeparator,
+  DropdownMenuSub,
+  DropdownMenuSubContent,
+  DropdownMenuSubTrigger,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
 import type { ServerBotChannel } from "./api";
 import {
   BOT_CHANNEL_TYPES,
@@ -70,35 +80,9 @@ function BotContextMenuBody({
   onToggleStatus,
   onDelete,
 }: Omit<BotContextMenuProps, "target"> & { target: AgentContextMenuTarget }) {
-  const menuRef = useRef<HTMLDivElement | null>(null);
-  const [subPanel, setSubPanel] = useState<"none" | "channels" | "dept" | "workspace">("none");
   const [copied, setCopied] = useState(false);
 
-  const vw = typeof window !== "undefined" ? window.innerWidth : 1280;
-  const vh = typeof window !== "undefined" ? window.innerHeight : 800;
-  const pos = {
-    left: Math.max(8, Math.min(target.x, vw - 260)),
-    top: Math.max(8, Math.min(target.y, vh - 360)),
-  };
-
-  useEffect(() => {
-    const handleKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
-    };
-    const handlePointer = (e: MouseEvent) => {
-      if (menuRef.current && !menuRef.current.contains(e.target as Node)) {
-        onClose();
-      }
-    };
-    window.addEventListener("keydown", handleKey);
-    window.addEventListener("mousedown", handlePointer);
-    return () => {
-      window.removeEventListener("keydown", handleKey);
-      window.removeEventListener("mousedown", handlePointer);
-    };
-  }, [onClose]);
-
-  const { bot } = target;
+  const { bot, x, y } = target;
   const managerCandidates = allBots.filter((b) => b.id !== bot.id && b.tier !== "worker");
 
   async function handleCopyId() {
@@ -114,281 +98,249 @@ function BotContextMenuBody({
   }
 
   return (
-    <div
-      ref={menuRef}
-      role="menu"
-      aria-label={`${bot.name} 操作菜单`}
-      style={{ left: pos.left, top: pos.top }}
-      className="fixed z-50 w-[248px] select-none rounded-[18px] border border-[#E8E8ED] bg-white/95 p-1.5 text-[13px] text-[#1D1D1F] shadow-[var(--sh-popover)] backdrop-blur-xl"
+    <DropdownMenu
+      open
+      onOpenChange={(nextOpen) => {
+        if (!nextOpen) onClose();
+      }}
     >
-      <div className="border-b border-[#E8E8ED] px-2.5 py-1.5">
-        <div className="truncate text-xs font-semibold text-[#1D1D1F]">{bot.name}</div>
-        <div className="truncate font-mono text-[10px] text-[#6E6E73]">
-          {bot.tier === "leader" ? "L1 领导人" : bot.tier === "lead" ? "L2 负责人" : "L3 专职员工"} · 专属设置
+      <DropdownMenuTrigger asChild>
+        <span
+          aria-hidden="true"
+          style={{ left: x, top: y }}
+          className="pointer-events-none fixed size-px opacity-0"
+        />
+      </DropdownMenuTrigger>
+
+      <DropdownMenuContent
+        align="start"
+        side="bottom"
+        sideOffset={2}
+        collisionPadding={8}
+        aria-label={`${bot.name} 操作菜单`}
+        className="w-[248px] select-none rounded-[18px] p-1.5 text-[13px]"
+      >
+        <div className="border-b border-[#E8E8ED] px-2.5 py-1.5">
+          <div className="truncate text-xs font-semibold text-[#1D1D1F]">{bot.name}</div>
+          <div className="truncate font-mono text-[10px] text-[#6E6E73]">
+            {bot.tier === "leader"
+              ? "L1 领导人"
+              : bot.tier === "lead"
+                ? "L2 负责人"
+                : "L3 专职员工"}{" "}
+            · 专属设置
+          </div>
         </div>
-      </div>
 
-      <div className="mt-1 space-y-0.5">
-        <button
-          type="button"
-          role="menuitem"
-          onClick={() => {
-            onClose();
-            onRenameOrIdentity(bot);
-          }}
-          className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left transition-colors hover:bg-[#F5F5F7]"
-        >
-          <Pencil className="size-3.5 text-[#6E6E73]" />
-          <span>重命名与设置描述</span>
-        </button>
+        <div className="mt-1 flex flex-col gap-0.5">
+          <DropdownMenuItem
+            onSelect={() => {
+              onClose();
+              onRenameOrIdentity(bot);
+            }}
+            className="gap-2.5 rounded-xl px-2.5 py-2"
+          >
+            <Pencil className="size-3.5 text-[#6E6E73]" />
+            <span>重命名与设置描述</span>
+          </DropdownMenuItem>
 
-        <button
-          type="button"
-          role="menuitem"
-          onClick={() => {
-            onClose();
-            onEditFramework(bot);
-          }}
-          className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left transition-colors hover:bg-[#F5F5F7]"
-        >
-          <SlidersHorizontal className="size-3.5 text-[#6E6E73]" />
-          <span>模型与 Agent 框架</span>
-        </button>
+          <DropdownMenuItem
+            onSelect={() => {
+              onClose();
+              onEditFramework(bot);
+            }}
+            className="gap-2.5 rounded-xl px-2.5 py-2"
+          >
+            <SlidersHorizontal className="size-3.5 text-[#6E6E73]" />
+            <span>模型与 Agent 框架</span>
+          </DropdownMenuItem>
 
-        <button
-          type="button"
-          role="menuitem"
-          onClick={() => setSubPanel((p) => (p === "channels" ? "none" : "channels"))}
-          className="flex w-full items-center justify-between rounded-xl px-2.5 py-2 text-left transition-colors hover:bg-[#F5F5F7]"
-        >
-          <span className="flex items-center gap-2.5">
-            <Link2 className="size-3.5 text-[#0071E3]" />
-            <span>绑定专属渠道</span>
-          </span>
-          <ChevronRight
-            className={`size-3.5 text-[#86868B] transition-transform ${
-              subPanel === "channels" ? "rotate-90" : ""
-            }`}
-          />
-        </button>
-
-        {subPanel === "channels" && (
-          <div className="mx-1 my-1 space-y-0.5 rounded-xl bg-[#F5F5F7] p-1">
-            {BOT_CHANNEL_TYPES.map((type) => {
-              const meta = getChannelMeta(type);
-              const srv = channels.find((c) => c.type === type);
-              const configured = Boolean(srv?.configured);
-              const Icon = getChannelIcon(type);
-              return (
-                <button
-                  key={type}
-                  type="button"
-                  role="menuitem"
-                  onClick={() => {
-                    onClose();
-                    onOpenChannelBind(bot, type);
-                  }}
-                  className="flex w-full items-center justify-between rounded-lg px-2 py-1.5 text-xs transition-colors hover:bg-white"
-                >
-                  <span className="flex items-center gap-2">
-                    <Icon size={13} />
-                    <span>{meta.name}</span>
-                  </span>
-                  <span
-                    className={`font-mono text-[10px] ${
-                      configured ? "text-[#1D7D38]" : "text-[#86868B]"
-                    }`}
+          <DropdownMenuSub>
+            <DropdownMenuSubTrigger className="gap-2.5 rounded-xl px-2.5 py-2">
+              <Link2 className="size-3.5 text-[#0071E3]" />
+              <span>绑定专属渠道</span>
+            </DropdownMenuSubTrigger>
+            <DropdownMenuSubContent className="min-w-[224px] rounded-[16px] p-1.5">
+              {BOT_CHANNEL_TYPES.map((type) => {
+                const meta = getChannelMeta(type);
+                const srv = channels.find((c) => c.type === type);
+                const configured = Boolean(srv?.configured);
+                const Icon = getChannelIcon(type);
+                return (
+                  <DropdownMenuItem
+                    key={type}
+                    onSelect={() => {
+                      onClose();
+                      onOpenChannelBind(bot, type);
+                    }}
+                    className="justify-between rounded-lg px-2 py-1.5 text-xs"
                   >
-                    {configured ? "已绑 · 管理" : "去绑定"}
-                  </span>
-                </button>
-              );
-            })}
-            <button
-              type="button"
-              role="menuitem"
-              onClick={() => {
-                onClose();
-                onOpenFullDetails(bot);
-              }}
-              className="mt-0.5 w-full rounded-lg px-2 py-1 text-left text-[11px] text-[#0066CC] transition-colors hover:bg-white"
-            >
-              查看完整渠道与目录详情 ›
-            </button>
-          </div>
-        )}
-
-        <button
-          type="button"
-          role="menuitem"
-          onClick={() => setSubPanel((p) => (p === "dept" ? "none" : "dept"))}
-          className="flex w-full items-center justify-between rounded-xl px-2.5 py-2 text-left transition-colors hover:bg-[#F5F5F7]"
-        >
-          <span className="flex items-center gap-2.5">
-            <FolderInput className="size-3.5 text-[#6E6E73]" />
-            <span>移至部门 / 汇报上级</span>
-          </span>
-          <ChevronRight
-            className={`size-3.5 text-[#86868B] transition-transform ${
-              subPanel === "dept" ? "rotate-90" : ""
-            }`}
-          />
-        </button>
-
-        {subPanel === "dept" && (
-          <div className="mx-1 my-1 space-y-1 rounded-xl bg-[#F5F5F7] p-1.5">
-            <div className="px-1.5 font-mono text-[10px] text-[#86868B]">切换岗位层级</div>
-            {BOT_ROLE_TIERS.map((t) => {
-              const active = bot.tier === t.id;
-              return (
-                <button
-                  key={t.id}
-                  type="button"
-                  role="menuitem"
-                  onClick={() => {
-                    void onMoveTierOrManager(bot, {
-                      tier: t.id,
-                      reportsTo: t.id === "leader" ? "" : bot.reportsTo,
-                    });
-                    onClose();
-                  }}
-                  className="flex w-full items-center justify-between rounded-lg px-2 py-1 text-xs transition-colors hover:bg-white"
-                >
-                  <span>{t.label}</span>
-                  {active && <Check className="size-3.5 text-[#0071E3]" />}
-                </button>
-              );
-            })}
-            {bot.tier !== "leader" && managerCandidates.length > 0 && (
-              <>
-                <div className="mt-1 border-t border-[#E8E8ED] px-1.5 pt-1 font-mono text-[10px] text-[#86868B]">
-                  汇报给直属上级
-                </div>
-                {managerCandidates.map((mgr) => {
-                  const isCurrent = bot.reportsTo === mgr.id;
-                  return (
-                    <button
-                      key={mgr.id}
-                      type="button"
-                      role="menuitem"
-                      onClick={() => {
-                        void onMoveTierOrManager(bot, {
-                          tier: bot.tier,
-                          reportsTo: mgr.id,
-                        });
-                        onClose();
-                      }}
-                      className="flex w-full items-center justify-between rounded-lg px-2 py-1 text-xs transition-colors hover:bg-white"
+                    <span className="flex items-center gap-2">
+                      <Icon size={13} />
+                      <span>{meta.name}</span>
+                    </span>
+                    <span
+                      className={`font-mono text-[10px] ${
+                        configured ? "text-[#1D7D38]" : "text-[#86868B]"
+                      }`}
                     >
-                      <span className="truncate">{mgr.name}</span>
-                      {isCurrent && <Check className="size-3.5 text-[#0071E3]" />}
-                    </button>
-                  );
-                })}
-              </>
-            )}
-          </div>
-        )}
+                      {configured ? "已绑 · 管理" : "去绑定"}
+                    </span>
+                  </DropdownMenuItem>
+                );
+              })}
+              <DropdownMenuSeparator />
+              <DropdownMenuItem
+                onSelect={() => {
+                  onClose();
+                  onOpenFullDetails(bot);
+                }}
+                className="rounded-lg px-2 py-1.5 text-[11px] font-medium text-[#0066CC] focus:text-[#0066CC]"
+              >
+                查看完整渠道与目录详情 ›
+              </DropdownMenuItem>
+            </DropdownMenuSubContent>
+          </DropdownMenuSub>
 
-        {workspaces.length > 1 && onMoveToWorkspace && (
-          <>
-            <button
-              type="button"
-              role="menuitem"
-              onClick={() => setSubPanel((p) => (p === "workspace" ? "none" : "workspace"))}
-              className="flex w-full items-center justify-between rounded-xl px-2.5 py-2 text-left transition-colors hover:bg-[#F5F5F7]"
-            >
-              <span className="flex items-center gap-2.5">
+          <DropdownMenuSub>
+            <DropdownMenuSubTrigger className="gap-2.5 rounded-xl px-2.5 py-2">
+              <FolderInput className="size-3.5 text-[#6E6E73]" />
+              <span>移至部门 / 汇报上级</span>
+            </DropdownMenuSubTrigger>
+            <DropdownMenuSubContent className="min-w-[208px] rounded-[16px] p-1.5">
+              <DropdownMenuLabel className="font-mono text-[10px]">
+                切换岗位层级
+              </DropdownMenuLabel>
+              {BOT_ROLE_TIERS.map((t) => {
+                const active = bot.tier === t.id;
+                return (
+                  <DropdownMenuItem
+                    key={t.id}
+                    onSelect={() => {
+                      void onMoveTierOrManager(bot, {
+                        tier: t.id,
+                        reportsTo: t.id === "leader" ? "" : bot.reportsTo,
+                      });
+                      onClose();
+                    }}
+                    className="justify-between rounded-lg px-2 py-1.5 text-xs"
+                  >
+                    <span>{t.label}</span>
+                    {active && <Check className="size-3.5 text-[#0071E3]" />}
+                  </DropdownMenuItem>
+                );
+              })}
+              {bot.tier !== "leader" && managerCandidates.length > 0 && (
+                <>
+                  <DropdownMenuSeparator />
+                  <DropdownMenuLabel className="font-mono text-[10px]">
+                    汇报给直属上级
+                  </DropdownMenuLabel>
+                  {managerCandidates.map((mgr) => {
+                    const isCurrent = bot.reportsTo === mgr.id;
+                    return (
+                      <DropdownMenuItem
+                        key={mgr.id}
+                        onSelect={() => {
+                          void onMoveTierOrManager(bot, {
+                            tier: bot.tier,
+                            reportsTo: mgr.id,
+                          });
+                          onClose();
+                        }}
+                        className="justify-between rounded-lg px-2 py-1.5 text-xs"
+                      >
+                        <span className="truncate">{mgr.name}</span>
+                        {isCurrent && <Check className="size-3.5 text-[#0071E3]" />}
+                      </DropdownMenuItem>
+                    );
+                  })}
+                </>
+              )}
+            </DropdownMenuSubContent>
+          </DropdownMenuSub>
+
+          {workspaces.length > 1 && onMoveToWorkspace && (
+            <DropdownMenuSub>
+              <DropdownMenuSubTrigger className="gap-2.5 rounded-xl px-2.5 py-2">
                 <Layers className="size-3.5 text-[#6E6E73]" />
                 <span>迁移至其他项目</span>
-              </span>
-              <ChevronRight
-                className={`size-3.5 text-[#86868B] transition-transform ${
-                  subPanel === "workspace" ? "rotate-90" : ""
-                }`}
-              />
-            </button>
-
-            {subPanel === "workspace" && (
-              <div className="mx-1 my-1 space-y-1 rounded-xl bg-[#F5F5F7] p-1.5">
-                <div className="px-1.5 font-mono text-[10px] text-[#86868B]">
+              </DropdownMenuSubTrigger>
+              <DropdownMenuSubContent className="min-w-[208px] rounded-[16px] p-1.5">
+                <DropdownMenuLabel className="font-mono text-[10px]">
                   选择目标隔离项目
-                </div>
+                </DropdownMenuLabel>
                 {workspaces.map((ws) => {
                   const isCurrent = bot.workspaceId === ws.workspace.id;
                   return (
-                    <button
+                    <DropdownMenuItem
                       key={ws.workspace.id}
-                      type="button"
-                      role="menuitem"
-                      onClick={() => {
+                      onSelect={() => {
                         if (!isCurrent) {
                           void onMoveToWorkspace(bot, ws.workspace.id);
                         }
                         onClose();
                       }}
-                      className="flex w-full items-center justify-between rounded-lg px-2 py-1 text-xs transition-colors hover:bg-white"
+                      className="justify-between rounded-lg px-2 py-1.5 text-xs"
                     >
                       <span className="truncate">{ws.workspace.name}</span>
                       {isCurrent && <Check className="size-3.5 text-[#0071E3]" />}
-                    </button>
+                    </DropdownMenuItem>
                   );
                 })}
-              </div>
-            )}
-          </>
-        )}
-
-        <button
-          type="button"
-          role="menuitem"
-          onClick={() => {
-            onClose();
-            onToggleStatus(bot);
-          }}
-          className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left transition-colors hover:bg-[#F5F5F7]"
-        >
-          {bot.status === "paused" ? (
-            <>
-              <Play className="size-3.5 text-[#1D7D38]" />
-              <span>启动 Agent</span>
-            </>
-          ) : (
-            <>
-              <Pause className="size-3.5 text-[#B64400]" />
-              <span>暂停 Agent</span>
-            </>
+              </DropdownMenuSubContent>
+            </DropdownMenuSub>
           )}
-        </button>
 
-        <button
-          type="button"
-          role="menuitem"
-          onClick={() => void handleCopyId()}
-          className="flex w-full items-center justify-between rounded-xl px-2.5 py-2 text-left transition-colors hover:bg-[#F5F5F7]"
-        >
-          <span className="flex items-center gap-2.5">
-            <Copy className="size-3.5 text-[#6E6E73]" />
-            <span>{copied ? "已复制 ID" : "复制 Agent ID"}</span>
-          </span>
-          {copied && <Check className="size-3.5 text-[#1D7D38]" />}
-        </button>
+          <DropdownMenuItem
+            onSelect={() => {
+              onClose();
+              onToggleStatus(bot);
+            }}
+            className="gap-2.5 rounded-xl px-2.5 py-2"
+          >
+            {bot.status === "paused" ? (
+              <>
+                <Play className="size-3.5 text-[#1D7D38]" />
+                <span>启动 Agent</span>
+              </>
+            ) : (
+              <>
+                <Pause className="size-3.5 text-[#B64400]" />
+                <span>暂停 Agent</span>
+              </>
+            )}
+          </DropdownMenuItem>
 
-        <div className="my-1 h-px bg-[#E8E8ED]" />
+          <DropdownMenuItem
+            onSelect={(e) => {
+              e.preventDefault();
+              void handleCopyId();
+            }}
+            className="justify-between rounded-xl px-2.5 py-2"
+          >
+            <span className="flex items-center gap-2.5">
+              <Copy className="size-3.5 text-[#6E6E73]" />
+              <span>{copied ? "已复制 ID" : "复制 Agent ID"}</span>
+            </span>
+            {copied && <Check className="size-3.5 text-[#1D7D38]" />}
+          </DropdownMenuItem>
 
-        <button
-          type="button"
-          role="menuitem"
-          onClick={() => {
-            onClose();
-            onDelete(bot);
-          }}
-          className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-[#D70015] transition-colors hover:bg-[#FFF0F1]"
-        >
-          <Trash2 className="size-3.5" />
-          <span>删除 Agent</span>
-        </button>
-      </div>
-    </div>
+          <DropdownMenuSeparator />
+
+          <DropdownMenuItem
+            variant="destructive"
+            onSelect={() => {
+              onClose();
+              onDelete(bot);
+            }}
+            className="gap-2.5 rounded-xl px-2.5 py-2"
+          >
+            <Trash2 className="size-3.5" />
+            <span>删除 Agent</span>
+          </DropdownMenuItem>
+        </div>
+      </DropdownMenuContent>
+    </DropdownMenu>
   );
 }
