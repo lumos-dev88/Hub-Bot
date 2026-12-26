@@ -58,6 +58,10 @@ func New(opts Options) *Server {
 	// Local realtime logs
 	mux.HandleFunc("GET /api/logs", s.handleGetLogs)
 
+	// Local unified MCP proxy endpoints (authenticated via ephemeral localMcpSecret, tunneled via /ws/node)
+	mux.HandleFunc("POST /mcp/bots/{botId}", s.handleBotMCP)
+	mux.HandleFunc("DELETE /mcp/bots/{botId}", s.handleBotMCP)
+
 	// Single multiplexed WebSocket (zero SSE)
 	mux.HandleFunc("GET /ws", s.handleWS)
 

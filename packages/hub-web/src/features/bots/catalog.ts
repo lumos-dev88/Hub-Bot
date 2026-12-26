@@ -588,6 +588,7 @@ export interface BotConfig {
   frameworkConfig: BotFrameworkConfig;
   executionHost?: BotExecutionHost;
   edgeHost?: BotEdgeHostRuntimeView;
+  mcpServerIds?: string[];
   channels: BotChannelType[];
   status: "running" | "paused" | "error";
   enabled?: boolean;
@@ -621,6 +622,7 @@ export interface BotDraft {
   frameworkConfig: BotFrameworkConfig;
   executionHost?: BotExecutionHost;
   nodeKey?: string;
+  mcpServerIds?: string[];
   avatarSeed: number;
   avatarShape: string;
 }

@@ -80,6 +80,7 @@ export interface ServerBotRecord {
   framework: AgentFrameworkId;
   frameworkConfig: BotFrameworkConfig;
   executionHost?: BotExecutionHost;
+  mcpServerIds?: string[];
   enabled: boolean;
   avatarSeed: number;
   avatarShape: string;
@@ -169,6 +170,7 @@ export interface BotApiDraft {
   frameworkConfig: BotFrameworkConfig;
   executionHost?: BotExecutionHost;
   nodeKey?: string;
+  mcpServerIds?: string[];
   avatarSeed: number;
   avatarShape: string;
 }

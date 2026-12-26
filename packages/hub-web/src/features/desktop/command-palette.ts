@@ -86,6 +86,14 @@ export function buildCommandPaletteItems(
       action: { type: "view", view: "nodes" },
     },
     {
+      id: "view:mcp",
+      group: "views",
+      title: "MCP 网关",
+      subtitle: "统一纳管内置与外部 HTTP/Stdio MCP Server 与员工授权",
+      keywords: ["mcp", "gateway", "tools", "server", "plugin", "stdio", "网关", "工具", "插件"],
+      action: { type: "view", view: "mcp" },
+    },
+    {
       id: "view:blackboard",
       group: "views",
       title: "共享黑板 & 蜂群邮箱",

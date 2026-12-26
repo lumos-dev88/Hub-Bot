@@ -1,5 +1,5 @@
 import { useMemo, useState } from "react";
-import { Loader2, Plus, Trash2 } from "lucide-react";
+import { Loader2, Plug, Plus, Trash2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -17,7 +17,12 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
-import { joinCommandArgs, parseCommandArgs } from "@/lib/format";
+import {
+  effectiveSkipPermissions,
+  isHubTunnelMcpUrl,
+  joinCommandArgs,
+  parseCommandArgs,
+} from "@/lib/format";
 import { NodeApiError } from "@/lib/node-api";
 import type {
   CreateNodeBotPayload,
@@ -176,14 +181,26 @@ function BotFormBody({
     () => editingBot?.bot.workingDir ?? "",
   );
   const [model, setModel] = useState(() => editingBot?.bot.model ?? "");
+  const [skipPermissions, setSkipPermissions] = useState(() =>
+    effectiveSkipPermissions(editingBot?.bot.skipPermissions),
+  );
   const [enabled, setEnabled] = useState(() => editingBot?.bot.enabled ?? true);
+  const managedHubMcps = useMemo(
+    () =>
+      (editingBot?.bot.mcpServers ?? [])
+        .filter((srv) => isHubTunnelMcpUrl(srv.url))
+        .map((srv) => ({ name: srv.name, url: srv.url })),
+    [editingBot],
+  );
   const [mcpRows, setMcpRows] = useState<DraftMcpRow[]>(() =>
-    (editingBot?.bot.mcpServers ?? []).map((srv, idx) => ({
-      uid: `mcp-${idx}-${srv.name}`,
-      name: srv.name,
-      url: srv.url,
-      headersText: formatHeadersToText(srv.headers),
-    })),
+    (editingBot?.bot.mcpServers ?? [])
+      .filter((srv) => !isHubTunnelMcpUrl(srv.url))
+      .map((srv, idx) => ({
+        uid: `mcp-${idx}-${srv.name}`,
+        name: srv.name,
+        url: srv.url,
+        headersText: formatHeadersToText(srv.headers),
+      })),
   );
   const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -244,7 +261,7 @@ function BotFormBody({
       return;
     }
 
-    const parsedMcpServers: NodeMcpServerSpec[] = [];
+    const parsedMcpServers: NodeMcpServerSpec[] = [...managedHubMcps];
     for (const row of mcpRows) {
       const mName = row.name.trim();
       const mUrl = row.url.trim();
@@ -271,6 +288,7 @@ function BotFormBody({
       ...(editingBot || parsedArgs.length > 0 ? { args: parsedArgs } : {}),
       workingDir: trimmedDir,
       ...(editingBot || trimmedModel ? { model: trimmedModel } : {}),
+      skipPermissions,
       enabled,
       mcpServers: parsedMcpServers,
     };
@@ -497,27 +515,45 @@ function BotFormBody({
               </div>
             </div>
 
-            <div className="flex items-center justify-between rounded-[12px] bg-[#F5F5F7] px-3.5 py-2.5">
-              <div>
-                <div className="text-[13px] font-medium text-[#1D1D1F]">
-                  启用并自动启动进程
+            <div className="space-y-2.5">
+              <div className="flex items-center justify-between rounded-[12px] bg-[#F5F5F7] px-3.5 py-2.5">
+                <div>
+                  <div className="text-[13px] font-medium text-[#1D1D1F]">
+                    启用并自动启动进程
+                  </div>
+                  <div className="text-[12px] text-[#6E6E73]">
+                    开启后将在保存或节点重启时自动拉起该 Bot
+                  </div>
                 </div>
-                <div className="text-[12px] text-[#6E6E73]">
-                  开启后将在保存或节点重启时自动拉起该 Bot
-                </div>
+                <Switch
+                  checked={enabled}
+                  onCheckedChange={setEnabled}
+                  aria-label="启用并自动启动进程"
+                />
               </div>
-              <Switch
-                checked={enabled}
-                onCheckedChange={setEnabled}
-                aria-label="启用并自动启动进程"
-              />
+
+              <div className="flex items-center justify-between rounded-[12px] bg-[#F5F5F7] px-3.5 py-2.5">
+                <div>
+                  <div className="text-[13px] font-medium text-[#1D1D1F]">
+                    自动允许工具调用（skipPermissions）
+                  </div>
+                  <div className="text-[12px] text-[#6E6E73]">
+                    默认开启，自动放行 ACP 文件与终端工具权限请求
+                  </div>
+                </div>
+                <Switch
+                  checked={skipPermissions}
+                  onCheckedChange={setSkipPermissions}
+                  aria-label="自动允许工具调用（skipPermissions）"
+                />
+              </div>
             </div>
 
             {/* Local MCP Server List */}
             <div className="space-y-2 pt-1">
               <div className="flex items-center justify-between">
                 <span className="text-[13px] font-semibold text-[#1D1D1F]">
-                  本地 MCP 服务器（可选）
+                  MCP 服务器（可选）
                 </span>
                 <Button
                   variant="ghost"
@@ -526,9 +562,38 @@ function BotFormBody({
                   className="text-[#007AFF] hover:bg-[#EEF5FE] hover:text-[#0066CC]"
                 >
                   <Plus className="h-3.5 w-3.5" />
-                  <span>添加 MCP</span>
+                  <span>添加本地 MCP</span>
                 </Button>
               </div>
+
+              {managedHubMcps.length > 0 && (
+                <div className="space-y-2">
+                  {managedHubMcps.map((srv) => (
+                    <div
+                      key={`${srv.name}:${srv.url}`}
+                      className="flex items-center justify-between gap-3 rounded-[12px] bg-[#F5F5F7] px-3.5 py-2.5"
+                    >
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-2">
+                          <Plug className="h-3.5 w-3.5 shrink-0 text-[#6E6E73]" />
+                          <span className="truncate text-[13px] font-medium text-[#1D1D1F]">
+                            {srv.name || "hub-bot"}
+                          </span>
+                          <span className="shrink-0 rounded-full bg-white px-2 py-0.5 text-[11px] font-medium text-[#424245] shadow-[inset_0_0_0_1px_#E4E4EA]">
+                            Hub MCP · 经隧道代理
+                          </span>
+                        </div>
+                        <div className="mt-0.5 truncate font-mono text-[11.5px] text-[#6E6E73]">
+                          {srv.url}
+                        </div>
+                      </div>
+                      <span className="shrink-0 text-[11px] text-[#86868B]">
+                        托管只读
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              )}
 
               {mcpRows.length > 0 && (
                 <div className="space-y-2.5">

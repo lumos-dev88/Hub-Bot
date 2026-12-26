@@ -26,6 +26,7 @@ import { handleSettingsRoutes } from "./routes/settings.js";
 import { handleTtsRoutes } from "./routes/tts.js";
 import { handleNodeRoutes } from "./routes/nodes.js";
 import { handleGitManagementRoutes } from "./routes/git.js";
+import { handleMcpRoutes } from "./routes/mcp.js";
 import { handleGitSmartHttp } from "./git/smart-http.js";
 import { getBotManager, type BotRuntimeManager } from "./bots/manager.js";
 import { handleBotMcpRequest } from "./mcp/mcp-endpoint.js";
@@ -361,6 +362,9 @@ export function startHttpServer(
 
           const gitRes = await handleGitManagementRoutes(req, routePath, manager, requestId);
           if (gitRes) return gitRes;
+
+          const mcpRes = await handleMcpRoutes(req, routePath, manager, requestId);
+          if (mcpRes) return mcpRes;
 
           const botRes = await handleBotRoutes(req, routePath, manager, requestId);
           if (botRes) return botRes;

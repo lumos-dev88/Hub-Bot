@@ -2,8 +2,12 @@ package runtime
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	goruntime "runtime"
@@ -86,10 +90,11 @@ type Manager struct {
 	logger        *Logger
 	runnerFactory domain.RunnerFactory
 	detectFn      func() []domain.DetectedFramework
-	gitClient     gitclient.Client
-	inspector     *inspect.Inspector
-	listenAddr    string
-	startedAt     time.Time
+	gitClient      gitclient.Client
+	inspector      *inspect.Inspector
+	listenAddr     string
+	localMcpSecret string
+	startedAt      time.Time
 
 	mu      sync.RWMutex
 	nodeCfg domain.NodeConfig
@@ -133,14 +138,15 @@ func NewManager(opts ManagerOptions) (*Manager, error) {
 
 	rootCtx, rootCancel := context.WithCancel(context.Background())
 	m := &Manager{
-		store:         opts.Store,
-		logger:        logger,
-		runnerFactory: runnerFactory,
-		detectFn:      detectFn,
-		gitClient:     gc,
-		inspector:     ins,
-		listenAddr:    opts.ListenAddr,
-		startedAt:     time.Now().UTC(),
+		store:          opts.Store,
+		logger:         logger,
+		runnerFactory:  runnerFactory,
+		detectFn:       detectFn,
+		gitClient:      gc,
+		inspector:      ins,
+		listenAddr:     opts.ListenAddr,
+		localMcpSecret: generateLocalMCPSecret(),
+		startedAt:      time.Now().UTC(),
 		nodeCfg:       nodeCfg,
 		slots:         make(map[string]*botSlot),
 		nodeSubs:      make(map[uint64]func(domain.NodeEvent)),
@@ -222,6 +228,28 @@ func (m *Manager) registerSlotLocked(rec domain.NodeBotRecord) *botSlot {
 
 func (m *Manager) Logger() *Logger {
 	return m.logger
+}
+
+// LocalMCPSecret returns the ephemeral per-process 32-byte hex secret authenticating
+// local ACP subprocesses calling /mcp/bots/{botId}. Never persisted to disk or logged.
+func (m *Manager) LocalMCPSecret() string {
+	return m.localMcpSecret
+}
+
+// ProxyMCPRequest forwards a local MCP HTTP request through the outbound /ws/node tunnel.
+func (m *Manager) ProxyMCPRequest(ctx context.Context, botID string, method string, body json.RawMessage) (int, json.RawMessage, error) {
+	if m.uplink == nil {
+		return 0, nil, uplink.ErrUplinkOffline
+	}
+	return m.uplink.SendMCPRequest(ctx, botID, method, body)
+}
+
+func generateLocalMCPSecret() string {
+	var buf [32]byte
+	if _, err := rand.Read(buf[:]); err != nil {
+		panic("failed to generate localMcpSecret: " + err.Error())
+	}
+	return hex.EncodeToString(buf[:])
 }
 
 func (m *Manager) QueryLogs(limit int, botID string, level string) []domain.NodeLogEntry {
@@ -773,7 +801,7 @@ func (m *Manager) startSlot(ctx context.Context, slot *botSlot) error {
 		Model:           rec.Model,
 		SkipPermissions: rec.EffectiveSkipPermissions(),
 		ResumeSessionID: prevSessionID,
-		MCPServers:      resolveRuntimeMCPServers(rec.MCPServers, m.currentGitAuth(), m.logger, rec.ID),
+		MCPServers:      resolveRuntimeMCPServers(rec.MCPServers, m.listenAddr, m.localMcpSecret, m.currentGitAuth(), m.logger, rec.ID),
 		Log: func(level domain.LogLevel, msg string) {
 			m.logger.Log(level, "acp", rec.ID, msg)
 		},
@@ -1506,15 +1534,44 @@ func copyMCPServers(specs []domain.NodeMcpServerSpec) []domain.NodeMcpServerSpec
 	return out
 }
 
+// normalizeLocalLoopbackBaseURL converts a daemon listenAddr (such as ":9910", "0.0.0.0:9910",
+// "[::]:9910", "127.0.0.1:9910", or "[::1]:9910") into an http:// base URL reachable on loopback.
+func normalizeLocalLoopbackBaseURL(listenAddr string) string {
+	trimmed := strings.TrimSpace(listenAddr)
+	if trimmed == "" {
+		return ""
+	}
+	trimmed = strings.TrimPrefix(trimmed, "http://")
+	trimmed = strings.TrimPrefix(trimmed, "https://")
+	trimmed = strings.TrimRight(trimmed, "/")
+
+	host, port, err := net.SplitHostPort(trimmed)
+	if err != nil {
+		// Handle bare host/port fallback defensively.
+		return "http://" + trimmed
+	}
+	switch strings.TrimSpace(host) {
+	case "", "0.0.0.0", "::", "*":
+		host = "127.0.0.1"
+	}
+	return "http://" + net.JoinHostPort(host, port)
+}
+
 // resolveRuntimeMCPServers builds an in-memory MCP server list for RunnerStartOptions without
-// mutating persisted Bot records or writing tokens to disk:
-//   - Relative URLs (e.g. "/mcp/bots/bot-xxx") are resolved against hubUplink.hubUrl (sameOrigin=true);
-//     if hubUrl is unset, the relative entry is skipped with a warn log so offline startup is never blocked.
-//   - Absolute http(s) URLs are checked for same-origin and stripped of inline URL credentials.
-//   - Only when sameOrigin==true, auth.NodeToken is non-empty, and no Authorization header is already
-//     configured (case-insensitive) is "Authorization: Bearer <token>" injected in memory.
+// mutating persisted Bot records or writing any tokens to disk:
+//   - Relative URLs (e.g. "/mcp/bots/<centerBotId>"):
+//     * When localListenAddr is non-empty (normal daemon mode), always resolves to the local
+//       loopback MCP tunnel proxy (http://127.0.0.1:<port>/mcp/bots/<centerBotId>) and injects
+//       "Authorization: Bearer <localMcpSecret>" in memory (never hn_*, never requires hubUrl to be
+//       online at startup).
+//     * Only when localListenAddr == "" (legacy/test fallback) falls back to hubUplink.hubUrl +
+//       hn_* injection (skipping with a warn log if hubUrl is unset).
+//   - Absolute URLs (external/third-party MCP servers): preserved as-is without ever injecting
+//     localMcpSecret or hn_*.
 func resolveRuntimeMCPServers(
 	specs []domain.NodeMcpServerSpec,
+	localListenAddr string,
+	localMcpSecret string,
 	auth gitclient.AuthContext,
 	logger *Logger,
 	botID string,
@@ -1522,26 +1579,16 @@ func resolveRuntimeMCPServers(
 	if len(specs) == 0 {
 		return nil
 	}
-	token := strings.TrimSpace(auth.NodeToken)
+	localBase := normalizeLocalLoopbackBaseURL(localListenAddr)
+	localSecret := strings.TrimSpace(localMcpSecret)
+	hubToken := strings.TrimSpace(auth.NodeToken)
+
 	out := make([]domain.NodeMcpServerSpec, 0, len(specs))
 	for _, s := range specs {
 		name := strings.TrimSpace(s.Name)
 		rawURL := strings.TrimSpace(s.URL)
 		if rawURL == "" {
 			continue
-		}
-
-		cleanURL, sameOrigin, err := gitclient.ResolveRepoURL(rawURL, auth.HubURL)
-		if err != nil {
-			if strings.HasPrefix(rawURL, "/") {
-				if logger != nil {
-					logger.Warn("runtime", botID, fmt.Sprintf("skipping relative MCP server %q (%s): hubUplink.hubUrl is not configured", name, rawURL))
-				}
-				continue
-			}
-			// Non-relative custom/unsupported URL: keep original URL without ever injecting nodeToken.
-			cleanURL = rawURL
-			sameOrigin = false
 		}
 
 		headers := make([]domain.NodeMcpHeader, 0, len(s.Headers)+1)
@@ -1553,16 +1600,49 @@ func resolveRuntimeMCPServers(
 			}
 		}
 
-		if sameOrigin && token != "" && !hasAuthHeader {
-			headers = append(headers, domain.NodeMcpHeader{
-				Name:  "Authorization",
-				Value: "Bearer " + token,
+		if strings.HasPrefix(rawURL, "/") && !strings.HasPrefix(rawURL, "//") {
+			if localBase != "" {
+				resolvedURL := localBase + rawURL
+				if localSecret != "" && !hasAuthHeader {
+					headers = append(headers, domain.NodeMcpHeader{
+						Name:  "Authorization",
+						Value: "Bearer " + localSecret,
+					})
+				}
+				out = append(out, domain.NodeMcpServerSpec{
+					Name:    name,
+					URL:     resolvedURL,
+					Headers: headers,
+				})
+				continue
+			}
+
+			// Fallback only when localListenAddr == "" (unit test / headless mode without local HTTP server).
+			cleanURL, sameOrigin, err := gitclient.ResolveRepoURL(rawURL, auth.HubURL)
+			if err != nil {
+				if logger != nil {
+					logger.Warn("runtime", botID, fmt.Sprintf("skipping relative MCP server %q (%s): hubUplink.hubUrl is not configured", name, rawURL))
+				}
+				continue
+			}
+			if sameOrigin && hubToken != "" && !hasAuthHeader {
+				headers = append(headers, domain.NodeMcpHeader{
+					Name:  "Authorization",
+					Value: "Bearer " + hubToken,
+				})
+			}
+			out = append(out, domain.NodeMcpServerSpec{
+				Name:    name,
+				URL:     cleanURL,
+				Headers: headers,
 			})
+			continue
 		}
 
+		// Absolute URL external MCP server: keep verbatim and never inject any local or hub token.
 		out = append(out, domain.NodeMcpServerSpec{
 			Name:    name,
-			URL:     cleanURL,
+			URL:     rawURL,
 			Headers: headers,
 		})
 	}

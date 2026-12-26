@@ -58,8 +58,19 @@ import { BotHandoffStore } from "./bot-handoff.js";
 import { QuietHoursStore } from "./quiet-hours.js";
 import { ProjectTableStore } from "./project-tables.js";
 import { InternalGitStore } from "../git/store.js";
+import {
+  McpGatewayManager,
+  type McpGatewayFetchLike,
+  type McpGatewayStats,
+} from "../mcp/gateway.js";
+import { handleBotMcpRequest } from "../mcp/mcp-endpoint.js";
 import { EdgeNodeRegistry } from "../nodes/registry.js";
-import type { EdgeNodeAdoptedBinding, NodeBotView } from "../nodes/types.js";
+import type {
+  EdgeNodeAdoptedBinding,
+  EdgeNodeMcpTunnelRequest,
+  EdgeNodeMcpTunnelResponse,
+  NodeBotView,
+} from "../nodes/types.js";
 import {
   RemoteEdgeAdapter,
   buildEdgeHubMcpSpec,
@@ -459,6 +470,7 @@ export interface HubDiagnosticsSnapshot {
     openCount: number;
     summarizingCount: number;
   };
+  mcpGateway: McpGatewayStats;
 }
 
 interface BotSlot {
@@ -546,6 +558,7 @@ export class BotRuntimeManager {
   readonly groupChat: WorkspaceGroupChatStore;
   readonly tables: ProjectTableStore;
   readonly gitRepos: InternalGitStore;
+  readonly mcpGateway: McpGatewayManager;
   readonly edgeNodes: EdgeNodeRegistry;
   readonly memory: BotMemoryStore;
   readonly handoffs: BotHandoffStore;
@@ -603,6 +616,8 @@ export class BotRuntimeManager {
     scoutReposDir?: string;
     ttsFetchImpl?: TtsFetchLike;
     ttsTranscoder?: ChannelVoiceTranscoder;
+    mcpGatewayFetchImpl?: McpGatewayFetchLike;
+    mcpToolCacheTtlMs?: number;
     maxAutoWakeHops?: number;
     maxStaffBots?: number;
     maxConcurrentGroupWakes?: number;
@@ -697,10 +712,26 @@ export class BotRuntimeManager {
     this.gitRepos = new InternalGitStore({
       hubDir: this.store.hubDir,
     });
+    this.mcpGateway = new McpGatewayManager({
+      hubDir: this.store.hubDir,
+      now: () => this.nowFn(),
+      hasWorkspace: (workspaceId) => Boolean(this.store.getWorkspace(workspaceId)),
+      fetchImpl: opts?.mcpGatewayFetchImpl,
+      toolCacheTtlMs: opts?.mcpToolCacheTtlMs,
+      onEvent: (ev) => {
+        this.emitGlobalEvent({
+          type: "mcp_servers_updated",
+          ts: this.nowFn().toISOString(),
+          ...(ev.serverId ? { serverId: ev.serverId } : {}),
+          reason: ev.reason,
+        });
+      },
+    });
     this.edgeNodes = new EdgeNodeRegistry({
       hubDir: this.store.hubDir,
       now: () => this.nowFn(),
       getAdoptedBindings: (pairingId) => this.getAdoptedBindingsForNode(pairingId),
+      handleMcpTunnelRequest: (req) => this.handleEdgeMcpTunnelRequest(req),
       onEvent: (ev) => {
         this.emitGlobalEvent({
           type: "edge_node_updated",
@@ -1506,6 +1537,9 @@ export class BotRuntimeManager {
     this.timers.stop();
     this.scout.stop();
     this.edgeNodes.stop();
+    await this.mcpGateway.shutdown().catch((err) => {
+      this.logErr(`关闭外部 MCP 网关失败: ${String(err)}`, { module: "mcp-gateway" });
+    });
     const ids = [...this.slots.keys()];
     await Promise.all(ids.map((id) => this.stopBot(id, false)));
     this.slots.clear();
@@ -1719,7 +1753,84 @@ export class BotRuntimeManager {
         cache: this.tts.getCacheStats(),
       },
       groupDiscussions: this.groupChatCoordinator.getDiscussionDiagnostics(),
+      mcpGateway: this.mcpGateway.getStats(),
     };
+  }
+
+  private async handleEdgeMcpTunnelRequest(
+    req: EdgeNodeMcpTunnelRequest,
+  ): Promise<EdgeNodeMcpTunnelResponse> {
+    const reqBodyId =
+      req.body && typeof req.body === "object" && !Array.isArray(req.body)
+        ? ((req.body as { id?: unknown }).id ?? null)
+        : null;
+
+    const bot = this.store.getBot(req.botId);
+    const isBound =
+      bot?.executionHost?.kind === "edge" && bot.executionHost.nodeId === req.pairingId;
+    if (!isBound) {
+      return {
+        status: 403,
+        body: {
+          jsonrpc: "2.0",
+          id: reqBodyId,
+          error: {
+            code: -32003,
+            message: "FORBIDDEN: 边缘节点无权访问该 Bot 的 MCP 端点",
+          },
+        },
+      };
+    }
+
+    const routePath = `/mcp/bots/${encodeURIComponent(bot.id)}`;
+    const syntheticReq = new Request(`http://127.0.0.1${routePath}`, {
+      method: req.method,
+      headers: { "Content-Type": "application/json" },
+      ...(req.method === "POST"
+        ? {
+            body: typeof req.body === "string" ? req.body : JSON.stringify(req.body ?? {}),
+          }
+        : {}),
+    });
+
+    const res = await handleBotMcpRequest(syntheticReq, routePath, this);
+    if (!res) {
+      return {
+        status: 404,
+        body: {
+          jsonrpc: "2.0",
+          id: reqBodyId,
+          error: { code: -32004, message: "bot_not_found" },
+        },
+      };
+    }
+
+    if (res.status === 202 || res.status === 204) {
+      return { status: res.status };
+    }
+
+    const text = await res.text();
+    if (!text.trim()) {
+      return { status: res.status };
+    }
+    try {
+      return { status: res.status, body: JSON.parse(text) };
+    } catch {
+      return {
+        status: res.status,
+        body: {
+          jsonrpc: "2.0",
+          id: reqBodyId,
+          error: { code: -32603, message: text.slice(0, 300) },
+        },
+      };
+    }
+  }
+
+  async deleteMcpServer(serverId: string): Promise<{ deleted: true; id: string }> {
+    const result = await this.mcpGateway.deleteServer(serverId);
+    this.store.removeMcpServerReferences(serverId);
+    return result;
   }
 
   // ── CRUD Wrappers & Top-Level Workspace Isolation ─────────────────────────
@@ -2154,10 +2265,13 @@ export class BotRuntimeManager {
     const frameworkChanged =
       before.framework !== updated.framework ||
       JSON.stringify(before.frameworkConfig) !== JSON.stringify(updated.frameworkConfig);
+    const mcpChanged =
+      JSON.stringify(before.mcpServerIds ?? []) !== JSON.stringify(updated.mcpServerIds ?? []);
 
     const { model: beforeModel, ...beforeRest } = before.frameworkConfig;
     const { model: afterModel, ...afterRest } = updated.frameworkConfig;
     const onlyModelChanged =
+      !mcpChanged &&
       before.framework === updated.framework &&
       beforeModel !== afterModel &&
       JSON.stringify(beforeRest) === JSON.stringify(afterRest);
@@ -2216,7 +2330,7 @@ export class BotRuntimeManager {
       }
     }
 
-    if (frameworkChanged && this.slots.has(botId)) {
+    if ((frameworkChanged || mcpChanged) && this.slots.has(botId)) {
       const slot = this.slots.get(botId);
 
       if (onlyModelChanged && afterModel?.trim() && slot?.adapter?.health().ok && slot.adapter.setModel) {
@@ -2234,6 +2348,21 @@ export class BotRuntimeManager {
         await this.startBot(botId).catch((err) => {
           this.logErr(`重启 Bot ${botId} 失败: ${String(err)}`, { botId });
         });
+      }
+    } else if (mcpChanged && edgeHost && updated.enabled) {
+      const nodeView = this.edgeNodes.getNodeView(edgeHost.nodeId);
+      const remoteRunning = nodeView?.bots.some(
+        (b) => b.bot?.id === edgeHost.remoteBotId && b.runtime?.status === "running",
+      );
+      if (nodeView?.online && remoteRunning) {
+        await this.edgeNodes
+          .callRpc(edgeHost.nodeId, "restart_bot", { botId: edgeHost.remoteBotId })
+          .catch((err) => {
+            this.logErr(`更新外部 MCP 绑定后重启远端 Bot ${edgeHost.remoteBotId} 失败: ${String(err)}`, {
+              botId,
+              nodeId: edgeHost.nodeId,
+            });
+          });
       }
     }
     return this.getBotView(botId)!;

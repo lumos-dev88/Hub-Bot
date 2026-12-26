@@ -949,3 +949,157 @@ func TestUplinkSubBotStreamNodeEventsAndDisconnectCleanup(t *testing.T) {
 	nCount, bCount := handler.subCounts()
 	t.Fatalf("expected post-reconnect subCounts=(1,0), got (%d,%d)", nCount, bCount)
 }
+
+func TestUplinkMCPTunnelRoundTripDisconnectAndTimeout(t *testing.T) {
+	// 1. Offline client fails fast with ErrUplinkOffline
+	offlineClient := NewClient(Options{InitialConfig: domain.HubUplinkConfig{Enabled: false}})
+	if _, _, err := offlineClient.SendMCPRequest(context.Background(), "bot-1", http.MethodPost, json.RawMessage(`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`)); !errors.Is(err, ErrUplinkOffline) {
+		t.Fatalf("expected ErrUplinkOffline when disconnected, got %v", err)
+	}
+
+	var (
+		connMu      sync.Mutex
+		activeConn  *websocket.Conn
+		holdMode    bool
+		dropOnReq   bool
+	)
+	connectedCh := make(chan struct{}, 4)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
+		if err != nil {
+			return
+		}
+		connMu.Lock()
+		activeConn = conn
+		connMu.Unlock()
+
+		for {
+			_, data, err := conn.Read(r.Context())
+			if err != nil {
+				return
+			}
+			var f map[string]any
+			if err := json.Unmarshal(data, &f); err != nil {
+				continue
+			}
+			switch f["type"] {
+			case "node_hello":
+				select {
+				case connectedCh <- struct{}{}:
+				default:
+				}
+			case "mcp_request":
+				connMu.Lock()
+				hold := holdMode
+				drop := dropOnReq
+				connMu.Unlock()
+				if drop {
+					_ = conn.Close(websocket.StatusGoingAway, "simulated drop mid-mcp")
+					return
+				}
+				if hold {
+					continue
+				}
+				reqID, _ := f["reqId"].(string)
+				method, _ := f["method"].(string)
+				resp := map[string]any{
+					"type":  "mcp_response",
+					"reqId": reqID,
+				}
+				if method == http.MethodDelete {
+					resp["status"] = http.StatusNoContent
+				} else {
+					resp["status"] = http.StatusOK
+					resp["body"] = map[string]any{
+						"jsonrpc": "2.0",
+						"id":      1,
+						"result": map[string]any{
+							"botId": f["botId"],
+						},
+					}
+				}
+				raw, _ := json.Marshal(resp)
+				_ = conn.Write(r.Context(), websocket.MessageText, raw)
+			}
+		}
+	}))
+	defer srv.Close()
+
+	c := NewClient(Options{
+		InitialConfig: domain.HubUplinkConfig{
+			Enabled:   true,
+			HubURL:    "ws" + strings.TrimPrefix(srv.URL, "http"),
+			NodeToken: "hn_mcptunnel_123",
+		},
+		HelloProvider:     func() HelloPayload { return HelloPayload{NodeID: "node-mcp", Name: "mcp-node"} },
+		HeartbeatInterval: 10 * time.Second,
+		InitialBackoff:    50 * time.Millisecond,
+		MaxBackoff:        150 * time.Millisecond,
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	c.Start(ctx)
+	defer c.Stop()
+
+	select {
+	case <-connectedCh:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for uplink connect")
+	}
+	// Wait briefly for activeSession assignment after node_hello
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if c.View().Status == domain.UplinkStatusConnected {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// 2. Normal POST & DELETE round-trips + concurrent burst
+	status, body, err := c.SendMCPRequest(ctx, "bot-center-1", http.MethodPost, json.RawMessage(`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`))
+	if err != nil || status != http.StatusOK || !strings.Contains(string(body), "bot-center-1") {
+		t.Fatalf("unexpected POST mcp_response: status=%d body=%s err=%v", status, string(body), err)
+	}
+	delStatus, _, err := c.SendMCPRequest(ctx, "bot-center-1", http.MethodDelete, nil)
+	if err != nil || delStatus != http.StatusNoContent {
+		t.Fatalf("unexpected DELETE mcp_response: status=%d err=%v", delStatus, err)
+	}
+
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			st, b, reqErr := c.SendMCPRequest(ctx, fmt.Sprintf("bot-%d", idx), http.MethodPost, json.RawMessage(`{"jsonrpc":"2.0","id":1,"method":"ping"}`))
+			if reqErr != nil || st != http.StatusOK || !strings.Contains(string(b), fmt.Sprintf("bot-%d", idx)) {
+				t.Errorf("concurrent SendMCPRequest %d failed: status=%d body=%s err=%v", idx, st, string(b), reqErr)
+			}
+		}(i)
+	}
+	wg.Wait()
+
+	// 3. Context timeout cancellation
+	connMu.Lock()
+	holdMode = true
+	connMu.Unlock()
+	tCtx, tCancel := context.WithTimeout(ctx, 80*time.Millisecond)
+	defer tCancel()
+	if _, _, err := c.SendMCPRequest(tCtx, "bot-timeout", http.MethodPost, json.RawMessage(`{"jsonrpc":"2.0","id":2,"method":"tools/call"}`)); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected context.DeadlineExceeded, got %v", err)
+	}
+
+	// 4. Abrupt disconnect fails pending request fast with ErrUplinkOffline
+	connMu.Lock()
+	holdMode = false
+	dropOnReq = true
+	_ = activeConn
+	connMu.Unlock()
+	start := time.Now()
+	if _, _, err := c.SendMCPRequest(ctx, "bot-drop", http.MethodPost, json.RawMessage(`{"jsonrpc":"2.0","id":3,"method":"tools/call"}`)); !errors.Is(err, ErrUplinkOffline) {
+		t.Fatalf("expected ErrUplinkOffline on mid-flight disconnect, got %v", err)
+	}
+	if time.Since(start) > 2*time.Second {
+		t.Fatalf("disconnect rejection took too long: %s", time.Since(start))
+	}
+}

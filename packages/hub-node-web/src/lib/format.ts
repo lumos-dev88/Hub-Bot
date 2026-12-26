@@ -1,4 +1,9 @@
-import type { FrameworkId, HubUplinkStatus, NodeBotStatus } from "./types";
+import type {
+  FrameworkId,
+  HubUplinkStatus,
+  NodeBotStatus,
+  NodeMcpServerSpec,
+} from "./types";
 
 export function formatUptime(sec?: number): string {
   if (typeof sec !== "number" || !Number.isFinite(sec) || sec < 0) return "—";
@@ -119,4 +124,23 @@ export function joinCommandArgs(args?: string[]): string {
   return args
     .map((arg) => (/\s/.test(arg) ? `"${arg.replace(/"/g, '\\"')}"` : arg))
     .join(" ");
+}
+
+/**
+ * Matches Go `NodeBotRecord.EffectiveSkipPermissions()`: headless edge Bots
+ * default to auto-approving ACP tool permissions unless explicitly set to false.
+ */
+export function effectiveSkipPermissions(skipPermissions?: boolean): boolean {
+  return skipPermissions ?? true;
+}
+
+/**
+ * Returns true if an MCP server URL targets the Hub-managed `/mcp/bots/*` tunnel path.
+ */
+export function isHubTunnelMcpUrl(url?: string): boolean {
+  return typeof url === "string" && url.trim().startsWith("/mcp/bots/");
+}
+
+export function hasHubTunnelMcp(mcpServers?: NodeMcpServerSpec[]): boolean {
+  return Array.isArray(mcpServers) && mcpServers.some((srv) => isHubTunnelMcpUrl(srv.url));
 }

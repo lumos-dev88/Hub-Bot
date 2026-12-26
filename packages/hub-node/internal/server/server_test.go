@@ -492,3 +492,168 @@ func TestLocalInspectRESTRoutesAndNodeGitEngine(t *testing.T) {
 		t.Fatalf("GET grep failed: %d %+v", rGrep.StatusCode, envGrep)
 	}
 }
+
+func TestLocalMCPProxyAuthOfflineAndEndToEndTunnel(t *testing.T) {
+	const externalAPIToken = "external-control-api-token"
+	ts, mgr := newTestServer(t, externalAPIToken, "")
+	localSecret := mgr.LocalMCPSecret()
+	validHdr := map[string]string{"Authorization": "Bearer " + localSecret}
+
+	rpcBody := map[string]any{"jsonrpc": "2.0", "id": 42, "method": "tools/list", "params": map[string]any{}}
+	notifBody := map[string]any{"jsonrpc": "2.0", "method": "notifications/initialized"}
+
+	// 1. Auth checks: missing / wrong prefix / wrong token / external apiToken -> 401 JSON-RPC error
+	for name, hdr := range map[string]map[string]string{
+		"missing":         nil,
+		"wrong-prefix":    {"Authorization": "Basic " + localSecret},
+		"wrong-token":     {"Authorization": "Bearer wrong-secret"},
+		"external-api":    {"Authorization": "Bearer " + externalAPIToken},
+	} {
+		for _, method := range []string{http.MethodPost, http.MethodDelete} {
+			var body any
+			if method == http.MethodPost {
+				body = rpcBody
+			}
+			resp, parsed := doJSON(t, method, ts.URL+"/mcp/bots/bot-center-1", body, hdr)
+			if resp.StatusCode != http.StatusUnauthorized {
+				t.Fatalf("%s %s (%s): expected 401, got %d %+v", method, name, "/mcp/bots/bot-center-1", resp.StatusCode, parsed)
+			}
+			if parsed["jsonrpc"] != "2.0" {
+				t.Fatalf("%s (%s): expected JSON-RPC error envelope, got %+v", method, name, parsed)
+			}
+		}
+	}
+
+	// Foreign browser Origin blocked with 403 even with valid localMcpSecret
+	respOrigin, _ := doJSON(t, http.MethodPost, ts.URL+"/mcp/bots/bot-center-1", rpcBody, map[string]string{
+		"Authorization": "Bearer " + localSecret,
+		"Origin":        "https://evil.example",
+	})
+	if respOrigin.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for foreign Origin on /mcp/bots/, got %d", respOrigin.StatusCode)
+	}
+
+	// 2. Offline semantics: request with id -> 503 -32003; notification without id -> 202; DELETE -> 503 -32003
+	respOff, parsedOff := doJSON(t, http.MethodPost, ts.URL+"/mcp/bots/bot-center-1", rpcBody, validHdr)
+	if respOff.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 when uplink offline, got %d %+v", respOff.StatusCode, parsedOff)
+	}
+	errObj, _ := parsedOff["error"].(map[string]any)
+	if errObj["code"] != float64(-32003) || parsedOff["id"] != float64(42) {
+		t.Fatalf("expected JSON-RPC -32003 with id=42, got %+v", parsedOff)
+	}
+
+	respNotif, _ := doJSON(t, http.MethodPost, ts.URL+"/mcp/bots/bot-center-1", notifBody, validHdr)
+	if respNotif.StatusCode != http.StatusAccepted {
+		t.Fatalf("expected 202 for offline JSON-RPC notification, got %d", respNotif.StatusCode)
+	}
+
+	respDelOff, parsedDelOff := doJSON(t, http.MethodDelete, ts.URL+"/mcp/bots/bot-center-1", nil, validHdr)
+	if respDelOff.StatusCode != http.StatusServiceUnavailable || parsedDelOff["error"].(map[string]any)["code"] != float64(-32003) {
+		t.Fatalf("expected 503 -32003 on offline DELETE, got %d %+v", respDelOff.StatusCode, parsedDelOff)
+	}
+
+	// 3. Online end-to-end tunnel through mock Center Hub /ws/node
+	hubConnected := make(chan struct{}, 2)
+	mockHub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
+		if err != nil {
+			return
+		}
+		for {
+			_, data, err := conn.Read(r.Context())
+			if err != nil {
+				return
+			}
+			var f map[string]any
+			if err := json.Unmarshal(data, &f); err != nil {
+				continue
+			}
+			switch f["type"] {
+			case "node_hello":
+				select {
+				case hubConnected <- struct{}{}:
+				default:
+				}
+			case "mcp_request":
+				reqID, _ := f["reqId"].(string)
+				botID, _ := f["botId"].(string)
+				method, _ := f["method"].(string)
+				resp := map[string]any{
+					"type":  "mcp_response",
+					"reqId": reqID,
+				}
+				switch {
+				case botID == "bot-forbidden":
+					resp["status"] = http.StatusForbidden
+					resp["body"] = map[string]any{
+						"jsonrpc": "2.0",
+						"id":      42,
+						"error":   map[string]any{"code": -32003, "message": "FORBIDDEN"},
+					}
+				case method == http.MethodDelete:
+					resp["status"] = http.StatusNoContent
+				default:
+					resp["status"] = http.StatusOK
+					resp["body"] = map[string]any{
+						"jsonrpc": "2.0",
+						"id":      42,
+						"result": map[string]any{
+							"tools": []map[string]any{{"name": "blackboard_read"}},
+						},
+					}
+				}
+				raw, _ := json.Marshal(resp)
+				_ = conn.Write(r.Context(), websocket.MessageText, raw)
+			}
+		}
+	}))
+	defer mockHub.Close()
+
+	enabled := true
+	hubWSURL := "ws" + strings.TrimPrefix(mockHub.URL, "http") + "/ws/node"
+	if _, err := mgr.UpdateNodeConfig(domain.NodeConfigPatch{
+		HubUplink: &domain.HubUplinkPatch{
+			Enabled:   &enabled,
+			HubURL:    &hubWSURL,
+			NodeToken: domain.OptionalString{Set: true, Value: "hn_e2e_tunnel_tok"},
+		},
+	}); err != nil {
+		t.Fatalf("enable uplink: %v", err)
+	}
+
+	select {
+	case <-hubConnected:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for mock Hub WS connect")
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if mgr.NodeInfo().HubUplink.Status == domain.UplinkStatusConnected {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	// Online POST 200 pass-through
+	respOK, parsedOK := doJSON(t, http.MethodPost, ts.URL+"/mcp/bots/bot-center-1", rpcBody, validHdr)
+	if respOK.StatusCode != http.StatusOK || parsedOK["jsonrpc"] != "2.0" {
+		t.Fatalf("expected 200 JSON-RPC tunnel response, got %d %+v", respOK.StatusCode, parsedOK)
+	}
+	tools := parsedOK["result"].(map[string]any)["tools"].([]any)
+	if len(tools) != 1 || tools[0].(map[string]any)["name"] != "blackboard_read" {
+		t.Fatalf("unexpected tunneled tools result: %+v", parsedOK)
+	}
+
+	// Online POST 403 pass-through
+	resp403, parsed403 := doJSON(t, http.MethodPost, ts.URL+"/mcp/bots/bot-forbidden", rpcBody, validHdr)
+	if resp403.StatusCode != http.StatusForbidden || parsed403["error"].(map[string]any)["code"] != float64(-32003) {
+		t.Fatalf("expected 403 pass-through, got %d %+v", resp403.StatusCode, parsed403)
+	}
+
+	// Online DELETE 204 pass-through
+	respDel, _ := doJSON(t, http.MethodDelete, ts.URL+"/mcp/bots/bot-center-1", nil, validHdr)
+	if respDel.StatusCode != http.StatusNoContent {
+		t.Fatalf("expected 204 on online DELETE, got %d", respDel.StatusCode)
+	}
+}

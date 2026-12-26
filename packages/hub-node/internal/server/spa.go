@@ -20,7 +20,7 @@ func spaHandler(distDir string) http.Handler {
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		p := r.URL.Path
-		if p == "/ws" || strings.HasPrefix(p, "/api/") || p == "/api" {
+		if p == "/ws" || strings.HasPrefix(p, "/api/") || p == "/api" || strings.HasPrefix(p, "/mcp/") || p == "/mcp" {
 			writeError(w, r, domain.RouteNotFoundError(p))
 			return
 		}

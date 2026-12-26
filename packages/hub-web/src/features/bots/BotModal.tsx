@@ -1,6 +1,7 @@
-import React, { useState } from "react";
+import React, { useMemo, useState } from "react";
 import { Dialog as DialogPrimitive } from "radix-ui";
 import { X } from "lucide-react";
+import { Checkbox } from "@/components/ui/checkbox";
 import {
   Select,
   SelectContent,
@@ -10,6 +11,7 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { Avatar, IconCheck } from "@/icons";
+import type { McpServerView } from "@/features/mcp/api";
 import {
   DEFAULT_NODE_FRAMEWORKS,
   type DetectedFramework,
@@ -33,6 +35,8 @@ interface BotModalProps {
   initialBot?: BotConfig | null;
   allBots?: BotConfig[];
   edgeNodes?: EdgeNodeView[];
+  mcpServers?: McpServerView[];
+  workspaceId?: string;
   defaultWorkingDir?: string;
   initialStep?: 1 | 2;
   onClose: () => void;
@@ -42,6 +46,7 @@ interface BotModalProps {
 const EMPTY_SELECT_SENTINEL = "__empty__";
 const LOCAL_HOST_SENTINEL = "__local__";
 const EMPTY_EDGE_NODES: EdgeNodeView[] = [];
+const EMPTY_MCP_SERVERS_LIST: McpServerView[] = [];
 
 const PRESET_SEEDS = [162, 42, 215, 285, 340, 125];
 
@@ -74,6 +79,8 @@ function BotModalContent({
   initialBot,
   allBots = [],
   edgeNodes = EMPTY_EDGE_NODES,
+  mcpServers = EMPTY_MCP_SERVERS_LIST,
+  workspaceId = "ws-default",
   defaultWorkingDir,
   initialStep = 1,
   onClose,
@@ -85,6 +92,9 @@ function BotModalContent({
   const [tier, setTier] = useState<BotRoleTier>(() => initialBot?.tier ?? "worker");
   const [roleTitle, setRoleTitle] = useState(() => initialBot?.roleTitle ?? "");
   const [reportsTo, setReportsTo] = useState(() => initialBot?.reportsTo ?? "");
+  const [mcpServerIds, setMcpServerIds] = useState<string[]>(() =>
+    initialBot?.mcpServerIds ? [...initialBot.mcpServerIds] : [],
+  );
   const [targetNodeKey, setTargetNodeKey] = useState<string>(() =>
     initialBot?.executionHost?.kind === "edge"
       ? initialBot.executionHost.nodeId
@@ -126,6 +136,24 @@ function BotModalContent({
       ? edgeNodes.find((n) => n.id === targetNodeKey) ?? null
       : null;
   const edgeFrameworks = selectedEdgeNode ? resolveEdgeFrameworks(selectedEdgeNode) : [];
+
+  const visibleMcpServers = useMemo(
+    () =>
+      mcpServers.filter(
+        (s) =>
+          s.enabled &&
+          (s.scope === "global" || s.workspaceId === (initialBot?.workspaceId || workspaceId)),
+      ),
+    [mcpServers, initialBot?.workspaceId, workspaceId],
+  );
+
+  function toggleMcpServerId(serverId: string) {
+    setMcpServerIds((prev) =>
+      prev.includes(serverId)
+        ? prev.filter((id) => id !== serverId)
+        : [...prev, serverId],
+    );
+  }
 
   function handleHostChange(nextHost: string) {
     setTargetNodeKey(nextHost);
@@ -282,6 +310,7 @@ function BotModalContent({
           }
         : frameworkConfig,
       ...(selectedEdgeNode ? { nodeKey: selectedEdgeNode.id } : {}),
+      mcpServerIds,
       avatarSeed,
       avatarShape,
     });
@@ -917,6 +946,111 @@ function BotModalContent({
                     )}
                   </div>
                 </>
+              )}
+
+              {/* External MCP Server Authorization (shared by both local and edge employees) */}
+              {visibleMcpServers.length > 0 && (
+                <div
+                  style={{
+                    padding: 14,
+                    borderRadius: 12,
+                    background: "var(--bg-2)",
+                    border: "1px solid var(--border-soft)",
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: 10,
+                  }}
+                >
+                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
+                    <span style={{ fontSize: 12, fontWeight: 600, color: "var(--text-1)" }}>
+                      外部 MCP Server 授权
+                    </span>
+                    <span style={{ fontSize: 11, color: "var(--text-3)" }}>
+                      经中心统一网关聚合下发，本机与边缘员工共用
+                    </span>
+                  </div>
+                  <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                    {visibleMcpServers.map((srv) => {
+                      const isAutoAll = srv.mountMode === "all";
+                      const isChecked = isAutoAll || mcpServerIds.includes(srv.id);
+                      return (
+                        <label
+                          key={srv.id}
+                          style={{
+                            display: "flex",
+                            alignItems: "center",
+                            justifyContent: "space-between",
+                            gap: 10,
+                            padding: "8px 10px",
+                            borderRadius: 9,
+                            background: "var(--bg)",
+                            border: "1px solid var(--border-soft)",
+                            cursor: isAutoAll ? "default" : "pointer",
+                          }}
+                        >
+                          <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
+                            <Checkbox
+                              checked={isChecked}
+                              disabled={isAutoAll}
+                              onCheckedChange={() => {
+                                if (!isAutoAll) toggleMcpServerId(srv.id);
+                              }}
+                            />
+                            <div style={{ minWidth: 0 }}>
+                              <div
+                                style={{
+                                  fontSize: 12.5,
+                                  fontWeight: 500,
+                                  color: "var(--text-0)",
+                                  display: "flex",
+                                  alignItems: "center",
+                                  gap: 6,
+                                }}
+                              >
+                                <span>{srv.name}</span>
+                                <span
+                                  style={{
+                                    fontSize: 10,
+                                    fontFamily: "var(--mono)",
+                                    color: "var(--text-3)",
+                                  }}
+                                >
+                                  {srv.transport.toUpperCase()} · {srv.runtime.toolCount} 工具
+                                </span>
+                              </div>
+                              {srv.description && (
+                                <div
+                                  style={{
+                                    fontSize: 11,
+                                    color: "var(--text-3)",
+                                    marginTop: 1,
+                                  }}
+                                >
+                                  {srv.description}
+                                </div>
+                              )}
+                            </div>
+                          </div>
+                          {isAutoAll && (
+                            <span
+                              style={{
+                                flexShrink: 0,
+                                fontSize: 10.5,
+                                fontWeight: 500,
+                                padding: "2px 8px",
+                                borderRadius: 980,
+                                background: "#EEF5FE",
+                                color: "#0066CC",
+                              }}
+                            >
+                              全员自动挂载
+                            </span>
+                          )}
+                        </label>
+                      );
+                    })}
+                  </div>
+                </div>
               )}
             </div>
           )}

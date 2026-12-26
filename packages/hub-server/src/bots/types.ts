@@ -312,6 +312,12 @@ export type HubGlobalEvent =
       ts: string;
       nodeId: string;
       reason: "paired" | "revoked" | "connected" | "disconnected" | "bots_updated" | "info_updated";
+    }
+  | {
+      type: "mcp_servers_updated";
+      ts: string;
+      serverId?: string;
+      reason: "created" | "updated" | "deleted" | "tested";
     };
 
 export interface TableRowRef {
@@ -532,6 +538,7 @@ export interface BotRecord {
   framework: AgentFrameworkId;
   frameworkConfig: BotFrameworkConfig;
   executionHost?: BotExecutionHost;
+  mcpServerIds?: string[];
   enabled: boolean;
   avatarSeed: number;
   avatarShape: string;
@@ -591,6 +598,7 @@ export interface BotDraftInput {
   framework: AgentFrameworkId;
   frameworkConfig?: BotFrameworkConfig;
   executionHost?: BotExecutionHost;
+  mcpServerIds?: string[];
   nodeKey?: string;
   command?: string;
   args?: string[];

@@ -315,6 +315,20 @@ export class BotStore {
     return undefined;
   }
 
+  private normalizeMcpServerIds(raw: unknown): string[] | undefined {
+    if (!Array.isArray(raw)) return undefined;
+    const seen = new Set<string>();
+    const out: string[] = [];
+    for (const entry of raw) {
+      if (typeof entry !== "string") continue;
+      const clean = entry.trim();
+      if (!clean || seen.has(clean)) continue;
+      seen.add(clean);
+      out.push(clean);
+    }
+    return out.length > 0 ? out : undefined;
+  }
+
   private normalizeBotRecord(
     raw: Partial<BotRecord> & { id: string; name: string },
     fallbackWorkspaceId: string,
@@ -332,6 +346,7 @@ export class BotStore {
           ? raw.reportsTo.trim()
           : undefined;
     const executionHost = this.normalizeExecutionHost(raw.executionHost);
+    const mcpServerIds = this.normalizeMcpServerIds(raw.mcpServerIds);
     const out: BotRecord = {
       ...(raw as BotRecord),
       workspaceId,
@@ -341,8 +356,10 @@ export class BotStore {
         : {}),
       ...(reportsTo ? { reportsTo } : {}),
       ...(executionHost ? { executionHost } : {}),
+      ...(mcpServerIds ? { mcpServerIds } : {}),
     };
     if (!executionHost) delete out.executionHost;
+    if (!mcpServerIds) delete out.mcpServerIds;
     return out;
   }
 
@@ -463,6 +480,7 @@ export class BotStore {
     const reportsTo = this.validateHierarchy(existing, id, ws.id, tier, input.reportsTo);
     const roleTitle = input.roleTitle?.trim();
     const executionHost = this.normalizeExecutionHost(input.executionHost);
+    const mcpServerIds = this.normalizeMcpServerIds(input.mcpServerIds);
     const cfg = { ...(input.frameworkConfig ?? {}) };
     if (!cfg.workingDir && ws.rootDir && input.framework !== "custom" && executionHost?.kind !== "edge") {
       cfg.workingDir = ws.rootDir;
@@ -479,6 +497,7 @@ export class BotStore {
       framework: input.framework,
       frameworkConfig: cfg,
       ...(executionHost ? { executionHost } : {}),
+      ...(mcpServerIds ? { mcpServerIds } : {}),
       enabled: input.enabled ?? true,
       avatarSeed: typeof input.avatarSeed === "number" ? input.avatarSeed : 162,
       avatarShape: input.avatarShape || "flower",
@@ -532,6 +551,10 @@ export class BotStore {
       patch.executionHost !== undefined
         ? this.normalizeExecutionHost(patch.executionHost)
         : current.executionHost;
+    const nextMcpServerIds =
+      patch.mcpServerIds !== undefined
+        ? this.normalizeMcpServerIds(patch.mcpServerIds)
+        : current.mcpServerIds;
 
     const updated: BotRecord = {
       ...current,
@@ -544,6 +567,7 @@ export class BotStore {
       framework: patch.framework ?? current.framework,
       frameworkConfig: patch.frameworkConfig ? { ...patch.frameworkConfig } : current.frameworkConfig,
       ...(nextExecutionHost ? { executionHost: nextExecutionHost } : {}),
+      ...(nextMcpServerIds ? { mcpServerIds: nextMcpServerIds } : {}),
       enabled: patch.enabled !== undefined ? patch.enabled : current.enabled,
       avatarSeed: patch.avatarSeed !== undefined ? patch.avatarSeed : current.avatarSeed,
       avatarShape: patch.avatarShape ?? current.avatarShape,
@@ -552,6 +576,7 @@ export class BotStore {
     if (!updated.roleTitle) delete updated.roleTitle;
     if (!updated.reportsTo) delete updated.reportsTo;
     if (!nextExecutionHost) delete updated.executionHost;
+    if (!nextMcpServerIds) delete updated.mcpServerIds;
 
     all[idx] = updated;
     if (workspaceChanged) {
@@ -565,6 +590,37 @@ export class BotStore {
     }
     writeJsonAtomic(this.botsFile(), all, 0o600);
     return updated;
+  }
+
+  removeMcpServerReferences(serverId: string): string[] {
+    const cleanId = serverId.trim();
+    if (!cleanId) return [];
+    const all = this.listBots();
+    const affected: string[] = [];
+    const nowIso = new Date().toISOString();
+    let changed = false;
+
+    const next = all.map((b) => {
+      if (!b.mcpServerIds || !b.mcpServerIds.includes(cleanId)) return b;
+      changed = true;
+      affected.push(b.id);
+      const filtered = b.mcpServerIds.filter((id) => id !== cleanId);
+      const copy: BotRecord = {
+        ...b,
+        updatedAt: nowIso,
+      };
+      if (filtered.length > 0) {
+        copy.mcpServerIds = filtered;
+      } else {
+        delete copy.mcpServerIds;
+      }
+      return copy;
+    });
+
+    if (changed) {
+      writeJsonAtomic(this.botsFile(), next, 0o600);
+    }
+    return affected;
   }
 
   deleteBot(botId: string): boolean {

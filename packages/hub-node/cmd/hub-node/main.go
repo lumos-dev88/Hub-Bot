@@ -5,6 +5,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -69,13 +70,21 @@ func main() {
 		Stderr:   runtime.DefaultStderr(),
 	})
 
+	ln, err := net.Listen("tcp", *listenAddr)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "[FATAL] listen %s: %v\n", *listenAddr, err)
+		os.Exit(1)
+	}
+	actualListenAddr := ln.Addr().String()
+
 	mgr, err := runtime.NewManager(runtime.ManagerOptions{
 		Store:         st,
 		Logger:        logger,
-		ListenAddr:    *listenAddr,
+		ListenAddr:    actualListenAddr,
 		AutoStartBots: *autoStart,
 	})
 	if err != nil {
+		_ = ln.Close()
 		fmt.Fprintf(os.Stderr, "[FATAL] initialize runtime manager: %v\n", err)
 		os.Exit(1)
 	}
@@ -87,7 +96,7 @@ func main() {
 	})
 
 	httpSrv := &http.Server{
-		Addr:              *listenAddr,
+		Addr:              actualListenAddr,
 		Handler:           srv.Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
@@ -97,8 +106,8 @@ func main() {
 
 	errCh := make(chan error, 1)
 	go func() {
-		logger.Info("main", "", fmt.Sprintf("hub-node %s listening on http://%s (dataDir=%s)", buildinfo.Version, *listenAddr, st.DataDir()))
-		if err := httpSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		logger.Info("main", "", fmt.Sprintf("hub-node %s listening on http://%s (dataDir=%s)", buildinfo.Version, actualListenAddr, st.DataDir()))
+		if err := httpSrv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			errCh <- err
 		}
 		close(errCh)

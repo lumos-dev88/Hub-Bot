@@ -881,6 +881,12 @@ export type HubGlobalEvent =
         | "disconnected"
         | "bots_updated"
         | "info_updated";
+    }
+  | {
+      type: "mcp_servers_updated";
+      ts: string;
+      serverId?: string;
+      reason: "created" | "updated" | "deleted" | "tested";
     };
 
 export type GlobalEventsConnectionState =

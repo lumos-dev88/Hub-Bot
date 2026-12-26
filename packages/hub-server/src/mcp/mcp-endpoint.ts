@@ -70,11 +70,21 @@ export async function handleBotMcpRequest(
       const orgInstructions = manager.buildOrgMcpInstructions(botId);
       const collabInstructions = bot ? buildCollabChannelInstructions(bot.tier, workspaceBotCount) : undefined;
       const scoutInstructions = manager.scout.buildMcpInstructions(workspaceId);
+      const externalMcpInstructions = bot
+        ? manager.mcpGateway.buildMcpInstructionsForBot(bot)
+        : undefined;
       const memoryInstructions =
         "你拥有私域长期记忆工具 memory_remember / memory_journal / memory_search / memory_forget，可跨会话沉淀长期偏好与工作日记，并按需检索复活归档记忆（严禁存入任何明文密钥）。";
       const instructions =
-        [orgInstructions, collabInstructions, scoutInstructions, memoryInstructions].filter(Boolean).join("\n\n") ||
-        undefined;
+        [
+          orgInstructions,
+          collabInstructions,
+          scoutInstructions,
+          externalMcpInstructions,
+          memoryInstructions,
+        ]
+          .filter(Boolean)
+          .join("\n\n") || undefined;
       return jsonRpcOk(msg.id, {
         protocolVersion: MCP_PROTOCOL_VERSION,
         capabilities: { tools: {} },
@@ -86,12 +96,38 @@ export async function handleBotMcpRequest(
     case "ping":
       return jsonRpcOk(msg.id, {});
 
-    case "tools/list":
-      return jsonRpcOk(msg.id, { tools: listToolsForBot(toolCtx) });
+    case "tools/list": {
+      const builtinTools = listToolsForBot(toolCtx);
+      const bot = manager.store.getBot(botId);
+      const externalTools = bot ? await manager.mcpGateway.listExternalToolsForBot(bot) : [];
+      const seen = new Set(builtinTools.map((t) => t.name));
+      const merged = [...builtinTools];
+      for (const tool of externalTools) {
+        if (seen.has(tool.name)) continue;
+        seen.add(tool.name);
+        merged.push(tool);
+      }
+      return jsonRpcOk(msg.id, { tools: merged });
+    }
 
     case "tools/call": {
       const name = typeof msg.params?.name === "string" ? msg.params.name : "";
       const args = (msg.params?.arguments ?? {}) as Record<string, unknown>;
+      if (name.startsWith("mcp__")) {
+        const bot = manager.store.getBot(botId);
+        if (!bot) {
+          return jsonRpcErr(msg.id, -32004, "bot_not_found");
+        }
+        const extResult = await manager.mcpGateway.callExternalToolForBot(bot, name, args, {
+          isHubLocked: toolCtx.isHubLocked,
+        });
+        if (extResult !== null) {
+          if (extResult.isError && extResult.content[0]?.text?.includes("423 HUB_LOCKED")) {
+            mcpLogger.warn("Blocked external MCP tool while Hub is locked", { botId, tool: name });
+          }
+          return jsonRpcOk(msg.id, extResult);
+        }
+      }
       const result = await callToolForBot(toolCtx, name, args);
       if (result !== null) {
         if (result.isError && result.content[0]?.text?.includes("423 HUB_LOCKED")) {

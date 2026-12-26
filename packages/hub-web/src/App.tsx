@@ -8,6 +8,7 @@ import {
 } from "@/lib/auth-api";
 import { BotsWorkbench } from "@/features/bots/BotsWorkbench";
 import type { BotChannelType, BotConfig } from "@/features/bots/catalog";
+import { useMcpStore } from "@/features/mcp/useMcpStore";
 import { useNodesStore } from "@/features/nodes/useNodesStore";
 
 const BotModal = lazy(() =>
@@ -123,6 +124,7 @@ export default function App() {
   const serverViews = useBotsStore((s) => s.serverViews);
   const selectedBotId = useBotsStore((s) => s.selectedBotId);
   const edgeNodes = useNodesStore((s) => s.nodes);
+  const mcpServers = useMcpStore((s) => s.servers);
   const startPolling = useBotsStore((s) => s.startPolling);
   const connectSelectedBot = useBotsStore((s) => s.connectSelectedBot);
   const saveBot = useBotsStore((s) => s.saveBot);
@@ -259,6 +261,8 @@ export default function App() {
             initialBot={editingBot}
             allBots={deriveBotsFromViews(workspaceViews, {})}
             edgeNodes={edgeNodes}
+            mcpServers={mcpServers}
+            workspaceId={effectiveWorkspaceId}
             defaultWorkingDir={activeWorkspace?.rootDir}
             initialStep={modalStep}
             onClose={() => setModalOpen(false)}

@@ -18,6 +18,8 @@ import type {
   DetectedFramework,
   EdgeNodeAdoptedBinding,
   EdgeNodeEventReason,
+  EdgeNodeMcpTunnelRequest,
+  EdgeNodeMcpTunnelResponse,
   EdgeNodePairingRecord,
   EdgeNodeRpcMethod,
   EdgeNodeSocketLike,
@@ -32,6 +34,7 @@ const nodesLogger = createLogger({ module: "nodes" });
 const DEFAULT_RPC_TIMEOUT_MS = 25_000;
 const START_RPC_TIMEOUT_MS = 35_000;
 const GIT_RPC_TIMEOUT_MS = 60_000;
+const MAX_MCP_TUNNEL_FRAME_BYTES = 4 * 1024 * 1024;
 
 interface PendingRpcEntry {
   reqId: string;
@@ -66,6 +69,7 @@ export interface EdgeNodeRegistryOptions {
   startRpcTimeoutMs?: number;
   gitRpcTimeoutMs?: number;
   getAdoptedBindings?: (pairingId: string) => EdgeNodeAdoptedBinding[];
+  handleMcpTunnelRequest?: (req: EdgeNodeMcpTunnelRequest) => Promise<EdgeNodeMcpTunnelResponse>;
   onEvent?: (ev: { nodeId: string; reason: EdgeNodeEventReason }) => void;
 }
 
@@ -163,6 +167,9 @@ export class EdgeNodeRegistry {
   private readonly startRpcTimeoutMs: number;
   private readonly gitRpcTimeoutMs: number;
   private readonly getAdoptedBindings?: (pairingId: string) => EdgeNodeAdoptedBinding[];
+  private readonly handleMcpTunnelRequest?: (
+    req: EdgeNodeMcpTunnelRequest,
+  ) => Promise<EdgeNodeMcpTunnelResponse>;
   private readonly onEvent?: (ev: { nodeId: string; reason: EdgeNodeEventReason }) => void;
 
   /** Live edge node WS sessions keyed by `pairingId`. */
@@ -177,6 +184,7 @@ export class EdgeNodeRegistry {
     this.startRpcTimeoutMs = Math.max(50, opts.startRpcTimeoutMs ?? START_RPC_TIMEOUT_MS);
     this.gitRpcTimeoutMs = Math.max(50, opts.gitRpcTimeoutMs ?? GIT_RPC_TIMEOUT_MS);
     this.getAdoptedBindings = opts.getAdoptedBindings;
+    this.handleMcpTunnelRequest = opts.handleMcpTunnelRequest;
     this.onEvent = opts.onEvent;
     this.store = new EdgeNodeStore({
       hubDir: opts.hubDir,
@@ -432,8 +440,10 @@ export class EdgeNodeRegistry {
     const session = this.sessions.get(pairingId);
     if (!session || !this.isSameSocket(session.ws, ws)) return;
 
+    let rawByteLen = 0;
     let parsed: Record<string, unknown>;
     try {
+      rawByteLen = typeof rawMsg === "string" ? Buffer.byteLength(rawMsg, "utf-8") : rawMsg.byteLength;
       const text = typeof rawMsg === "string" ? rawMsg : rawMsg.toString("utf-8");
       parsed = JSON.parse(text) as Record<string, unknown>;
     } catch {
@@ -607,6 +617,96 @@ export class EdgeNodeRegistry {
           : {}) as { code?: unknown; message?: unknown };
         pending.reject(mapRemoteRpcError(errObj.code, errObj.message));
       }
+      return;
+    }
+
+    if (msgType === "mcp_request") {
+      const reqId = typeof parsed.reqId === "string" ? parsed.reqId.trim() : "";
+      if (!reqId) return;
+      const botId = typeof parsed.botId === "string" ? parsed.botId.trim() : "";
+      const methodRaw = typeof parsed.method === "string" ? parsed.method.trim().toUpperCase() : "";
+      const body = parsed.body;
+      const reqBodyId =
+        body && typeof body === "object" && !Array.isArray(body)
+          ? ((body as { id?: unknown }).id ?? null)
+          : null;
+
+      const sendMcpResponse = (status: number, respBody?: unknown) => {
+        const framePayload = {
+          type: "mcp_response",
+          reqId,
+          status,
+          ...(respBody !== undefined ? { body: respBody } : {}),
+        };
+        const serialized = JSON.stringify(framePayload);
+        if (Buffer.byteLength(serialized, "utf-8") > MAX_MCP_TUNNEL_FRAME_BYTES) {
+          this.safeSend(ws, {
+            type: "mcp_response",
+            reqId,
+            status: 413,
+            body: {
+              jsonrpc: "2.0",
+              id: reqBodyId,
+              error: { code: -32000, message: "MCP 响应体积超过 4 MiB 隧道上限" },
+            },
+          });
+          return;
+        }
+        try {
+          ws.send(serialized);
+        } catch {
+          // ignore send error on closed socket
+        }
+      };
+
+      if (rawByteLen > MAX_MCP_TUNNEL_FRAME_BYTES) {
+        sendMcpResponse(413, {
+          jsonrpc: "2.0",
+          id: reqBodyId,
+          error: { code: -32000, message: "MCP 请求体积超过 4 MiB 隧道上限" },
+        });
+        return;
+      }
+
+      if (methodRaw !== "POST" && methodRaw !== "DELETE") {
+        sendMcpResponse(405, {
+          jsonrpc: "2.0",
+          id: reqBodyId,
+          error: { code: -32600, message: "Method Not Allowed: 仅支持 POST 或 DELETE" },
+        });
+        return;
+      }
+
+      if (!this.handleMcpTunnelRequest) {
+        sendMcpResponse(503, {
+          jsonrpc: "2.0",
+          id: reqBodyId,
+          error: { code: -32003, message: "MCP 隧道处理器未配置" },
+        });
+        return;
+      }
+
+      void this.handleMcpTunnelRequest({
+        pairingId,
+        reqId,
+        botId,
+        method: methodRaw,
+        body,
+      })
+        .then((res) => {
+          sendMcpResponse(res.status, res.body);
+        })
+        .catch((err) => {
+          nodesLogger.warn("处理边缘 MCP 隧道请求异常", { pairingId, botId, reqId, err });
+          sendMcpResponse(500, {
+            jsonrpc: "2.0",
+            id: reqBodyId,
+            error: {
+              code: -32603,
+              message: err instanceof Error ? err.message : String(err),
+            },
+          });
+        });
     }
   }
 

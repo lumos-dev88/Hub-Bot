@@ -29,6 +29,11 @@ import type {
   TodoSource,
   TodoStatus,
 } from "../bots/types.js";
+import type {
+  McpMountMode,
+  McpServerScope,
+  McpTransportType,
+} from "../mcp/registry-store.js";
 
 export { z };
 
@@ -133,6 +138,26 @@ export const TodoStepInputSchema = z.object({
   title: z.string({ error: "步骤标题不能为空" }).trim().min(1, "步骤标题不能为空"),
   done: z.boolean({ error: "步骤 done 必须是布尔值" }).optional(),
 });
+
+export const McpTransportSchema = z.enum(
+  ["http", "stdio"] as const satisfies readonly McpTransportType[],
+  { error: "不支持的 MCP 传输协议（仅支持 http 或 stdio）" },
+);
+
+export const McpServerScopeSchema = z.enum(
+  ["global", "workspace"] as const satisfies readonly McpServerScope[],
+  { error: "不支持的 MCP 作用域（仅支持 global 或 workspace）" },
+);
+
+export const McpMountModeSchema = z.enum(
+  ["selected", "all"] as const satisfies readonly McpMountMode[],
+  { error: "不支持的 MCP 挂载模式（仅支持 selected 或 all）" },
+);
+
+export const McpServerIdsSchema = z.array(
+  z.string({ error: "mcpServerIds 元素必须是字符串" }).trim().min(1, "mcpServerIds 元素不能为空"),
+  { error: "字段 mcpServerIds 必须是字符串数组" },
+);
 
 /**
  * Helper for HTTP JSON fields where clients may send `null` to mean "omitted".

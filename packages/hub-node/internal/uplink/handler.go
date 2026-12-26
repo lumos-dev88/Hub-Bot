@@ -1,10 +1,14 @@
 package uplink
 
 import (
+	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"strings"
 	"sync"
 	"time"
@@ -15,8 +19,17 @@ import (
 )
 
 const (
-	uplinkSendBuffer = 512
-	uplinkWriteWait  = 10 * time.Second
+	uplinkSendBuffer         = 512
+	uplinkWriteWait          = 10 * time.Second
+	MaxMCPPayloadBytes       = 4 * 1024 * 1024
+	DefaultMCPRequestTimeout = 150 * time.Second
+)
+
+var (
+	// ErrUplinkOffline indicates the outbound /ws/node tunnel is not connected.
+	ErrUplinkOffline = errors.New("hub uplink offline")
+	// ErrMCPPayloadTooLarge indicates an MCP request or frame exceeded the 4MiB limit.
+	ErrMCPPayloadTooLarge = errors.New("mcp payload exceeds 4MiB limit")
 )
 
 // CommandHandler decouples internal/uplink from internal/runtime to prevent circular imports.
@@ -52,7 +65,15 @@ type incomingFrame struct {
 	BotID      string          `json:"botId,omitempty"`
 	PairingID  string          `json:"pairingId,omitempty"`
 	HubVersion string          `json:"hubVersion,omitempty"`
+	Status     int             `json:"status,omitempty"`
+	Body       json.RawMessage `json:"body,omitempty"`
 	TS         string          `json:"ts,omitempty"`
+}
+
+type mcpResponseResult struct {
+	status int
+	body   json.RawMessage
+	err    error
 }
 
 type rpcErrorBody struct {
@@ -87,10 +108,11 @@ type uplinkSession struct {
 	writeDone  chan struct{}
 	rpcWG      sync.WaitGroup
 
-	mu        sync.Mutex
-	closed    bool
-	unsubNode func()
-	botSubs   map[string]func()
+	mu         sync.Mutex
+	closed     bool
+	unsubNode  func()
+	botSubs    map[string]func()
+	pendingMCP map[string]chan mcpResponseResult
 }
 
 func newUplinkSession(conn *websocket.Conn, handler CommandHandler, logFn func(domain.LogLevel, string)) *uplinkSession {
@@ -102,6 +124,7 @@ func newUplinkSession(conn *websocket.Conn, handler CommandHandler, logFn func(d
 		writeErrCh: make(chan error, 1),
 		writeDone:  make(chan struct{}),
 		botSubs:    make(map[string]func()),
+		pendingMCP: make(map[string]chan mcpResponseResult),
 	}
 }
 
@@ -211,6 +234,8 @@ func (s *uplinkSession) cleanup() {
 	s.unsubNode = nil
 	botSubs := s.botSubs
 	s.botSubs = nil
+	pendingMCP := s.pendingMCP
+	s.pendingMCP = nil
 	close(s.sendCh)
 	s.mu.Unlock()
 
@@ -221,6 +246,83 @@ func (s *uplinkSession) cleanup() {
 		if unsub != nil {
 			unsub()
 		}
+	}
+	for _, ch := range pendingMCP {
+		select {
+		case ch <- mcpResponseResult{err: ErrUplinkOffline}:
+		default:
+		}
+	}
+}
+
+func newMCPReqID() string {
+	var b [4]byte
+	_, _ = rand.Read(b[:])
+	return fmt.Sprintf("mcp-%d-%s", time.Now().UnixMilli(), hex.EncodeToString(b[:]))
+}
+
+func (s *uplinkSession) sendMCPRequest(ctx context.Context, botID string, method string, body json.RawMessage) (int, json.RawMessage, error) {
+	upperMethod := strings.ToUpper(strings.TrimSpace(method))
+	if upperMethod != http.MethodPost && upperMethod != http.MethodDelete {
+		return http.StatusMethodNotAllowed, nil, fmt.Errorf("unsupported mcp method: %s", method)
+	}
+	if len(body) > MaxMCPPayloadBytes {
+		return http.StatusRequestEntityTooLarge, nil, ErrMCPPayloadTooLarge
+	}
+
+	reqID := newMCPReqID()
+	frame := map[string]any{
+		"type":   "mcp_request",
+		"reqId":  reqID,
+		"botId":  strings.TrimSpace(botID),
+		"method": upperMethod,
+	}
+	trimmedBody := bytes.TrimSpace(body)
+	if len(trimmedBody) > 0 {
+		frame["body"] = json.RawMessage(trimmedBody)
+	}
+
+	rawFrame, err := json.Marshal(frame)
+	if err != nil {
+		return 0, nil, fmt.Errorf("marshal mcp_request: %w", err)
+	}
+	if len(rawFrame) > MaxMCPPayloadBytes+64*1024 {
+		return http.StatusRequestEntityTooLarge, nil, ErrMCPPayloadTooLarge
+	}
+
+	respCh := make(chan mcpResponseResult, 1)
+
+	s.mu.Lock()
+	if s.closed || s.pendingMCP == nil {
+		s.mu.Unlock()
+		return 0, nil, ErrUplinkOffline
+	}
+	s.pendingMCP[reqID] = respCh
+	select {
+	case s.sendCh <- rawFrame:
+		s.mu.Unlock()
+	default:
+		delete(s.pendingMCP, reqID)
+		s.mu.Unlock()
+		return 0, nil, errors.New("uplink send queue full")
+	}
+
+	defer func() {
+		s.mu.Lock()
+		if s.pendingMCP != nil {
+			delete(s.pendingMCP, reqID)
+		}
+		s.mu.Unlock()
+	}()
+
+	reqCtx, cancel := context.WithTimeout(ctx, DefaultMCPRequestTimeout)
+	defer cancel()
+
+	select {
+	case res := <-respCh:
+		return res.status, res.body, res.err
+	case <-reqCtx.Done():
+		return 0, nil, reqCtx.Err()
 	}
 }
 
@@ -261,6 +363,30 @@ func (s *uplinkSession) handleFrame(ctx context.Context, raw []byte) {
 			defer s.rpcWG.Done()
 			s.handleRPC(ctx, f)
 		}(frame)
+
+	case "mcp_response":
+		reqID := strings.TrimSpace(frame.ReqID)
+		if reqID == "" {
+			return
+		}
+		s.mu.Lock()
+		ch, ok := s.pendingMCP[reqID]
+		if ok {
+			delete(s.pendingMCP, reqID)
+		}
+		s.mu.Unlock()
+		if ok {
+			status := frame.Status
+			if status <= 0 {
+				status = http.StatusOK
+			}
+			var bodyCopy json.RawMessage
+			trimmed := bytes.TrimSpace(frame.Body)
+			if len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) {
+				bodyCopy = append(json.RawMessage(nil), trimmed...)
+			}
+			ch <- mcpResponseResult{status: status, body: bodyCopy}
+		}
 	}
 }
 

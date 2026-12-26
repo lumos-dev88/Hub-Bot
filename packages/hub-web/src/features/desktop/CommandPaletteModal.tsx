@@ -15,6 +15,7 @@ import {
   Inbox,
   Layers,
   LayoutList,
+  Plug,
   Search,
   Server,
   Sun,
@@ -157,6 +158,8 @@ function CommandPaletteModalBody({
           return <Hash className="size-4 text-[#0071E3]" />;
         case "nodes":
           return <Server className="size-4 text-[#0071E3]" />;
+        case "mcp":
+          return <Plug className="size-4 text-[#0071E3]" />;
       }
     }
     if (item.action.type === "blackboard") {

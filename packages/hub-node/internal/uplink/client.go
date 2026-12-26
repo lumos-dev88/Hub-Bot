@@ -20,7 +20,7 @@ const (
 	defaultInitialBackoff    = 1 * time.Second
 	defaultMaxBackoff        = 30 * time.Second
 	dialTimeout              = 10 * time.Second
-	maxUplinkReadBytes       = 4 * 1024 * 1024
+	maxUplinkReadBytes       = MaxMCPPayloadBytes + 64*1024
 )
 
 // HelloPayload is sent immediately upon establishing an outbound federation WSS connection.
@@ -61,6 +61,7 @@ type Client struct {
 	lastError       string
 	lastConnectedAt string
 	connCancel      context.CancelFunc
+	activeSession   *uplinkSession
 
 	wakeCh chan struct{}
 	stopCh chan struct{}
@@ -160,6 +161,18 @@ func (c *Client) View() domain.HubUplinkView {
 		LastError:        c.lastError,
 		LastConnectedAt:  c.lastConnectedAt,
 	}
+}
+
+// SendMCPRequest tunnels an MCP JSON-RPC HTTP request from a local edge ACP subprocess
+// through the active /ws/node connection to the Center Hub and awaits the paired mcp_response.
+func (c *Client) SendMCPRequest(ctx context.Context, botID string, method string, body json.RawMessage) (int, json.RawMessage, error) {
+	c.mu.RLock()
+	sess := c.activeSession
+	c.mu.RUnlock()
+	if sess == nil {
+		return 0, nil, ErrUplinkOffline
+	}
+	return sess.sendMCPRequest(ctx, botID, method, body)
 }
 
 func (c *Client) signalWake() {
@@ -344,6 +357,11 @@ func (c *Client) connectAndServe(ctx context.Context, targetURL string, token st
 	readerStarted := false
 	writerStarted := false
 	defer func() {
+		c.mu.Lock()
+		if c.activeSession == session {
+			c.activeSession = nil
+		}
+		c.mu.Unlock()
 		cancelSession()
 		_ = conn.Close(websocket.StatusNormalClosure, "hub-node uplink closing")
 		if readerStarted {
@@ -383,6 +401,10 @@ func (c *Client) connectAndServe(ctx context.Context, targetURL string, token st
 	// Start the single serialized writer goroutine after handshake write succeeds.
 	writerStarted = true
 	session.startWriter(sessionCtx)
+
+	c.mu.Lock()
+	c.activeSession = session
+	c.mu.Unlock()
 
 	c.setStatus(domain.UplinkStatusConnected, "", time.Now().UTC().Format(time.RFC3339Nano))
 	c.log(domain.LogInfo, fmt.Sprintf("hub uplink connected to %s", sanitizeURLForLog(targetURL)))

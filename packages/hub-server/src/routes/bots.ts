@@ -20,6 +20,7 @@ import {
   BotRoleTierSchema,
   DirectChatPolicySchema,
   MailboxMessageKindSchema,
+  McpServerIdsSchema,
   RecruitTierSchema,
   SwarmTaskStatusSchema,
   nullishToUndefined,
@@ -85,6 +86,7 @@ const CreateBotBodySchema = z.object({
   avatarSeed: optNumber("avatarSeed"),
   avatarShape: optString("avatarShape"),
   frameworkConfig: nullishToUndefined(BotFrameworkConfigSchema),
+  mcpServerIds: nullishToUndefined(McpServerIdsSchema),
   nodeKey: optString("nodeKey"),
   command: optString("command"),
   args: optStringArray("args"),
@@ -111,6 +113,7 @@ const UpdateBotBodySchema = z.object({
   avatarSeed: optNumber("avatarSeed"),
   avatarShape: optString("avatarShape"),
   frameworkConfig: nullishToUndefined(BotFrameworkConfigSchema),
+  mcpServerIds: nullishToUndefined(McpServerIdsSchema),
 });
 
 const RecruitBotBodySchema = z.object({
@@ -1248,7 +1251,9 @@ const activeBotSockets = new Set<ServerWebSocket<WsBotSocketData>>();
 
 export function matchesWorkspaceEventFilter(ev: HubGlobalEvent, filterWorkspaceId?: string): boolean {
   if (!filterWorkspaceId) return true;
-  if (ev.type === "connected" || ev.type === "edge_node_updated") return true;
+  if (ev.type === "connected" || ev.type === "edge_node_updated" || ev.type === "mcp_servers_updated") {
+    return true;
+  }
   if ((ev.type === "todo_updated" || ev.type === "timer_updated") && ev.scope === "personal") {
     return true;
   }

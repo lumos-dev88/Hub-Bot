@@ -579,10 +579,24 @@ func (r *captureMCPRunner) Interrupt(_ context.Context) error        { return ni
 func (r *captureMCPRunner) SetModel(_ context.Context, _ string) error { return nil }
 
 func TestResolveRuntimeMCPServersSecurityAndOffline(t *testing.T) {
+	// 0. Loopback listenAddr normalization cases
+	cases := map[string]string{
+		":9910":           "http://127.0.0.1:9910",
+		"0.0.0.0:9910":    "http://127.0.0.1:9910",
+		"[::]:9910":       "http://127.0.0.1:9910",
+		"127.0.0.1:19910": "http://127.0.0.1:19910",
+		"[::1]:19910":     "http://[::1]:19910",
+		"":                "",
+	}
+	for in, want := range cases {
+		if got := normalizeLocalLoopbackBaseURL(in); got != want {
+			t.Fatalf("normalizeLocalLoopbackBaseURL(%q) = %q, want %q", in, got, want)
+		}
+	}
+
 	logger := NewLogger(LoggerOptions{})
 	input := []domain.NodeMcpServerSpec{
 		{Name: "hub-relative", URL: "/mcp/bots/bot-123"},
-		{Name: "hub-abs-creds", URL: "http://user:pass@127.0.0.1:9900/mcp/bots/bot-456"},
 		{
 			Name: "hub-custom-auth",
 			URL:  "/mcp/bots/bot-789",
@@ -591,70 +605,64 @@ func TestResolveRuntimeMCPServersSecurityAndOffline(t *testing.T) {
 			},
 		},
 		{Name: "third-party-host", URL: "https://evil.example.com/mcp"},
-		{Name: "different-port", URL: "http://127.0.0.1:9999/mcp/bots/bot-123"},
+		{Name: "same-host-abs", URL: "http://127.0.0.1:9900/mcp/bots/bot-456"},
 	}
 
+	const localSecret = "abcdef0123456789local_ephemeral_secret"
 	auth := gitclient.AuthContext{
-		HubURL:    "ws://127.0.0.1:9900/ws/node",
+		HubURL:    "", // Deliberately empty: local loopback MCP tunnel must NOT require hubUrl at startup!
 		NodeToken: "hn_supersecret_mcp_token",
 	}
 
-	resolved := resolveRuntimeMCPServers(input, auth, logger, "nbot-1")
-	if len(resolved) != 5 {
-		t.Fatalf("expected 5 resolved MCP servers, got %d: %+v", len(resolved), resolved)
+	resolved := resolveRuntimeMCPServers(input, "0.0.0.0:9910", localSecret, auth, logger, "nbot-1")
+	if len(resolved) != 4 {
+		t.Fatalf("expected 4 resolved MCP servers, got %d: %+v", len(resolved), resolved)
 	}
 
-	// 1. Relative path resolved & injected with Bearer hn_*
-	if resolved[0].URL != "http://127.0.0.1:9900/mcp/bots/bot-123" {
-		t.Fatalf("unexpected relative URL resolution: %q", resolved[0].URL)
+	// 1. Relative path normalized to local loopback and injected ONLY with localMcpSecret (never hn_*)
+	if resolved[0].URL != "http://127.0.0.1:9910/mcp/bots/bot-123" {
+		t.Fatalf("unexpected local loopback MCP URL: %q", resolved[0].URL)
 	}
-	if len(resolved[0].Headers) != 1 || resolved[0].Headers[0].Name != "Authorization" || resolved[0].Headers[0].Value != "Bearer hn_supersecret_mcp_token" {
-		t.Fatalf("expected injected Authorization header on relative MCP, got %+v", resolved[0].Headers)
+	if len(resolved[0].Headers) != 1 || resolved[0].Headers[0].Name != "Authorization" || resolved[0].Headers[0].Value != "Bearer "+localSecret {
+		t.Fatalf("expected injected localMcpSecret header, got %+v", resolved[0].Headers)
 	}
-
-	// 2. Same-origin absolute URL strips inline credentials & injects Bearer hn_*
-	if resolved[1].URL != "http://127.0.0.1:9900/mcp/bots/bot-456" || strings.Contains(resolved[1].URL, "pass") {
-		t.Fatalf("expected credentials stripped from same-origin URL, got %q", resolved[1].URL)
-	}
-	if len(resolved[1].Headers) != 1 || resolved[1].Headers[0].Value != "Bearer hn_supersecret_mcp_token" {
-		t.Fatalf("expected injected Authorization header on same-origin absolute MCP, got %+v", resolved[1].Headers)
+	if strings.Contains(resolved[0].Headers[0].Value, "hn_") {
+		t.Fatalf("hn_* must never be injected into ACP MCP headers: %+v", resolved[0].Headers)
 	}
 
-	// 3. Explicit Authorization header (case-insensitive) preserved without duplicate injection
-	if len(resolved[2].Headers) != 1 || resolved[2].Headers[0].Value != "Bearer custom_override_tok" {
-		t.Fatalf("expected custom Authorization header preserved, got %+v", resolved[2].Headers)
+	// 2. Explicit Authorization header (case-insensitive) preserved without duplicate injection
+	if len(resolved[1].Headers) != 1 || resolved[1].Headers[0].Value != "Bearer custom_override_tok" {
+		t.Fatalf("expected custom Authorization header preserved, got %+v", resolved[1].Headers)
 	}
 
-	// 4. Third-party host MUST NOT receive hn_*
-	if len(resolved[3].Headers) != 0 {
-		t.Fatalf("nodeToken leaked to third-party MCP host: %+v", resolved[3].Headers)
+	// 3. Absolute external MCP URLs preserved verbatim with ZERO injected tokens
+	if resolved[2].URL != "https://evil.example.com/mcp" || len(resolved[2].Headers) != 0 {
+		t.Fatalf("external MCP must not receive any token: %+v", resolved[2])
+	}
+	if resolved[3].URL != "http://127.0.0.1:9900/mcp/bots/bot-456" || len(resolved[3].Headers) != 0 {
+		t.Fatalf("absolute MCP URL must not receive any injected token: %+v", resolved[3])
 	}
 
-	// 5. Same host different port MUST NOT receive hn_*
-	if len(resolved[4].Headers) != 0 {
-		t.Fatalf("nodeToken leaked to different-port MCP host: %+v", resolved[4].Headers)
-	}
-
-	// 6. Original input slice MUST remain completely unmutated
+	// 4. Original input slice MUST remain completely unmutated
 	if input[0].URL != "/mcp/bots/bot-123" || len(input[0].Headers) != 0 {
 		t.Fatalf("input MCPServers mutated in place: %+v", input[0])
 	}
 
-	// 7. Offline mode (empty hubUrl): relative MCP skipped with warn log, absolute MCP preserved
+	// 5. Legacy fallback when localListenAddr == "" (test-only mode): falls back to hubUrl, skips with warn if empty
 	offlineLogger := NewLogger(LoggerOptions{})
 	offlineRes := resolveRuntimeMCPServers([]domain.NodeMcpServerSpec{
 		{Name: "hub-relative", URL: "/mcp/bots/bot-offline"},
 		{Name: "local-mcp", URL: "http://127.0.0.1:8080/mcp"},
-	}, gitclient.AuthContext{HubURL: "", NodeToken: "hn_supersecret_mcp_token"}, offlineLogger, "nbot-offline")
+	}, "", localSecret, gitclient.AuthContext{HubURL: "", NodeToken: "hn_supersecret_mcp_token"}, offlineLogger, "nbot-offline")
 	if len(offlineRes) != 1 || offlineRes[0].Name != "local-mcp" || len(offlineRes[0].Headers) != 0 {
-		t.Fatalf("unexpected offline MCP resolution: %+v", offlineRes)
+		t.Fatalf("unexpected headless offline MCP resolution: %+v", offlineRes)
 	}
 	warns := offlineLogger.Query(20, "nbot-offline", "warn")
 	if len(warns) != 1 || !strings.Contains(warns[0].Message, "skipping relative MCP server") {
-		t.Fatalf("expected warn log for skipped relative MCP, got %+v", warns)
+		t.Fatalf("expected warn log for skipped relative MCP when listenAddr==\"\", got %+v", warns)
 	}
-	if strings.Contains(warns[0].Message, "hn_supersecret_mcp_token") {
-		t.Fatalf("nodeToken leaked into warn log: %s", warns[0].Message)
+	if strings.Contains(warns[0].Message, "hn_supersecret_mcp_token") || strings.Contains(warns[0].Message, localSecret) {
+		t.Fatalf("secret leaked into warn log: %s", warns[0].Message)
 	}
 }
 
@@ -664,12 +672,12 @@ func TestStartSlotInMemoryMCPInjectionAndZeroDiskLeak(t *testing.T) {
 	if err != nil {
 		t.Fatalf("store.Open: %v", err)
 	}
-	const secretToken = "hn_startslot_zero_disk_leak_999"
+	const hubToken = "hn_startslot_zero_disk_leak_999"
 	cfg, _ := st.LoadNodeConfig()
 	cfg.HubUplink = domain.HubUplinkConfig{
 		Enabled:   false,
-		HubURL:    "wss://hub.example.internal/ws/node",
-		NodeToken: secretToken,
+		HubURL:    "", // Offline / unconfigured hubUrl at startup must STILL register local loopback MCP!
+		NodeToken: hubToken,
 	}
 	if err := st.SaveNodeConfig(cfg); err != nil {
 		t.Fatalf("SaveNodeConfig: %v", err)
@@ -688,12 +696,17 @@ func TestStartSlotInMemoryMCPInjectionAndZeroDiskLeak(t *testing.T) {
 			capMu.Unlock()
 			return r, nil
 		},
-		ListenAddr: "127.0.0.1:0",
+		ListenAddr: "[::]:19910",
 	})
 	if err != nil {
 		t.Fatalf("NewManager: %v", err)
 	}
 	defer mgr.Shutdown(context.Background())
+
+	localSecret := mgr.LocalMCPSecret()
+	if len(localSecret) != 64 {
+		t.Fatalf("expected 64-char hex localMcpSecret, got len=%d", len(localSecret))
+	}
 
 	disabled := false
 	created, err := mgr.CreateBot(domain.CreateBotRequest{
@@ -723,19 +736,22 @@ func TestStartSlotInMemoryMCPInjectionAndZeroDiskLeak(t *testing.T) {
 	r.mu.Unlock()
 
 	if len(gotMCP) != 2 {
-		t.Fatalf("expected 2 runtime MCP servers, got %+v", gotMCP)
+		t.Fatalf("expected 2 runtime MCP servers even when hubUrl is empty, got %+v", gotMCP)
 	}
-	if gotMCP[0].URL != "https://hub.example.internal/mcp/bots/bot-center-01" {
-		t.Fatalf("expected resolved https hub MCP URL, got %q", gotMCP[0].URL)
+	if gotMCP[0].URL != "http://127.0.0.1:19910/mcp/bots/bot-center-01" {
+		t.Fatalf("expected normalized local loopback MCP URL, got %q", gotMCP[0].URL)
 	}
-	if len(gotMCP[0].Headers) != 1 || gotMCP[0].Headers[0].Name != "Authorization" || gotMCP[0].Headers[0].Value != "Bearer "+secretToken {
-		t.Fatalf("expected in-memory Bearer token injection, got %+v", gotMCP[0].Headers)
+	if len(gotMCP[0].Headers) != 1 || gotMCP[0].Headers[0].Name != "Authorization" || gotMCP[0].Headers[0].Value != "Bearer "+localSecret {
+		t.Fatalf("expected in-memory localMcpSecret Bearer injection, got %+v", gotMCP[0].Headers)
+	}
+	if strings.Contains(gotMCP[0].Headers[0].Value, hubToken) {
+		t.Fatalf("hn_* token must never be passed to ACP child process")
 	}
 	if len(gotMCP[1].Headers) != 0 {
-		t.Fatalf("external MCP server must not receive nodeToken: %+v", gotMCP[1].Headers)
+		t.Fatalf("external MCP server must not receive any token: %+v", gotMCP[1].Headers)
 	}
 
-	// Persisted Bot view and bot.json on disk MUST NOT contain resolved URL or plaintext token!
+	// Persisted Bot view, bot.json, node.yaml, and logs MUST NOT contain localMcpSecret!
 	view, err := mgr.GetBot(created.Bot.ID)
 	if err != nil {
 		t.Fatalf("GetBot: %v", err)
@@ -747,27 +763,16 @@ func TestStartSlotInMemoryMCPInjectionAndZeroDiskLeak(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read bot.json: %v", err)
 	}
-	if strings.Contains(string(botJSON), secretToken) || strings.Contains(string(botJSON), "Authorization") || strings.Contains(string(botJSON), "hub.example.internal") {
-		t.Fatalf("bot.json leaked resolved URL or secret token:\n%s", string(botJSON))
+	if strings.Contains(string(botJSON), localSecret) || strings.Contains(string(botJSON), hubToken) || strings.Contains(string(botJSON), "127.0.0.1:19910") {
+		t.Fatalf("bot.json leaked resolved URL or secret:\n%s", string(botJSON))
 	}
-
-	// Clear hubUrl (offline mode) and restart: must start cleanly without blocking & skip relative MCP with warn log.
-	emptyURL := ""
-	if _, err := mgr.UpdateNodeConfig(domain.NodeConfigPatch{
-		HubUplink: &domain.HubUplinkPatch{HubURL: &emptyURL},
-	}); err != nil {
-		t.Fatalf("UpdateNodeConfig clear hubUrl: %v", err)
+	nodeYAML, _ := os.ReadFile(filepath.Join(dataDir, "node.yaml"))
+	if strings.Contains(string(nodeYAML), localSecret) {
+		t.Fatalf("node.yaml leaked ephemeral localMcpSecret")
 	}
-	if _, err := mgr.RestartBot(context.Background(), created.Bot.ID); err != nil {
-		t.Fatalf("RestartBot in offline mode must succeed: %v", err)
-	}
-	capMu.Lock()
-	r2 := lastRunner
-	capMu.Unlock()
-	r2.mu.Lock()
-	offlineMCP := r2.captured.MCPServers
-	r2.mu.Unlock()
-	if len(offlineMCP) != 1 || offlineMCP[0].Name != "external" {
-		t.Fatalf("expected relative MCP skipped in offline mode, got %+v", offlineMCP)
+	for _, entry := range logger.Query(200, "", "") {
+		if strings.Contains(entry.Message, localSecret) {
+			t.Fatalf("log entry leaked localMcpSecret: %s", entry.Message)
+		}
 	}
 }

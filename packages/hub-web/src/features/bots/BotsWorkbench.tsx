@@ -2,6 +2,7 @@ import { Suspense, lazy, useCallback, useEffect, useMemo, useState } from "react
 import { Check, FileDiff, FolderGit2, Layers, PanelRight, Plus, Server, Volume2 } from "lucide-react";
 import { Avatar } from "@/icons";
 import { useDesktopStore } from "@/features/desktop/useDesktopStore";
+import { useMcpStore } from "@/features/mcp/useMcpStore";
 import type { EdgeNodeView, NodeBotView } from "@/features/nodes/api";
 import { useNodesStore } from "@/features/nodes/useNodesStore";
 import { BotContextDrawer } from "@/features/native-chat/BotContextDrawer";
@@ -53,6 +54,9 @@ const ProjectGroupView = lazy(() =>
 );
 const EdgeNodesView = lazy(() =>
   import("@/features/nodes/EdgeNodesView").then((m) => ({ default: m.EdgeNodesView })),
+);
+const McpGatewayView = lazy(() =>
+  import("@/features/mcp/McpGatewayView").then((m) => ({ default: m.McpGatewayView })),
 );
 const RemoteChangesModal = lazy(() =>
   import("@/features/nodes/RemoteChangesModal").then((m) => ({
@@ -207,9 +211,10 @@ export function BotsWorkbench({
     [effectiveWorkspaceId, connectWorkspaceEvents, refreshBots],
   );
 
-  // Initial edge nodes fetch so L0 sidebar badge displays live online device count
+  // Initial edge nodes & MCP gateway fetch so L0 sidebar badges display live counts
   useEffect(() => {
     void useNodesStore.getState().refreshNodes();
+    void useMcpStore.getState().refreshServers();
   }, []);
 
   const bot = bots.find((item) => item.id === effectiveBotId) ?? bots[0] ?? null;
@@ -476,6 +481,10 @@ export function BotsWorkbench({
                 setActiveView("chat");
               }}
             />
+          </Suspense>
+        ) : activeView === "mcp" ? (
+          <Suspense fallback={<ViewLoadingFallback />}>
+            <McpGatewayView workspaceId={effectiveWorkspaceId} hubLocked={hubLocked} />
           </Suspense>
         ) : !bot ? (
           <div className="flex h-full flex-col items-center justify-center gap-3 px-6 text-center">

@@ -154,7 +154,7 @@ func corsMiddleware(next http.Handler) http.Handler {
 		if origin != "" {
 			if !isAllowedOrigin(origin, r.Host) {
 				p := r.URL.Path
-				if p == "/ws" || strings.HasPrefix(p, "/api/") || r.Method == http.MethodOptions {
+				if p == "/ws" || strings.HasPrefix(p, "/api/") || strings.HasPrefix(p, "/mcp/") || r.Method == http.MethodOptions {
 					writeError(w, r, domain.ForbiddenError("cross-origin request blocked"))
 					return
 				}
@@ -175,6 +175,8 @@ func corsMiddleware(next http.Handler) http.Handler {
 }
 
 // authMiddleware enforces optional --api-token Bearer authentication on /api/* and /ws.
+// /mcp/bots/* bypasses external --api-token and is authenticated strictly via per-process
+// localMcpSecret inside handleBotMCP.
 func authMiddleware(apiToken string) func(http.Handler) http.Handler {
 	expected := strings.TrimSpace(apiToken)
 	return func(next http.Handler) http.Handler {
@@ -183,6 +185,10 @@ func authMiddleware(apiToken string) func(http.Handler) http.Handler {
 		}
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			p := r.URL.Path
+			if strings.HasPrefix(p, "/mcp/") {
+				next.ServeHTTP(w, r)
+				return
+			}
 			needsAuth := p == "/ws" || strings.HasPrefix(p, "/api/")
 			if !needsAuth {
 				next.ServeHTTP(w, r)

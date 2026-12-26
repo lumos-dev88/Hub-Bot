@@ -10,6 +10,7 @@
  */
 
 import { create } from "zustand";
+import { useMcpStore } from "@/features/mcp/useMcpStore";
 import { useNodesStore } from "@/features/nodes/useNodesStore";
 import {
   apiAddProjectTableRowComment,
@@ -79,7 +80,7 @@ import {
   type WorkspaceAnnouncementRecord,
 } from "./api";
 
-export type DesktopView = "chat" | "group" | "actions" | "my-day" | "tables" | "nodes";
+export type DesktopView = "chat" | "group" | "actions" | "my-day" | "tables" | "nodes" | "mcp";
 
 export type ActionFilterTab =
   | "all"
@@ -101,6 +102,7 @@ export interface DesktopSidebarCounts {
   announcementCount: number;
   groupUnreadCount: number;
   onlineNodeCount: number;
+  enabledMcpCount: number;
 }
 
 export interface DesktopDataSlice {
@@ -154,6 +156,9 @@ export interface ConnectWorkspaceEventsCallbacks {
   onWorkspaceUpdated?: () => void;
   onEdgeNodeUpdated?: (
     event: Extract<HubGlobalEvent, { type: "edge_node_updated" }>,
+  ) => void;
+  onMcpServersUpdated?: (
+    event: Extract<HubGlobalEvent, { type: "mcp_servers_updated" }>,
   ) => void;
   baseRetryMs?: number;
   maxRetryMs?: number;
@@ -266,6 +271,7 @@ const EMPTY_COUNTS: DesktopSidebarCounts = {
   announcementCount: 0,
   groupUnreadCount: 0,
   onlineNodeCount: 0,
+  enabledMcpCount: 0,
 };
 
 const INITIAL_STATE: DesktopDataSlice = {
@@ -1096,6 +1102,11 @@ export const useDesktopStore = create<DesktopStore>((set, get) => ({
       callbacks?.onEdgeNodeUpdated?.(event);
       return;
     }
+    if (event.type === "mcp_servers_updated") {
+      void useMcpStore.getState().refreshServers();
+      callbacks?.onMcpServersUpdated?.(event);
+      return;
+    }
     if (event.type === "workspace_updated") {
       void get().refreshAnnouncements(workspaceId);
       callbacks?.onWorkspaceUpdated?.();
@@ -1125,6 +1136,9 @@ export const useDesktopStore = create<DesktopStore>((set, get) => ({
           void get().refreshWorkspaceOverview(workspaceId);
           if (get().activeView === "nodes" || useNodesStore.getState().nodes.length > 0) {
             void useNodesStore.getState().refreshNodes();
+          }
+          if (get().activeView === "mcp" || useMcpStore.getState().servers.length > 0) {
+            void useMcpStore.getState().refreshServers();
           }
         }
       },
@@ -1167,6 +1181,15 @@ useNodesStore.subscribe((state) => {
   if (useDesktopStore.getState().counts.onlineNodeCount !== nextOnline) {
     useDesktopStore.setState((prev) => ({
       counts: { ...prev.counts, onlineNodeCount: nextOnline },
+    }));
+  }
+});
+
+useMcpStore.subscribe((state) => {
+  const nextEnabled = state.servers.filter((s) => s.enabled).length;
+  if (useDesktopStore.getState().counts.enabledMcpCount !== nextEnabled) {
+    useDesktopStore.setState((prev) => ({
+      counts: { ...prev.counts, enabledMcpCount: nextEnabled },
     }));
   }
 });

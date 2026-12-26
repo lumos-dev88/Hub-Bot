@@ -11,6 +11,7 @@ import {
   Loader2,
   Pencil,
   Play,
+  Plug,
   RotateCw,
   Square,
   Terminal,
@@ -22,6 +23,7 @@ import {
   botStatusMeta,
   formatClockTime,
   frameworkDisplayLabel,
+  hasHubTunnelMcp,
 } from "@/lib/format";
 import type {
   NodeBotView,
@@ -189,6 +191,7 @@ export function BotChatPanel({
   };
 
   const activeModel = runtime.currentModelId || bot.model;
+  const hasTunnelMcp = hasHubTunnelMcp(bot.mcpServers);
 
   return (
     <div className="flex h-full min-h-0 flex-col bg-white">
@@ -305,6 +308,15 @@ export function BotChatPanel({
           <span className="truncate font-mono">{bot.workingDir}</span>
         </div>
         <div className="flex shrink-0 items-center gap-3 num">
+          {hasTunnelMcp && (
+            <span
+              title="已通过 /ws/node 隧道安全代理至中心 Hub，本机零明文令牌"
+              className="inline-flex shrink-0 items-center gap-1 rounded-full bg-[#EFEFF4] px-2 py-0.5 text-[11px] font-medium text-[#424245]"
+            >
+              <Plug className="h-3 w-3 text-[#6E6E73]" />
+              <span>Hub MCP · 经隧道代理</span>
+            </span>
+          )}
           {runtime.gitBranch && (
             <span className="inline-flex items-center gap-1 font-mono text-[11.5px] text-[#6E6E73]">
               <GitBranch className="h-3 w-3 text-[#86868B]" />

@@ -6,6 +6,7 @@ import {
   Inbox,
   LayoutList,
   MoreHorizontal,
+  Plug,
   Plus,
   Search,
   Server,
@@ -102,6 +103,7 @@ export function BotSidebar({
     { id: "tables", label: "项目规划", count: desktopCounts.activeTableRowCount, icon: LayoutList },
     { id: "group", label: "项目同步群", count: desktopCounts.groupUnreadCount, icon: Hash },
     { id: "nodes", label: "边缘设备", count: desktopCounts.onlineNodeCount, icon: Server },
+    { id: "mcp", label: "MCP 网关", count: desktopCounts.enabledMcpCount, icon: Plug },
   ];
 
   function renderAgentNode(

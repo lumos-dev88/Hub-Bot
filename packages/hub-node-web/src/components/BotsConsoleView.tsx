@@ -7,6 +7,7 @@ import {
   GitBranch,
   Pencil,
   Play,
+  Plug,
   Plus,
   RefreshCw,
   RotateCw,
@@ -30,6 +31,8 @@ import {
   botStatusMeta,
   formatUptime,
   frameworkDisplayLabel,
+  hasHubTunnelMcp,
+  isHubTunnelMcpUrl,
 } from "@/lib/format";
 import type {
   NodeBotView,
@@ -231,7 +234,10 @@ export function BotsConsoleView({
                 Boolean(stream?.isStreaming) || runtime.activeTurns > 0;
               const isRunning = runtime.status === "running";
               const statusInfo = botStatusMeta(runtime.status);
-              const mcpCount = bot.mcpServers?.length ?? 0;
+              const hasTunnelMcp = hasHubTunnelMcp(bot.mcpServers);
+              const customMcpCount = (bot.mcpServers ?? []).filter(
+                (srv) => !isHubTunnelMcpUrl(srv.url),
+              ).length;
 
               return (
                 <article
@@ -319,10 +325,19 @@ export function BotsConsoleView({
                         {runtime.pid ? (
                           <span className="font-mono">PID {runtime.pid}</span>
                         ) : null}
-                        {mcpCount > 0 && (
+                        {hasTunnelMcp && (
+                          <span
+                            title="已通过 /ws/node 隧道安全代理至中心 Hub，本机零明文令牌"
+                            className="inline-flex items-center gap-1 rounded-full bg-white/85 px-2 py-0.5 text-[11.5px] font-medium text-[#424245]"
+                          >
+                            <Plug className="h-3 w-3 shrink-0 text-[#6E6E73]" />
+                            <span>Hub MCP · 经隧道代理</span>
+                          </span>
+                        )}
+                        {customMcpCount > 0 && (
                           <span className="inline-flex items-center gap-1">
                             <Server className="h-3 w-3 text-[#86868B]" />
-                            {mcpCount} 个 MCP
+                            {customMcpCount} 个 MCP
                           </span>
                         )}
                       </div>

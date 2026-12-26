@@ -1,5 +1,12 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { formatUptime, joinCommandArgs, parseCommandArgs } from "./format";
+import {
+  effectiveSkipPermissions,
+  formatUptime,
+  hasHubTunnelMcp,
+  isHubTunnelMcpUrl,
+  joinCommandArgs,
+  parseCommandArgs,
+} from "./format";
 import {
   NODE_AUTH_EVENT,
   NodeApiError,
@@ -242,8 +249,9 @@ describe("node-api", () => {
       name: "Coder",
       framework: "antigravity",
       workingDir: "/tmp/work",
+      skipPermissions: true,
     });
-    await updateBot("nbot-1", { model: "gemini-pro" });
+    await updateBot("nbot-1", { model: "gemini-pro", skipPermissions: false });
     await startBot("nbot-1");
     await stopBot("nbot-1");
     await restartBot("nbot-1");
@@ -260,6 +268,16 @@ describe("node-api", () => {
     });
     expect(calls[3]?.body).toEqual({
       hubUplink: { nodeToken: null },
+    });
+    expect(calls[6]?.body).toEqual({
+      name: "Coder",
+      framework: "antigravity",
+      workingDir: "/tmp/work",
+      skipPermissions: true,
+    });
+    expect(calls[7]?.body).toEqual({
+      model: "gemini-pro",
+      skipPermissions: false,
     });
     expect(calls[11]?.url).toBe("/api/bots/nbot-1/messages?limit=50");
     expect(calls[13]?.url).toBe("/api/logs?limit=150&botId=nbot-1&level=warn");
@@ -285,6 +303,27 @@ describe("node-api", () => {
     expect(formatUptime(125)).toBe("2m 5s");
     expect(formatUptime(3665)).toBe("1h 1m");
     expect(formatUptime(90000)).toBe("1d 1h");
+
+    expect(effectiveSkipPermissions(undefined)).toBe(true);
+    expect(effectiveSkipPermissions(true)).toBe(true);
+    expect(effectiveSkipPermissions(false)).toBe(false);
+
+    expect(isHubTunnelMcpUrl("/mcp/bots/bot-123")).toBe(true);
+    expect(isHubTunnelMcpUrl("  /mcp/bots/bot-xyz  ")).toBe(true);
+    expect(isHubTunnelMcpUrl("http://127.0.0.1:8080/mcp")).toBe(false);
+    expect(isHubTunnelMcpUrl("https://hub.example.com/mcp/bots/bot-123")).toBe(false);
+    expect(isHubTunnelMcpUrl(undefined)).toBe(false);
+
+    expect(hasHubTunnelMcp(undefined)).toBe(false);
+    expect(hasHubTunnelMcp([{ name: "local", url: "http://127.0.0.1:8080/mcp" }])).toBe(
+      false,
+    );
+    expect(
+      hasHubTunnelMcp([
+        { name: "local", url: "http://127.0.0.1:8080/mcp" },
+        { name: "hub-bot", url: "/mcp/bots/bot-123" },
+      ]),
+    ).toBe(true);
   });
 
   test("fetchBotChanges queries on-demand REST endpoint with path, refreshBaseline, and propagates 403", async () => {

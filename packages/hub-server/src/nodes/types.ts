@@ -166,6 +166,19 @@ export interface EdgeNodeView {
   lastSeenAt?: string;
 }
 
+export interface EdgeNodeMcpTunnelRequest {
+  pairingId: string;
+  reqId: string;
+  botId: string;
+  method: "POST" | "DELETE";
+  body?: unknown;
+}
+
+export interface EdgeNodeMcpTunnelResponse {
+  status: number;
+  body?: unknown;
+}
+
 export interface EdgeNodeSocketLike {
   data: {
     kind?: "browser" | "edge_node";
