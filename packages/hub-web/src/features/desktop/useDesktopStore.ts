@@ -174,7 +174,13 @@ export interface ConnectWorkspaceEventsCallbacks {
 
 export interface DesktopStore extends DesktopDataSlice {
   setActiveView: (view: DesktopView) => void;
+  clearLastError: () => void;
   selectTable: (workspaceId: string, tableId: string) => Promise<void>;
+  navigateToTableRow: (
+    workspaceId: string,
+    tableId: string,
+    rowId?: string,
+  ) => Promise<void>;
 
   // Actions (Screen 02 / 02b)
   setActionsFilter: (workspaceId: string, filter: ActionFilterTab) => Promise<void>;
@@ -470,18 +476,33 @@ export const useDesktopStore = create<DesktopStore>((set, get) => ({
     set({ activeView: view });
   },
 
+  clearLastError: () => set({ lastError: null }),
+
   selectTable: async (workspaceId, tableId) => {
-    const gen = ++sliceGen.selectTable;
+    const tablesGen = ++sliceGen.tables;
+    const selectGen = ++sliceGen.selectTable;
+    ++sliceGen.rowDetail;
     set({
       selectedTableId: tableId,
+      selectedTableSchema: null,
+      selectedTableRows: [],
       selectedRowId: null,
       selectedRowDetail: null,
+      loadingRowDetail: false,
       loadingTables: true,
+      lastError: null,
     });
     try {
       const res = await apiFetchProjectTableRows(workspaceId, tableId);
-      if (sliceGen.selectTable !== gen) return;
-      if (get().activeWorkspaceId !== workspaceId && get().activeWorkspaceId !== null) return;
+      if (sliceGen.selectTable !== selectGen || sliceGen.tables !== tablesGen) return;
+      if (get().activeWorkspaceId !== workspaceId && get().activeWorkspaceId !== null) {
+        set({ loadingTables: false });
+        return;
+      }
+      if (get().selectedTableId !== tableId) {
+        set({ loadingTables: false });
+        return;
+      }
       set({
         loadingTables: false,
         selectedTableId: res.table.id,
@@ -489,9 +510,134 @@ export const useDesktopStore = create<DesktopStore>((set, get) => ({
         selectedTableRows: res.rows,
       });
     } catch (err) {
-      if (sliceGen.selectTable !== gen) return;
+      if (sliceGen.selectTable !== selectGen || sliceGen.tables !== tablesGen) return;
       set({
         loadingTables: false,
+        lastError: err instanceof Error ? err.message : String(err),
+      });
+    }
+  },
+
+  navigateToTableRow: async (workspaceId, tableId, rowId) => {
+    const tablesGen = ++sliceGen.tables;
+    const selectGen = ++sliceGen.selectTable;
+    const rowDetailGen = ++sliceGen.rowDetail;
+    const prevState = get();
+    const isWorkspaceSwitch =
+      prevState.activeWorkspaceId !== null && prevState.activeWorkspaceId !== workspaceId;
+    const sameTable =
+      !isWorkspaceSwitch &&
+      prevState.selectedTableId === tableId &&
+      prevState.selectedTableSchema?.id === tableId;
+
+    const cachedRow =
+      sameTable && rowId
+        ? prevState.selectedTableRows.find((r) => r.id === rowId && r.tableId === tableId)
+        : undefined;
+    const prevDetail = prevState.selectedRowDetail;
+    const optimisticDetail: ProjectTableRowDetailResult | null =
+      cachedRow && prevState.selectedTableSchema
+        ? {
+            workspaceId,
+            table: prevState.selectedTableSchema,
+            row: cachedRow,
+            linkedTasks:
+              prevDetail &&
+              prevDetail.row.id === rowId &&
+              prevDetail.table.id === tableId
+                ? prevDetail.linkedTasks
+                : [],
+          }
+        : null;
+
+    const needTableList =
+      isWorkspaceSwitch ||
+      prevState.tables.length === 0 ||
+      !prevState.tables.some((t) => t.table.id === tableId);
+
+    set({
+      activeWorkspaceId: workspaceId,
+      activeView: "tables",
+      selectedTableId: tableId,
+      ...(sameTable
+        ? {}
+        : {
+            selectedTableSchema: null,
+            selectedTableRows: [],
+          }),
+      selectedRowId: rowId ?? null,
+      selectedRowDetail: optimisticDetail,
+      loadingTables: true,
+      loadingRowDetail: Boolean(rowId),
+      lastError: null,
+    });
+
+    try {
+      const [tablesRes, rowsRes, detailRes] = await Promise.all([
+        needTableList ? apiFetchProjectTables(workspaceId).catch(() => null) : Promise.resolve(null),
+        apiFetchProjectTableRows(workspaceId, tableId),
+        rowId
+          ? apiGetProjectTableRow(workspaceId, tableId, rowId).catch((err: unknown) => ({
+              __rowDetailError: err,
+            }))
+          : Promise.resolve(null),
+      ]);
+
+      if (sliceGen.selectTable !== selectGen || sliceGen.tables !== tablesGen) return;
+      if (get().activeWorkspaceId && get().activeWorkspaceId !== workspaceId) {
+        set({ loadingTables: false, loadingRowDetail: false });
+        return;
+      }
+
+      const rowDetailFailed =
+        detailRes !== null &&
+        typeof detailRes === "object" &&
+        "__rowDetailError" in detailRes;
+      const rowDetailErr = rowDetailFailed
+        ? (detailRes as { __rowDetailError: unknown }).__rowDetailError
+        : null;
+      const resolvedDetail =
+        !rowDetailFailed && detailRes ? (detailRes as ProjectTableRowDetailResult) : null;
+
+      const rowDetailStillCurrent =
+        sliceGen.rowDetail === rowDetailGen && get().selectedRowId === (rowId ?? null);
+
+      set((state) => ({
+        loadingTables: false,
+        ...(tablesRes
+          ? {
+              tables: tablesRes.tables,
+              counts: {
+                ...state.counts,
+                activeTableRowCount: computeActiveTableRowCount(tablesRes.tables),
+              },
+            }
+          : {}),
+        selectedTableId: rowsRes.table.id,
+        selectedTableSchema: rowsRes.table,
+        selectedTableRows: rowsRes.rows,
+        ...(rowId && rowDetailStillCurrent
+          ? rowDetailFailed
+            ? {
+                loadingRowDetail: false,
+                selectedRowId: null,
+                selectedRowDetail: null,
+                lastError:
+                  rowDetailErr instanceof Error ? rowDetailErr.message : String(rowDetailErr),
+              }
+            : {
+                loadingRowDetail: false,
+                selectedRowDetail: resolvedDetail,
+              }
+          : !rowId
+            ? { loadingRowDetail: false }
+            : {}),
+      }));
+    } catch (err) {
+      if (sliceGen.selectTable !== selectGen || sliceGen.tables !== tablesGen) return;
+      set({
+        loadingTables: false,
+        loadingRowDetail: false,
         lastError: err instanceof Error ? err.message : String(err),
       });
     }
@@ -677,32 +823,41 @@ export const useDesktopStore = create<DesktopStore>((set, get) => ({
 
   openTableRowDetail: async (workspaceId, tableId, rowId) => {
     const gen = ++sliceGen.rowDetail;
-    const cachedRow = get().selectedTableRows.find((r) => r.id === rowId);
     const cachedSchema = get().selectedTableSchema;
+    const schemaMatches = Boolean(cachedSchema && cachedSchema.id === tableId);
+    const cachedRow = schemaMatches
+      ? get().selectedTableRows.find((r) => r.id === rowId && r.tableId === tableId)
+      : undefined;
+    const prevDetail = get().selectedRowDetail;
     set({
       selectedRowId: rowId,
       loadingRowDetail: true,
-      ...(cachedRow && cachedSchema
-        ? {
-            selectedRowDetail: {
+      selectedRowDetail:
+        cachedRow && cachedSchema
+          ? {
               workspaceId,
               table: cachedSchema,
               row: cachedRow,
-              linkedTasks: get().selectedRowDetail?.row.id === rowId
-                ? (get().selectedRowDetail?.linkedTasks ?? [])
-                : [],
-            },
-          }
-        : {}),
+              linkedTasks:
+                prevDetail?.row.id === rowId && prevDetail.table.id === tableId
+                  ? prevDetail.linkedTasks
+                  : [],
+            }
+          : null,
     });
     try {
       const detail = await apiGetProjectTableRow(workspaceId, tableId, rowId);
       if (sliceGen.rowDetail !== gen || get().selectedRowId !== rowId) return detail;
-      set({
+      if (get().activeWorkspaceId && get().activeWorkspaceId !== workspaceId) {
+        set({ loadingRowDetail: false });
+        return detail;
+      }
+      set((state) => ({
         loadingRowDetail: false,
         selectedRowDetail: detail,
-        selectedTableSchema: detail.table,
-      });
+        selectedTableSchema:
+          state.selectedTableId === tableId ? detail.table : state.selectedTableSchema,
+      }));
       return detail;
     } catch (err) {
       if (sliceGen.rowDetail !== gen) return get().selectedRowDetail;
@@ -893,7 +1048,10 @@ export const useDesktopStore = create<DesktopStore>((set, get) => ({
     try {
       const { tables } = await apiFetchProjectTables(workspaceId);
       if (sliceGen.tables !== gen) return;
-      if (get().activeWorkspaceId && get().activeWorkspaceId !== workspaceId) return;
+      if (get().activeWorkspaceId && get().activeWorkspaceId !== workspaceId) {
+        set({ loadingTables: false });
+        return;
+      }
 
       const currentSelected = get().selectedTableId;
       const targetTableId =
@@ -905,6 +1063,7 @@ export const useDesktopStore = create<DesktopStore>((set, get) => ({
       let selectedTableRows: ProjectTableRowView[] = [];
       let nextRowDetail = get().selectedRowDetail;
       let nextRowId = get().selectedRowId;
+      let rowDetailGen = sliceGen.rowDetail;
 
       if (targetTableId) {
         try {
@@ -920,6 +1079,7 @@ export const useDesktopStore = create<DesktopStore>((set, get) => ({
 
         if (nextRowId) {
           if (selectedTableRows.some((r) => r.id === nextRowId)) {
+            rowDetailGen = ++sliceGen.rowDetail;
             try {
               nextRowDetail = await apiGetProjectTableRow(workspaceId, targetTableId, nextRowId);
               if (sliceGen.tables !== gen) return;
@@ -940,15 +1100,24 @@ export const useDesktopStore = create<DesktopStore>((set, get) => ({
       }
 
       if (sliceGen.tables !== gen) return;
-      if (get().activeWorkspaceId && get().activeWorkspaceId !== workspaceId) return;
+      if (get().activeWorkspaceId && get().activeWorkspaceId !== workspaceId) {
+        set({ loadingTables: false });
+        return;
+      }
+      const rowDetailStillCurrent = sliceGen.rowDetail === rowDetailGen;
       set((state) => ({
         loadingTables: false,
+        lastError: null,
         tables,
         selectedTableId: targetTableId,
         selectedTableSchema,
         selectedTableRows,
-        selectedRowId: nextRowId,
-        selectedRowDetail: nextRowDetail,
+        ...(rowDetailStillCurrent
+          ? {
+              selectedRowId: nextRowId,
+              selectedRowDetail: nextRowDetail,
+            }
+          : {}),
         counts: {
           ...state.counts,
           activeTableRowCount: computeActiveTableRowCount(tables),
@@ -1191,6 +1360,16 @@ export const useDesktopStore = create<DesktopStore>((set, get) => ({
   },
 
   handleGlobalEvent: (workspaceId, event, callbacks) => {
+    if (
+      (event.type === "action_updated" ||
+        event.type === "todo_updated" ||
+        event.type === "timer_updated" ||
+        event.type === "table_updated") &&
+      event.workspaceId &&
+      event.workspaceId !== workspaceId
+    ) {
+      return;
+    }
     if (event.type === "action_updated") {
       void get().refreshActions(workspaceId);
       if (get().quadrantView || get().activeView === "my-day") {

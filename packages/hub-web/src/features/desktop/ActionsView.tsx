@@ -83,10 +83,16 @@ function singleLineExcerpt(body: string): string {
   return body.replace(/\s+/g, " ").trim();
 }
 
+export interface ActionTableNavigationTarget {
+  workspaceId?: string;
+  tableId: string;
+  rowId?: string;
+}
+
 export interface ActionsViewProps {
   workspaceId: string;
   workspaceName: string;
-  onNavigateToTable?: (tableId: string) => void;
+  onNavigateToTable?: (ref: ActionTableNavigationTarget) => void;
 }
 
 export function ActionsView({
@@ -517,8 +523,14 @@ export function ActionsView({
               {detailItem.tableRef && (
                 <button
                   type="button"
-                  onClick={() => onNavigateToTable?.(detailItem.tableRef!.tableId)}
-                  className="num inline-flex items-center gap-1 rounded bg-[#EEF5FE] px-2 py-0.5 font-mono text-[11px] font-medium text-[#0066CC] transition-colors hover:bg-[#DCEBFC]"
+                  onClick={() =>
+                    onNavigateToTable?.({
+                      workspaceId: detailItem.workspaceId || workspaceId,
+                      tableId: detailItem.tableRef!.tableId,
+                      rowId: detailItem.tableRef!.rowId,
+                    })
+                  }
+                  className="num inline-flex cursor-pointer items-center gap-1 rounded bg-[#EEF5FE] px-2 py-0.5 font-mono text-[11px] font-medium text-[#0066CC] transition-colors hover:bg-[#DCEBFC]"
                 >
                   <span>{detailItem.tableRef.code}</span>
                   <span>›</span>
@@ -851,9 +863,21 @@ export function ActionsView({
                       )}
                     </div>
                     {item.tableRef && (
-                      <span className="num shrink-0 rounded bg-[#F5F5F7] px-1.5 py-0.5 font-mono text-[11px] text-[#6E6E73]">
+                      <button
+                        type="button"
+                        title={`打开项目规划 ${item.tableRef.code}`}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onNavigateToTable?.({
+                            workspaceId: item.workspaceId || workspaceId,
+                            tableId: item.tableRef!.tableId,
+                            rowId: item.tableRef!.rowId,
+                          });
+                        }}
+                        className="num shrink-0 cursor-pointer rounded bg-[#F5F5F7] px-1.5 py-0.5 font-mono text-[11px] text-[#6E6E73] transition-colors hover:bg-[#EEF5FE] hover:text-[#0066CC]"
+                      >
                         {item.tableRef.code}
-                      </span>
+                      </button>
                     )}
                   </div>
 
