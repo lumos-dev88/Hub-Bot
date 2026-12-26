@@ -27,8 +27,8 @@ afterEach(() => {
   }
 });
 
-describe("HUB-8 P0 — wait_mailbox same-turn continuity, lease yield, zero double-wake & interrupt", () => {
-  it("yields caller directory write lease during wait_mailbox so subordinate can write, delivers directly without double-wake, and reacquires lease", async () => {
+describe("HUB-8 P0 — wait_mailbox same-turn continuity, lockless concurrency, zero double-wake & interrupt", () => {
+  it("completes wait_mailbox cleanly on shared directory without lock contention, delivers directly without double-wake, and keeps locked write dirs empty", async () => {
     const hubDir = makeTempDir("hub-wait-lease-");
     const sharedDir = makeTempDir("hub-wait-shared-repo-");
     const store = new BotStore(hubDir);
@@ -36,7 +36,7 @@ describe("HUB-8 P0 — wait_mailbox same-turn continuity, lease yield, zero doub
     let leaderTurns = 0;
     let workerTurns = 0;
     let leaseHeldWhileWorkerRan = true;
-    let leaseReacquiredAfterWait = false;
+    let lockedCountAfterWait = -1;
     let directDeliveryReason: string | undefined;
     let waiterMessagesCount = 0;
 
@@ -58,8 +58,8 @@ describe("HUB-8 P0 — wait_mailbox same-turn continuity, lease yield, zero doub
               assignee: "L3-Worker",
               guidedDirs: [sharedDir],
             });
-            // Leader MUST hold the write lease before wait_mailbox
-            expect(manager.getLockedWriteDirs(bot.id).length).toBe(1);
+            // HUB-48: Turn-level directory write locks are abolished -> locked write dirs stay empty
+            expect(manager.getLockedWriteDirs(bot.id).length).toBe(0);
 
             // Suspend in the SAME turn waiting for worker reply
             const waitRes = await manager.waitForMailboxMessages(bot.id, {
@@ -71,8 +71,7 @@ describe("HUB-8 P0 — wait_mailbox same-turn continuity, lease yield, zero doub
             expect(waitRes.timedOut).toBe(false);
             expect(waitRes.messages[0]?.body).toBe("共享目录改动已完成");
 
-            // After wait_mailbox returns, leader MUST have reacquired its write lease!
-            leaseReacquiredAfterWait = manager.getLockedWriteDirs(bot.id).length === 1;
+            lockedCountAfterWait = manager.getLockedWriteDirs(bot.id).length;
             return { finalText: "同回合汇总完成", sessionId: `sid-${bot.id}` };
           }
 
@@ -128,7 +127,7 @@ describe("HUB-8 P0 — wait_mailbox same-turn continuity, lease yield, zero doub
       expect(workerTurns).toBe(1);
       expect(leaderTurns).toBe(1); // ZERO double wakeup!
       expect(leaseHeldWhileWorkerRan).toBe(false);
-      expect(leaseReacquiredAfterWait).toBe(true);
+      expect(lockedCountAfterWait).toBe(0);
       expect(directDeliveryReason).toBe("delivered_to_active_waiter");
       expect(waiterMessagesCount).toBe(1);
       expect(store.countUnreadMailbox(leader.id)).toBe(0);

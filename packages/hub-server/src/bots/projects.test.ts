@@ -303,27 +303,26 @@ for await (const chunk of Bun.stdin.stream()) {
       await manager.setSelectedProjects(botC.bot.id, []);
 
       const pA = manager.dispatchPrompt(botA.bot.id, "mutate root", "dashboard", "u");
-      // Give BotA a tick to acquire the write lease on sharedDir
+      // Give BotA a tick to enter active turn on sharedDir
       await new Promise((r) => setTimeout(r, 25));
-      expect(manager.getLockedWriteDirs(botA.bot.id).length).toBe(1);
+      expect(manager.getLockedWriteDirs(botA.bot.id).length).toBe(0);
 
-      // BotB targets `sharedDir/packages/web` (overlaps `sharedDir`!) -> must wait for BotA
-      const pB = manager.dispatchPrompt(botB.bot.id, "mutate subdir", "dashboard", "u");
-      // BotC is global/unscoped (0 selected dirs) -> finishes immediately without conflicting on specific folder leases!
-      const resC = await manager.dispatchPrompt(botC.bot.id, "global question", "dashboard", "u");
+      // HUB-48: Turn-level directory write locks are abolished — BotB on overlapping `sharedDir/packages/web`
+      // and BotC in global mode BOTH proceed in parallel without waiting for BotA!
+      const [resB, resC] = await Promise.all([
+        manager.dispatchPrompt(botB.bot.id, "mutate subdir", "dashboard", "u"),
+        manager.dispatchPrompt(botC.bot.id, "global question", "dashboard", "u"),
+      ]);
+      expect(resB.finalText).toBe("ok:BotB");
       expect(resC.finalText).toBe("ok:BotC");
-      expect(executionOrder).toEqual(["start:BotA:ro=false", "start:BotC:ro=false", "end:BotC"]);
+      expect(executionOrder).toContain("start:BotA:ro=false");
+      expect(executionOrder).toContain("end:BotB");
+      expect(executionOrder).toContain("end:BotC");
+      expect(executionOrder).not.toContain("end:BotA");
 
       releaseBotA();
-      await Promise.all([pA, pB]);
-      expect(executionOrder).toEqual([
-        "start:BotA:ro=false",
-        "start:BotC:ro=false",
-        "end:BotC",
-        "end:BotA",
-        "start:BotB:ro=false",
-        "end:BotB",
-      ]);
+      await pA;
+      expect(executionOrder).toContain("end:BotA");
       expect(manager.getLockedWriteDirs().length).toBe(0);
     } finally {
       await manager.stopAll();

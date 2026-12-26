@@ -1,4 +1,7 @@
-import { describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it } from "bun:test";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import {
   buildCollabChannelInstructions,
   buildPassiveMailboxUpdatesBlock,
@@ -15,10 +18,33 @@ import {
 import type { BotMessageBlock } from "./types.js";
 
 describe("HUB-16 Wave 1 — prompt-builders & turn-blocks pure units", () => {
-  it("detects overlapping directories and file-write tool variants accurately", () => {
+  const tempDirs: string[] = [];
+  afterEach(() => {
+    while (tempDirs.length > 0) {
+      fs.rmSync(tempDirs.pop()!, { recursive: true, force: true });
+    }
+  });
+
+  it("detects overlapping directories (including root '/', symlinks, and macOS/Win case) and file-write tool variants accurately", () => {
     expect(dirsOverlap("/tmp/a/b", "/tmp/a")).toBe(true);
     expect(dirsOverlap("/tmp/a", "/tmp/a/b")).toBe(true);
     expect(dirsOverlap("/tmp/ab", "/tmp/a")).toBe(false);
+    // BUG-9: root directory '/' overlaps any absolute path
+    expect(dirsOverlap("/", "/tmp/a")).toBe(true);
+    expect(dirsOverlap("/tmp/a", "/")).toBe(true);
+
+    // BUG-9: symlink canonicalization via realpathSync.native
+    const baseDir = fs.mkdtempSync(path.join(os.tmpdir(), "hub-dir-overlap-"));
+    tempDirs.push(baseDir);
+    const realTarget = path.join(baseDir, "RealRepo");
+    fs.mkdirSync(realTarget, { recursive: true });
+    const symlinkDir = path.join(baseDir, "LinkRepo");
+    fs.symlinkSync(realTarget, symlinkDir);
+    expect(dirsOverlap(realTarget, symlinkDir)).toBe(true);
+    expect(dirsOverlap(path.join(symlinkDir, "sub", "future-child"), realTarget)).toBe(true);
+    if (process.platform === "darwin" || process.platform === "win32") {
+      expect(dirsOverlap(realTarget, path.join(baseDir, "realrepo", "src"))).toBe(true);
+    }
 
     expect(isFileWriteToolName("edit_file")).toBe(true);
     expect(isFileWriteToolName("mcp__fs__write_file")).toBe(true);
@@ -27,10 +53,19 @@ describe("HUB-16 Wave 1 — prompt-builders & turn-blocks pure units", () => {
     expect(isFileWriteToolName("")).toBe(false);
   });
 
-  it("formats workspace scope and passive mailbox blocks cleanly", () => {
+  it("formats workspace scope (with optional non-blocking soft concurrency hint) and passive mailbox blocks cleanly", () => {
     expect(buildWorkspaceScopeBlock([], false)).toBe("");
     expect(buildWorkspaceScopeBlock([], false, "hint")).toContain('mode="global"');
     expect(buildWorkspaceScopeBlock(["/tmp"], true)).toContain('mode="read_only"');
+    expect(buildWorkspaceScopeBlock(["/tmp"], true, undefined, ["同事A"])).not.toContain("并发协作提示");
+
+    const softHintBlock = buildWorkspaceScopeBlock(["/tmp/repo"], false, undefined, [
+      "测试负责人",
+      "回归验收测试",
+    ]);
+    expect(softHintBlock).toContain("并发协作提示");
+    expect(softHintBlock).toContain("测试负责人、回归验收测试");
+    expect(softHintBlock).toContain('isolation="worktree"');
 
     expect(buildPassiveMailboxUpdatesBlock([])).toBe("");
     const passive = buildPassiveMailboxUpdatesBlock([
