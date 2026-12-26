@@ -21,6 +21,7 @@
 
 import { randomUUID } from 'node:crypto';
 
+import { safeDecodeUriComponent } from '../../core/http.js';
 import type { StoredElementTarget } from './store/types.js';
 
 /** Request body cap, same as the Node original's `readJson` default. */
@@ -136,9 +137,10 @@ function handleDelete(
 ): Response {
   let id: string;
   try {
-    id = decodeURIComponent(rawId);
-  } catch {
-    return json(500, { ok: false, error: 'Delete failed' });
+    id = safeDecodeUriComponent(rawId, 'id');
+  } catch (err) {
+    const message = err instanceof Error && err.message ? err.message : 'Invalid element target id encoding';
+    return json(400, { ok: false, error: message });
   }
   if (!id) return json(400, { ok: false, error: 'Missing element target id' });
   try {

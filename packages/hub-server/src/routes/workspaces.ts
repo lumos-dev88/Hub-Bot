@@ -8,6 +8,7 @@ import {
   apiErrorFromUnknown,
   apiOk,
   resolveRequestId,
+  safeDecodeUriComponent,
 } from "../core/http.js";
 import {
   GroupMessageKindSchema,
@@ -103,11 +104,7 @@ async function extractOptionalChannelIdFromTopicReq(req: Request): Promise<strin
 }
 
 function safeDecodeSegment(raw: string, field: string): string {
-  try {
-    return decodeURIComponent(raw);
-  } catch {
-    throw AppError.badRequest(`URL 路径参数 ${field} 编码非法`, "VALIDATION_ERROR", { field });
-  }
+  return safeDecodeUriComponent(raw, field);
 }
 
 export async function handleWorkspaceRoutes(

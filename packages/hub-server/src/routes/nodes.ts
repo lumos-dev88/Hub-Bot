@@ -13,6 +13,7 @@ import {
   apiErrorFromUnknown,
   apiOk,
   resolveRequestId,
+  safeDecodeUriComponent,
 } from "../core/http.js";
 import {
   BotRoleTierSchema,
@@ -151,7 +152,7 @@ export async function handleNodeRoutes(
     const deleteNodeMatch = /^\/nodes\/([^/]+)$/.exec(routePath);
     if (deleteNodeMatch && method === "DELETE") {
       assertNotLocked(manager);
-      const nodeKey = decodeURIComponent(deleteNodeMatch[1]!);
+      const nodeKey = safeDecodeUriComponent(deleteNodeMatch[1]!, "nodeKey");
       const result = manager.edgeNodes.revokeNode(nodeKey);
       return apiOk(requestId, result);
     }
@@ -159,7 +160,7 @@ export async function handleNodeRoutes(
     // GET /api/nodes/:nodeKey/logs?limit=200&botId=&level=
     const logsMatch = /^\/nodes\/([^/]+)\/logs$/.exec(routePath);
     if (logsMatch && method === "GET") {
-      const nodeKey = decodeURIComponent(logsMatch[1]!);
+      const nodeKey = safeDecodeUriComponent(logsMatch[1]!, "nodeKey");
       const limit = parseOptionalLimit(url.searchParams.get("limit"), 200, 1000);
       const botId = url.searchParams.get("botId")?.trim() || undefined;
       const level = url.searchParams.get("level")?.trim() || undefined;
@@ -175,7 +176,7 @@ export async function handleNodeRoutes(
     const createBotMatch = /^\/nodes\/([^/]+)\/bots$/.exec(routePath);
     if (createBotMatch && method === "POST") {
       assertNotLocked(manager);
-      const nodeKey = decodeURIComponent(createBotMatch[1]!);
+      const nodeKey = safeDecodeUriComponent(createBotMatch[1]!, "nodeKey");
       const body = await parseBodyWithSchema(req, RemoteBotCreateBodySchema);
       const data = await manager.edgeNodes.callRpc(nodeKey, "create_bot", body);
       return apiOk(requestId, data, { status: 201 });
@@ -184,8 +185,8 @@ export async function handleNodeRoutes(
     // PATCH / DELETE /api/nodes/:nodeKey/bots/:botId
     const botItemMatch = /^\/nodes\/([^/]+)\/bots\/([^/]+)$/.exec(routePath);
     if (botItemMatch) {
-      const nodeKey = decodeURIComponent(botItemMatch[1]!);
-      const botId = decodeURIComponent(botItemMatch[2]!);
+      const nodeKey = safeDecodeUriComponent(botItemMatch[1]!, "nodeKey");
+      const botId = safeDecodeUriComponent(botItemMatch[2]!, "botId");
 
       if (method === "PATCH") {
         assertNotLocked(manager);
@@ -208,8 +209,8 @@ export async function handleNodeRoutes(
     const adoptBotMatch = /^\/nodes\/([^/]+)\/bots\/([^/]+)\/adopt$/.exec(routePath);
     if (adoptBotMatch && method === "POST") {
       assertNotLocked(manager);
-      const nodeKey = decodeURIComponent(adoptBotMatch[1]!);
-      const remoteBotId = decodeURIComponent(adoptBotMatch[2]!);
+      const nodeKey = safeDecodeUriComponent(adoptBotMatch[1]!, "nodeKey");
+      const remoteBotId = safeDecodeUriComponent(adoptBotMatch[2]!, "remoteBotId");
       let body: Partial<z.output<typeof AdoptRemoteBotBodySchema>> = {};
       const rawText = await req.text();
       if (rawText.trim()) {
@@ -236,8 +237,8 @@ export async function handleNodeRoutes(
     const botGitMatch = /^\/nodes\/([^/]+)\/bots\/([^/]+)\/git\/(sync|push)$/.exec(routePath);
     if (botGitMatch && method === "POST") {
       assertNotLocked(manager);
-      const nodeKey = decodeURIComponent(botGitMatch[1]!);
-      const botId = decodeURIComponent(botGitMatch[2]!);
+      const nodeKey = safeDecodeUriComponent(botGitMatch[1]!, "nodeKey");
+      const botId = safeDecodeUriComponent(botGitMatch[2]!, "botId");
       const gitAction = botGitMatch[3]!;
 
       if (gitAction === "sync") {
@@ -270,8 +271,8 @@ export async function handleNodeRoutes(
         routePath,
       );
     if (botActionMatch) {
-      const nodeKey = decodeURIComponent(botActionMatch[1]!);
-      const botId = decodeURIComponent(botActionMatch[2]!);
+      const nodeKey = safeDecodeUriComponent(botActionMatch[1]!, "nodeKey");
+      const botId = safeDecodeUriComponent(botActionMatch[2]!, "botId");
       const action = botActionMatch[3]!;
 
       if (action === "changes" && method === "GET") {

@@ -8,6 +8,7 @@ import {
   apiErrorFromUnknown,
   apiOk,
   resolveRequestId,
+  safeDecodeUriComponent,
 } from "../core/http.js";
 import {
   TimerKindSchema,
@@ -148,7 +149,7 @@ export async function handleTimerRoutes(
     }
 
     const segments = routePath.split("/").filter(Boolean); // ["timers", timerId]
-    const timerId = segments[1] ? decodeURIComponent(segments[1]) : "";
+    const timerId = segments[1] ? safeDecodeUriComponent(segments[1], "timerId") : "";
     if (!timerId) {
       throw AppError.badRequest("缺少 timerId", "VALIDATION_ERROR", { field: "timerId" });
     }

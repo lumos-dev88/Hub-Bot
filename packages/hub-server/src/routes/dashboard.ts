@@ -224,6 +224,22 @@ export async function handleDashboardAuth(
   }
 }
 
+export function handleDashboardAuthSession(
+  req: Request,
+  apiToken: string,
+  requestId: string = resolveRequestId(req),
+): Response {
+  const authRequired = Boolean(apiToken);
+  if (!authRequired) {
+    return apiOk(requestId, { authenticated: true, authRequired: false });
+  }
+  const authHeader = req.headers.get("Authorization") ?? "";
+  const bearerToken = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : "";
+  const hasBearer = Boolean(bearerToken && safeEqualSecret(bearerToken, apiToken));
+  const authenticated = hasBearer || hasDashboardSession(req, apiToken);
+  return apiOk(requestId, { authenticated, authRequired: true });
+}
+
 export function handleDashboardLogout(requestId = "req_logout"): Response {
   return apiOk(
     requestId,

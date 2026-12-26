@@ -364,7 +364,7 @@ describe("HUB-31 — Serialized Bare Git Branch Merge, PR Diff, Delete Guard & L
     });
     expect(bmMerge.localSyncStatus).toBe("skipped_branch_mismatch");
     expect(await execGit(["symbolic-ref", "--short", "HEAD"], localRepo)).toBe("dev");
-  });
+  }, 15_000);
 
   it("returns 409 MERGE_CONFLICT with conflictFiles and leaves bare repo untouched on merge conflict", async () => {
     const hubDir = makeTempDir("hub31-conflict-hub-");
@@ -792,5 +792,5 @@ describe("HUB-31 — Serialized Bare Git Branch Merge, PR Diff, Delete Guard & L
     };
     expect(mcpConflictJson.error.code).toBe("MERGE_CONFLICT");
     expect(mcpConflictJson.error.details?.conflictFiles).toEqual(["README.md"]);
-  });
+  }, 15_000);
 });

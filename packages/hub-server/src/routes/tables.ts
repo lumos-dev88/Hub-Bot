@@ -22,6 +22,7 @@ import {
   apiErrorFromUnknown,
   apiOk,
   resolveRequestId,
+  safeDecodeUriComponent,
 } from "../core/http.js";
 import { parseBodyWithSchema, requiredTrimmedString, z } from "../core/schema.js";
 import { getBotManager, type BotRuntimeManager } from "../bots/manager.js";
@@ -124,11 +125,7 @@ const AddCommentBodySchema = z.object({
 const VALID_SEMANTICS = new Set<ProjectStatusSemantic>(["todo", "active", "review", "done"]);
 
 function safeDecodeSegment(raw: string, field: string): string {
-  try {
-    return decodeURIComponent(raw);
-  } catch {
-    throw AppError.badRequest(`URL 路径参数 ${field} 编码非法`, "VALIDATION_ERROR", { field });
-  }
+  return safeDecodeUriComponent(raw, field);
 }
 
 export async function handleProjectTableRoutes(

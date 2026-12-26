@@ -13,6 +13,7 @@ import {
   apiErrorFromUnknown,
   apiOk,
   resolveRequestId,
+  safeDecodeUriComponent,
 } from "../core/http.js";
 import {
   AgentFrameworkSchema,
@@ -517,7 +518,7 @@ export async function handleBotRoutes(
         return apiOk(requestId, created, { status: 201 });
       }
       if (req.method === "PATCH" && routePath.startsWith("/bots/tasks/")) {
-        const taskId = decodeURIComponent(routePath.slice("/bots/tasks/".length));
+        const taskId = safeDecodeUriComponent(routePath.slice("/bots/tasks/".length), "taskId");
         const body = await parseBodyWithSchema(req, UpdateTaskBodySchema);
         const task = manager.updateTeamTask(taskId, {
           status: body.status,
@@ -567,7 +568,7 @@ export async function handleBotRoutes(
       if (req.method === "DELETE" && routePath.startsWith("/bots/blackboard/")) {
         const url = new URL(req.url);
         const workspaceId = url.searchParams.get("workspaceId")?.trim() || undefined;
-        const rawKey = decodeURIComponent(routePath.slice("/bots/blackboard/".length));
+        const rawKey = safeDecodeUriComponent(routePath.slice("/bots/blackboard/".length), "key");
         const deleted = manager.store.deleteBlackboardEntry(rawKey, workspaceId);
         if (!deleted) throw AppError.notFound("BLACKBOARD_ENTRY_NOT_FOUND", `黑板条目不存在: ${rawKey}`);
         return apiOk(requestId, { deleted: true, key: rawKey });
@@ -842,7 +843,7 @@ export async function handleBotRoutes(
         return apiOk(requestId, list);
       }
       if (req.method === "GET" && segments.length === 4 && segments[3]) {
-        const handoffId = decodeURIComponent(segments[3]);
+        const handoffId = safeDecodeUriComponent(segments[3], "handoffId");
         const handoff = manager.getBotHandoff(botId, handoffId);
         return apiOk(requestId, { handoff });
       }
@@ -877,7 +878,7 @@ export async function handleBotRoutes(
           });
           return apiOk(requestId, result, { status: 201 });
         }
-        const factId = segments[4] ? decodeURIComponent(segments[4]) : "";
+        const factId = segments[4] ? safeDecodeUriComponent(segments[4], "factId") : "";
         if (!factId) {
           throw AppError.badRequest("缺少 factId", "VALIDATION_ERROR", { field: "factId" });
         }
@@ -946,7 +947,7 @@ export async function handleBotRoutes(
         segments[4] &&
         segments[5] === "undo"
       ) {
-        const historyId = decodeURIComponent(segments[4]);
+        const historyId = safeDecodeUriComponent(segments[4], "historyId");
         const result = manager.undoBotMemoryHistory(botId, historyId);
         return apiOk(requestId, result);
       }
@@ -1007,12 +1008,7 @@ export async function handleBotRoutes(
       }
 
       if (req.method === "GET" && segments.length === 4 && segments[3]) {
-        let decodedFileName: string;
-        try {
-          decodedFileName = decodeURIComponent(segments[3]);
-        } catch {
-          throw AppError.badRequest("非法的图片文件名编码", "VALIDATION_ERROR", { field: "fileName" });
-        }
+        const decodedFileName = safeDecodeUriComponent(segments[3], "fileName");
         const resolved = await manager.resolveBotMedia(botId, decodedFileName);
         return new Response(Bun.file(resolved.filePath), {
           status: 200,
