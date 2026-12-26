@@ -177,7 +177,11 @@ export const HUB_SCHEDULE_GROUP: BotToolGroup = {
   id: "hub-schedule",
   label: "持久化定时提醒与唤醒调度",
   alwaysEnabled: true,
-  listTools: () => [SCHEDULE_REMINDER_TOOL, LIST_REMINDERS_TOOL, CANCEL_REMINDER_TOOL],
+  hiddenCompatToolNames: ["schedule_reminder", "list_reminders", "cancel_reminder"],
+  listTools: (ctx) => {
+    const tier = ctx.manager.store.getBot(ctx.botId)?.tier;
+    return tier === "leader" ? [SCHEDULE_REMINDER_TOOL, LIST_REMINDERS_TOOL, CANCEL_REMINDER_TOOL] : [];
+  },
   async callTool(ctx, name, args) {
     if (name !== "schedule_reminder" && name !== "list_reminders" && name !== "cancel_reminder") {
       return null;
@@ -361,7 +365,9 @@ export const HUB_TODOS_GROUP: BotToolGroup = {
   id: "hub-todos",
   label: "我的一天与自动四象限轻清单",
   alwaysEnabled: true,
-  listTools: () => [CREATE_TODO_TOOL, LIST_TODOS_TOOL, UPDATE_TODO_TOOL],
+  // Omitted from default tools/list to trim per-turn schema bloat; callTool & REST remain backward-compatible.
+  hiddenCompatToolNames: ["create_todo", "list_todos", "update_todo"],
+  listTools: () => [],
   async callTool(ctx, name, args) {
     if (name !== "create_todo" && name !== "list_todos" && name !== "update_todo") {
       return null;

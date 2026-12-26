@@ -89,14 +89,8 @@ describe("Bot MCP tool groups (auto-mounted by channel binding)", () => {
       "get_org_chart",
       "list_team_tasks",
       "update_task_status",
-      "schedule_reminder",
-      "list_reminders",
-      "cancel_reminder",
       "push_action_item",
       "list_action_items",
-      "create_todo",
-      "list_todos",
-      "update_todo",
       "list_tables",
       "query_rows",
       "get_row",
@@ -137,14 +131,8 @@ describe("Bot MCP tool groups (auto-mounted by channel binding)", () => {
       "get_org_chart",
       "list_team_tasks",
       "update_task_status",
-      "schedule_reminder",
-      "list_reminders",
-      "cancel_reminder",
       "push_action_item",
       "list_action_items",
-      "create_todo",
-      "list_todos",
-      "update_todo",
       "list_tables",
       "query_rows",
       "get_row",
@@ -164,9 +152,9 @@ describe("Bot MCP tool groups (auto-mounted by channel binding)", () => {
     expect(summaryBound.find((g) => g.id === "hub-core")).toMatchObject({ enabled: true, toolCount: 3 });
     expect(summaryBound.find((g) => g.id === "hub-collab")).toMatchObject({ enabled: true, toolCount: 4 });
     expect(summaryBound.find((g) => g.id === "hub-swarm")).toMatchObject({ enabled: true, toolCount: 5 });
-    expect(summaryBound.find((g) => g.id === "hub-schedule")).toMatchObject({ enabled: true, toolCount: 3 });
+    expect(summaryBound.find((g) => g.id === "hub-schedule")).toMatchObject({ enabled: false, toolCount: 0 });
     expect(summaryBound.find((g) => g.id === "hub-inbox")).toMatchObject({ enabled: true, toolCount: 2 });
-    expect(summaryBound.find((g) => g.id === "hub-todos")).toMatchObject({ enabled: true, toolCount: 3 });
+    expect(summaryBound.find((g) => g.id === "hub-todos")).toMatchObject({ enabled: false, toolCount: 0 });
     expect(summaryBound.find((g) => g.id === "hub-tables")).toMatchObject({ enabled: true, toolCount: 3 });
     expect(summaryBound.find((g) => g.id === "hub-memory")).toMatchObject({ enabled: true, toolCount: 4 });
     expect(summaryBound.find((g) => g.id === "devtailor")).toMatchObject({ enabled: true, toolCount: 2 });
@@ -199,14 +187,8 @@ describe("Bot MCP tool groups (auto-mounted by channel binding)", () => {
       "get_org_chart",
       "list_team_tasks",
       "update_task_status",
-      "schedule_reminder",
-      "list_reminders",
-      "cancel_reminder",
       "push_action_item",
       "list_action_items",
-      "create_todo",
-      "list_todos",
-      "update_todo",
       "list_tables",
       "query_rows",
       "get_row",
@@ -273,8 +255,10 @@ describe("Bot MCP tool groups (auto-mounted by channel binding)", () => {
     const listAfter = (await mcpPost(manager, bot.id, { jsonrpc: "2.0", id: 2, method: "tools/list" })) as {
       result: { tools: Array<{ name: string }> };
     };
-    expect(listAfter.result.tools.map((t) => t.name)).toContain("wechat_send_file");
-    expect(listAfter.result.tools.map((t) => t.name)).toContain("wechat_send_voice");
+    const namesAfter = listAfter.result.tools.map((t) => t.name);
+    expect(namesAfter).toContain("wechat_send_file");
+    expect(namesAfter).toContain("send_channel_voice");
+    expect(namesAfter).not.toContain("wechat_send_voice");
 
     // Prepare allowed & disallowed files
     const outsideFile = path.join(outsideDir, "secret.txt");

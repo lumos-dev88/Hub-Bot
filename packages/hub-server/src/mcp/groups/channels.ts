@@ -139,7 +139,10 @@ export const WECHAT_GROUP: BotToolGroup = {
   id: "wechat",
   label: "微信渠道工具",
   channelType: "wechat",
-  listTools: () => [WECHAT_SEND_FILE_TOOL, WECHAT_SEND_VOICE_TOOL],
+  // `send_channel_voice` (from CHANNEL_VOICE_GROUP) supersedes `wechat_send_voice` in tools/list;
+  // keep `wechat_send_voice` routable & lock-guarded for backward compatibility.
+  hiddenCompatToolNames: ["wechat_send_voice"],
+  listTools: () => [WECHAT_SEND_FILE_TOOL],
   async callTool(ctx, name, args) {
     if (name !== "wechat_send_file" && name !== "wechat_send_voice") {
       return null;

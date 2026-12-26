@@ -119,8 +119,10 @@ export async function callToolForBot(
   args: Record<string, unknown>,
 ): Promise<BotMcpToolCallResult | null> {
   const activeGroups = resolveActiveToolGroups(ctx);
-  const isKnownActiveTool = activeGroups.some((group) =>
-    group.listTools(ctx).some((tool) => tool.name === name),
+  const isKnownActiveTool = activeGroups.some(
+    (group) =>
+      group.listTools(ctx).some((tool) => tool.name === name) ||
+      (group.hiddenCompatToolNames?.includes(name) ?? false),
   );
 
   if (isKnownActiveTool) {
@@ -147,12 +149,13 @@ export function summarizeBotToolGroups(ctx: BotToolContext): Array<{
   toolCount: number;
 }> {
   return BOT_TOOL_GROUPS.map((group) => {
-    const enabled = isToolGroupEnabledForBot(ctx, group);
+    const groupActive = isToolGroupEnabledForBot(ctx, group);
+    const toolCount = groupActive ? group.listTools(ctx).length : 0;
     return {
       id: group.id,
       label: group.label,
-      enabled,
-      toolCount: enabled ? group.listTools(ctx).length : 0,
+      enabled: groupActive && toolCount > 0,
+      toolCount,
     };
   });
 }

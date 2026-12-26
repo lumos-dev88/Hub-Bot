@@ -102,16 +102,17 @@ describe("Local Todos — physical split-file isolation, RBAC, My Day, Auto-Quad
       expect(fs.statSync(personalFile).mode & 0o777).toBe(0o600);
       expect(fs.statSync(wsAFile).mode & 0o777).toBe(0o600);
 
-      // Verify MCP tools/list exposes hub-todos
+      // Verify MCP tools/list hides hub-todos by default to trim per-turn schema bloat,
+      // while direct callToolForBot remains backward-compatible and enforces tier isolation
       const listToolsRes = (await mcpPost(manager, workerA.id, {
         jsonrpc: "2.0",
         id: 1,
         method: "tools/list",
       })) as { result: { tools: Array<{ name: string }> } };
       const toolNames = listToolsRes.result.tools.map((t) => t.name);
-      expect(toolNames).toContain("create_todo");
-      expect(toolNames).toContain("list_todos");
-      expect(toolNames).toContain("update_todo");
+      expect(toolNames).not.toContain("create_todo");
+      expect(toolNames).not.toContain("list_todos");
+      expect(toolNames).not.toContain("update_todo");
 
       const makeCtx = (botId: string) => ({
         botId,

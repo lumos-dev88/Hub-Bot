@@ -399,16 +399,26 @@ describe("BotRuntimeManager integration — notify_user zero-token, wake_bot wor
       const lead = store.createBot({ workspaceId: ws.id, name: "L2架构", tier: "lead", reportsTo: leader.id, framework: "custom" });
       const worker = store.createBot({ workspaceId: ws.id, name: "L3后端", tier: "worker", reportsTo: lead.id, framework: "custom" });
 
-      // Verify MCP tools/list exposes hub-schedule tools
-      const listRes = (await mcpPost(manager, worker.id, {
+      // Verify MCP tools/list exposes hub-schedule tools only to L1 leader (hidden from L2/L3 workers)
+      const listLeaderRes = (await mcpPost(manager, leader.id, {
         jsonrpc: "2.0",
         id: 1,
         method: "tools/list",
       })) as { result: { tools: Array<{ name: string }> } };
-      const toolNames = listRes.result.tools.map((t) => t.name);
-      expect(toolNames).toContain("schedule_reminder");
-      expect(toolNames).toContain("list_reminders");
-      expect(toolNames).toContain("cancel_reminder");
+      const leaderToolNames = listLeaderRes.result.tools.map((t) => t.name);
+      expect(leaderToolNames).toContain("schedule_reminder");
+      expect(leaderToolNames).toContain("list_reminders");
+      expect(leaderToolNames).toContain("cancel_reminder");
+
+      const listWorkerRes = (await mcpPost(manager, worker.id, {
+        jsonrpc: "2.0",
+        id: 2,
+        method: "tools/list",
+      })) as { result: { tools: Array<{ name: string }> } };
+      const workerToolNames = listWorkerRes.result.tools.map((t) => t.name);
+      expect(workerToolNames).not.toContain("schedule_reminder");
+      expect(workerToolNames).not.toContain("list_reminders");
+      expect(workerToolNames).not.toContain("cancel_reminder");
 
       const makeCtx = (botId: string) => ({
         botId,
@@ -470,8 +480,10 @@ describe("BotRuntimeManager integration — notify_user zero-token, wake_bot wor
       expect(l3CancelWs?.isError).toBeUndefined();
       expect(manager.timers.getTimer(wsTimerId)?.status).toBe("cancelled");
 
-      // Verify listToolsForBot includes hub-schedule for all tiers
+      // Verify listToolsForBot includes hub-schedule for L1 leader and omits it for L2/L3
       expect(listToolsForBot(makeCtx(leader.id)).map((t) => t.name)).toContain("schedule_reminder");
+      expect(listToolsForBot(makeCtx(lead.id)).map((t) => t.name)).not.toContain("schedule_reminder");
+      expect(listToolsForBot(makeCtx(worker.id)).map((t) => t.name)).not.toContain("schedule_reminder");
     } finally {
       await manager.stopAll();
     }

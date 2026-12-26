@@ -50,6 +50,12 @@ export interface BotToolGroup {
   alwaysEnabled?: boolean;
   channelType?: BotChannelType;
   isEnabled?: (ctx: BotToolContext) => boolean;
+  /**
+   * Optional hidden backward-compatible tool names still routed via `callTool`
+   * (omitted from `tools/list` to shrink per-turn prompt schema while preserving
+   * unified `[423 HUB_LOCKED]` guard and legacy call compatibility).
+   */
+  hiddenCompatToolNames?: readonly string[];
   listTools: (ctx: BotToolContext) => BotMcpToolDefinition[];
   callTool: (
     ctx: BotToolContext,
