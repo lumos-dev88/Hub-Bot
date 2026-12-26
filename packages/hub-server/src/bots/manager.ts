@@ -4292,6 +4292,21 @@ export class BotRuntimeManager {
     }
   }
 
+  private emitTableLinkedTaskUpdated(
+    workspaceId: string,
+    tableRef?: TableRowRef | null,
+  ): void {
+    if (!tableRef?.tableId || !tableRef?.rowId) return;
+    this.emitGlobalEvent({
+      type: "table_updated",
+      ts: this.nowFn().toISOString(),
+      workspaceId,
+      tableId: tableRef.tableId,
+      rowId: tableRef.rowId,
+      reason: "row_updated",
+    });
+  }
+
   private tryScheduleTaskAutoRetry(
     task: SwarmTaskRecord,
     reason: TaskInterruptionReason,
@@ -4306,7 +4321,7 @@ export class BotRuntimeManager {
     if (!assignee || !assignee.enabled) return false;
 
     const nextAttempt = currentRetries + 1;
-    this.store.updateSwarmTask(
+    const retryUpdated = this.store.updateSwarmTask(
       task.id,
       {
         autoRetryCount: nextAttempt,
@@ -4315,6 +4330,7 @@ export class BotRuntimeManager {
       },
       task.workspaceId,
     );
+    this.emitTableLinkedTaskUpdated(retryUpdated.workspaceId, retryUpdated.tableRef);
 
     this.logInfo(
       `任务 ${task.id} 命中可重试瞬断 (${reason})，将在 ${this.taskWatchdogConfig.retryDelayMs}ms 后自动续跑 (${nextAttempt}/${this.taskWatchdogConfig.maxAutoRetries})`,
@@ -4387,6 +4403,7 @@ export class BotRuntimeManager {
       },
       task.workspaceId,
     );
+    this.emitTableLinkedTaskUpdated(updatedTask.workspaceId, updatedTask.tableRef);
 
     const autoRetryCount = updatedTask.autoRetryCount ?? 0;
     const alertBody = buildTaskInterruptionAlertBody({
@@ -4665,6 +4682,7 @@ export class BotRuntimeManager {
       initialStatus: hasIncompleteDeps ? "blocked" : "pending",
       guidedDirs,
     });
+    this.emitTableLinkedTaskUpdated(task.workspaceId, task.tableRef);
 
     if (callerBotId !== "human" && input.parentTaskId?.trim()) {
       this.slots.get(callerBotId)?.activeTurn?.delegatedParentTaskIds.add(input.parentTaskId.trim());
@@ -4885,6 +4903,7 @@ export class BotRuntimeManager {
       }
       throw err;
     }
+    this.emitTableLinkedTaskUpdated(task.workspaceId, task.tableRef);
 
     if (callerBotId !== "human" && input.parentTaskId?.trim()) {
       this.slots.get(callerBotId)?.activeTurn?.delegatedParentTaskIds.add(input.parentTaskId.trim());
@@ -4992,7 +5011,7 @@ export class BotRuntimeManager {
       acceptedHeadCommit: opts?.acceptedHeadCommit,
     });
 
-    this.store.updateSwarmTask(
+    const cleanedTask = this.store.updateSwarmTask(
       task.id,
       {
         worktree: {
@@ -5003,6 +5022,7 @@ export class BotRuntimeManager {
       },
       task.workspaceId,
     );
+    this.emitTableLinkedTaskUpdated(cleanedTask.workspaceId, cleanedTask.tableRef);
 
     return {
       cleaned: true,
@@ -5036,6 +5056,7 @@ export class BotRuntimeManager {
         },
         task.workspaceId,
       );
+      this.emitTableLinkedTaskUpdated(lastUpdated.workspaceId, lastUpdated.tableRef);
       this.logInfo(`任务已完工且隔离工作树目录已移除，已自动对账标为 cleaned`, {
         module: "git-worktree",
         taskId: task.id,
@@ -5068,7 +5089,7 @@ export class BotRuntimeManager {
 
     for (const task of matching) {
       const wt = task.worktree!;
-      this.store.updateSwarmTask(
+      const mergedTask = this.store.updateSwarmTask(
         task.id,
         {
           worktree: {
@@ -5079,6 +5100,7 @@ export class BotRuntimeManager {
         },
         task.workspaceId,
       );
+      this.emitTableLinkedTaskUpdated(mergedTask.workspaceId, mergedTask.tableRef);
 
       try {
         await this.cleanupTaskWorktree(task.id, {
@@ -5158,7 +5180,7 @@ export class BotRuntimeManager {
     });
 
     if (result.pushed && result.commitHash) {
-      this.store.updateSwarmTask(
+      const pushedTask = this.store.updateSwarmTask(
         task.id,
         {
           worktree: {
@@ -5169,6 +5191,7 @@ export class BotRuntimeManager {
         },
         task.workspaceId,
       );
+      this.emitTableLinkedTaskUpdated(pushedTask.workspaceId, pushedTask.tableRef);
     }
 
     return result;
@@ -5240,11 +5263,16 @@ export class BotRuntimeManager {
     let updated = this.store.updateSwarmTask(taskId, patch, effectiveWorkspaceId);
 
     // Self-heal stale active worktree metadata when a completed task's directory was already removed via CLI.
+    let emittedByReconcile = false;
     if (updated.status === "completed" && updated.worktree?.status === "active") {
       const reconciled = this.reconcileCompletedMissingWorktrees(updated.workspaceId, updated.id);
       if (reconciled) {
         updated = reconciled;
+        emittedByReconcile = true;
       }
+    }
+    if (!emittedByReconcile) {
+      this.emitTableLinkedTaskUpdated(updated.workspaceId, updated.tableRef);
     }
 
     // P1 DAG auto-unlock: when a task becomes completed, scan blocked downstream tasks in the same workspace.
@@ -5265,6 +5293,7 @@ export class BotRuntimeManager {
           updated.workspaceId,
         );
         statusById.set(unlocked.id, "pending");
+        this.emitTableLinkedTaskUpdated(unlocked.workspaceId, unlocked.tableRef);
 
         if (!this.shuttingDown && !this.isHubLockedFn()) {
           try {

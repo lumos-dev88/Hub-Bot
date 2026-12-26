@@ -232,6 +232,7 @@ export async function handleProjectTableRoutes(
               blackboardRefs: body.blackboardRefs,
               externalRef: body.externalRef,
               notifyReview: body.notifyReview,
+              reviewComment: body.reviewComment,
             },
             "human",
           );

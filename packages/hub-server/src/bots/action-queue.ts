@@ -609,26 +609,138 @@ export class ActionQueueStore {
   }
 
   /**
+   * Finds the first active (non-archived) Action Queue item linked to a specific
+   * `(workspaceId, tableId, rowId)` and `category`.
+   */
+  findActiveActionByTableRef(
+    workspaceId: string,
+    tableId: string,
+    rowId: string,
+    category: ActionItemCategory = "review",
+  ): ActionItemRecord | null {
+    const wsId = this.resolveWorkspaceId(workspaceId);
+    const cleanTableId = tableId.trim();
+    const cleanRowId = rowId.trim();
+    if (!cleanTableId || !cleanRowId) return null;
+    const items = this.loadWorkspaceItems(wsId);
+    return (
+      items.find(
+        (cur) =>
+          cur.status !== "archived" &&
+          cur.category === category &&
+          cur.tableRef?.tableId === cleanTableId &&
+          cur.tableRef?.rowId === cleanRowId,
+      ) ?? null
+    );
+  }
+
+  /**
+   * Idempotently pushes or updates a `review` Action Queue card linked to a specific
+   * `(workspaceId, tableId, rowId)`. If an active (non-archived) review card already exists
+   * for the row, updates its `subject`/`body`/`updatedAt` in place instead of creating a duplicate.
+   */
+  upsertReviewActionByTableRef(input: PushActionItemInput): ActionItemRecord {
+    const tableRef = input.tableRef;
+    if (!tableRef?.tableId?.trim() || !tableRef?.rowId?.trim()) {
+      return this.pushAction(input);
+    }
+    if (this.isLockedFn()) {
+      throw AppError.locked("Hub 当前处于紧急锁定状态，禁止推送待我处理事项");
+    }
+
+    const wsId = this.resolveWorkspaceId(input.workspaceId);
+    const cleanTableId = tableRef.tableId.trim();
+    const cleanRowId = tableRef.rowId.trim();
+    const items = this.loadWorkspaceItems(wsId);
+    const idx = items.findIndex(
+      (cur) =>
+        cur.status !== "archived" &&
+        cur.category === "review" &&
+        cur.tableRef?.tableId === cleanTableId &&
+        cur.tableRef?.rowId === cleanRowId,
+    );
+
+    if (idx === -1) {
+      return this.pushAction(input);
+    }
+
+    const subject = (input.subject ?? "").trim();
+    if (!subject) {
+      throw AppError.badRequest("标题 subject 不能为空", "VALIDATION_ERROR", {
+        field: "subject",
+      });
+    }
+    const body = (input.body ?? "").trim();
+    if (!body) {
+      throw AppError.badRequest("正文 body 不能为空", "VALIDATION_ERROR", {
+        field: "body",
+      });
+    }
+
+    const cur = items[idx]!;
+    const nowIso = this.nowFn().toISOString();
+    const quickReplies = Array.isArray(input.quickReplies)
+      ? input.quickReplies
+          .filter((q): q is string => typeof q === "string" && q.trim().length > 0)
+          .map((q) => q.trim())
+          .slice(0, MAX_QUICK_REPLIES)
+      : cur.quickReplies;
+
+    const next: ActionItemRecord = {
+      ...cur,
+      fromBotId: (input.fromBotId ?? cur.fromBotId).trim() || cur.fromBotId,
+      fromBotName: (input.fromBotName ?? cur.fromBotName).trim() || cur.fromBotName,
+      fromTier: input.fromTier ?? cur.fromTier,
+      subject,
+      body,
+      tableRef: {
+        tableId: cleanTableId,
+        rowId: cleanRowId,
+        code: tableRef.code.trim(),
+      },
+      ...(quickReplies && quickReplies.length > 0 ? { quickReplies } : {}),
+      updatedAt: nowIso,
+    };
+
+    items[idx] = next;
+    this.saveWorkspaceItems(wsId, items);
+    actionsLogger.info("已幂等更新关联项目规划行的待验收事项", {
+      actionId: next.id,
+      workspaceId: wsId,
+      tableId: cleanTableId,
+      rowId: cleanRowId,
+    });
+    this.onEventFn?.({
+      workspaceId: wsId,
+      actionId: next.id,
+      reason: "updated",
+    });
+    return next;
+  }
+
+  /**
    * Automatically archives active (non-archived) Action Queue items linked to a specific
-   * project table row (`tableRef`). Used when the human owner accepts or rejects a row
-   * directly inside the Project Tables modal so inbox badges stay in sync without stale items.
+   * project table (`rowId` omitted) or table row (`tableRef`).
    */
   archiveActionsByTableRef(
     workspaceId: string,
     tableId: string,
-    rowId: string,
+    rowId?: string,
     opts?: {
-      categories?: ActionItemCategory[];
+      categories?: ActionItemCategory[] | "all";
       note?: string;
       excludeActionId?: string;
     },
   ): string[] {
     const wsId = this.resolveWorkspaceId(workspaceId);
     const cleanTableId = tableId.trim();
-    const cleanRowId = rowId.trim();
-    if (!cleanTableId || !cleanRowId) return [];
+    const cleanRowId = rowId?.trim() || "";
+    if (!cleanTableId) return [];
 
-    const allowedCategories = new Set<ActionItemCategory>(opts?.categories ?? ["review"]);
+    const matchAllCategories = opts?.categories === "all";
+    const allowedCategories = matchAllCategories
+      ? null
+      : new Set<ActionItemCategory>(Array.isArray(opts?.categories) ? opts.categories : ["review"]);
     const items = this.loadWorkspaceItems(wsId);
     const nowIso = this.nowFn().toISOString();
     const note = opts?.note?.trim();
@@ -638,8 +750,9 @@ export class ActionQueueStore {
       const cur = items[i]!;
       if (cur.status === "archived") continue;
       if (opts?.excludeActionId && cur.id === opts.excludeActionId) continue;
-      if (!allowedCategories.has(cur.category)) continue;
-      if (cur.tableRef?.tableId !== cleanTableId || cur.tableRef?.rowId !== cleanRowId) continue;
+      if (allowedCategories && !allowedCategories.has(cur.category)) continue;
+      if (cur.tableRef?.tableId !== cleanTableId) continue;
+      if (cleanRowId && cur.tableRef?.rowId !== cleanRowId) continue;
 
       const next: ActionItemRecord = {
         ...cur,
@@ -669,11 +782,11 @@ export class ActionQueueStore {
 
     this.saveWorkspaceItems(wsId, items);
     for (const actionId of archivedIds) {
-      actionsLogger.info("已按项目规划行自动归档关联待处理事项", {
+      actionsLogger.info("已按项目规划关联自动归档待处理事项", {
         actionId,
         workspaceId: wsId,
         tableId: cleanTableId,
-        rowId: cleanRowId,
+        ...(cleanRowId ? { rowId: cleanRowId } : {}),
       });
       this.onEventFn?.({
         workspaceId: wsId,

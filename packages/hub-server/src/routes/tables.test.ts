@@ -197,4 +197,117 @@ describe("HUB-43 REST /api/workspaces/:wsId/tables department ownership & backfi
       manager.upsertProjectTableRow(ws.id, "roadmap", { title: "公共表L3不可写" }, workerA.id),
     ).toThrow(/项目公共表/);
   });
+
+  test("HUB-49 (L2/L5/L6) — POST row forwards reviewComment, PUT rejects deleting in-use statusOption with 400, DELETE cascades actions & task tableRef", async () => {
+    const hubDir = makeTempDir("hub49-routes-tables-");
+    const store = new BotStore(hubDir);
+    const ws = store.createWorkspace({ name: "HUB-49 REST 测试空间" });
+    const leader = store.createBot({
+      workspaceId: ws.id,
+      name: "项目架构师",
+      tier: "leader",
+      framework: "codex",
+    });
+    const worker = store.createBot({
+      workspaceId: ws.id,
+      name: "研发工程师",
+      tier: "worker",
+      reportsTo: leader.id,
+      framework: "codex",
+    });
+
+    const manager = new BotRuntimeManager({ store });
+    activeManagers.push(manager);
+
+    manager.defineProjectTableSchema(
+      ws.id,
+      {
+        id: "sprint",
+        name: "迭代规划",
+        codePrefix: "SP",
+        statusOptions: [
+          { id: "todo", label: "待排期", semantic: "todo" },
+          { id: "review", label: "待验收", semantic: "review" },
+          { id: "done", label: "已完成", semantic: "done" },
+        ],
+      },
+      leader.id,
+    );
+
+    // L6: POST /rows forwards reviewComment identically to PATCH
+    const postRes = await handleProjectTableRoutes(
+      new Request(`http://127.0.0.1:9900/api/workspaces/${ws.id}/tables/sprint/rows`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          title: "新建即带首条审阅备注",
+          statusId: "review",
+          notifyReview: true,
+          reviewComment: "首轮建行附带的验收说明",
+        }),
+      }),
+      `/workspaces/${ws.id}/tables/sprint/rows`,
+      manager,
+      "req-post-review-comment",
+    );
+    expect(postRes?.status).toBe(201);
+    const postJson = (await postRes!.json()) as {
+      data: {
+        row: { id: string; code: string; comments: Array<{ text: string }> };
+        comment?: { text: string };
+        actionItem?: { id: string };
+      };
+    };
+    expect(postJson.data.comment?.text).toBe("首轮建行附带的验收说明");
+    expect(postJson.data.row.comments).toHaveLength(1);
+    expect(postJson.data.row.comments[0]?.text).toBe("首轮建行附带的验收说明");
+    expect(postJson.data.actionItem?.id).toBeTruthy();
+
+    const rowId = postJson.data.row.id;
+    const actionId = postJson.data.actionItem!.id;
+    const linkedTask = manager.createTeamTask(leader.id, {
+      title: "关联SP-1任务",
+      assignee: worker.id,
+      tableRef: { tableId: "sprint", rowId, code: postJson.data.row.code },
+      notifyAssignee: false,
+    }).task;
+
+    // L5 via HTTP PUT: deleting referenced statusId 'review' -> 400 VALIDATION_ERROR
+    const badPutRes = await handleProjectTableRoutes(
+      new Request(`http://127.0.0.1:9900/api/workspaces/${ws.id}/tables/sprint`, {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          name: "迭代规划",
+          statusOptions: [
+            { id: "todo", label: "待排期", semantic: "todo" },
+            { id: "done", label: "已完成", semantic: "done" },
+          ],
+        }),
+      }),
+      `/workspaces/${ws.id}/tables/sprint`,
+      manager,
+      "req-put-bad-status",
+    );
+    expect(badPutRes?.status).toBe(400);
+    const badPutJson = (await badPutRes!.json()) as {
+      ok: false;
+      error: { code: string; message: string };
+    };
+    expect(badPutJson.error.code).toBe("VALIDATION_ERROR");
+    expect(badPutJson.error.message).toContain("待验收");
+
+    // L2 via HTTP DELETE row: cascades archive of actionId & clears linkedTask.tableRef
+    const delRowRes = await handleProjectTableRoutes(
+      new Request(`http://127.0.0.1:9900/api/workspaces/${ws.id}/tables/sprint/rows/${rowId}`, {
+        method: "DELETE",
+      }),
+      `/workspaces/${ws.id}/tables/sprint/rows/${rowId}`,
+      manager,
+      "req-del-row",
+    );
+    expect(delRowRes?.status).toBe(200);
+    expect(manager.actions.getAction(actionId, ws.id, true).status).toBe("archived");
+    expect(store.getSwarmTask(linkedTask.id)?.tableRef).toBeUndefined();
+  });
 });

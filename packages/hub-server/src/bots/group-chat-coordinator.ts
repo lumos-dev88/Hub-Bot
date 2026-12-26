@@ -172,7 +172,7 @@ export class GroupChatCoordinator {
       .sort((a, b) => {
         const enabledDiff = Number(b.enabled) - Number(a.enabled);
         if (enabledDiff !== 0) return enabledDiff;
-        return a.createdAt.localeCompare(b.createdAt);
+        return a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id);
       });
 
     for (const leader of leaders) {
