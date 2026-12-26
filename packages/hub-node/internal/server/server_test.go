@@ -692,3 +692,64 @@ func TestLocalMCPProxyAuthOfflineAndEndToEndTunnel(t *testing.T) {
 		t.Fatalf("expected 204 on online DELETE, got %d", respDel.StatusCode)
 	}
 }
+
+func TestNodeDiagnosticsEndpointAndZeroSecretLeak(t *testing.T) {
+	const (
+		apiToken  = "diag-super-secret-api-token-777"
+		nodeToken = "hn_diag_secret_token_do_not_leak_999"
+	)
+	ts, mgr := newTestServer(t, apiToken, "")
+	localSecret := mgr.LocalMCPSecret()
+
+	// Configure uplink with secret token (remains disconnected in unit test, exercising sanitization too)
+	enabled := true
+	hubURL := "ws://127.0.0.1:1/ws/node"
+	if _, err := mgr.UpdateNodeConfig(domain.NodeConfigPatch{
+		HubUplink: &domain.HubUplinkPatch{
+			Enabled:   &enabled,
+			HubURL:    &hubURL,
+			NodeToken: domain.OptionalString{Set: true, Value: nodeToken},
+		},
+	}); err != nil {
+		t.Fatalf("UpdateNodeConfig: %v", err)
+	}
+
+	// Unauthenticated request rejected with 401
+	respUnauth, _ := doJSON(t, http.MethodGet, ts.URL+"/api/node/diagnostics", nil, nil)
+	if respUnauth.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 without apiToken, got %d", respUnauth.StatusCode)
+	}
+
+	// Authenticated request returns 200 ApiEnvelope with 4 checks and zero plaintext secrets
+	hdr := map[string]string{"Authorization": "Bearer " + apiToken}
+	resp, env := doJSON(t, http.MethodGet, ts.URL+"/api/node/diagnostics", nil, hdr)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on GET /api/node/diagnostics, got %d %+v", resp.StatusCode, env)
+	}
+	if okVal, _ := env["ok"].(bool); !okVal {
+		t.Fatalf("expected ok=true envelope, got %+v", env)
+	}
+	data, ok := env["data"].(map[string]any)
+	if !ok {
+		t.Fatalf("expected data object, got %+v", env)
+	}
+	checks, ok := data["checks"].([]any)
+	if !ok || len(checks) != 4 {
+		t.Fatalf("expected 4 doctor checks, got %+v", data["checks"])
+	}
+	wantIDs := []string{"uplink", "mcp_tunnel", "git_engine", "acp_frameworks"}
+	for i, wantID := range wantIDs {
+		item := checks[i].(map[string]any)
+		if item["id"] != wantID {
+			t.Fatalf("check[%d].id = %v, want %q", i, item["id"], wantID)
+		}
+	}
+
+	raw, _ := json.Marshal(env)
+	body := string(raw)
+	for _, secret := range []string{apiToken, nodeToken, localSecret} {
+		if strings.Contains(body, secret) {
+			t.Fatalf("GET /api/node/diagnostics leaked secret %q in response:\n%s", secret, body)
+		}
+	}
+}

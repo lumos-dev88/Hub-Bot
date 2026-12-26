@@ -36,6 +36,7 @@ func New(opts Options) *Server {
 	// Health & Node info/config
 	mux.HandleFunc("GET /health", s.handleHealth)
 	mux.HandleFunc("GET /api/node/info", s.handleNodeInfo)
+	mux.HandleFunc("GET /api/node/diagnostics", s.handleNodeDiagnostics)
 	mux.HandleFunc("PUT /api/node/config", s.handleUpdateNodeConfig)
 	mux.HandleFunc("POST /api/node/uplink/reconnect", s.handleUplinkReconnect)
 
@@ -94,6 +95,10 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleNodeInfo(w http.ResponseWriter, r *http.Request) {
 	writeOK(w, r, http.StatusOK, s.manager.NodeInfo())
+}
+
+func (s *Server) handleNodeDiagnostics(w http.ResponseWriter, r *http.Request) {
+	writeOK(w, r, http.StatusOK, s.manager.Diagnostics(s.apiToken))
 }
 
 func (s *Server) handleUpdateNodeConfig(w http.ResponseWriter, r *http.Request) {

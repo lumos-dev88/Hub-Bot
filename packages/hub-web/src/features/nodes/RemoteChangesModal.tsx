@@ -50,6 +50,7 @@ import {
   apiMergeInternalGitBranch,
   extractMergeConflictFiles,
   normalizeBranchFileStatus,
+  shouldShowDirtyBehindBranchHint,
   type ChangedFileEntry,
   type ChangedFileStatus,
   type EdgeNodeView,
@@ -932,6 +933,35 @@ function RemoteChangesModalBody({
 
           {activeTab === "workspace" ? (
             <>
+              {/* HUB-35: Dirty working tree + behind main gentle branch guidance */}
+              {shouldShowDirtyBehindBranchHint(changes) && (
+                <div
+                  role="status"
+                  className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[#F2DFC2] bg-[#FFF8EB] px-6 py-2 text-xs text-[#B64400]"
+                >
+                  <div className="flex min-w-0 items-center gap-2">
+                    <AlertTriangle className="size-3.5 shrink-0" />
+                    <span>
+                      当前工作区存在未提交改动且落后主干{" "}
+                      <span className="num font-semibold">{changes?.behindCount}</span> 个提交 — 同步将自动保护本地文件；建议切换或推送至{" "}
+                      <code className="rounded bg-[#FFF1D6] px-1 py-0.5 font-mono text-[11px]">
+                        {targetBranch}
+                      </code>{" "}
+                      分支继续开发。
+                    </span>
+                  </div>
+                  {repos.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => switchToPrTab(targetBranch)}
+                      className="shrink-0 rounded-full border border-[#E6CDA6] bg-white px-2.5 py-0.5 text-[11px] font-medium text-[#B64400] transition-colors hover:bg-[#FFF2D9]"
+                    >
+                      查看分支审查
+                    </button>
+                  )}
+                </div>
+              )}
+
               {/* Workspace Tab Main Split Body */}
               <div className="flex min-h-0 flex-1 overflow-hidden">
                 <aside className="flex w-[280px] shrink-0 flex-col border-r border-[#EBEBF0] bg-[#F5F5F7]">

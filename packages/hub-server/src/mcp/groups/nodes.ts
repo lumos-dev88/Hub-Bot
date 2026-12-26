@@ -360,6 +360,8 @@ export const HUB_NODES_REVIEW_GROUP: BotToolGroup = {
           dirtySkippedFf?: boolean;
           behindCount?: number;
           aheadCount?: number;
+          suggestedBranch?: string;
+          dirtyHint?: string;
         }>(
           nodeId,
           "git_sync",
@@ -385,8 +387,31 @@ export const HUB_NODES_REVIEW_GROUP: BotToolGroup = {
         const behindCount = typeof edgeRes?.behindCount === "number" ? edgeRes.behindCount : 0;
         const aheadCount = typeof edgeRes?.aheadCount === "number" ? edgeRes.aheadCount : 0;
 
+        let suggestedCheckoutBranch: string | undefined;
+        let suggestion: string | undefined;
+        if (dirtySkippedFf) {
+          const safeSlug =
+            remoteBotId
+              .trim()
+              .replace(/[^a-zA-Z0-9._-]+/g, "-")
+              .replace(/^-+|-+$/g, "") || "edge";
+          const rawCandidate =
+            typeof edgeRes?.suggestedBranch === "string" && edgeRes.suggestedBranch.trim()
+              ? edgeRes.suggestedBranch.trim()
+              : `bot/${safeSlug}-wip`;
+          try {
+            suggestedCheckoutBranch = normalizeEdgePushBranch(rawCandidate, remoteBotId);
+          } catch {
+            suggestedCheckoutBranch = `bot/${safeSlug}-wip`;
+          }
+          suggestion =
+            typeof edgeRes?.dirtyHint === "string" && edgeRes.dirtyHint.trim()
+              ? edgeRes.dirtyHint.trim()
+              : `工作区存在未提交改动，已自动保护本地文件并跳过 fast-forward。建议调用 sync_workspace_repo({ checkoutBranch: "${suggestedCheckoutBranch}" }) 切出隔离 bot/* 分支继续开发，或先提交/暂存后再同步 ${remoteName}/${syncRes.branch}。`;
+        }
+
         const nextStepHint = dirtySkippedFf
-          ? `边缘工作区存在未提交改动，已安全跳过自动快进（保留本地修改）；请提交或暂存后再同步 ${remoteName}/${syncRes.branch}。`
+          ? suggestion!
           : fastForwarded || edgeUpToDate
             ? "边缘工作区已与中心最新提交对齐，可直接开展开发工作。"
             : `已安全拉取远端最新提交至 ${remoteName}/${effectiveBranch}（未强覆本机改动）；如需快进合并请按需执行 git merge --ff-only ${remoteName}/${effectiveBranch}。`;
@@ -405,6 +430,8 @@ export const HUB_NODES_REVIEW_GROUP: BotToolGroup = {
                 dirtySkippedFf,
                 behindCount,
                 aheadCount,
+                ...(suggestedCheckoutBranch ? { suggestedCheckoutBranch } : {}),
+                ...(suggestion ? { suggestion } : {}),
                 ...(edgeRes?.engine ? { engine: edgeRes.engine } : {}),
                 synced: edgeRes?.synced !== false,
                 nextStepHint,

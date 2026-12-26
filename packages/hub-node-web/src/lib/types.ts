@@ -267,4 +267,35 @@ export interface InspectChangesResult {
   truncated?: boolean;
 }
 
+export type NodeDoctorCheckStatus = "ok" | "warn" | "error";
+
+export interface NodeDoctorCheckItem {
+  id: string;
+  label: string;
+  status: NodeDoctorCheckStatus;
+  summary: string;
+  detail?: string;
+  fixable?: boolean;
+  suggestion?: string;
+}
+
+export interface NodeDoctorSummary {
+  status: NodeDoctorCheckStatus;
+  ok: number;
+  warn: number;
+  error: number;
+  fixable: number;
+}
+
+export interface NodeDoctorReport {
+  generatedAt: string;
+  nodeId: string;
+  name: string;
+  version: string;
+  os: string;
+  arch: string;
+  summary: NodeDoctorSummary;
+  checks: NodeDoctorCheckItem[];
+}
+
 export type MainViewId = "bots" | "logs" | "settings";

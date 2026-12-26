@@ -450,6 +450,26 @@ function syncSourceIntoRuntime(sourceDir: string, hubDir: string): void {
       break;
     }
   }
+
+  // Persist short Git commit hash for staged runtime (since `.git` is excluded from sync)
+  try {
+    const rev = Bun.spawnSync(["git", "-C", sourceDir, "rev-parse", "--short=7", "HEAD"], {
+      stdout: "pipe",
+      stderr: "pipe",
+      env: { ...process.env, GIT_TERMINAL_PROMPT: "0" },
+    });
+    if (rev.exitCode === 0) {
+      const hash = rev.stdout.toString("utf-8").trim();
+      if (/^[0-9a-f]{7,40}$/i.test(hash)) {
+        const pkgRoot = path.resolve(targets.serverDir, "../..");
+        if (fs.existsSync(pkgRoot)) {
+          fs.writeFileSync(path.join(pkgRoot, ".hub-git-version"), `${hash}\n`, "utf-8");
+        }
+      }
+    }
+  } catch {
+    // non-fatal when sourceDir has no git repo
+  }
 }
 
 async function waitForPidExit(pid: number, timeoutMs: number): Promise<boolean> {

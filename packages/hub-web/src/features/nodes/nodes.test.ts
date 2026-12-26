@@ -38,9 +38,14 @@ import {
   apiStopRemoteBot,
   apiSyncRemoteBotGit,
   apiUpdateRemoteBot,
+  buildEdgeNodeUpgradeGuide,
   buildHubNodeWsUrl,
   extractMergeConflictFiles,
+  fetchEdgeNodes,
+  fetchHubDoctor,
   normalizeBranchFileStatus,
+  runHubDoctorFix,
+  shouldShowDirtyBehindBranchHint,
   type EdgeNodeView,
   type NodeBotView,
 } from "./api";
@@ -1132,5 +1137,160 @@ describe("HUB-25 — Edge Nodes REST API, single-WS subscribeNodeBot multiplexin
     expect(deleted.deleted).toBe(true);
     expect(deleted.branch).toBe("bot/old");
     expect(calls.some((c) => c.method === "DELETE" && c.url.includes("name=bot%2Fold"))).toBe(true);
+  });
+
+  test("9) HUB-35: expectedEdgeVersion & versionOutdated sync, GET /api/doctor & POST /api/doctor/fix, upgrade guide & dirty+behind branch hint", async () => {
+    const outdatedNode: EdgeNodeView = {
+      id: "pair-win",
+      pairingId: "pair-win",
+      nodeId: "node-win",
+      label: "DESKTOP-WIN",
+      name: "DESKTOP-WIN",
+      os: "windows",
+      arch: "amd64",
+      version: "6d877c9",
+      versionOutdated: true,
+      online: true,
+      tokenPreview: "hn_test…9999",
+      bots: [],
+      detectedFrameworks: [],
+      createdAt: "2026-12-26T00:00:00.000Z",
+    };
+
+    const sampleReport = {
+      generatedAt: "2026-12-26T10:45:00.000Z",
+      hubDir: "/tmp/hub-bot",
+      version: "0.2.0",
+      expectedEdgeVersion: "fca0d85",
+      summary: { status: "warn" as const, ok: 6, warn: 2, error: 0, fixable: 1 },
+      checks: [
+        { id: "hub_dir_layout", label: "目录布局", status: "ok" as const, summary: "正常" },
+        {
+          id: "secret_permissions",
+          label: "敏感文件权限",
+          status: "warn" as const,
+          summary: "api-token 权限非 0600",
+          fixable: true,
+          suggestion: "执行一键安全修复",
+        },
+        { id: "temp_files", label: "孤儿临时文件", status: "ok" as const, summary: "无残留" },
+        { id: "state_files_json", label: "状态文件 JSON", status: "ok" as const, summary: "有效" },
+        { id: "runtime_package_sync", label: "运行态同步", status: "ok" as const, summary: "完整" },
+        {
+          id: "edge_nodes_health",
+          label: "边缘节点健康",
+          status: "warn" as const,
+          summary: "1 台节点版本落后",
+        },
+        { id: "mcp_gateway_health", label: "MCP 网关", status: "ok" as const, summary: "就绪" },
+        { id: "hub_lock_status", label: "紧急锁定状态", status: "ok" as const, summary: "未锁定" },
+      ],
+    };
+
+    let fixLocked = false;
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      const method = (init?.method ?? "GET").toUpperCase();
+
+      if (url === "/api/nodes" && method === "GET") {
+        return envelopeOk({
+          nodes: [outdatedNode],
+          expectedEdgeVersion: "fca0d85",
+        });
+      }
+      if (url === "/api/doctor" && method === "GET") {
+        return envelopeOk(sampleReport);
+      }
+      if (url === "/api/doctor/fix" && method === "POST") {
+        if (fixLocked) {
+          return envelopeErr("HUB_LOCKED", "Hub 已紧急锁定", 423);
+        }
+        return envelopeOk({
+          fixed: [{ id: "secret_permissions", action: "chmod 0600 api-token" }],
+          report: {
+            generatedAt: "2026-12-26T10:46:00.000Z",
+            summary: { status: "warn", ok: 7, warn: 1, error: 0, fixable: 0 },
+            checks: sampleReport.checks.map((c) =>
+              c.id === "secret_permissions"
+                ? { ...c, status: "ok", summary: "权限已修正为 0600", fixable: false }
+                : c,
+            ),
+          },
+        });
+      }
+      return envelopeErr("NOT_FOUND", `unexpected ${method} ${url}`, 404);
+    }) as typeof fetch;
+
+    // 1. fetchEdgeNodes & useNodesStore persist expectedEdgeVersion and versionOutdated
+    const listRes = await fetchEdgeNodes();
+    expect(listRes.expectedEdgeVersion).toBe("fca0d85");
+    expect(listRes.nodes[0]?.versionOutdated).toBe(true);
+
+    await useNodesStore.getState().refreshNodes();
+    expect(useNodesStore.getState().expectedEdgeVersion).toBe("fca0d85");
+    expect(useNodesStore.getState().nodes[0]?.versionOutdated).toBe(true);
+
+    // 2. fetchHubDoctor & runHubDoctorFix (+ 423 HUB_LOCKED error propagation)
+    const doctor = await fetchHubDoctor();
+    expect(doctor.checks).toHaveLength(8);
+    expect(doctor.summary.fixable).toBe(1);
+    expect(doctor.expectedEdgeVersion).toBe("fca0d85");
+
+    const fixRes = await runHubDoctorFix();
+    expect(fixRes.fixed).toHaveLength(1);
+    expect(fixRes.report.summary.fixable).toBe(0);
+
+    fixLocked = true;
+    let lockedCode = "";
+    try {
+      await runHubDoctorFix();
+    } catch (err) {
+      lockedCode = err instanceof HubApiClientError ? err.code : "";
+    }
+    expect(lockedCode).toBe("HUB_LOCKED");
+
+    // 3. buildEdgeNodeUpgradeGuide generates Windows & POSIX commands cleanly
+    const winGuide = buildEdgeNodeUpgradeGuide(outdatedNode, "fca0d85");
+    expect(winGuide.binaryName).toBe("hub-node-windows-amd64.exe");
+    expect(winGuide.versionDelta).toBe("6d877c9 → fca0d85");
+    expect(winGuide.command).toContain("Get-FileHash");
+
+    const macGuide = buildEdgeNodeUpgradeGuide(
+      { name: "Mac-Mini", os: "darwin", arch: "arm64", version: "0.1.0-dev" },
+      "fca0d85",
+    );
+    expect(macGuide.binaryName).toBe("hub-node-darwin-arm64");
+    expect(macGuide.command).toContain("shasum -a 256");
+
+    // 4. shouldShowDirtyBehindBranchHint strictly requires git + behindCount > 0 + files.length > 0
+    expect(
+      shouldShowDirtyBehindBranchHint({
+        mode: "git",
+        behindCount: 2,
+        files: [{ path: "src/a.ts", status: "modified" }],
+      }),
+    ).toBe(true);
+    expect(
+      shouldShowDirtyBehindBranchHint({
+        mode: "git",
+        behindCount: 0,
+        files: [{ path: "src/a.ts", status: "modified" }],
+      }),
+    ).toBe(false);
+    expect(
+      shouldShowDirtyBehindBranchHint({
+        mode: "git",
+        behindCount: 3,
+        files: [],
+      }),
+    ).toBe(false);
+    expect(
+      shouldShowDirtyBehindBranchHint({
+        mode: "snapshot",
+        behindCount: 3,
+        files: [{ path: "src/a.ts", status: "modified" }],
+      }),
+    ).toBe(false);
+    expect(shouldShowDirtyBehindBranchHint(null)).toBe(false);
   });
 });

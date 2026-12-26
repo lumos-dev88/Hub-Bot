@@ -156,6 +156,7 @@ export interface EdgeNodeView {
   os?: string;
   arch?: string;
   version?: string;
+  versionOutdated?: boolean;
   tokenPreview: string;
   bots: NodeBotView[];
   detectedFrameworks: DetectedFramework[];

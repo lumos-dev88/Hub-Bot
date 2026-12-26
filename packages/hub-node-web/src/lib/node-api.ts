@@ -7,6 +7,10 @@ import type {
   InspectChangesResult,
   NodeBotView,
   NodeChatMessage,
+  NodeDoctorCheckItem,
+  NodeDoctorCheckStatus,
+  NodeDoctorReport,
+  NodeDoctorSummary,
   NodeHealth,
   NodeInfo,
   NodeLogEntry,
@@ -15,6 +19,13 @@ import type {
   UpdateNodeBotPayload,
   UpdateNodeConfigPayload,
 } from "./types";
+
+export type {
+  NodeDoctorCheckItem,
+  NodeDoctorCheckStatus,
+  NodeDoctorReport,
+  NodeDoctorSummary,
+};
 
 export const NODE_AUTH_EVENT = "hub-node-auth-state";
 
@@ -296,6 +307,40 @@ export function reconnectHubUplink(): Promise<ReconnectUplinkResult> {
   return requestJson<ReconnectUplinkResult>(nodeApiUrl("/node/uplink/reconnect"), {
     method: "POST",
   });
+}
+
+export interface FetchNodeDiagnosticsOptions {
+  signal?: AbortSignal;
+}
+
+export async function fetchNodeDiagnostics(
+  options: FetchNodeDiagnosticsOptions = {},
+): Promise<NodeDoctorReport> {
+  const data = await requestJson<NodeDoctorReport>(nodeApiUrl("/node/diagnostics"), {
+    ...(options.signal ? { signal: options.signal } : {}),
+  });
+  const checks = Array.isArray(data.checks) ? data.checks : [];
+  const okCount = checks.filter((c) => c.status === "ok").length;
+  const warnCount = checks.filter((c) => c.status === "warn").length;
+  const errorCount = checks.filter((c) => c.status === "error").length;
+  const fixableCount = checks.filter((c) => Boolean(c.fixable)).length;
+  const derivedStatus: NodeDoctorCheckStatus =
+    errorCount > 0 ? "error" : warnCount > 0 ? "warn" : "ok";
+
+  return {
+    ...data,
+    checks,
+    summary: {
+      status: data.summary?.status ?? derivedStatus,
+      ok: typeof data.summary?.ok === "number" ? data.summary.ok : okCount,
+      warn: typeof data.summary?.warn === "number" ? data.summary.warn : warnCount,
+      error: typeof data.summary?.error === "number" ? data.summary.error : errorCount,
+      fixable:
+        typeof data.summary?.fixable === "number"
+          ? data.summary.fixable
+          : fixableCount,
+    },
+  };
 }
 
 // ── Local Multi-Bot CRUD & Runtime Control ─────────────────────────────────

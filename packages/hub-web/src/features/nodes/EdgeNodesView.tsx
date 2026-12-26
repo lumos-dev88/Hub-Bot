@@ -11,6 +11,9 @@
 import { Suspense, lazy, useEffect, useMemo, useState, type FormEvent } from "react";
 import { Dialog as DialogPrimitive } from "radix-ui";
 import {
+  AlertTriangle,
+  Check,
+  Copy,
   Cpu,
   FileDiff,
   FileText,
@@ -23,6 +26,7 @@ import {
   RefreshCw,
   RotateCw,
   Server,
+  ShieldCheck,
   Square,
   Trash2,
   Unlink,
@@ -46,14 +50,15 @@ import {
 import type { ServerBotView } from "@/features/bots/api";
 import { useBotsStore } from "@/features/bots/useBotsStore";
 import { useDesktopStore } from "@/features/desktop/useDesktopStore";
-import type {
-  AdoptRemoteBotInput,
-  CreateRemoteBotInput,
-  EdgeNodeAdoptedBinding,
-  EdgeNodeView,
-  NodeBotView,
-  NodeLogLevel,
-  UpdateRemoteBotInput,
+import {
+  buildEdgeNodeUpgradeGuide,
+  type AdoptRemoteBotInput,
+  type CreateRemoteBotInput,
+  type EdgeNodeAdoptedBinding,
+  type EdgeNodeView,
+  type NodeBotView,
+  type NodeLogLevel,
+  type UpdateRemoteBotInput,
 } from "./api";
 import { PairNodeModal } from "./PairNodeModal";
 import { RemoteBotChatPanel } from "./RemoteBotChatPanel";
@@ -62,6 +67,9 @@ import { useNodesStore } from "./useNodesStore";
 
 const RemoteChangesModal = lazy(() =>
   import("./RemoteChangesModal").then((m) => ({ default: m.RemoteChangesModal })),
+);
+const SystemDoctorModal = lazy(() =>
+  import("./SystemDoctorModal").then((m) => ({ default: m.SystemDoctorModal })),
 );
 
 export interface EdgeNodesViewProps {
@@ -341,6 +349,7 @@ export function EdgeNodesView({
   onOpenEmployeeChat,
 }: EdgeNodesViewProps) {
   const nodes = useNodesStore((s) => s.nodes);
+  const expectedEdgeVersion = useNodesStore((s) => s.expectedEdgeVersion);
   const loadingNodes = useNodesStore((s) => s.loadingNodes);
   const activeRemoteBot = useNodesStore((s) => s.activeRemoteBot);
   const logsByNode = useNodesStore((s) => s.logsByNode);
@@ -368,6 +377,9 @@ export function EdgeNodesView({
   const activeWorkspaceId = useDesktopStore((s) => s.activeWorkspaceId) || "ws-default";
 
   const [pairModalOpen, setPairModalOpen] = useState(false);
+  const [doctorModalOpen, setDoctorModalOpen] = useState(false);
+  const [expandedUpgradeNodeIds, setExpandedUpgradeNodeIds] = useState<string[]>([]);
+  const [copiedUpgradeNodeId, setCopiedUpgradeNodeId] = useState<string | null>(null);
   const [botModalState, setBotModalState] = useState<{
     node: EdgeNodeView;
     editingBot: NodeBotView | null;
@@ -493,6 +505,26 @@ export function EdgeNodesView({
     }
   }
 
+  async function handleCopyUpgradeCommand(nodeId: string, command: string) {
+    try {
+      if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(command);
+        setCopiedUpgradeNodeId(nodeId);
+        window.setTimeout(() => {
+          setCopiedUpgradeNodeId((prev) => (prev === nodeId ? null : prev));
+        }, 1800);
+      }
+    } catch {
+      // Clipboard API unavailable in non-secure contexts; command text remains directly selectable
+    }
+  }
+
+  function toggleUpgradeGuide(nodeId: string) {
+    setExpandedUpgradeNodeIds((prev) =>
+      prev.includes(nodeId) ? prev.filter((id) => id !== nodeId) : [...prev, nodeId],
+    );
+  }
+
   return (
     <div className="flex h-full min-h-0 flex-col bg-[#FFFFFF] text-[#1D1D1F] tracking-normal">
       {/* 48px Apple Translucent Header */}
@@ -508,6 +540,15 @@ export function EdgeNodesView({
         </div>
 
         <div className="flex shrink-0 items-center gap-2">
+          <button
+            type="button"
+            title="执行中心系统 8 项健康体检与安全修复"
+            onClick={() => setDoctorModalOpen(true)}
+            className="inline-flex h-8 items-center gap-1.5 rounded-full bg-[#F5F5F7] px-3 text-xs font-medium text-[#424245] transition-colors hover:bg-[#E8E8ED] hover:text-[#1D1D1F]"
+          >
+            <ShieldCheck className="size-3.5 text-[#0071E3]" />
+            <span>系统体检</span>
+          </button>
           <button
             type="button"
             title="刷新边缘设备列表"
@@ -576,6 +617,12 @@ export function EdgeNodesView({
                 const availableFrameworks = (node.detectedFrameworks ?? []).filter(
                   (f) => f.available && f.id !== "custom",
                 );
+                const isVersionOutdated = node.versionOutdated === true;
+                const upgradeGuide = isVersionOutdated
+                  ? buildEdgeNodeUpgradeGuide(node, expectedEdgeVersion)
+                  : null;
+                const upgradeExpanded =
+                  isVersionOutdated && expandedUpgradeNodeIds.includes(node.id);
 
                 return (
                   <article
@@ -601,6 +648,21 @@ export function EdgeNodesView({
                           >
                             {node.online ? "在线" : "离线"}
                           </span>
+                          {isVersionOutdated && upgradeGuide && (
+                            <button
+                              type="button"
+                              aria-expanded={upgradeExpanded}
+                              title="点击展开边缘程序升级指引"
+                              onClick={() => toggleUpgradeGuide(node.id)}
+                              className="inline-flex items-center gap-1 rounded-full bg-[#FFF4E5] px-2.5 py-0.5 text-[11px] font-medium text-[#B64400] transition-colors hover:bg-[#FDE8CA]"
+                            >
+                              <AlertTriangle className="size-3 shrink-0" />
+                              <span>版本落后</span>
+                              <span className="num font-mono text-[10.5px] opacity-85">
+                                {upgradeGuide.versionDelta}
+                              </span>
+                            </button>
+                          )}
                           {node.gitEngine && (
                             <span
                               title={
@@ -696,6 +758,42 @@ export function EdgeNodesView({
                         </button>
                       </div>
                     </div>
+
+                    {/* Expandable Edge Binary Upgrade Guide (HUB-35) */}
+                    {upgradeExpanded && upgradeGuide && (
+                      <div className="mt-3 rounded-[12px] border border-[#F2DFC2] bg-[#FFFFFF] p-3.5 shadow-[var(--sh-card)]">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="text-xs font-semibold text-[#1D1D1F]">
+                            边缘节点升级指引（{upgradeGuide.binaryName}）
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              void handleCopyUpgradeCommand(node.id, upgradeGuide.command)
+                            }
+                            className="inline-flex h-6 items-center gap-1 rounded-full bg-[#F5F5F7] px-2.5 text-[11px] font-medium text-[#424245] transition-colors hover:bg-[#E8E8ED] hover:text-[#1D1D1F]"
+                          >
+                            {copiedUpgradeNodeId === node.id ? (
+                              <>
+                                <Check className="size-3 text-[#0066CC]" />
+                                <span className="text-[#0066CC]">已复制命令</span>
+                              </>
+                            ) : (
+                              <>
+                                <Copy className="size-3" />
+                                <span>复制建议命令</span>
+                              </>
+                            )}
+                          </button>
+                        </div>
+                        <p className="mt-1 text-[11.5px] leading-relaxed text-[#6E6E73]">
+                          {upgradeGuide.stepsSummary}
+                        </p>
+                        <pre className="mt-2 overflow-x-auto rounded-[10px] bg-[#F5F5F7] p-2.5 font-mono text-[11px] leading-relaxed text-[#1D1D1F]">
+                          {upgradeGuide.command}
+                        </pre>
+                      </div>
+                    )}
 
                     {/* Remote Bots List (White Cards on #F5F5F7 Surface) */}
                     <div className="mt-3.5 space-y-2">
@@ -1241,6 +1339,17 @@ export function EdgeNodesView({
           </DialogPrimitive.Content>
         </DialogPrimitive.Portal>
       </DialogPrimitive.Root>
+      {/* Center System Doctor Modal (Lazy-loaded, HUB-35) */}
+      {doctorModalOpen && (
+        <Suspense fallback={null}>
+          <SystemDoctorModal
+            open={doctorModalOpen}
+            hubLocked={hubLocked}
+            onClose={() => setDoctorModalOpen(false)}
+            onFixed={() => void refreshNodes()}
+          />
+        </Suspense>
+      )}
     </div>
   );
 }

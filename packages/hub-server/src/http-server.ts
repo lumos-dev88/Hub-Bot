@@ -6,6 +6,7 @@ import crypto from "node:crypto";
 import type { Server } from "bun";
 import type { HubServerConfig, WsBotSocketData } from "./bots/types.js";
 import { isLocked, readAuthToken, setLocked, setUnlocked } from "./core/config.js";
+import { runHubDoctor, runHubDoctorFix } from "./core/doctor.js";
 import { apiError, apiErrorFromUnknown, apiOk, resolveRequestId } from "./core/http.js";
 import {
   HttpIdempotencyCache,
@@ -298,10 +299,11 @@ export function startHttpServer(
           return finish(apiError(requestId, 500, "INTERNAL_ERROR", "WebSocket 升级失败"));
         }
 
-        // Health, Status, Diagnostics & Logs
+        // Health, Status, Diagnostics, Doctor (read-only) & Logs
         if (req.method === "GET" && routePath === "/health") return finish(handleHealth(requestId));
         if (req.method === "GET" && routePath === "/status") return finish(handleStatus(requestId, manager));
         if (req.method === "GET" && routePath === "/diagnostics") return finish(handleDiagnostics(requestId, manager));
+        if (req.method === "GET" && routePath === "/doctor") return finish(apiOk(requestId, runHubDoctor(manager)));
         if (req.method === "GET" && routePath === "/logs") return finish(handleLogs(url, requestId));
 
         // Dashboard Auth
@@ -336,6 +338,18 @@ export function startHttpServer(
         if (botMcpRes) return finish(botMcpRes);
 
         const dispatchBusinessRoutes = async (): Promise<Response | null> => {
+          if (req.method === "POST" && routePath === "/doctor/fix") {
+            if (manager.isHubLocked()) {
+              return apiError(
+                requestId,
+                423,
+                "HUB_LOCKED",
+                "Hub 当前处于紧急锁定状态，已暂停自动修复写入操作",
+              );
+            }
+            return apiOk(requestId, runHubDoctorFix(manager));
+          }
+
           const tableRes = await handleProjectTableRoutes(req, routePath, manager, requestId);
           if (tableRes) return tableRes;
 

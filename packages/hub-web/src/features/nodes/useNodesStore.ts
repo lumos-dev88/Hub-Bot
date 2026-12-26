@@ -91,6 +91,7 @@ export const EMPTY_REMOTE_STREAM: RemoteBotStreamState = {
 
 export interface NodesStoreState {
   nodes: EdgeNodeView[];
+  expectedEdgeVersion: string | null;
   loadingNodes: boolean;
   selectedNodeId: string | null;
   activeRemoteBot: RemoteBotTarget | null;
@@ -159,6 +160,7 @@ export interface NodesStore extends NodesStoreState {
 
 const INITIAL_STATE: NodesStoreState = {
   nodes: [],
+  expectedEdgeVersion: null,
   loadingNodes: false,
   selectedNodeId: null,
   activeRemoteBot: null,
@@ -354,6 +356,7 @@ export const useNodesStore = create<NodesStore>((set, get) => ({
       const res = await apiFetchEdgeNodes();
       if (nodesRefreshGen !== gen) return get().nodes;
       const nodes = res.nodes ?? [];
+      const expectedEdgeVersion = res.expectedEdgeVersion ?? null;
       set((state) => {
         const selectedStillExists =
           state.selectedNodeId && nodes.some((n) => n.id === state.selectedNodeId);
@@ -367,6 +370,7 @@ export const useNodesStore = create<NodesStore>((set, get) => ({
           );
         return {
           nodes,
+          expectedEdgeVersion,
           loadingNodes: false,
           selectedNodeId: selectedStillExists ? state.selectedNodeId : (nodes[0]?.id ?? null),
           activeRemoteBot: activeStillValid ? activeTarget : state.activeRemoteBot,

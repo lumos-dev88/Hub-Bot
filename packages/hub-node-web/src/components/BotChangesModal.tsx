@@ -27,6 +27,7 @@ import {
   formatGitEngineLabel,
   parseDiffLines,
 } from "@/lib/diff";
+import { shouldShowDirtyBehindHint } from "@/lib/diagnostics";
 import { formatDateTime } from "@/lib/format";
 import { NodeApiError, fetchBotChanges } from "@/lib/node-api";
 import type { ChangedFileEntry, InspectChangesResult } from "@/lib/types";
@@ -255,6 +256,7 @@ function BotChangesModalBody({ botId }: { botId: string }) {
 
   const isBinary = Boolean(fileResult?.binary || selectedEntry?.binary);
   const isSnapshot = summary?.mode === "snapshot";
+  const showDirtyBehindHint = shouldShowDirtyBehindHint(summary);
 
   return (
     <div className="flex min-h-0 flex-1 flex-col gap-3">
@@ -334,6 +336,24 @@ function BotChangesModalBody({ botId }: { botId: string }) {
           </Button>
         </div>
       </div>
+
+      {showDirtyBehindHint && summary && (
+        <div
+          role="note"
+          className="flex shrink-0 items-center gap-2 rounded-[12px] bg-[#FFF4E5] px-3.5 py-2 text-[12px] leading-[18px] text-[#B64400]"
+        >
+          <GitBranch className="h-3.5 w-3.5 shrink-0" />
+          <span>
+            工作区有未提交改动（落后远端{" "}
+            <strong className="font-semibold num">{summary.behindCount}</strong>{" "}
+            个提交），同步将自动保护本地文件；建议切换{" "}
+            <code className="rounded bg-white/75 px-1 py-0.2 font-mono text-[11.5px] text-[#8A3B00]">
+              bot/*
+            </code>{" "}
+            分支继续开发。
+          </span>
+        </div>
+      )}
 
       {listError && (
         <div

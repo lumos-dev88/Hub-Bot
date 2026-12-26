@@ -18,6 +18,7 @@ import (
 
 	"github.com/lumos-dev88/hub-bot/packages/hub-node/internal/acp"
 	"github.com/lumos-dev88/hub-bot/packages/hub-node/internal/buildinfo"
+	"github.com/lumos-dev88/hub-bot/packages/hub-node/internal/doctor"
 	"github.com/lumos-dev88/hub-bot/packages/hub-node/internal/domain"
 	"github.com/lumos-dev88/hub-bot/packages/hub-node/internal/gitclient"
 	"github.com/lumos-dev88/hub-bot/packages/hub-node/internal/inspect"
@@ -345,6 +346,40 @@ func (m *Manager) NodeInfo() domain.NodeInfo {
 		DetectedFrameworks: m.detectFn(),
 		GitEngine:          &engineInfo,
 	}
+}
+
+// Diagnostics runs the 4 read-only node connectivity/safety checks and returns a strictly sanitized report.
+func (m *Manager) Diagnostics(extraSecrets ...string) domain.NodeDoctorReport {
+	info := m.NodeInfo()
+	auth := m.currentGitAuth()
+	secrets := make([]string, 0, len(extraSecrets)+2)
+	if m.localMcpSecret != "" {
+		secrets = append(secrets, m.localMcpSecret)
+	}
+	if auth.NodeToken != "" {
+		secrets = append(secrets, auth.NodeToken)
+	}
+	secrets = append(secrets, extraSecrets...)
+
+	var engineInfo domain.GitEngineInfo
+	if info.GitEngine != nil {
+		engineInfo = *info.GitEngine
+	}
+
+	return doctor.Run(doctor.Input{
+		NodeID:             info.NodeID,
+		Name:               info.Name,
+		Version:            info.Version,
+		OS:                 info.OS,
+		Arch:               info.Arch,
+		ListenAddr:         info.ListenAddr,
+		LocalMCPSecretSet:  m.localMcpSecret != "",
+		Uplink:             info.HubUplink,
+		GitEngine:          engineInfo,
+		DetectedFrameworks: info.DetectedFrameworks,
+		Bots:               m.ListBots(),
+		KnownSecrets:       secrets,
+	})
 }
 
 func (m *Manager) buildHelloPayload() uplink.HelloPayload {

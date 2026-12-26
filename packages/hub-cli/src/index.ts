@@ -24,8 +24,10 @@
 
 import {
   formatBotsTable,
+  formatDoctorFixOutcome,
   formatHubProbeReport,
   probeHubStatus,
+  runHubDoctorFixCli,
   setHubLockState,
   type FetchLike,
 } from "./doctor.js";
@@ -113,6 +115,7 @@ export interface ParsedCliArgs {
   enable: boolean;
   disable: boolean;
   probe: boolean;
+  fix: boolean;
   dryRun: boolean;
   overwrite: boolean;
   noService: boolean;
@@ -149,6 +152,7 @@ export function parseCliArgs(argv: string[]): ParsedCliArgs {
     enable: false,
     disable: false,
     probe: false,
+    fix: false,
     dryRun: false,
     overwrite: false,
     noService: false,
@@ -193,6 +197,10 @@ export function parseCliArgs(argv: string[]): ParsedCliArgs {
     }
     if (arg === "--probe") {
       result.probe = true;
+      continue;
+    }
+    if (arg === "--fix") {
+      result.fix = true;
       continue;
     }
     if (arg === "--workspace" && argv[i + 1] && !argv[i + 1].startsWith("-")) {
@@ -367,7 +375,7 @@ export function renderHelpText(): string {
 
 核心运维命令:
   status                 探测 Hub 运行状态、锁定状态、数据目录、Bot 及项目汇总
-  doctor                 完整诊断本地环境、文件权限、Hub 连通性及各 Bot 渠道状态
+  doctor [--fix]         完整诊断本地环境、文件权限、中心 8 项体检及 Bot 渠道（--fix 安全修复 0600 与 .tmp 备份）
   bots                   表格打印所有已配置 Bot（ID、名称、框架、活跃项目、运行态、渠道）
   actions [options]      查看 L0「待我处理」Action Queue（--workspace / --category / --status）
   todos [options]        查看本地轻清单（--view my-day|quadrant|all / --scope / --workspace）
@@ -439,6 +447,27 @@ export async function runCli(argv: string[], deps: CliRuntimeDeps = {}): Promise
     case "status":
     case "doctor": {
       const isDoctor = parsed.command === "doctor";
+      if (isDoctor && parsed.fix) {
+        const outcome = await runHubDoctorFixCli({
+          dirOverride: parsed.dir,
+          urlOverride: parsed.url,
+          env,
+          fetchImpl: deps.fetchImpl,
+        });
+        if (parsed.json) {
+          out(JSON.stringify(outcome, null, 2));
+        } else if (!outcome.ok) {
+          errOut(`doctor --fix 失败: ${outcome.error}`);
+        } else {
+          out(formatDoctorFixOutcome(outcome));
+        }
+        if (!outcome.ok) return 1;
+        if (outcome.mode === "online") {
+          return outcome.report.summary.status === "error" ? 1 : 0;
+        }
+        return 0;
+      }
+
       const report = await probeHubStatus({
         dirOverride: parsed.dir,
         urlOverride: parsed.url,

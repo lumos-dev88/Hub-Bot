@@ -403,16 +403,59 @@ type GitSyncRequest struct {
 
 // GitSyncResult is returned by git_sync RPC.
 type GitSyncResult struct {
-	BotID          string `json:"botId"`
-	Engine         string `json:"engine"` // "system" | "builtin"
-	RemoteName     string `json:"remoteName"`
-	Branch         string `json:"branch"`
-	HeadCommit     string `json:"headCommit,omitempty"`
-	Synced         bool   `json:"synced"`
-	FastForwarded  bool   `json:"fastForwarded,omitempty"`
-	DirtySkippedFF bool   `json:"dirtySkippedFf,omitempty"`
-	BehindCount    int    `json:"behindCount,omitempty"`
-	AheadCount     int    `json:"aheadCount,omitempty"`
+	BotID           string `json:"botId"`
+	Engine          string `json:"engine"` // "system" | "builtin"
+	RemoteName      string `json:"remoteName"`
+	Branch          string `json:"branch"`
+	HeadCommit      string `json:"headCommit,omitempty"`
+	Synced          bool   `json:"synced"`
+	FastForwarded   bool   `json:"fastForwarded,omitempty"`
+	DirtySkippedFF  bool   `json:"dirtySkippedFf,omitempty"`
+	SuggestedBranch string `json:"suggestedBranch,omitempty"`
+	DirtyHint       string `json:"dirtyHint,omitempty"`
+	BehindCount     int    `json:"behindCount,omitempty"`
+	AheadCount      int    `json:"aheadCount,omitempty"`
+}
+
+// DoctorCheckStatus represents the health status of a single doctor check.
+type DoctorCheckStatus string
+
+const (
+	DoctorStatusOK    DoctorCheckStatus = "ok"
+	DoctorStatusWarn  DoctorCheckStatus = "warn"
+	DoctorStatusError DoctorCheckStatus = "error"
+)
+
+// DoctorCheckItem is a single sanitized diagnostic check entry shared across center and edge.
+type DoctorCheckItem struct {
+	ID         string            `json:"id"`
+	Label      string            `json:"label"`
+	Status     DoctorCheckStatus `json:"status"`
+	Summary    string            `json:"summary"`
+	Detail     string            `json:"detail,omitempty"`
+	Fixable    bool              `json:"fixable,omitempty"`
+	Suggestion string            `json:"suggestion,omitempty"`
+}
+
+// DoctorSummary aggregates check counts for a DoctorReport.
+type DoctorSummary struct {
+	Status  DoctorCheckStatus `json:"status"`
+	OK      int               `json:"ok"`
+	Warn    int               `json:"warn"`
+	Error   int               `json:"error"`
+	Fixable int               `json:"fixable"`
+}
+
+// NodeDoctorReport is returned by GET /api/node/diagnostics and `hub-node doctor --json`.
+type NodeDoctorReport struct {
+	GeneratedAt string            `json:"generatedAt"`
+	NodeID      string            `json:"nodeId"`
+	Name        string            `json:"name"`
+	Version     string            `json:"version"`
+	OS          string            `json:"os"`
+	Arch        string            `json:"arch"`
+	Summary     DoctorSummary     `json:"summary"`
+	Checks      []DoctorCheckItem `json:"checks"`
 }
 
 // GitPushBranchRequest is the payload of git_push_branch RPC.

@@ -459,6 +459,65 @@ export interface LocalDoctorCheck {
   hint?: string;
 }
 
+export type CliDoctorCheckStatus = "ok" | "warn" | "error";
+
+export interface CliDoctorCheckItem {
+  id: string;
+  label: string;
+  status: CliDoctorCheckStatus;
+  summary: string;
+  detail?: string;
+  fixable?: boolean;
+  suggestion?: string;
+}
+
+export interface CliDoctorReport {
+  generatedAt: string;
+  hubDir?: string;
+  version?: string;
+  expectedEdgeVersion?: string | null;
+  summary: {
+    status: CliDoctorCheckStatus;
+    ok: number;
+    warn: number;
+    error: number;
+    fixable: number;
+  };
+  checks: CliDoctorCheckItem[];
+}
+
+export interface CliDoctorFixAction {
+  id: string;
+  action: string;
+}
+
+export type CliDoctorFixOutcome =
+  | {
+      ok: true;
+      mode: "online";
+      baseUrl: string;
+      hubDir: string;
+      fixed: CliDoctorFixAction[];
+      report: CliDoctorReport;
+      requestId?: string;
+    }
+  | {
+      ok: true;
+      mode: "offline";
+      baseUrl: string;
+      hubDir: string;
+      fixed: CliDoctorFixAction[];
+      localChecks: LocalDoctorCheck[];
+    }
+  | {
+      ok: false;
+      mode: "online" | "offline";
+      baseUrl: string;
+      hubDir: string;
+      status?: number;
+      error: string;
+    };
+
 export interface HubProbeReport {
   baseUrl: string;
   dirInfo: HubDirResolution;
@@ -478,6 +537,7 @@ export interface HubProbeReport {
   botsResult: BotsParseResult | { kind: "skipped"; reason: string };
   workspaces?: CliWorkspaceSummary[];
   localChecks?: LocalDoctorCheck[];
+  serverDoctor?: CliDoctorReport;
 }
 
 function whichBinary(cmd: string): string | null {
@@ -689,6 +749,30 @@ export async function probeHubStatus(opts: {
     // best-effort silent fallback
   }
 
+  // Best-effort probe GET /api/doctor when running in doctor mode against a Hub server
+  let serverDoctor: CliDoctorReport | undefined;
+  if (opts.includeLocalChecks) {
+    try {
+      const docRes = await fetchWithTimeout(`${baseUrl}/api/doctor`, {
+        token,
+        timeoutMs: opts.timeoutMs ?? 2500,
+        fetchImpl: opts.fetchImpl,
+      });
+      const parsedDoc = parseApiEnvelope<CliDoctorReport>(docRes.status, docRes.body);
+      if (
+        parsedDoc.kind === "ok" &&
+        parsedDoc.data &&
+        typeof parsedDoc.data === "object" &&
+        Array.isArray(parsedDoc.data.checks) &&
+        parsedDoc.data.summary
+      ) {
+        serverDoctor = parsedDoc.data;
+      }
+    } catch {
+      // best-effort silent fallback
+    }
+  }
+
   return {
     baseUrl,
     dirInfo,
@@ -697,6 +781,7 @@ export async function probeHubStatus(opts: {
     botsResult,
     ...(workspaces ? { workspaces } : {}),
     localChecks,
+    ...(serverDoctor ? { serverDoctor } : {}),
   };
 }
 
@@ -808,6 +893,20 @@ export function formatHubProbeReport(
       if (!c.ok && c.hint) {
         lines.push(`     └─ ${c.hint}`);
       }
+    }
+  }
+
+  if (report.serverDoctor && report.serverDoctor.checks.length > 0) {
+    const s = report.serverDoctor.summary;
+    lines.push("");
+    lines.push(
+      `中心体检 (${s.ok} 通过 / ${s.warn} 警告 / ${s.error} 错误${s.fixable > 0 ? ` · ${s.fixable} 项可 --fix 自动修复` : ""}):`,
+    );
+    for (const c of report.serverDoctor.checks) {
+      const icon = c.status === "ok" ? "✓" : c.status === "warn" ? "⚠️" : "✗";
+      lines.push(`  ${icon} ${c.label}: ${c.summary}`);
+      if (c.detail) lines.push(`     ├─ ${c.detail}`);
+      if (c.status !== "ok" && c.suggestion) lines.push(`     └─ ${c.suggestion}`);
     }
   }
 
@@ -1038,4 +1137,273 @@ export async function setHubLockState(
       error: `无法连接 Hub (${baseUrl}): ${err instanceof Error ? err.message : String(err)}`,
     };
   }
+}
+
+const CLI_SENSITIVE_REL_PATHS: readonly string[] = [
+  "api-token",
+  "tts-config.json",
+  path.join("state", "wechat", "account.json"),
+  path.join("state", "nodes.json"),
+  path.join("state", "mcp-servers.json"),
+];
+
+const CLI_TMP_SCAN_SKIP_DIRS = new Set([
+  "backups",
+  "git",
+  "package",
+  "node_modules",
+  ".git",
+  ".restart-backup",
+]);
+
+function isCliOrphanTmpName(name: string): boolean {
+  return name.endsWith(".tmp") || /\.tmp\.[A-Za-z0-9._-]+$/.test(name);
+}
+
+function formatCliBackupStamp(date: Date): string {
+  const pad = (n: number, len = 2) => String(n).padStart(len, "0");
+  return (
+    `${date.getUTCFullYear()}${pad(date.getUTCMonth() + 1)}${pad(date.getUTCDate())}-` +
+    `${pad(date.getUTCHours())}${pad(date.getUTCMinutes())}${pad(date.getUTCSeconds())}-` +
+    `${pad(date.getUTCMilliseconds(), 3)}`
+  );
+}
+
+export function applyLocalDoctorSafeFix(
+  hubDir: string,
+  opts?: { platform?: NodeJS.Platform; now?: () => Date },
+): CliDoctorFixAction[] {
+  const platform = opts?.platform ?? os.platform();
+  const nowFn = opts?.now ?? (() => new Date());
+  const fixed: CliDoctorFixAction[] = [];
+
+  if (!fs.existsSync(hubDir)) {
+    return fixed;
+  }
+
+  // 1. Tighten existing sensitive files to 0600 on POSIX
+  if (platform !== "win32") {
+    const candidates: string[] = [...CLI_SENSITIVE_REL_PATHS];
+    const botsDir = path.join(hubDir, "state", "bots");
+    try {
+      if (fs.existsSync(botsDir) && fs.statSync(botsDir).isDirectory()) {
+        for (const entry of fs.readdirSync(botsDir, { withFileTypes: true })) {
+          if (!entry.isDirectory() || entry.isSymbolicLink()) continue;
+          for (const cred of ["wechat.json", "dingtalk.json", "feishu.json", "devtailor-tokens.json"]) {
+            candidates.push(path.join("state", "bots", entry.name, cred));
+          }
+        }
+      }
+    } catch {
+      // ignore
+    }
+
+    for (const rel of candidates) {
+      const fullPath = path.join(hubDir, rel);
+      try {
+        const st = fs.lstatSync(fullPath);
+        if (!st.isFile() || st.isSymbolicLink()) continue;
+        const mode = st.mode & 0o777;
+        if (mode !== 0o600) {
+          fs.chmodSync(fullPath, 0o600);
+          fixed.push({
+            id: "secret_permissions",
+            action: `已将 ${rel.split(path.sep).join("/")} 权限从 0${mode.toString(8)} 收紧为 0600`,
+          });
+        }
+      } catch {
+        // does not exist or unreadable
+      }
+    }
+  }
+
+  // 2. Move orphan *.tmp files to hubDir/backups/doctor-tmp-<ts>/ (NEVER delete!)
+  const orphans: Array<{ fullPath: string; relPath: string }> = [];
+  const scanDir = (dir: string, depth: number, maxDepth: number) => {
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      if (entry.isSymbolicLink()) continue;
+      const fullPath = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        if (depth === 0 && CLI_TMP_SCAN_SKIP_DIRS.has(entry.name)) continue;
+        if (depth < maxDepth && entry.name !== "backups") {
+          scanDir(fullPath, depth + 1, maxDepth);
+        }
+      } else if (entry.isFile() && isCliOrphanTmpName(entry.name)) {
+        orphans.push({
+          fullPath,
+          relPath: path.relative(hubDir, fullPath).split(path.sep).join("/"),
+        });
+      }
+    }
+  };
+
+  try {
+    for (const entry of fs.readdirSync(hubDir, { withFileTypes: true })) {
+      if (entry.isSymbolicLink()) continue;
+      if (entry.isFile() && isCliOrphanTmpName(entry.name)) {
+        orphans.push({ fullPath: path.join(hubDir, entry.name), relPath: entry.name });
+      }
+    }
+  } catch {
+    // ignore
+  }
+  const stateDir = path.join(hubDir, "state");
+  if (fs.existsSync(stateDir)) {
+    scanDir(stateDir, 1, 5);
+  }
+  orphans.sort((a, b) => a.relPath.localeCompare(b.relPath));
+
+  if (orphans.length > 0) {
+    const stamp = formatCliBackupStamp(nowFn());
+    const backupRoot = path.join(hubDir, "backups", `doctor-tmp-${stamp}`);
+    fs.mkdirSync(backupRoot, { recursive: true, mode: 0o700 });
+    for (const orphan of orphans) {
+      const dstPath = path.join(backupRoot, orphan.relPath);
+      fs.mkdirSync(path.dirname(dstPath), { recursive: true, mode: 0o700 });
+      try {
+        fs.renameSync(orphan.fullPath, dstPath);
+        const relDst = path.relative(hubDir, dstPath).split(path.sep).join("/");
+        fixed.push({
+          id: "temp_files",
+          action: `已将孤儿临时文件 ${orphan.relPath} 备份移至 ${relDst}`,
+        });
+      } catch {
+        // skip unmovable file
+      }
+    }
+  }
+
+  return fixed;
+}
+
+export async function runHubDoctorFixCli(opts: {
+  dirOverride?: string;
+  urlOverride?: string;
+  env?: NodeJS.ProcessEnv;
+  timeoutMs?: number;
+  fetchImpl?: FetchLike;
+  platform?: NodeJS.Platform;
+  whichFn?: (cmd: string) => string | null;
+  now?: () => Date;
+} = {}): Promise<CliDoctorFixOutcome> {
+  const env = opts.env ?? process.env;
+  const dirInfo = resolveHubDirInfo(opts.dirOverride, env);
+  const baseUrl = resolveHubUrl(opts.urlOverride, env);
+  const token = readApiToken(dirInfo.hubDir, env);
+
+  try {
+    const res = await fetchWithTimeout(`${baseUrl}/api/doctor/fix`, {
+      method: "POST",
+      token,
+      timeoutMs: opts.timeoutMs ?? 5000,
+      fetchImpl: opts.fetchImpl,
+    });
+    const parsed = parseApiEnvelope<{ fixed?: unknown; report?: unknown }>(res.status, res.body);
+    if (parsed.kind === "api_error") {
+      return {
+        ok: false,
+        mode: "online",
+        baseUrl,
+        hubDir: dirInfo.hubDir,
+        status: res.status,
+        error: parsed.formatted,
+      };
+    }
+    if (parsed.kind === "invalid") {
+      return {
+        ok: false,
+        mode: "online",
+        baseUrl,
+        hubDir: dirInfo.hubDir,
+        status: res.status,
+        error: parsed.reason,
+      };
+    }
+    const fixed = Array.isArray(parsed.data.fixed)
+      ? (parsed.data.fixed as CliDoctorFixAction[])
+      : [];
+    const report = parsed.data.report as CliDoctorReport;
+    return {
+      ok: true,
+      mode: "online",
+      baseUrl,
+      hubDir: dirInfo.hubDir,
+      fixed,
+      report,
+      ...(parsed.requestId ? { requestId: parsed.requestId } : {}),
+    };
+  } catch {
+    // Hub server is offline/unreachable: execute safe local filesystem fixes only
+    const fixed = applyLocalDoctorSafeFix(dirInfo.hubDir, {
+      platform: opts.platform,
+      now: opts.now,
+    });
+    const localChecks = collectLocalDoctorChecks({
+      dirInfo,
+      env,
+      platform: opts.platform,
+      whichFn: opts.whichFn,
+    });
+    return {
+      ok: true,
+      mode: "offline",
+      baseUrl,
+      hubDir: dirInfo.hubDir,
+      fixed,
+      localChecks,
+    };
+  }
+}
+
+export function formatDoctorFixOutcome(outcome: CliDoctorFixOutcome): string {
+  const lines: string[] = [];
+  lines.push("🩺 Hub-Bot Doctor 安全自动修复");
+  lines.push("────────────────────────────────────────────────────────");
+
+  if (!outcome.ok) {
+    lines.push(`修复失败:  ✗ ${outcome.error}`);
+    return lines.join("\n");
+  }
+
+  lines.push(
+    outcome.mode === "online"
+      ? `执行模式:  在线中心修复 (${outcome.baseUrl}/api/doctor/fix)`
+      : `执行模式:  离线本地安全修复 (Hub 未在线，仅处理 0600 权限与 .tmp 备份)`,
+  );
+  lines.push(`数据目录:  ${outcome.hubDir}`);
+  lines.push("");
+
+  if (outcome.fixed.length === 0) {
+    lines.push("修复项:    无需修复（未发现异常权限或残留 *.tmp 文件）");
+  } else {
+    lines.push(`已安全修复 (${outcome.fixed.length} 项):`);
+    for (const item of outcome.fixed) {
+      lines.push(`  ✓ [${item.id}] ${item.action}`);
+    }
+  }
+
+  if (outcome.mode === "online" && outcome.report) {
+    const s = outcome.report.summary;
+    lines.push("");
+    lines.push(`复检结果:  ${s.ok} 通过 / ${s.warn} 警告 / ${s.error} 错误`);
+    for (const c of outcome.report.checks) {
+      const icon = c.status === "ok" ? "✓" : c.status === "warn" ? "⚠️" : "✗";
+      lines.push(`  ${icon} ${c.label}: ${c.summary}`);
+    }
+  } else if (outcome.mode === "offline") {
+    lines.push("");
+    lines.push("本地复检:");
+    for (const c of outcome.localChecks) {
+      const icon = c.ok ? "✓" : c.optional ? "ℹ️" : "✗";
+      lines.push(`  ${icon} ${c.name}${c.detail ? ` [${c.detail}]` : ""}`);
+    }
+  }
+
+  return lines.join("\n");
 }

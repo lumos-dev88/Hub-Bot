@@ -392,7 +392,7 @@ func TestSyncRepoLocalConfigFFOnlyDirtySkipCheckoutBranchAndLocalBehindCount(t *
 			if err != nil {
 				t.Fatalf("clean ffOnly Sync (%s): %v", engineMode, err)
 			}
-			if !resFF.FastForwarded || resFF.DirtySkippedFF || resFF.HeadCommit != c2 || resFF.BehindCount != 0 {
+			if !resFF.FastForwarded || resFF.DirtySkippedFF || resFF.HeadCommit != c2 || resFF.BehindCount != 0 || resFF.SuggestedBranch != "" || resFF.DirtyHint != "" {
 				t.Fatalf("expected FastForwarded=true at %s (%s), got %+v", c2, engineMode, resFF)
 			}
 			readmeBytes, _ := os.ReadFile(filepath.Join(edgeDir, "README.md"))
@@ -427,6 +427,9 @@ func TestSyncRepoLocalConfigFFOnlyDirtySkipCheckoutBranchAndLocalBehindCount(t *
 			}
 			if resDirty.FastForwarded || !resDirty.DirtySkippedFF || resDirty.HeadCommit != c2 || resDirty.BehindCount != 2 || resDirty.AheadCount != 0 {
 				t.Fatalf("expected DirtySkippedFF=true BehindCount=2 (%s), got %+v", engineMode, resDirty)
+			}
+			if resDirty.SuggestedBranch != "bot/wip" || !strings.Contains(resDirty.DirtyHint, "bot/*") {
+				t.Fatalf("expected SuggestedBranch=bot/wip and DirtyHint on dirty skip (%s), got %+v", engineMode, resDirty)
 			}
 			// Local dirty file MUST be untouched!
 			dirtyCheck, _ := os.ReadFile(filepath.Join(edgeDir, "README.md"))

@@ -1,6 +1,7 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   AlertCircle,
+  AlertTriangle,
   Check,
   CheckCircle2,
   Copy,
@@ -10,11 +11,16 @@ import {
   Loader2,
   LogOut,
   RefreshCw,
+  ShieldCheck,
   Terminal,
   Wifi,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
+import {
+  copyTextGracefully,
+  formatRedactedDiagnosticsJson,
+} from "@/lib/diagnostics";
 import { formatGitEngineLabel } from "@/lib/diff";
 import {
   formatDateTime,
@@ -23,8 +29,10 @@ import {
 } from "@/lib/format";
 import {
   NodeApiError,
+  fetchNodeDiagnostics,
   getNodeBearerToken,
   setNodeBearerToken,
+  type NodeDoctorReport,
 } from "@/lib/node-api";
 import type { NodeInfo, UpdateNodeConfigPayload } from "@/lib/types";
 import { cn } from "@/lib/utils";
@@ -90,6 +98,95 @@ export function SettingsView({
   const [saving, setSaving] = useState(false);
   const [reconnecting, setReconnecting] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
+
+  const [diagReport, setDiagReport] = useState<NodeDoctorReport | null>(null);
+  const [diagLoading, setDiagLoading] = useState(true);
+  const [diagError, setDiagError] = useState<string | null>(null);
+  const [diagCopied, setDiagCopied] = useState(false);
+  const [manualCopyJson, setManualCopyJson] = useState<string | null>(null);
+  const diagAbortRef = useRef<AbortController | null>(null);
+  const diagCopyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    diagAbortRef.current = controller;
+
+    fetchNodeDiagnostics({ signal: controller.signal })
+      .then((report) => {
+        if (controller.signal.aborted) return;
+        setDiagReport(report);
+        setDiagError(null);
+      })
+      .catch((err) => {
+        if (controller.signal.aborted) return;
+        setDiagError(
+          err instanceof NodeApiError
+            ? err.message
+            : err instanceof Error
+              ? err.message
+              : "拉取节点连通自检失败",
+        );
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) {
+          setDiagLoading(false);
+        }
+      });
+
+    return () => {
+      controller.abort();
+      if (diagCopyTimerRef.current !== null) {
+        clearTimeout(diagCopyTimerRef.current);
+      }
+    };
+  }, []);
+
+  const handleRunDiagnostics = async () => {
+    diagAbortRef.current?.abort();
+    const controller = new AbortController();
+    diagAbortRef.current = controller;
+
+    setDiagLoading(true);
+    setDiagError(null);
+    try {
+      const report = await fetchNodeDiagnostics({ signal: controller.signal });
+      if (controller.signal.aborted) return;
+      setDiagReport(report);
+      setManualCopyJson(null);
+    } catch (err) {
+      if (controller.signal.aborted) return;
+      setDiagError(
+        err instanceof NodeApiError
+          ? err.message
+          : err instanceof Error
+            ? err.message
+            : "拉取节点连通自检失败",
+      );
+    } finally {
+      if (!controller.signal.aborted) {
+        setDiagLoading(false);
+      }
+    }
+  };
+
+  const handleCopyDiagnostics = async () => {
+    if (!diagReport) return;
+    const redactedJson = formatRedactedDiagnosticsJson(diagReport);
+    const outcome = await copyTextGracefully(redactedJson);
+    if (outcome === "manual") {
+      setManualCopyJson(redactedJson);
+      setDiagCopied(false);
+      return;
+    }
+    setManualCopyJson(null);
+    setDiagCopied(true);
+    if (diagCopyTimerRef.current !== null) {
+      clearTimeout(diagCopyTimerRef.current);
+    }
+    diagCopyTimerRef.current = setTimeout(() => {
+      setDiagCopied(false);
+    }, 2000);
+  };
 
   const nodeName = draftNodeName ?? nodeInfo?.name ?? "";
   const uplinkEnabled =
@@ -177,7 +274,14 @@ export function SettingsView({
               </span>
             </h1>
           </div>
-          <Button variant="secondary" size="sm" onClick={onRefresh}>
+          <Button
+            variant="secondary"
+            size="sm"
+            onClick={() => {
+              onRefresh();
+              void handleRunDiagnostics();
+            }}
+          >
             <RefreshCw className="h-3.5 w-3.5" />
             <span>重新探测</span>
           </Button>
@@ -456,7 +560,211 @@ export function SettingsView({
           </section>
         </form>
 
-        {/* Section 3: Detected Local ACP Frameworks */}
+        {/* Section 3: Node Connectivity Self-Check & Redacted Diagnostics */}
+        <section
+          aria-label="节点连通自检与脱敏诊断"
+          className="mt-6 rounded-[18px] bg-[#F5F5F7] p-6"
+        >
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div>
+              <div className="flex flex-wrap items-center gap-2">
+                <h2 className="text-[17px] font-semibold text-[#1D1D1F]">
+                  节点连通自检与脱敏诊断
+                </h2>
+                {diagReport && (
+                  <span
+                    className={cn(
+                      "inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[11.5px] font-medium num",
+                      diagReport.summary.status === "ok" &&
+                        "bg-white text-[#424245] shadow-[inset_0_0_0_1px_#E4E4EA]",
+                      diagReport.summary.status === "warn" &&
+                        "bg-[#FFF4E5] text-[#B64400]",
+                      diagReport.summary.status === "error" &&
+                        "bg-[#FFF0F1] text-[#D70015]",
+                    )}
+                  >
+                    {diagReport.summary.status === "ok" ? (
+                      <>
+                        <ShieldCheck className="h-3.5 w-3.5 text-[#007AFF]" />
+                        <span>
+                          {diagReport.summary.ok}/{diagReport.checks.length} 项正常
+                        </span>
+                      </>
+                    ) : diagReport.summary.status === "warn" ? (
+                      <>
+                        <AlertTriangle className="h-3.5 w-3.5" />
+                        <span>{diagReport.summary.warn} 项提醒</span>
+                      </>
+                    ) : (
+                      <>
+                        <AlertCircle className="h-3.5 w-3.5" />
+                        <span>{diagReport.summary.error} 项异常</span>
+                      </>
+                    )}
+                  </span>
+                )}
+              </div>
+              <p className="mt-0.5 text-[13px] text-[#6E6E73]">
+                只读核验中心上行、本地 MCP 隧道、Git 引擎与 ACP 环境，复制输出已自动脱敏。
+              </p>
+            </div>
+
+            <div className="flex shrink-0 items-center gap-2">
+              <Button
+                variant="secondary"
+                size="xs"
+                disabled={diagLoading}
+                onClick={() => void handleRunDiagnostics()}
+              >
+                <RefreshCw
+                  className={cn("h-3.5 w-3.5", diagLoading && "animate-spin")}
+                />
+                <span>{diagLoading ? "自检中…" : "重新自检"}</span>
+              </Button>
+              <Button
+                variant="outline"
+                size="xs"
+                disabled={!diagReport}
+                onClick={() => void handleCopyDiagnostics()}
+              >
+                {diagCopied ? (
+                  <>
+                    <Check className="h-3.5 w-3.5 text-[#007AFF]" />
+                    <span className="text-[#007AFF]">已复制脱敏诊断</span>
+                  </>
+                ) : (
+                  <>
+                    <Copy className="h-3.5 w-3.5" />
+                    <span>一键复制脱敏诊断</span>
+                  </>
+                )}
+              </Button>
+            </div>
+          </div>
+
+          {diagError && (
+            <div
+              role="alert"
+              className="mt-4 flex items-start gap-2 rounded-[12px] bg-[#FFF0F1] px-3.5 py-2.5 text-[12.5px] text-[#D70015]"
+            >
+              <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
+              <span className="break-words">{diagError}</span>
+            </div>
+          )}
+
+          <div className="mt-4 divide-y divide-[#E4E4EA] overflow-hidden rounded-[14px] bg-white">
+            {diagLoading && !diagReport ? (
+              <div className="flex items-center justify-center gap-2 px-4 py-8 text-[13px] text-[#86868B]">
+                <Loader2 className="h-4 w-4 animate-spin" />
+                <span>正在执行 4 项连通自检…</span>
+              </div>
+            ) : !diagReport || diagReport.checks.length === 0 ? (
+              <div className="px-4 py-6 text-center text-[13px] text-[#86868B]">
+                暂无自检报告，请点击「重新自检」获取。
+              </div>
+            ) : (
+              diagReport.checks.map((item) => (
+                <div
+                  key={item.id}
+                  className="flex items-start justify-between gap-3 px-4 py-3.5"
+                >
+                  <div className="flex min-w-0 items-start gap-3">
+                    <span
+                      aria-hidden="true"
+                      className={cn(
+                        "mt-0.5 inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-full",
+                        item.status === "ok" && "bg-[#F5F5F7] text-[#424245]",
+                        item.status === "warn" && "bg-[#FFF4E5] text-[#B64400]",
+                        item.status === "error" && "bg-[#FFF0F1] text-[#D70015]",
+                      )}
+                    >
+                      {item.status === "ok" ? (
+                        <Check className="h-3.5 w-3.5" strokeWidth={2.2} />
+                      ) : item.status === "warn" ? (
+                        <AlertTriangle className="h-3.5 w-3.5" />
+                      ) : (
+                        <AlertCircle className="h-3.5 w-3.5" />
+                      )}
+                    </span>
+
+                    <div className="min-w-0">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="text-[14px] font-semibold text-[#1D1D1F]">
+                          {item.label}
+                        </span>
+                        <span className="rounded-[6px] bg-[#F5F5F7] px-1.5 py-0.5 font-mono text-[11px] text-[#6E6E73]">
+                          {item.id}
+                        </span>
+                      </div>
+                      <p className="mt-1 text-[13px] leading-[19px] text-[#424245]">
+                        {item.summary}
+                      </p>
+                      {item.detail && (
+                        <p className="mt-0.5 break-all font-mono text-[11.5px] leading-[17px] text-[#86868B]">
+                          {item.detail}
+                        </p>
+                      )}
+                      {item.suggestion && (
+                        <p className="mt-1 text-[12px] leading-[18px] text-[#0066CC]">
+                          建议：{item.suggestion}
+                        </p>
+                      )}
+                    </div>
+                  </div>
+
+                  <span
+                    className={cn(
+                      "shrink-0 rounded-full px-2.5 py-0.5 text-[11.5px] font-medium",
+                      item.status === "ok" && "bg-[#F5F5F7] text-[#6E6E73]",
+                      item.status === "warn" && "bg-[#FFF4E5] text-[#B64400]",
+                      item.status === "error" && "bg-[#FFF0F1] text-[#D70015]",
+                    )}
+                  >
+                    {item.status === "ok"
+                      ? "正常"
+                      : item.status === "warn"
+                        ? "提醒"
+                        : "异常"}
+                  </span>
+                </div>
+              ))
+            )}
+          </div>
+
+          {diagReport && (
+            <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 text-[11.5px] text-[#86868B] num">
+              <span>自检时间：{formatDateTime(diagReport.generatedAt)}</span>
+              <span className="font-mono">
+                {diagReport.name} · v{diagReport.version.replace(/^v/, "")}
+              </span>
+            </div>
+          )}
+
+          {manualCopyJson !== null && (
+            <div className="mt-3 rounded-[12px] border border-[#E4E4EA] bg-white p-3">
+              <div className="mb-1.5 flex items-center justify-between text-[12px] text-[#6E6E73]">
+                <span>当前环境不支持自动写入剪贴板，请手动全选复制下方脱敏诊断 JSON：</span>
+                <button
+                  type="button"
+                  onClick={() => setManualCopyJson(null)}
+                  className="cursor-pointer font-medium text-[#0066CC] hover:underline"
+                >
+                  收起
+                </button>
+              </div>
+              <textarea
+                readOnly
+                rows={6}
+                value={manualCopyJson}
+                onFocus={(e) => e.currentTarget.select()}
+                aria-label="脱敏诊断 JSON"
+                className="w-full resize-none rounded-[9px] bg-[#F5F5F7] p-2.5 font-mono text-[11.5px] leading-[1.5] text-[#1D1D1F] focus:outline-none"
+              />
+            </div>
+          )}
+        </section>
+
+        {/* Section 4: Detected Local ACP Frameworks */}
         <section className="mt-6 rounded-[18px] bg-[#F5F5F7] p-6">
           <div className="flex items-center justify-between">
             <div>

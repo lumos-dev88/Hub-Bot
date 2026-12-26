@@ -6,6 +6,7 @@
  */
 
 import { getBotManager, type BotRuntimeManager } from "../bots/manager.js";
+import { annotateEdgeNodesWithVersion, resolveExpectedEdgeVersion } from "../core/doctor.js";
 import {
   AppError,
   apiError,
@@ -116,7 +117,9 @@ export async function handleNodeRoutes(
   try {
     // GET /api/nodes
     if (method === "GET" && routePath === "/nodes") {
-      return apiOk(requestId, { nodes: manager.edgeNodes.listNodes() });
+      const expectedEdgeVersion = resolveExpectedEdgeVersion();
+      const nodes = annotateEdgeNodesWithVersion(manager.edgeNodes.listNodes(), expectedEdgeVersion);
+      return apiOk(requestId, { nodes, expectedEdgeVersion });
     }
 
     // POST /api/nodes/pair

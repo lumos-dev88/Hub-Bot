@@ -423,7 +423,7 @@ func (c *SystemClient) Sync(ctx context.Context, dir string, req domain.GitSyncR
 	}
 	ahead, behind, _ := c.computeLocalAheadBehind(ctx, dir, branch, preferredRef)
 
-	return domain.GitSyncResult{
+	res := domain.GitSyncResult{
 		Engine:         "system",
 		RemoteName:     remoteName,
 		Branch:         branch,
@@ -433,7 +433,12 @@ func (c *SystemClient) Sync(ctx context.Context, dir string, req domain.GitSyncR
 		DirtySkippedFF: dirtySkippedFF,
 		BehindCount:    behind,
 		AheadCount:     ahead,
-	}, nil
+	}
+	if dirtySkippedFF {
+		res.SuggestedBranch = "bot/wip"
+		res.DirtyHint = "工作区有未提交改动，已自动跳过 fast-forward 保护本地文件；建议切换或创建 bot/* 分支继续开发"
+	}
+	return res, nil
 }
 
 func (c *SystemClient) PushBranch(ctx context.Context, dir string, botID string, req domain.GitPushBranchRequest, auth AuthContext) (domain.GitPushBranchResult, error) {

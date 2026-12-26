@@ -76,6 +76,15 @@ func Open(dataDir string) (*Store, error) {
 	return s, nil
 }
 
+// OpenReadOnly resolves the data directory without creating directories or writing node.yaml.
+func OpenReadOnly(dataDir string) (*Store, error) {
+	resolved, err := ResolveDataDir(dataDir)
+	if err != nil {
+		return nil, err
+	}
+	return &Store{dataDir: resolved}, nil
+}
+
 func (s *Store) DataDir() string {
 	return s.dataDir
 }

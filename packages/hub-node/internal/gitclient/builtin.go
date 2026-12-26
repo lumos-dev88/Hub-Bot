@@ -465,7 +465,7 @@ func (c *BuiltinClient) Sync(ctx context.Context, dir string, req domain.GitSync
 		}
 	}
 
-	return domain.GitSyncResult{
+	res := domain.GitSyncResult{
 		Engine:         "builtin",
 		RemoteName:     remoteName,
 		Branch:         finalBranch,
@@ -475,7 +475,12 @@ func (c *BuiltinClient) Sync(ctx context.Context, dir string, req domain.GitSync
 		DirtySkippedFF: dirtySkippedFF,
 		BehindCount:    behind,
 		AheadCount:     ahead,
-	}, nil
+	}
+	if dirtySkippedFF {
+		res.SuggestedBranch = "bot/wip"
+		res.DirtyHint = "工作区有未提交改动，已自动跳过 fast-forward 保护本地文件；建议切换或创建 bot/* 分支继续开发"
+	}
+	return res, nil
 }
 
 func (c *BuiltinClient) PushBranch(ctx context.Context, dir string, botID string, req domain.GitPushBranchRequest, auth AuthContext) (domain.GitPushBranchResult, error) {

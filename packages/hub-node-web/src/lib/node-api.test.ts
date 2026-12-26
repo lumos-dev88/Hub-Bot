@@ -16,6 +16,7 @@ import {
   fetchBotChanges,
   fetchBotMessages,
   fetchBots,
+  fetchNodeDiagnostics,
   fetchNodeHealth,
   fetchNodeInfo,
   fetchNodeLogs,
@@ -434,6 +435,60 @@ describe("node-api", () => {
       "/api/bots/nbot-1/changes?path=src%2Findex.ts",
       "/api/bots/nbot-1/changes?refreshBaseline=true",
       "/api/bots/nbot-1/changes?path=.env",
+    ]);
+  });
+
+  test("fetchNodeDiagnostics requests GET /api/node/diagnostics and normalizes 4 checks", async () => {
+    const captured: Array<{ url: string; auth?: string }> = [];
+    setNodeBearerToken("diag-tok");
+
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const headers = (init?.headers ?? {}) as Record<string, string>;
+      captured.push({ url: String(input), auth: headers.Authorization });
+      return Response.json({
+        ok: true,
+        requestId: "req_diag_1",
+        data: {
+          generatedAt: "2026-12-26T10:45:00Z",
+          nodeId: "node-win-1",
+          name: "DESKTOP-MJKHN36",
+          version: "fca0d85",
+          os: "windows",
+          arch: "amd64",
+          summary: { status: "warn", ok: 3, warn: 1, error: 0, fixable: 0 },
+          checks: [
+            { id: "uplink", label: "中心上行 WS", status: "ok", summary: "在线" },
+            { id: "mcp_tunnel", label: "本地 MCP 隧道", status: "ok", summary: "就绪" },
+            {
+              id: "git_engine",
+              label: "Git 引擎与安全配置",
+              status: "warn",
+              summary: "使用内置 go-git",
+              suggestion: "可安装系统 git",
+            },
+            { id: "acp_frameworks", label: "ACP CLI 与工作目录", status: "ok", summary: "2 个可用" },
+          ],
+        },
+      });
+    }) as typeof fetch;
+
+    const report = await fetchNodeDiagnostics();
+    expect(captured).toEqual([
+      { url: "/api/node/diagnostics", auth: "Bearer diag-tok" },
+    ]);
+    expect(report.nodeId).toBe("node-win-1");
+    expect(report.summary).toEqual({
+      status: "warn",
+      ok: 3,
+      warn: 1,
+      error: 0,
+      fixable: 0,
+    });
+    expect(report.checks.map((c) => c.id)).toEqual([
+      "uplink",
+      "mcp_tunnel",
+      "git_engine",
+      "acp_frameworks",
     ]);
   });
 });

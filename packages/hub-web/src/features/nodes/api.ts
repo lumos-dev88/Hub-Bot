@@ -103,6 +103,7 @@ export interface EdgeNodeView {
   os?: string;
   arch?: string;
   version?: string;
+  versionOutdated?: boolean;
   tokenPreview: string;
   bots: NodeBotView[];
   detectedFrameworks: DetectedFramework[];
@@ -468,14 +469,147 @@ function buildQuery(params: Record<string, string | number | undefined>): string
   return s ? `?${s}` : "";
 }
 
+// ── HUB-35: System Doctor & Edge Upgrade Guidance ───────────────────────────
+
+export type DoctorCheckStatus = "ok" | "warn" | "error";
+
+export interface DoctorCheckItem {
+  id: string;
+  label: string;
+  status: DoctorCheckStatus;
+  summary: string;
+  detail?: string;
+  fixable?: boolean;
+  suggestion?: string;
+}
+
+export interface DoctorReportSummary {
+  status: DoctorCheckStatus;
+  ok: number;
+  warn: number;
+  error: number;
+  fixable: number;
+}
+
+export interface DoctorReport {
+  generatedAt: string;
+  summary: DoctorReportSummary;
+  checks: DoctorCheckItem[];
+}
+
+export interface HubDoctorReport extends DoctorReport {
+  hubDir: string;
+  version: string;
+  expectedEdgeVersion: string | null;
+}
+
+export interface HubDoctorFixAction {
+  id: string;
+  action: string;
+}
+
+export interface HubDoctorFixResult {
+  fixed: HubDoctorFixAction[];
+  report: DoctorReport;
+}
+
+export interface EdgeNodesListResponse {
+  nodes: EdgeNodeView[];
+  expectedEdgeVersion: string | null;
+}
+
+export interface EdgeNodeUpgradeGuide {
+  binaryName: string;
+  versionDelta: string;
+  command: string;
+  stepsSummary: string;
+}
+
+export function buildEdgeNodeUpgradeGuide(
+  node: Pick<EdgeNodeView, "name" | "os" | "arch" | "version">,
+  expectedVersion: string | null,
+): EdgeNodeUpgradeGuide {
+  const os = (node.os || "linux").toLowerCase();
+  const arch = (node.arch || "amd64").toLowerCase();
+  const currentLabel = node.version?.trim() || "未知";
+  const targetLabel = expectedVersion?.trim() || "最新版";
+  const versionDelta = `${currentLabel} → ${targetLabel}`;
+
+  if (os === "windows") {
+    const binaryName = `hub-node-windows-${arch}.exe`;
+    return {
+      binaryName,
+      versionDelta,
+      stepsSummary: `下载 ${binaryName}，核对 SHA-256 后替换原程序并重启边缘服务（可用 hub-node install 配置开机自启）。`,
+      command: [
+        `# 1. 核对下载文件 SHA-256`,
+        `Get-FileHash .\\${binaryName} -Algorithm SHA256`,
+        `# 2. 停止旧进程、替换二进制后启动（或运行 hub-node doctor 复核）`,
+        `.\\${binaryName} doctor`,
+      ].join("\n"),
+    };
+  }
+
+  const binaryName = `hub-node-${os}-${arch}`;
+  const hashCmd = os === "darwin" ? "shasum -a 256" : "sha256sum";
+  return {
+    binaryName,
+    versionDelta,
+    stepsSummary: `下载 ${binaryName}，校验 SHA-256 并赋予可执行权限后替换重启（可用 hub-node install 配置守护自启）。`,
+    command: [
+      `# 1. 校验 SHA-256 并赋予可执行权限`,
+      `${hashCmd} ./${binaryName} && chmod +x ./${binaryName}`,
+      `# 2. 替换旧二进制并执行 4 项连通体检`,
+      `./${binaryName} doctor`,
+    ].join("\n"),
+  };
+}
+
+export function shouldShowDirtyBehindBranchHint(
+  changes: Pick<InspectChangesResult, "mode" | "behindCount" | "files"> | null,
+): boolean {
+  if (!changes) return false;
+  return (
+    changes.mode === "git" &&
+    (changes.behindCount ?? 0) > 0 &&
+    (changes.files?.length ?? 0) > 0
+  );
+}
+
 // ── Edge Node Pairing & Discovery ───────────────────────────────────────────
 
-export async function apiFetchEdgeNodes(): Promise<{ nodes: EdgeNodeView[] }> {
+export async function apiFetchEdgeNodes(): Promise<EdgeNodesListResponse> {
   const res = await fetch(apiUrl("/nodes"), {
     credentials: credentialsMode(),
     headers: authHeaders(),
   });
-  return unwrapApiResponse<{ nodes: EdgeNodeView[] }>(res);
+  const data = await unwrapApiResponse<{
+    nodes: EdgeNodeView[];
+    expectedEdgeVersion?: string | null;
+  }>(res);
+  return {
+    nodes: data.nodes ?? [],
+    expectedEdgeVersion: data.expectedEdgeVersion ?? null,
+  };
+}
+
+export const fetchEdgeNodes = apiFetchEdgeNodes;
+
+export async function fetchHubDoctor(): Promise<HubDoctorReport> {
+  const res = await fetch(apiUrl("/doctor"), {
+    credentials: credentialsMode(),
+    headers: authHeaders(),
+  });
+  return unwrapApiResponse<HubDoctorReport>(res);
+}
+
+export async function runHubDoctorFix(): Promise<HubDoctorFixResult> {
+  const res = await fetch(apiUrl("/doctor/fix"), {
+    method: "POST",
+    credentials: credentialsMode(),
+    headers: authHeaders(),
+  });
+  return unwrapApiResponse<HubDoctorFixResult>(res);
 }
 
 export async function apiPairEdgeNode(
