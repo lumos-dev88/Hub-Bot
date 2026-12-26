@@ -93,6 +93,8 @@ describe("Bot MCP tool groups (auto-mounted by channel binding)", () => {
       "list_tables",
       "query_rows",
       "get_row",
+      "upsert_row",
+      "comment_row",
       "memory_remember",
       "memory_journal",
       "memory_search",
@@ -138,6 +140,8 @@ describe("Bot MCP tool groups (auto-mounted by channel binding)", () => {
       "list_tables",
       "query_rows",
       "get_row",
+      "upsert_row",
+      "comment_row",
       "memory_remember",
       "memory_journal",
       "memory_search",
@@ -157,7 +161,7 @@ describe("Bot MCP tool groups (auto-mounted by channel binding)", () => {
     expect(summaryBound.find((g) => g.id === "hub-schedule")).toMatchObject({ enabled: true, toolCount: 3 });
     expect(summaryBound.find((g) => g.id === "hub-inbox")).toMatchObject({ enabled: true, toolCount: 2 });
     expect(summaryBound.find((g) => g.id === "hub-todos")).toMatchObject({ enabled: false, toolCount: 0 });
-    expect(summaryBound.find((g) => g.id === "hub-tables")).toMatchObject({ enabled: true, toolCount: 3 });
+    expect(summaryBound.find((g) => g.id === "hub-tables")).toMatchObject({ enabled: true, toolCount: 5 });
     expect(summaryBound.find((g) => g.id === "hub-memory")).toMatchObject({ enabled: true, toolCount: 4 });
     expect(summaryBound.find((g) => g.id === "devtailor")).toMatchObject({ enabled: true, toolCount: 2 });
 
@@ -193,6 +197,8 @@ describe("Bot MCP tool groups (auto-mounted by channel binding)", () => {
       "list_tables",
       "query_rows",
       "get_row",
+      "upsert_row",
+      "comment_row",
       "memory_remember",
       "memory_journal",
       "memory_search",
@@ -591,17 +597,16 @@ describe("Bot MCP tool groups (auto-mounted by channel binding)", () => {
     expect(leadTools).toContain("wait_mailbox");
     expect(workerTools).not.toContain("wait_mailbox");
 
-    // hub-tables role tiering: all tiers get read-only tools, ONLY L1 leader gets write tools, NO tier gets physical delete tools
-    for (const t of ["list_tables", "query_rows", "get_row"]) {
+    // hub-tables role tiering: all tiers get read + row/comment tools (ACL enforced per department),
+    // ONLY L1 leader gets define_table_schema, NO tier gets physical delete tools
+    for (const t of ["list_tables", "query_rows", "get_row", "upsert_row", "comment_row"]) {
       expect(leaderTools).toContain(t);
       expect(leadTools).toContain(t);
       expect(workerTools).toContain(t);
     }
-    for (const t of ["define_table_schema", "upsert_row", "comment_row"]) {
-      expect(leaderTools).toContain(t);
-      expect(leadTools).not.toContain(t);
-      expect(workerTools).not.toContain(t);
-    }
+    expect(leaderTools).toContain("define_table_schema");
+    expect(leadTools).not.toContain("define_table_schema");
+    expect(workerTools).not.toContain("define_table_schema");
     expect(leaderTools).not.toContain("delete_table");
     expect(leaderTools).not.toContain("delete_row");
 

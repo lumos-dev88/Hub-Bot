@@ -381,6 +381,8 @@ export interface ProjectTableSchema {
   statusOptions: ProjectStatusOption[];
   columns: ProjectTableColumn[];
   defaultGroupBy?: string;
+  ownerLeaderBotId?: string;
+  ownerLeaderName?: string;
   createdByBotId: string;
   createdByName: string;
   createdAt: string;

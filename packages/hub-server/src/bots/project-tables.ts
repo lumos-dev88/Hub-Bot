@@ -8,7 +8,7 @@
  *   - 100% per-workspace physical isolation with strict path-traversal checks
  *   - Fixed core 4 fields (code, title, statusId/semantic, owner/refs) + up to 12 AI-definable custom columns
  *   - 6 strongly validated column types: single_select, multi_select, text, number, date, url_or_ref
- *   - Hard guardrails: 5 tables/workspace, 12 custom columns/table, 500 rows/table, 24 options/select,
+ *   - Hard guardrails: 20 tables/workspace, 12 custom columns/table, 500 rows/table, 24 options/select,
  *     2..12 statusOptions covering at least one `todo` and one `done` semantic state
  *   - Schema evolution increments `schemaVersion`, preserves `nextSeq` and historical rows safely
  */
@@ -32,7 +32,7 @@ import type {
   ProjectTableSchema,
 } from "./types.js";
 
-export const MAX_TABLES_PER_WORKSPACE = 5;
+export const MAX_TABLES_PER_WORKSPACE = 20;
 export const MAX_CUSTOM_COLUMNS_PER_TABLE = 12;
 export const MAX_ROWS_PER_TABLE = 500;
 export const MAX_OPTIONS_PER_COLUMN = 24;
@@ -98,7 +98,7 @@ const DEFAULT_STATUS_OPTIONS: readonly ProjectStatusOption[] = [
 const tablesLogger = createLogger({ module: "tables" });
 
 function cloneTableSchema(schema: ProjectTableSchema): ProjectTableSchema {
-  return {
+  const out: ProjectTableSchema = {
     ...schema,
     statusOptions: schema.statusOptions.map((o) => ({ ...o })),
     columns: schema.columns.map((c) => ({
@@ -106,6 +106,17 @@ function cloneTableSchema(schema: ProjectTableSchema): ProjectTableSchema {
       ...(c.options ? { options: c.options.map((o) => ({ ...o })) } : {}),
     })),
   };
+  if (schema.ownerLeaderBotId) {
+    out.ownerLeaderBotId = schema.ownerLeaderBotId;
+  } else {
+    delete out.ownerLeaderBotId;
+  }
+  if (schema.ownerLeaderName) {
+    out.ownerLeaderName = schema.ownerLeaderName;
+  } else {
+    delete out.ownerLeaderName;
+  }
+  return out;
 }
 
 function cloneRow(row: ProjectTableRow): ProjectTableRow {
@@ -293,7 +304,14 @@ function normalizeExternalRef(ref: ProjectRowExternalRef | null | undefined): Pr
 }
 
 interface WorkspaceTablesFileData {
-  tables: Record<string, { schema: ProjectTableSchema; rows: ProjectTableRow[] }>;
+  tables: Record<
+    string,
+    {
+      schema: ProjectTableSchema;
+      rows: ProjectTableRow[];
+      ownerCleared?: boolean;
+    }
+  >;
 }
 
 export interface TableCaller {
@@ -309,6 +327,8 @@ export interface DefineTableSchemaInput {
   statusOptions?: ProjectStatusOption[];
   columns?: ProjectTableColumn[];
   defaultGroupBy?: string | null;
+  ownerLeaderBotId?: string | null;
+  ownerLeaderName?: string;
 }
 
 export interface UpsertTableRowInput {
@@ -436,11 +456,16 @@ export class ProjectTableStore {
     const tables: WorkspaceTablesFileData["tables"] = {};
     for (const [key, entry] of Object.entries(obj.tables as Record<string, unknown>)) {
       if (!entry || typeof entry !== "object") continue;
-      const rec = entry as { schema?: ProjectTableSchema; rows?: ProjectTableRow[] };
+      const rec = entry as {
+        schema?: ProjectTableSchema;
+        rows?: ProjectTableRow[];
+        ownerCleared?: boolean;
+      };
       if (!rec.schema || typeof rec.schema.id !== "string") continue;
       tables[key] = {
         schema: cloneTableSchema(rec.schema),
         rows: Array.isArray(rec.rows) ? rec.rows.map(cloneRow) : [],
+        ...(rec.ownerCleared === true ? { ownerCleared: true } : {}),
       };
     }
     return { tables };
@@ -741,6 +766,26 @@ export class ProjectTableStore {
       }
     }
 
+    // Resolve department L1 ownership (explicit set / explicit clear / preserve existing)
+    let ownerLeaderBotId: string | undefined;
+    let ownerLeaderName: string | undefined;
+    let ownerCleared: boolean | undefined = existing?.ownerCleared;
+    if (input.ownerLeaderBotId === null || (typeof input.ownerLeaderBotId === "string" && input.ownerLeaderBotId.trim() === "")) {
+      ownerLeaderBotId = undefined;
+      ownerLeaderName = undefined;
+      ownerCleared = true;
+    } else if (typeof input.ownerLeaderBotId === "string") {
+      const cleanOwnerId = input.ownerLeaderBotId.trim();
+      ownerLeaderBotId = cleanOwnerId;
+      ownerLeaderName =
+        input.ownerLeaderName?.trim() ||
+        (existing?.schema.ownerLeaderBotId === cleanOwnerId ? existing.schema.ownerLeaderName : undefined);
+      ownerCleared = undefined;
+    } else {
+      ownerLeaderBotId = existing?.schema.ownerLeaderBotId;
+      ownerLeaderName = existing?.schema.ownerLeaderName;
+    }
+
     const nowIso = this.nowFn().toISOString();
     const schema: ProjectTableSchema = {
       id: tableId,
@@ -757,6 +802,8 @@ export class ProjectTableStore {
       statusOptions,
       columns,
       ...(defaultGroupBy ? { defaultGroupBy } : {}),
+      ...(ownerLeaderBotId ? { ownerLeaderBotId } : {}),
+      ...(ownerLeaderBotId && ownerLeaderName ? { ownerLeaderName } : {}),
       createdByBotId: existing?.schema.createdByBotId ?? (caller.botId || "human"),
       createdByName: existing?.schema.createdByName ?? (caller.name || caller.botId || "Human"),
       createdAt: existing?.schema.createdAt ?? nowIso,
@@ -780,7 +827,11 @@ export class ProjectTableStore {
       };
     });
 
-    data.tables[tableId] = { schema, rows: preservedRows };
+    data.tables[tableId] = {
+      schema,
+      rows: preservedRows,
+      ...(ownerCleared ? { ownerCleared: true } : {}),
+    };
     this.saveWorkspaceData(cleanWsId, data);
 
     tablesLogger.info(`已${existing ? "更新" : "创建"}项目多维表格 Schema: ${tableId} (v${schema.schemaVersion})`, {
@@ -833,6 +884,17 @@ export class ProjectTableStore {
       throw AppError.notFound("TABLE_NOT_FOUND", `项目多维表格不存在: ${cleanTableId}`);
     }
     return cloneTableSchema(entry.schema);
+  }
+
+  isTableOwnerCleared(workspaceId: string, tableId: string): boolean {
+    try {
+      const cleanWsId = this.assertValidWorkspaceId(workspaceId);
+      const cleanTableId = this.assertValidTableId(tableId);
+      const data = this.loadWorkspaceData(cleanWsId);
+      return data.tables[cleanTableId]?.ownerCleared === true;
+    } catch {
+      return false;
+    }
   }
 
   deleteTable(workspaceId: string, tableId: string): boolean {

@@ -92,7 +92,9 @@ describe("ProjectTableStore — 0600 persistence, guardrails, 6 column types, sc
       expect((err as AppError).code).toBe("CONFLICT");
     }
 
-    // Create 5 tables -> ok
+    // Verify MAX_TABLES_PER_WORKSPACE === 20 (HUB-43 multi-department capacity)
+    expect(MAX_TABLES_PER_WORKSPACE).toBe(20);
+    // Create 20 tables -> ok
     for (let i = 1; i <= MAX_TABLES_PER_WORKSPACE; i++) {
       const schema = tableStore.defineTableSchema(
         "ws-default",
@@ -110,14 +112,14 @@ describe("ProjectTableStore — 0600 persistence, guardrails, 6 column types, sc
       expect(fs.statSync(filePath).mode & 0o777).toBe(0o600);
     }
 
-    // 6th table -> 409 CONFLICT
+    // (MAX_TABLES_PER_WORKSPACE + 1)th table -> 409 CONFLICT
     try {
       tableStore.defineTableSchema(
         "ws-default",
-        { id: "tbl-6", name: "第6张表" },
+        { id: `tbl-${MAX_TABLES_PER_WORKSPACE + 1}`, name: `第${MAX_TABLES_PER_WORKSPACE + 1}张表` },
         { botId: "human", name: "Human" },
       );
-      expect.unreachable("should reject 6th table with 409 CONFLICT");
+      expect.unreachable("should reject exceeding MAX_TABLES_PER_WORKSPACE with 409 CONFLICT");
     } catch (err) {
       expect(err).toBeInstanceOf(AppError);
       expect((err as AppError).status).toBe(409);
@@ -417,7 +419,7 @@ describe("BotRuntimeManager, MCP hub-tables, Action Queue & swarm-tasks integrat
         isHubLocked: () => locked,
       };
 
-      // Tool visibility: L1 sees 6 hub-tables tools (no delete), L2/L3 see 3 read-only tools
+      // Tool visibility: L1 sees 6 hub-tables tools (no delete), L2/L3 see 5 tools (no define_table_schema / delete)
       const l1ToolNames = listToolsForBot(leaderACtx).map((t) => t.name);
       expect(l1ToolNames).toContain("define_table_schema");
       expect(l1ToolNames).toContain("upsert_row");
@@ -425,7 +427,17 @@ describe("BotRuntimeManager, MCP hub-tables, Action Queue & swarm-tasks integrat
       expect(l1ToolNames).not.toContain("delete_table");
       expect(l1ToolNames).not.toContain("delete_row");
 
-      // L2/L3 direct call to write tools -> 403 FORBIDDEN
+      const l2ToolNames = listToolsForBot(leadACtx).map((t) => t.name);
+      expect(l2ToolNames).not.toContain("define_table_schema");
+      expect(l2ToolNames).toContain("upsert_row");
+      expect(l2ToolNames).toContain("comment_row");
+
+      const l3ToolNames = listToolsForBot(workerACtx).map((t) => t.name);
+      expect(l3ToolNames).not.toContain("define_table_schema");
+      expect(l3ToolNames).toContain("upsert_row");
+      expect(l3ToolNames).toContain("comment_row");
+
+      // L2/L3 direct call to define_table_schema -> 403 FORBIDDEN
       const leadWrite = await callToolForBot(leadACtx, "define_table_schema", {
         tableId: "hack",
         name: "越权表",
@@ -433,9 +445,12 @@ describe("BotRuntimeManager, MCP hub-tables, Action Queue & swarm-tasks integrat
       expect(leadWrite?.isError).toBe(true);
       expect(leadWrite?.content[0]?.text).toContain("403 FORBIDDEN");
 
+      // Human-created public table (unbound) -> L3 worker comment returns 403 FORBIDDEN
+      manager.defineProjectTableSchema(wsA.id, { id: "public-board", name: "公共看板" }, "human");
+      const pubRow = manager.upsertProjectTableRow(wsA.id, "public-board", { title: "公共事项" }, "human");
       const workerComment = await callToolForBot(workerACtx, "comment_row", {
-        tableId: "hack",
-        rowId: "r1",
+        tableId: "public-board",
+        rowId: pubRow.row.id,
         text: "越权评论",
       });
       expect(workerComment?.isError).toBe(true);
@@ -993,6 +1008,295 @@ describe("BotRuntimeManager, MCP hub-tables, Action Queue & swarm-tasks integrat
       expect(row5After.row.statusSemantic).toBe("active");
       expect(row5After.row.comments.at(-1)?.text).toContain("按钮间距再拉开一点");
       expect(globalEvents.some((e) => e.type === "action_updated" && e.reason === "updated")).toBe(true);
+    } finally {
+      await manager.stopAll();
+    }
+  });
+
+  it("HUB-43 — dual-department L1 ownership binding, multi-hop reporting tree ACL, notifyReview suppression, cycle/orphan safety, and legacy table backfill", async () => {
+    const hubDir = makeTempDir("hub-tables-acl-");
+    const store = new BotStore(hubDir);
+    const ws = store.createWorkspace({ name: "多部门研发项目" });
+
+    // Dept A: leaderDev -> leadBackend -> workerApi (3-level chain)
+    const leaderDev = store.createBot({
+      workspaceId: ws.id,
+      name: "研发架构师",
+      tier: "leader",
+      framework: "codex",
+    });
+    const leadBackend = store.createBot({
+      workspaceId: ws.id,
+      name: "后端主管",
+      tier: "lead",
+      reportsTo: leaderDev.id,
+      framework: "codex",
+    });
+    const workerApi = store.createBot({
+      workspaceId: ws.id,
+      name: "接口工程师",
+      tier: "worker",
+      reportsTo: leadBackend.id,
+      framework: "codex",
+    });
+
+    // Dept B: leaderQa -> workerQa
+    const leaderQa = store.createBot({
+      workspaceId: ws.id,
+      name: "测试总监",
+      tier: "leader",
+      framework: "codex",
+    });
+    const workerQa = store.createBot({
+      workspaceId: ws.id,
+      name: "自动化测试员",
+      tier: "worker",
+      reportsTo: leaderQa.id,
+      framework: "codex",
+    });
+
+    // Orphan worker (no reportsTo) & cyclic reporting chain (cycleA <-> cycleB)
+    const orphanWorker = store.createBot({
+      workspaceId: ws.id,
+      name: "孤立员工",
+      tier: "worker",
+      framework: "codex",
+    });
+    const cycleA = store.createBot({
+      workspaceId: ws.id,
+      name: "环形A",
+      tier: "lead",
+      framework: "codex",
+    });
+    const cycleB = store.createBot({
+      workspaceId: ws.id,
+      name: "环形B",
+      tier: "worker",
+      reportsTo: cycleA.id,
+      framework: "codex",
+    });
+    // Inject cyclic reportsTo directly into bots.json on disk to test defensive cycle guard in resolveDepartmentLeaderId
+    const botsJsonPath = path.join(store.botsRoot, "bots.json");
+    const botsOnDisk = JSON.parse(fs.readFileSync(botsJsonPath, "utf-8")) as
+      | Array<{ id: string; reportsTo?: string }>
+      | { bots?: Array<{ id: string; reportsTo?: string }> };
+    const botList = Array.isArray(botsOnDisk) ? botsOnDisk : (botsOnDisk.bots ?? []);
+    const recA = botList.find((b) => b.id === cycleA.id);
+    if (recA) recA.reportsTo = cycleB.id;
+    fs.writeFileSync(botsJsonPath, JSON.stringify(botsOnDisk, null, 2), "utf-8");
+
+    const manager = new BotRuntimeManager({ store });
+    const mkCtx = (botId: string) => ({
+      botId,
+      manager,
+      restartHandler: () => ({ accepted: false, message: "noop" }),
+      isHubLocked: () => false,
+    });
+
+    try {
+      // 1. Reporting tree resolution: multi-hop, orphan, and cycle safety
+      expect(manager.resolveDepartmentLeaderId(ws.id, leaderDev.id)).toBe(leaderDev.id);
+      expect(manager.resolveDepartmentLeaderId(ws.id, leadBackend.id)).toBe(leaderDev.id);
+      expect(manager.resolveDepartmentLeaderId(ws.id, workerApi.id)).toBe(leaderDev.id);
+      expect(manager.resolveDepartmentLeaderId(ws.id, workerQa.id)).toBe(leaderQa.id);
+      expect(manager.resolveDepartmentLeaderId(ws.id, orphanWorker.id)).toBeUndefined();
+      expect(manager.resolveDepartmentLeaderId(ws.id, cycleA.id)).toBeUndefined();
+      expect(manager.resolveDepartmentLeaderId(ws.id, cycleB.id)).toBeUndefined();
+
+      // 2. L1 creates table -> auto-binds ownerLeaderBotId & ownerLeaderName; cannot spoof another L1
+      const devTable = manager.defineProjectTableSchema(
+        ws.id,
+        { id: "dev-roadmap", name: "研发路线图", codePrefix: "DEV" },
+        leaderDev.id,
+      );
+      expect(devTable.ownerLeaderBotId).toBe(leaderDev.id);
+      expect(devTable.ownerLeaderName).toBe("研发架构师");
+
+      expect(() =>
+        manager.defineProjectTableSchema(
+          ws.id,
+          { id: "spoof-tbl", name: "伪造归属表", ownerLeaderBotId: leaderQa.id },
+          leaderDev.id,
+        ),
+      ).toThrow(/403|不可将归属指定为其他 L1/);
+
+      const qaTable = manager.defineProjectTableSchema(
+        ws.id,
+        { id: "qa-bugs", name: "缺陷追踪表", codePrefix: "BUG" },
+        leaderQa.id,
+      );
+      expect(qaTable.ownerLeaderBotId).toBe(leaderQa.id);
+      expect(qaTable.ownerLeaderName).toBe("测试总监");
+
+      // 3. Legacy table backward-compatible backfill (no ownerLeaderBotId on disk, createdByBotId = leaderDev.id)
+      const legacyRaw = manager.tables.defineTableSchema(
+        ws.id,
+        { id: "legacy-roadmap", name: "历史遗留表", codePrefix: "LEG" },
+        { botId: leaderDev.id, name: "旧称呼" },
+      );
+      expect(legacyRaw.ownerLeaderBotId).toBeUndefined();
+      // Coordinator enriches live ownerLeaderBotId & latest ownerLeaderName
+      const enrichedLegacy = manager.getProjectTableSchema(ws.id, "legacy-roadmap");
+      expect(enrichedLegacy.ownerLeaderBotId).toBe(leaderDev.id);
+      expect(enrichedLegacy.ownerLeaderName).toBe("研发架构师");
+      expect(
+        manager.listProjectTables(ws.id).find((s) => s.table.id === "legacy-roadmap")?.table,
+      ).toMatchObject({
+        ownerLeaderBotId: leaderDev.id,
+        ownerLeaderName: "研发架构师",
+      });
+
+      // 4. Same-dept L2/L3 (including 3-level L3->L2->L1) can upsert_row & comment_row on dev-roadmap AND legacy-roadmap
+      const l2Upsert = await callToolForBot(mkCtx(leadBackend.id), "upsert_row", {
+        tableId: "dev-roadmap",
+        title: "L2 主管写入需求",
+        statusId: "active",
+      });
+      expect(l2Upsert?.isError).toBeUndefined();
+      const l2Row = JSON.parse(l2Upsert!.content[0]!.text ?? "{}").row;
+      expect(l2Row.code).toBe("DEV-1");
+
+      // L3 worker upserts row in review state with notifyReview=true -> succeeds, but L0 Action Queue is silently suppressed!
+      const actionsBefore = manager.actions.listActions({ workspaceId: ws.id }).items.length;
+      const l3Upsert = await callToolForBot(mkCtx(workerApi.id), "upsert_row", {
+        tableId: "dev-roadmap",
+        title: "L3 员工写入待验收行",
+        statusId: "review",
+        notifyReview: true,
+      });
+      expect(l3Upsert?.isError).toBeUndefined();
+      const l3Payload = JSON.parse(l3Upsert!.content[0]!.text ?? "{}") as {
+        row: { id: string; code: string };
+        actionItem?: unknown;
+      };
+      expect(l3Payload.row.code).toBe("DEV-2");
+      expect(l3Payload.actionItem).toBeUndefined();
+      expect(manager.actions.listActions({ workspaceId: ws.id }).items.length).toBe(actionsBefore);
+
+      // L3 worker can comment on same-dept row and write legacy-roadmap
+      const l3Comment = await callToolForBot(mkCtx(workerApi.id), "comment_row", {
+        tableId: "dev-roadmap",
+        rowId: l2Row.id,
+        text: "接口联调已完成",
+      });
+      expect(l3Comment?.isError).toBeUndefined();
+      const l3LegacyWrite = await callToolForBot(mkCtx(workerApi.id), "upsert_row", {
+        tableId: "legacy-roadmap",
+        title: "兼容历史表写入",
+      });
+      expect(l3LegacyWrite?.isError).toBeUndefined();
+
+      // Same-dept L2/L3 calling define_table_schema -> 403 FORBIDDEN
+      const l2Def = await callToolForBot(mkCtx(leadBackend.id), "define_table_schema", {
+        tableId: "dev-roadmap",
+        name: "试图改表结构",
+      });
+      expect(l2Def?.isError).toBe(true);
+      expect(l2Def?.content[0]?.text).toContain("403 FORBIDDEN");
+
+      // 5. Cross-department ACL: Dept B (leaderQa & workerQa) can read dev-roadmap, but ALL writes/comments return 403
+      const qaReadList = await callToolForBot(mkCtx(leaderQa.id), "list_tables", {});
+      expect(qaReadList?.isError).toBeUndefined();
+      const qaTables = JSON.parse(qaReadList!.content[0]!.text ?? "{}").tables as Array<{
+        table: { id: string };
+        access: {
+          ownerLeaderBotId?: string;
+          ownerLeaderName?: string;
+          canEditSchema: boolean;
+          canWriteRows: boolean;
+        };
+      }>;
+      expect(qaTables.find((t) => t.table.id === "dev-roadmap")?.access).toEqual({
+        ownerLeaderBotId: leaderDev.id,
+        ownerLeaderName: "研发架构师",
+        canEditSchema: false,
+        canWriteRows: false,
+      });
+      expect(qaTables.find((t) => t.table.id === "qa-bugs")?.access).toEqual({
+        ownerLeaderBotId: leaderQa.id,
+        ownerLeaderName: "测试总监",
+        canEditSchema: true,
+        canWriteRows: true,
+      });
+
+      const workerApiList = await callToolForBot(mkCtx(workerApi.id), "list_tables", {});
+      const workerApiTables = JSON.parse(workerApiList!.content[0]!.text ?? "{}").tables as Array<{
+        table: { id: string };
+        access: { canEditSchema: boolean; canWriteRows: boolean };
+      }>;
+      expect(workerApiTables.find((t) => t.table.id === "dev-roadmap")?.access).toMatchObject({
+        canEditSchema: false,
+        canWriteRows: true,
+      });
+      expect(workerApiTables.find((t) => t.table.id === "qa-bugs")?.access).toMatchObject({
+        canEditSchema: false,
+        canWriteRows: false,
+      });
+
+      const qaQueryDev = await callToolForBot(mkCtx(workerQa.id), "query_rows", {
+        tableId: "dev-roadmap",
+      });
+      expect(qaQueryDev?.isError).toBeUndefined();
+      const qaGetDev = await callToolForBot(mkCtx(workerQa.id), "get_row", {
+        tableId: "dev-roadmap",
+        rowId: l2Row.id,
+      });
+      expect(qaGetDev?.isError).toBeUndefined();
+
+      // Cross-dept L1 writes -> 403 FORBIDDEN (mentioning department owner name)
+      const qaEditDevSchema = await callToolForBot(mkCtx(leaderQa.id), "define_table_schema", {
+        tableId: "dev-roadmap",
+        name: "越权改研发表",
+      });
+      expect(qaEditDevSchema?.isError).toBe(true);
+      expect(qaEditDevSchema?.content[0]?.text).toContain("403 FORBIDDEN");
+      expect(qaEditDevSchema?.content[0]?.text).toContain("研发架构师");
+
+      const qaUpsertDev = await callToolForBot(mkCtx(leaderQa.id), "upsert_row", {
+        tableId: "dev-roadmap",
+        title: "跨部门L1写行",
+      });
+      expect(qaUpsertDev?.isError).toBe(true);
+      expect(qaUpsertDev?.content[0]?.text).toContain("403 FORBIDDEN");
+
+      const qaCommentDev = await callToolForBot(mkCtx(leaderQa.id), "comment_row", {
+        tableId: "dev-roadmap",
+        rowId: l2Row.id,
+        text: "跨部门L1评论",
+      });
+      expect(qaCommentDev?.isError).toBe(true);
+      expect(qaCommentDev?.content[0]?.text).toContain("403 FORBIDDEN");
+
+      // Cross-dept L3 writes -> 403 FORBIDDEN
+      const workerQaUpsertDev = await callToolForBot(mkCtx(workerQa.id), "upsert_row", {
+        tableId: "dev-roadmap",
+        title: "跨部门L3写行",
+      });
+      expect(workerQaUpsertDev?.isError).toBe(true);
+      expect(workerQaUpsertDev?.content[0]?.text).toContain("403 FORBIDDEN");
+
+      const workerQaCommentDev = await callToolForBot(mkCtx(workerQa.id), "comment_row", {
+        tableId: "dev-roadmap",
+        rowId: l2Row.id,
+        text: "跨部门L3评论",
+      });
+      expect(workerQaCommentDev?.isError).toBe(true);
+      expect(workerQaCommentDev?.content[0]?.text).toContain("403 FORBIDDEN");
+
+      // 6. Orphan & cyclic workers cannot write any department table (403 FORBIDDEN, no hang)
+      const orphanWrite = await callToolForBot(mkCtx(orphanWorker.id), "upsert_row", {
+        tableId: "dev-roadmap",
+        title: "孤立员工写入",
+      });
+      expect(orphanWrite?.isError).toBe(true);
+      expect(orphanWrite?.content[0]?.text).toContain("403 FORBIDDEN");
+
+      const cycleWrite = await callToolForBot(mkCtx(cycleB.id), "upsert_row", {
+        tableId: "dev-roadmap",
+        title: "环形链员工写入",
+      });
+      expect(cycleWrite?.isError).toBe(true);
+      expect(cycleWrite?.content[0]?.text).toContain("403 FORBIDDEN");
     } finally {
       await manager.stopAll();
     }

@@ -119,7 +119,7 @@ const GET_ROW_ZOD = defineZodMcpTool({
 const DEFINE_TABLE_SCHEMA_ZOD = defineZodMcpTool({
   name: "define_table_schema",
   description:
-    "【仅 L1 领导人 leader 专属】在当前项目下创建或演进多维表格 Schema（每项目最多 5 张表、每表最多 12 自定义列；更新自动递增 schemaVersion 并安全保留历史行数据）。",
+    "【仅 L1 领导人 leader 专属】在当前项目下创建或演进多维表格 Schema（每项目最多 20 张表、每表最多 12 自定义列；新建表自动绑定归属当前 L1 部门，跨部门表格仅支持只读不可修改；更新自动递增 schemaVersion 并安全保留历史行数据）。",
   schema: z.object({
     tableId: requiredTrimmedString("tableId").describe("表格唯一 ID（^[a-zA-Z0-9_-]{1,48}$）"),
     name: requiredTrimmedString("name").describe("表格名称（最多 60 字符）"),
@@ -164,7 +164,7 @@ const DEFINE_TABLE_SCHEMA_ZOD = defineZodMcpTool({
 const UPSERT_ROW_ZOD = defineZodMcpTool({
   name: "upsert_row",
   description:
-    "【仅 L1 领导人 leader 专属】在当前项目多维表格中新增（省略 rowId）或局部更新（提供 rowId）一行记录；当行进入 review 语义态且显式传 notifyReview=true 时自动推送至 L0「待我处理」Action Queue。",
+    "【归属部门可写 · 跨部门只读】在本部门归属的项目多维表格（或由 L1 操作公共表）中新增（省略 rowId）或局部更新（提供 rowId）一行记录；归属 L1 与同 L1 汇报树下 L2/L3 均可写入本部门表，跨部门表格返回 403 只读拒绝；仅 L1 领导人传 notifyReview=true 且行进入 review 语义态时推送 L0「待我处理」卡片（L2/L3 静默不推送）。",
   schema: z.object({
     tableId: requiredTrimmedString("tableId").describe("目标多维表格 ID"),
     rowId: z.string().optional().describe("可选：传入则更新已有行，省略则新建行并自动分配递增编号"),
@@ -196,7 +196,8 @@ const UPSERT_ROW_ZOD = defineZodMcpTool({
 
 const COMMENT_ROW_ZOD = defineZodMcpTool({
   name: "comment_row",
-  description: "【仅 L1 领导人 leader 专属】在当前项目多维表格指定行追加一条留痕评论（每行保留最新 100 条）。",
+  description:
+    "【归属部门可写 · 跨部门只读】在本部门归属的项目多维表格指定行追加一条留痕评论（每行保留最新 100 条；归属 L1 与同 L1 汇报树下 L2/L3 可评论，跨部门表格返回 403 只读拒绝）。",
   schema: z.object({
     tableId: requiredTrimmedString("tableId").describe("目标多维表格 ID"),
     rowId: requiredTrimmedString("rowId").describe("目标行 ID"),
@@ -450,11 +451,24 @@ export const HUB_TABLES_GROUP: BotToolGroup = {
   listTools: (ctx) => {
     const self = ctx.manager.store.getBot(ctx.botId);
     const tier: BotRoleTier = self?.tier ?? "worker";
-    const readOnlyTools = [LIST_TABLES_TOOL, QUERY_ROWS_TOOL, GET_ROW_TOOL];
+    const baseTools = [
+      LIST_TABLES_TOOL,
+      QUERY_ROWS_TOOL,
+      GET_ROW_TOOL,
+      UPSERT_ROW_TOOL,
+      COMMENT_ROW_TOOL,
+    ];
     if (tier === "leader") {
-      return [...readOnlyTools, DEFINE_TABLE_SCHEMA_TOOL, UPSERT_ROW_TOOL, COMMENT_ROW_TOOL];
+      return [
+        LIST_TABLES_TOOL,
+        QUERY_ROWS_TOOL,
+        GET_ROW_TOOL,
+        DEFINE_TABLE_SCHEMA_TOOL,
+        UPSERT_ROW_TOOL,
+        COMMENT_ROW_TOOL,
+      ];
     }
-    return readOnlyTools;
+    return baseTools;
   },
   async callTool(ctx, name, args) {
     const tableToolNames = new Set([
@@ -483,7 +497,11 @@ export const HUB_TABLES_GROUP: BotToolGroup = {
       const parsed = LIST_TABLES_ZOD.parseArgs(args);
       if (!parsed.ok) return parsed.error;
       try {
-        const tables = ctx.manager.tables.listTables(workspaceId);
+        const summaries = ctx.manager.listProjectTables(workspaceId);
+        const tables = summaries.map((summary) => ({
+          ...summary,
+          access: ctx.manager.computeTableAccessForBot(workspaceId, summary.table, ctx.botId),
+        }));
         return { content: [{ type: "text", text: JSON.stringify({ workspaceId, tables }, null, 2) }] };
       } catch (err) {
         return formatToolErr("查询项目多维表格列表失败", err);
@@ -519,26 +537,26 @@ export const HUB_TABLES_GROUP: BotToolGroup = {
       }
     }
 
-    // Write operations: strictly locked-guarded & L1 leader only
+    // Write operations: strictly locked-guarded; schema edits L1-only, row/comment delegated to department ACL
     if (lockedCheck()) {
       return {
         isError: true,
         content: [{ type: "text", text: "多维表格写入失败: [423 HUB_LOCKED] Hub 已锁定，禁止修改项目多维表格" }],
       };
     }
-    if (selfBot.tier !== "leader") {
-      return {
-        isError: true,
-        content: [
-          {
-            type: "text",
-            text: "多维表格写入失败: [403 FORBIDDEN] 仅 L1 领导人（leader）可定义表结构、增改行或发表评论",
-          },
-        ],
-      };
-    }
 
     if (name === "define_table_schema") {
+      if (selfBot.tier !== "leader") {
+        return {
+          isError: true,
+          content: [
+            {
+              type: "text",
+              text: "多维表格写入失败: [403 FORBIDDEN] 仅 L1 领导人（leader）可定义或修改多维表格结构",
+            },
+          ],
+        };
+      }
       const parsed = DEFINE_TABLE_SCHEMA_ZOD.parseArgs(args);
       if (!parsed.ok) return parsed.error;
       try {

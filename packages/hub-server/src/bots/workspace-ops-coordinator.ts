@@ -103,12 +103,125 @@ export class WorkspaceOpsCoordinator {
 
   // ── Workspace Built-In AI-Definable Multi-Dimensional Tables ─────────────
 
+  resolveDepartmentLeaderId(workspaceId: string, botId: string): string | undefined {
+    const cleanId = botId?.trim();
+    if (!cleanId) return undefined;
+    const visited = new Set<string>();
+    let curId: string | undefined = cleanId;
+    for (let depth = 0; depth < 16 && curId; depth++) {
+      if (visited.has(curId)) return undefined;
+      visited.add(curId);
+      const bot = this.host.store.getBot(curId);
+      if (!bot || bot.workspaceId !== workspaceId) return undefined;
+      if (bot.tier === "leader") return bot.id;
+      const nextId = bot.reportsTo?.trim();
+      if (!nextId) return undefined;
+      curId = nextId;
+    }
+    return undefined;
+  }
+
+  resolveEffectiveTableOwner(
+    workspaceId: string,
+    schema: ProjectTableSchema,
+  ): { ownerLeaderBotId?: string; ownerLeaderName?: string } {
+    const explicitId = schema.ownerLeaderBotId?.trim();
+    if (explicitId) {
+      const ownerBot = this.host.store.getBot(explicitId);
+      if (ownerBot && ownerBot.workspaceId === workspaceId) {
+        return { ownerLeaderBotId: explicitId, ownerLeaderName: ownerBot.name };
+      }
+      return {
+        ownerLeaderBotId: explicitId,
+        ...(schema.ownerLeaderName?.trim()
+          ? { ownerLeaderName: schema.ownerLeaderName.trim() }
+          : {}),
+      };
+    }
+
+    // Legacy table backward-compatible backfill (skipped if human L0 explicitly cleared ownership)
+    if (!this.host.tables.isTableOwnerCleared(workspaceId, schema.id)) {
+      const creatorId = schema.createdByBotId?.trim();
+      if (creatorId && creatorId !== "human" && creatorId !== "system") {
+        const creatorBot = this.host.store.getBot(creatorId);
+        if (creatorBot && creatorBot.workspaceId === workspaceId && creatorBot.tier === "leader") {
+          return { ownerLeaderBotId: creatorBot.id, ownerLeaderName: creatorBot.name };
+        }
+      }
+    }
+
+    return {};
+  }
+
+  enrichTableSchema(workspaceId: string, schema: ProjectTableSchema): ProjectTableSchema {
+    const effective = this.resolveEffectiveTableOwner(workspaceId, schema);
+    const enriched: ProjectTableSchema = { ...schema };
+    if (effective.ownerLeaderBotId) {
+      enriched.ownerLeaderBotId = effective.ownerLeaderBotId;
+      if (effective.ownerLeaderName) {
+        enriched.ownerLeaderName = effective.ownerLeaderName;
+      } else {
+        delete enriched.ownerLeaderName;
+      }
+    } else {
+      delete enriched.ownerLeaderBotId;
+      delete enriched.ownerLeaderName;
+    }
+    return enriched;
+  }
+
+  computeTableAccessForBot(
+    workspaceId: string,
+    schema: ProjectTableSchema,
+    botId: string,
+  ): {
+    ownerLeaderBotId?: string;
+    ownerLeaderName?: string;
+    canEditSchema: boolean;
+    canWriteRows: boolean;
+  } {
+    const effective = this.resolveEffectiveTableOwner(workspaceId, schema);
+    const bot = this.host.store.getBot(botId);
+    if (!bot || bot.workspaceId !== workspaceId) {
+      return {
+        ...(effective.ownerLeaderBotId ? { ownerLeaderBotId: effective.ownerLeaderBotId } : {}),
+        ...(effective.ownerLeaderName ? { ownerLeaderName: effective.ownerLeaderName } : {}),
+        canEditSchema: false,
+        canWriteRows: false,
+      };
+    }
+
+    if (bot.tier === "leader") {
+      const canWrite = !effective.ownerLeaderBotId || effective.ownerLeaderBotId === bot.id;
+      return {
+        ...(effective.ownerLeaderBotId ? { ownerLeaderBotId: effective.ownerLeaderBotId } : {}),
+        ...(effective.ownerLeaderName ? { ownerLeaderName: effective.ownerLeaderName } : {}),
+        canEditSchema: canWrite,
+        canWriteRows: canWrite,
+      };
+    }
+
+    const deptLeaderId = this.resolveDepartmentLeaderId(workspaceId, bot.id);
+    const canWriteRows = Boolean(
+      effective.ownerLeaderBotId && deptLeaderId === effective.ownerLeaderBotId,
+    );
+    return {
+      ...(effective.ownerLeaderBotId ? { ownerLeaderBotId: effective.ownerLeaderBotId } : {}),
+      ...(effective.ownerLeaderName ? { ownerLeaderName: effective.ownerLeaderName } : {}),
+      canEditSchema: false,
+      canWriteRows,
+    };
+  }
+
   listProjectTables(workspaceId: string) {
-    return this.host.tables.listTables(workspaceId);
+    return this.host.tables.listTables(workspaceId).map((summary) => ({
+      ...summary,
+      table: this.enrichTableSchema(workspaceId, summary.table),
+    }));
   }
 
   getProjectTableSchema(workspaceId: string, tableId: string): ProjectTableSchema {
-    return this.host.tables.getTable(workspaceId, tableId);
+    return this.enrichTableSchema(workspaceId, this.host.tables.getTable(workspaceId, tableId));
   }
 
   enrichTableRow(
@@ -154,19 +267,22 @@ export class WorkspaceOpsCoordinator {
     groups?: ProjectTableGroup<ProjectTableRowView>[];
   } {
     const raw = this.host.tables.queryRows(workspaceId, tableId, opts);
+    const enrichedTable = this.enrichTableSchema(workspaceId, raw.table);
     const tasks = this.host.store.listSwarmTasks({ workspaceId });
     const enrichedById = new Map<string, ProjectTableRowView>();
     const rows = raw.rows.map((r) => {
-      const view = this.enrichTableRow(workspaceId, raw.table, r, tasks);
+      const view = this.enrichTableRow(workspaceId, enrichedTable, r, tasks);
       enrichedById.set(r.id, view);
       return view;
     });
     const groups = raw.groups?.map((g) => ({
       ...g,
-      rows: g.rows.map((r) => enrichedById.get(r.id) ?? this.enrichTableRow(workspaceId, raw.table, r, tasks)),
+      rows: g.rows.map(
+        (r) => enrichedById.get(r.id) ?? this.enrichTableRow(workspaceId, enrichedTable, r, tasks),
+      ),
     }));
     return {
-      table: raw.table,
+      table: enrichedTable,
       rows,
       ...(groups ? { groups } : {}),
     };
@@ -190,13 +306,14 @@ export class WorkspaceOpsCoordinator {
     }>;
   } {
     const { table, row } = this.host.tables.getRow(workspaceId, tableId, rowId);
+    const enrichedTable = this.enrichTableSchema(workspaceId, table);
     const allTasks = this.host.store.listSwarmTasks({ workspaceId });
     const matchedTasks = allTasks.filter(
-      (t) => t.tableRef?.tableId === table.id && t.tableRef?.rowId === row.id,
+      (t) => t.tableRef?.tableId === enrichedTable.id && t.tableRef?.rowId === row.id,
     );
     return {
-      table,
-      row: this.enrichTableRow(workspaceId, table, row, matchedTasks),
+      table: enrichedTable,
+      row: this.enrichTableRow(workspaceId, enrichedTable, row, matchedTasks),
       linkedTasks: matchedTasks.map((t) => ({
         id: t.id,
         title: t.title,
@@ -209,10 +326,9 @@ export class WorkspaceOpsCoordinator {
     };
   }
 
-  private assertTableWriteAccess(
+  private assertTablePhysicalDeleteAccess(
     workspaceId: string,
     callerBotId = "human",
-    allowLeaderBot = true,
   ): { botId: string; name: string } {
     if (this.host.isHubLocked()) {
       throw AppError.locked("Hub 当前处于紧急锁定状态，禁止修改项目多维表格");
@@ -225,16 +341,177 @@ export class WorkspaceOpsCoordinator {
     if (!caller) {
       throw AppError.notFound("BOT_NOT_FOUND", `发起方 Bot 不存在: ${cleanCaller}`);
     }
-    if (!allowLeaderBot) {
-      throw AppError.forbidden("物理删除表格或行仅限 L0 人类管理员通过控制台操作，Bot 不可物理删除");
+    if (caller.workspaceId !== workspaceId) {
+      throw AppError.forbidden("禁止跨项目操作其他隔离项目的多维表格");
     }
-    if (caller.tier !== "leader") {
-      throw AppError.forbidden("仅 L1 领导人（leader）可修改项目多维表格结构、行数据或发表评论");
+    throw AppError.forbidden("物理删除表格或行仅限 L0 人类管理员通过控制台操作，Bot 不可物理删除");
+  }
+
+  private assertTableSchemaWriteAccess(
+    workspaceId: string,
+    input: DefineTableSchemaInput,
+    callerBotId = "human",
+  ): { caller: { botId: string; name: string }; normalizedInput: DefineTableSchemaInput } {
+    if (this.host.isHubLocked()) {
+      throw AppError.locked("Hub 当前处于紧急锁定状态，禁止修改项目多维表格");
+    }
+    const cleanCaller = callerBotId?.trim() || "human";
+    if (cleanCaller === "human" || cleanCaller === "system") {
+      const caller = { botId: cleanCaller, name: cleanCaller === "human" ? "Human" : "System" };
+      if (input.ownerLeaderBotId === undefined) {
+        return { caller, normalizedInput: input };
+      }
+      if (
+        input.ownerLeaderBotId === null ||
+        (typeof input.ownerLeaderBotId === "string" && input.ownerLeaderBotId.trim() === "")
+      ) {
+        return {
+          caller,
+          normalizedInput: {
+            ...input,
+            ownerLeaderBotId: null,
+            ownerLeaderName: undefined,
+          },
+        };
+      }
+      const targetLeaderId = input.ownerLeaderBotId.trim();
+      const targetBot = this.host.store.getBot(targetLeaderId);
+      if (!targetBot || targetBot.workspaceId !== workspaceId || targetBot.tier !== "leader") {
+        throw AppError.badRequest(
+          `归属部门负责人必须为当前项目中的 L1 领导人（leader）: ${targetLeaderId}`,
+          "VALIDATION_ERROR",
+          { field: "ownerLeaderBotId" },
+        );
+      }
+      return {
+        caller,
+        normalizedInput: {
+          ...input,
+          ownerLeaderBotId: targetBot.id,
+          ownerLeaderName: targetBot.name,
+        },
+      };
+    }
+
+    const caller = this.host.store.getBot(cleanCaller);
+    if (!caller) {
+      throw AppError.notFound("BOT_NOT_FOUND", `发起方 Bot 不存在: ${cleanCaller}`);
     }
     if (caller.workspaceId !== workspaceId) {
       throw AppError.forbidden("禁止跨项目操作其他隔离项目的多维表格");
     }
-    return { botId: caller.id, name: caller.name };
+    if (caller.tier !== "leader") {
+      throw AppError.forbidden("仅 L1 领导人（leader）可定义或修改项目多维表格结构");
+    }
+
+    let existingTable: ProjectTableSchema | null = null;
+    try {
+      existingTable = this.host.tables.getTable(workspaceId, input.id);
+    } catch (err) {
+      if (!(err instanceof AppError && (err.code === "TABLE_NOT_FOUND" || err.code === "VALIDATION_ERROR"))) {
+        throw err;
+      }
+    }
+
+    const requestedOwner =
+      typeof input.ownerLeaderBotId === "string" ? input.ownerLeaderBotId.trim() : input.ownerLeaderBotId;
+
+    if (existingTable) {
+      const effective = this.resolveEffectiveTableOwner(workspaceId, existingTable);
+      if (effective.ownerLeaderBotId && effective.ownerLeaderBotId !== caller.id) {
+        throw AppError.forbidden(
+          `跨部门表格仅支持只读：表格「${existingTable.name}」归属于「${effective.ownerLeaderName || effective.ownerLeaderBotId}」部门，当前 L1 无权修改表结构`,
+        );
+      }
+      if (typeof requestedOwner === "string" && requestedOwner !== "" && requestedOwner !== caller.id) {
+        throw AppError.forbidden(
+          "L1 领导人不能将表格归属伪造或移交给其他 L1，移交归属仅限人类管理员（L0）操作",
+        );
+      }
+      if ((requestedOwner === null || requestedOwner === "") && effective.ownerLeaderBotId) {
+        throw AppError.forbidden("解除表格部门归属仅限人类管理员（L0）操作");
+      }
+      // Preserve existing ownership untouched when an owning L1 edits schema
+      return {
+        caller: { botId: caller.id, name: caller.name },
+        normalizedInput: {
+          ...input,
+          ownerLeaderBotId: undefined,
+          ownerLeaderName: undefined,
+        },
+      };
+    }
+
+    // Creating a new table as L1 leader: auto-bind to caller (forbid spoofing another L1)
+    if (typeof requestedOwner === "string" && requestedOwner !== "" && requestedOwner !== caller.id) {
+      throw AppError.forbidden("L1 领导人新建表格时不可将归属指定为其他 L1");
+    }
+    return {
+      caller: { botId: caller.id, name: caller.name },
+      normalizedInput: {
+        ...input,
+        ownerLeaderBotId: caller.id,
+        ownerLeaderName: caller.name,
+      },
+    };
+  }
+
+  private assertTableRowWriteAccess(
+    workspaceId: string,
+    tableId: string,
+    callerBotId = "human",
+  ): { botId: string; name: string; isLeaderOrHuman: boolean } {
+    if (this.host.isHubLocked()) {
+      throw AppError.locked("Hub 当前处于紧急锁定状态，禁止修改项目多维表格");
+    }
+    const cleanCaller = callerBotId?.trim() || "human";
+    if (cleanCaller === "human" || cleanCaller === "system") {
+      return {
+        botId: cleanCaller,
+        name: cleanCaller === "human" ? "Human" : "System",
+        isLeaderOrHuman: true,
+      };
+    }
+
+    const caller = this.host.store.getBot(cleanCaller);
+    if (!caller) {
+      throw AppError.notFound("BOT_NOT_FOUND", `发起方 Bot 不存在: ${cleanCaller}`);
+    }
+    if (caller.workspaceId !== workspaceId) {
+      throw AppError.forbidden("禁止跨项目操作其他隔离项目的多维表格");
+    }
+
+    const table = this.host.tables.getTable(workspaceId, tableId);
+    const effective = this.resolveEffectiveTableOwner(workspaceId, table);
+
+    if (caller.tier === "leader") {
+      if (effective.ownerLeaderBotId && effective.ownerLeaderBotId !== caller.id) {
+        throw AppError.forbidden(
+          `跨部门表格仅支持只读：表格「${table.name}」归属于「${effective.ownerLeaderName || effective.ownerLeaderBotId}」部门，无权写入行或发表评论`,
+        );
+      }
+      return { botId: caller.id, name: caller.name, isLeaderOrHuman: true };
+    }
+
+    // L2 lead / L3 worker: allowed ONLY when table is bound to their department L1 leader
+    const deptLeaderId = this.resolveDepartmentLeaderId(workspaceId, caller.id);
+    if (!effective.ownerLeaderBotId) {
+      throw AppError.forbidden(
+        `表格「${table.name}」为项目公共表（未绑定部门 L1），仅限 L1 领导人或人类管理员写入，当前员工仅支持只读`,
+      );
+    }
+    if (!deptLeaderId) {
+      throw AppError.forbidden(
+        "当前员工未归属有效部门 L1 汇报链（无上级或汇报链异常），无权写入多维表格（仅支持只读）",
+      );
+    }
+    if (deptLeaderId !== effective.ownerLeaderBotId) {
+      throw AppError.forbidden(
+        `跨部门表格仅支持只读：表格「${table.name}」归属于「${effective.ownerLeaderName || effective.ownerLeaderBotId}」部门，当前员工无权写入行或发表评论`,
+      );
+    }
+
+    return { botId: caller.id, name: caller.name, isLeaderOrHuman: false };
   }
 
   defineProjectTableSchema(
@@ -242,8 +519,13 @@ export class WorkspaceOpsCoordinator {
     input: DefineTableSchemaInput,
     callerBotId = "human",
   ): ProjectTableSchema {
-    const caller = this.assertTableWriteAccess(workspaceId, callerBotId, true);
-    return this.host.tables.defineTableSchema(workspaceId, input, caller);
+    const { caller, normalizedInput } = this.assertTableSchemaWriteAccess(
+      workspaceId,
+      input,
+      callerBotId,
+    );
+    const saved = this.host.tables.defineTableSchema(workspaceId, normalizedInput, caller);
+    return this.enrichTableSchema(workspaceId, saved);
   }
 
   deleteProjectTable(
@@ -251,7 +533,7 @@ export class WorkspaceOpsCoordinator {
     tableId: string,
     callerBotId = "human",
   ): { deleted: true; workspaceId: string; tableId: string } {
-    this.assertTableWriteAccess(workspaceId, callerBotId, false);
+    this.assertTablePhysicalDeleteAccess(workspaceId, callerBotId);
     this.host.tables.deleteTable(workspaceId, tableId);
     return { deleted: true, workspaceId, tableId };
   }
@@ -275,7 +557,7 @@ export class WorkspaceOpsCoordinator {
       skippedReason?: string;
     };
   } {
-    const caller = this.assertTableWriteAccess(workspaceId, callerBotId, true);
+    const caller = this.assertTableRowWriteAccess(workspaceId, tableId, callerBotId);
 
     let prevSemantic: ProjectStatusSemantic | undefined;
     if (input.rowId?.trim()) {
@@ -322,10 +604,12 @@ export class WorkspaceOpsCoordinator {
       commentRecord = commentRes.comment;
     }
 
-    const rowView = this.enrichTableRow(workspaceId, finalTable, finalRow);
+    const enrichedFinalTable = this.enrichTableSchema(workspaceId, finalTable);
+    const rowView = this.enrichTableRow(workspaceId, enrichedFinalTable, finalRow);
 
     let actionItem: ActionItemRecord | undefined;
-    if (input.notifyReview === true && rowView.statusSemantic === "review") {
+    // Suppress L0 notifyReview Action Queue cards for L2/L3 employees to prevent spamming boss
+    if (caller.isLeaderOrHuman && input.notifyReview === true && rowView.statusSemantic === "review") {
       const callerBot =
         caller.botId !== "human" && caller.botId !== "system"
           ? this.host.store.getBot(caller.botId)
@@ -339,9 +623,9 @@ export class WorkspaceOpsCoordinator {
         subject: `[待验收 ${finalRow.code}] ${finalRow.title}`,
         body:
           finalRow.description?.trim() ||
-          `项目多维表格「${finalTable.name}」行 ${finalRow.code}（${finalRow.title}）已进入「${rowView.statusLabel}」，请审阅验收。`,
+          `项目多维表格「${enrichedFinalTable.name}」行 ${finalRow.code}（${finalRow.title}）已进入「${rowView.statusLabel}」，请审阅验收。`,
         tableRef: {
-          tableId: finalTable.id,
+          tableId: enrichedFinalTable.id,
           rowId: finalRow.id,
           code: finalRow.code,
         },
@@ -395,7 +679,7 @@ export class WorkspaceOpsCoordinator {
 
         reviewWake = this.wakeBotForTableRowRejection(
           workspaceId,
-          finalTable,
+          enrichedFinalTable,
           rowView,
           trimmedReviewComment,
         );
@@ -403,7 +687,7 @@ export class WorkspaceOpsCoordinator {
     }
 
     return {
-      table: finalTable,
+      table: enrichedFinalTable,
       row: rowView,
       created: res.created,
       ...(actionItem ? { actionItem } : {}),
@@ -433,6 +717,15 @@ export class WorkspaceOpsCoordinator {
       const candidate = this.host.store.getBot(row.ownerBotId.trim());
       if (candidate && candidate.workspaceId === workspaceId && candidate.enabled) {
         targetBot = candidate;
+      }
+    }
+    if (!targetBot) {
+      const effectiveOwner = this.resolveEffectiveTableOwner(workspaceId, table);
+      if (effectiveOwner.ownerLeaderBotId) {
+        const ownerLeader = this.host.store.getBot(effectiveOwner.ownerLeaderBotId);
+        if (ownerLeader && ownerLeader.workspaceId === workspaceId && ownerLeader.enabled) {
+          targetBot = ownerLeader;
+        }
       }
     }
     if (!targetBot) {
@@ -495,11 +788,12 @@ export class WorkspaceOpsCoordinator {
     text: string,
     callerBotId = "human",
   ): { table: ProjectTableSchema; row: ProjectTableRowView; comment: ProjectRowComment } {
-    const caller = this.assertTableWriteAccess(workspaceId, callerBotId, true);
+    const caller = this.assertTableRowWriteAccess(workspaceId, tableId, callerBotId);
     const res = this.host.tables.addComment(workspaceId, tableId, rowId, text, caller);
+    const enrichedTable = this.enrichTableSchema(workspaceId, res.table);
     return {
-      table: res.table,
-      row: this.enrichTableRow(workspaceId, res.table, res.row),
+      table: enrichedTable,
+      row: this.enrichTableRow(workspaceId, enrichedTable, res.row),
       comment: res.comment,
     };
   }
@@ -510,7 +804,7 @@ export class WorkspaceOpsCoordinator {
     rowId: string,
     callerBotId = "human",
   ): { deleted: true; workspaceId: string; tableId: string; rowId: string } {
-    this.assertTableWriteAccess(workspaceId, callerBotId, false);
+    this.assertTablePhysicalDeleteAccess(workspaceId, callerBotId);
     this.host.tables.deleteRow(workspaceId, tableId, rowId);
     return { deleted: true, workspaceId, tableId, rowId };
   }

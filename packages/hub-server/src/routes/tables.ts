@@ -69,6 +69,7 @@ const DefineTableSchemaBodySchema = z.object({
   statusOptions: z.array(ProjectStatusOptionSchema).optional(),
   columns: z.array(ProjectTableColumnSchema).optional(),
   defaultGroupBy: z.string({ error: "defaultGroupBy 必须是字符串" }).nullable().optional(),
+  ownerLeaderBotId: z.string({ error: "ownerLeaderBotId 必须是字符串" }).nullable().optional(),
 });
 
 const CellValueSchema = z.union([
@@ -151,7 +152,7 @@ export async function handleProjectTableRoutes(
 
     // GET /workspaces/:workspaceId/tables
     if (req.method === "GET" && segments.length === 3) {
-      const tables = manager.tables.listTables(workspaceId);
+      const tables = manager.listProjectTables(workspaceId);
       return apiOk(requestId, { workspaceId, tables });
     }
 
@@ -171,6 +172,7 @@ export async function handleProjectTableRoutes(
             statusOptions: body.statusOptions,
             columns: body.columns,
             defaultGroupBy: body.defaultGroupBy,
+            ownerLeaderBotId: body.ownerLeaderBotId,
           },
           "human",
         );

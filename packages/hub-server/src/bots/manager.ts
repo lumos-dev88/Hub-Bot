@@ -7005,6 +7005,15 @@ export class BotRuntimeManager {
   getProjectTableSchema(...args: Parameters<WorkspaceOpsCoordinator["getProjectTableSchema"]>) {
     return this.workspaceOpsCoordinator.getProjectTableSchema(...args);
   }
+  resolveDepartmentLeaderId(...args: Parameters<WorkspaceOpsCoordinator["resolveDepartmentLeaderId"]>) {
+    return this.workspaceOpsCoordinator.resolveDepartmentLeaderId(...args);
+  }
+  resolveEffectiveTableOwner(...args: Parameters<WorkspaceOpsCoordinator["resolveEffectiveTableOwner"]>) {
+    return this.workspaceOpsCoordinator.resolveEffectiveTableOwner(...args);
+  }
+  computeTableAccessForBot(...args: Parameters<WorkspaceOpsCoordinator["computeTableAccessForBot"]>) {
+    return this.workspaceOpsCoordinator.computeTableAccessForBot(...args);
+  }
   enrichTableRow(...args: Parameters<WorkspaceOpsCoordinator["enrichTableRow"]>) {
     return this.workspaceOpsCoordinator.enrichTableRow(...args);
   }
