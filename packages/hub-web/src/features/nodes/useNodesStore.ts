@@ -13,6 +13,7 @@ import type { ServerBotView } from "@/features/bots/api";
 import { useBotsStore } from "@/features/bots/useBotsStore";
 import {
   apiAdoptRemoteBot,
+  apiCleanupGitWorktree,
   apiCreateInternalGitRepo,
   apiCreateRemoteBot,
   apiDeleteRemoteBot,
@@ -21,6 +22,7 @@ import {
   apiFetchRemoteBotMessages,
   apiFetchRemoteNodeLogs,
   apiInterruptRemoteBot,
+  apiListGitWorktrees,
   apiPairEdgeNode,
   apiPushRemoteBotGitBranch,
   apiRestartRemoteBot,
@@ -32,10 +34,12 @@ import {
   apiUpdateRemoteBot,
   connectRemoteNodeBotWs,
   type AdoptRemoteBotInput,
+  type CleanupGitWorktreeResult,
   type CreateInternalGitRepoInput,
   type CreateRemoteBotInput,
   type EdgeNodeView,
   type FetchRemoteLogsParams,
+  type GitWorktreeView,
   type HubWsNodeBotSubscriptionHandle,
   type InternalGitRepoInfo,
   type NodeBotStreamEvent,
@@ -80,6 +84,7 @@ export function remoteBotKey(nodeId: string, botId: string): string {
 export const EMPTY_REMOTE_MESSAGES: NodeChatMessage[] = [];
 export const EMPTY_NODE_LOGS: NodeLogEntry[] = [];
 export const EMPTY_INTERNAL_GIT_REPOS: InternalGitRepoInfo[] = [];
+export const EMPTY_GIT_WORKTREES: GitWorktreeView[] = [];
 
 export const EMPTY_REMOTE_STREAM: RemoteBotStreamState = {
   isStreaming: false,
@@ -105,6 +110,8 @@ export interface NodesStoreState {
   loadingLogsByNode: Record<string, boolean>;
   gitReposByWorkspace: Record<string, InternalGitRepoInfo[]>;
   loadingGitRepos: boolean;
+  worktreesByWorkspace: Record<string, GitWorktreeView[]>;
+  loadingWorktrees: boolean;
   lastError: string | null;
 }
 
@@ -134,6 +141,12 @@ export interface NodesStore extends NodesStoreState {
 
   refreshInternalGitRepos: (workspaceId: string) => Promise<InternalGitRepoInfo[]>;
   createInternalGitRepo: (input: CreateInternalGitRepoInput) => Promise<InternalGitRepoInfo>;
+  refreshGitWorktrees: (workspaceId: string) => Promise<GitWorktreeView[]>;
+  cleanupGitWorktree: (
+    workspaceId: string,
+    taskId: string,
+    force?: boolean,
+  ) => Promise<CleanupGitWorktreeResult>;
   syncRemoteBotGit: (
     nodeKey: string,
     botId: string,
@@ -174,6 +187,8 @@ const INITIAL_STATE: NodesStoreState = {
   loadingLogsByNode: {},
   gitReposByWorkspace: {},
   loadingGitRepos: false,
+  worktreesByWorkspace: {},
+  loadingWorktrees: false,
   lastError: null,
 };
 
@@ -596,6 +611,41 @@ export const useNodesStore = create<NodesStore>((set, get) => ({
       };
     });
     return repo;
+  },
+
+  refreshGitWorktrees: async (workspaceId) => {
+    const ws = workspaceId || "ws-default";
+    set({ loadingWorktrees: true });
+    try {
+      const res = await apiListGitWorktrees(ws);
+      const worktrees = res.worktrees ?? [];
+      set((state) => ({
+        loadingWorktrees: false,
+        worktreesByWorkspace: { ...state.worktreesByWorkspace, [ws]: worktrees },
+      }));
+      return worktrees;
+    } catch {
+      set({ loadingWorktrees: false });
+      return get().worktreesByWorkspace[ws] ?? EMPTY_GIT_WORKTREES;
+    }
+  },
+
+  cleanupGitWorktree: async (workspaceId, taskId, force = false) => {
+    const ws = workspaceId || "ws-default";
+    const res = await apiCleanupGitWorktree(taskId, force);
+    set((state) => {
+      const prev = state.worktreesByWorkspace[ws] ?? EMPTY_GIT_WORKTREES;
+      const next = prev.map((wt) =>
+        wt.taskId === taskId
+          ? { ...wt, status: "cleaned" as const, exists: false, dirtyCount: 0, aheadCount: 0 }
+          : wt,
+      );
+      return {
+        worktreesByWorkspace: { ...state.worktreesByWorkspace, [ws]: next },
+      };
+    });
+    void get().refreshGitWorktrees(ws);
+    return res;
   },
 
   syncRemoteBotGit: async (nodeKey, botId, input) => {

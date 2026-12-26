@@ -187,6 +187,25 @@ export interface BotMailboxMessage {
   readAt?: string;
 }
 
+export type SwarmTaskIsolationMode = "shared" | "worktree";
+export type SwarmTaskWorktreeStatus = "active" | "merged" | "cleaned";
+
+export interface SwarmTaskWorktreeRecord {
+  mode: "worktree";
+  repoRoot: string;
+  repoName: string;
+  worktreePath: string;
+  branch: string;
+  baseBranch: string;
+  baseCommit: string;
+  status: SwarmTaskWorktreeStatus;
+  pushedCommit?: string;
+  pushedAt?: string;
+  mergedCommit?: string;
+  cleanedAt?: string;
+  createdAt: string;
+}
+
 export interface SwarmTaskRecord {
   id: string;
   workspaceId?: string;
@@ -200,6 +219,7 @@ export interface SwarmTaskRecord {
   assigneeBotName: string;
   parentTaskId?: string;
   guidedDirs?: string[];
+  worktree?: SwarmTaskWorktreeRecord;
   resultSummary?: string;
   wakeHopsUsed: number;
   createdAt: string;

@@ -349,6 +349,8 @@ export interface InternalGitBranchDiffResult {
   name: string;
   base: string;
   head: string;
+  baseCommit?: string;
+  headCommit?: string;
   files: InternalGitBranchDiffFile[];
   diff: string;
   truncated: boolean;
@@ -373,6 +375,12 @@ export interface MergeInternalGitBranchInput {
   commitMessage?: string;
   deleteSourceBranch?: boolean;
   syncToLocalWorkspace?: boolean;
+  expectedHeadSha?: string;
+}
+
+export interface WorktreeCleanupWarning {
+  taskId: string;
+  reason: string;
 }
 
 export interface MergeInternalGitBranchResult {
@@ -387,6 +395,47 @@ export interface MergeInternalGitBranchResult {
   deletedSourceBranch: boolean;
   localSyncStatus: LocalWorkspaceSyncStatus;
   localSyncMessage?: string;
+  cleanedWorktreeTaskIds?: string[];
+  worktreeCleanupWarnings?: WorktreeCleanupWarning[];
+}
+
+export interface HeadMismatchDetails {
+  expectedHeadSha: string;
+  actualHeadSha: string;
+  sourceBranch: string;
+}
+
+export interface GitWorktreeView {
+  taskId: string;
+  title: string;
+  taskStatus: string;
+  assigneeBotId: string;
+  assigneeBotName: string;
+  repoName: string;
+  branch: string;
+  baseBranch: string;
+  baseCommit: string;
+  pushedCommit?: string;
+  mergedCommit?: string;
+  status: "active" | "merged" | "cleaned";
+  worktreePath: string;
+  exists: boolean;
+  dirtyCount: number;
+  aheadCount: number;
+  createdAt: string;
+  pushedAt?: string;
+}
+
+export interface ListGitWorktreesResult {
+  workspaceId: string;
+  worktrees: GitWorktreeView[];
+}
+
+export interface CleanupGitWorktreeResult {
+  cleaned: true;
+  taskId: string;
+  branch: string;
+  deletedLocalBranch: boolean;
 }
 
 export interface DeleteInternalGitBranchResult {
@@ -398,16 +447,66 @@ export interface DeleteInternalGitBranchResult {
 
 /**
  * Extracts `conflictFiles` from a 409 `MERGE_CONFLICT` `HubApiClientError`.
- * Returns `null` when the error is not a merge conflict.
+ * Returns `null` when the error is not a merge conflict (including `HEAD_MISMATCH`).
  */
 export function extractMergeConflictFiles(err: unknown): string[] | null {
   if (!(err instanceof HubApiClientError)) return null;
-  if (err.code !== "MERGE_CONFLICT" && err.status !== 409) return null;
+  if (err.code === "HEAD_MISMATCH") return null;
+  if (err.code !== "MERGE_CONFLICT" && !(err.status === 409 && !err.code)) return null;
   const details = err.details as { conflictFiles?: unknown } | undefined;
   if (details && Array.isArray(details.conflictFiles)) {
     return details.conflictFiles.filter((f): f is string => typeof f === "string" && f.length > 0);
   }
   return [];
+}
+
+/**
+ * Extracts `{ expectedHeadSha, actualHeadSha, sourceBranch }` from a 409
+ * `HEAD_MISMATCH` `HubApiClientError` (HUB-39 anti-drift merge gate).
+ */
+export function extractHeadMismatchDetails(err: unknown): HeadMismatchDetails | null {
+  if (!(err instanceof HubApiClientError)) return null;
+  if (err.code !== "HEAD_MISMATCH") return null;
+  const details = err.details as Record<string, unknown> | undefined;
+  return {
+    expectedHeadSha:
+      typeof details?.expectedHeadSha === "string" ? details.expectedHeadSha : "",
+    actualHeadSha:
+      typeof details?.actualHeadSha === "string" ? details.actualHeadSha : "",
+    sourceBranch:
+      typeof details?.sourceBranch === "string" ? details.sourceBranch : "",
+  };
+}
+
+/**
+ * Formats an isolated task worktree status into a concise Chinese label and
+ * Apple light-first visual tone (zero green dots).
+ */
+export function formatWorktreeStatusMeta(status: GitWorktreeView["status"]): {
+  label: string;
+  className: string;
+  dotClassName: string;
+} {
+  switch (status) {
+    case "active":
+      return {
+        label: "隔离开发中",
+        className: "bg-[#EEF5FE] text-[#0066CC]",
+        dotClassName: "bg-[#0071E3]",
+      };
+    case "merged":
+      return {
+        label: "已合入",
+        className: "bg-[#E8E8ED] text-[#424245]",
+        dotClassName: "bg-[#6E6E73]",
+      };
+    case "cleaned":
+      return {
+        label: "已清理",
+        className: "bg-[#F5F5F7] text-[#86868B]",
+        dotClassName: "bg-[#AEAEB2]",
+      };
+  }
 }
 
 /**
@@ -1006,6 +1105,37 @@ export async function apiDeleteInternalGitBranch(
   );
   return unwrapApiResponse<DeleteInternalGitBranchResult>(res);
 }
+
+// ── HUB-39 Isolated Local Git Worktrees REST ───────────────────────────────
+
+export async function apiListGitWorktrees(
+  workspaceId: string,
+): Promise<ListGitWorktreesResult> {
+  const qs = buildQuery({ workspaceId });
+  const res = await fetch(apiUrl(`/git/worktrees${qs}`), {
+    credentials: credentialsMode(),
+    headers: authHeaders(),
+  });
+  return unwrapApiResponse<ListGitWorktreesResult>(res);
+}
+
+export async function apiCleanupGitWorktree(
+  taskId: string,
+  force = false,
+): Promise<CleanupGitWorktreeResult> {
+  const qs = buildQuery({ force: force ? "true" : "false" });
+  const res = await fetch(
+    apiUrl(`/git/worktrees/${encodeURIComponent(taskId)}${qs}`),
+    {
+      method: "DELETE",
+      credentials: credentialsMode(),
+      headers: authHeaders(),
+    },
+  );
+  return unwrapApiResponse<CleanupGitWorktreeResult>(res);
+}
+
+export const apiGetInternalGitBranchDiff = apiFetchInternalGitDiff;
 
 // ── HUB-27 Adopt Remote Edge Bot as Center Swarm Employee ──────────────────
 

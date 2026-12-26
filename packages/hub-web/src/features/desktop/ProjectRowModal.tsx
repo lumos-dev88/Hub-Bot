@@ -713,6 +713,23 @@ function ProjectRowModalBody({
                             <span className="truncate text-xs text-[#424245]">{task.title}</span>
                           </div>
                           <div className="flex shrink-0 items-center gap-2">
+                            {task.worktree?.branch && (
+                              <span
+                                title={`隔离分支 ${task.worktree.branch} (${task.worktree.status})`}
+                                className="inline-flex max-w-[168px] shrink-0 items-center gap-1 rounded-full bg-[#F5F5F7] px-2 py-0.5 font-mono text-[10px] text-[#424245]"
+                              >
+                                <span
+                                  className={`size-1.5 shrink-0 rounded-full ${
+                                    task.worktree.status === "active"
+                                      ? "bg-[#0071E3]"
+                                      : task.worktree.status === "merged"
+                                        ? "bg-[#6E6E73]"
+                                        : "bg-[#AEAEB2]"
+                                  }`}
+                                />
+                                <span className="truncate">{task.worktree.branch}</span>
+                              </span>
+                            )}
                             <span
                               className={`rounded-full px-2 py-0.5 font-mono text-[10px] ${
                                 task.status === "completed"

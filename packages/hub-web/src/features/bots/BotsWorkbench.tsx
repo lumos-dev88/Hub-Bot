@@ -1,10 +1,24 @@
 import { Suspense, lazy, useCallback, useEffect, useMemo, useState } from "react";
-import { Check, FileDiff, FolderGit2, Layers, PanelRight, Plus, Server, Volume2 } from "lucide-react";
+import {
+  Check,
+  FileDiff,
+  FolderGit2,
+  GitPullRequest,
+  Layers,
+  PanelRight,
+  Plus,
+  Server,
+  Volume2,
+} from "lucide-react";
 import { Avatar } from "@/icons";
 import { useDesktopStore } from "@/features/desktop/useDesktopStore";
 import { useMcpStore } from "@/features/mcp/useMcpStore";
 import type { EdgeNodeView, NodeBotView } from "@/features/nodes/api";
-import { useNodesStore } from "@/features/nodes/useNodesStore";
+import {
+  EMPTY_GIT_WORKTREES,
+  EMPTY_INTERNAL_GIT_REPOS,
+  useNodesStore,
+} from "@/features/nodes/useNodesStore";
 import { BotContextDrawer } from "@/features/native-chat/BotContextDrawer";
 import { HubStatusBar } from "@/features/native-chat/HubStatusBar";
 import { NativeChatView } from "@/features/native-chat/NativeChatView";
@@ -115,6 +129,7 @@ export function BotsWorkbench({
   const [workspaceModalOpen, setWorkspaceModalOpen] = useState(false);
   const [editingWorkspace, setEditingWorkspace] = useState<WorkspaceRecord | null>(null);
   const [edgeChangesOpen, setEdgeChangesOpen] = useState(false);
+  const [workspacePrOpen, setWorkspacePrOpen] = useState(false);
   const [composerInject, setComposerInject] = useState<{
     botId: string;
     id: number;
@@ -219,6 +234,38 @@ export function BotsWorkbench({
     void useNodesStore.getState().refreshNodes();
     void useMcpStore.getState().refreshServers();
   }, []);
+
+  // Refresh workspace internal Git repos & isolated worktrees for top-bar 「分支 PR」 trigger (HUB-39)
+  useEffect(() => {
+    void useNodesStore.getState().refreshInternalGitRepos(effectiveWorkspaceId);
+    void useNodesStore.getState().refreshGitWorktrees(effectiveWorkspaceId);
+  }, [effectiveWorkspaceId]);
+
+  const workspaceGitRepos = useNodesStore(
+    (s) => s.gitReposByWorkspace[effectiveWorkspaceId] ?? EMPTY_INTERNAL_GIT_REPOS,
+  );
+  const workspaceWorktrees = useNodesStore(
+    (s) => s.worktreesByWorkspace[effectiveWorkspaceId] ?? EMPTY_GIT_WORKTREES,
+  );
+  const activeWorktreeCount = useMemo(
+    () => workspaceWorktrees.filter((w) => w.status === "active").length,
+    [workspaceWorktrees],
+  );
+  const workspaceBotBranchCount = useMemo(
+    () =>
+      workspaceGitRepos.reduce(
+        (sum, repo) =>
+          sum + repo.branches.filter((b) => b.startsWith("bot/")).length,
+        0,
+      ),
+    [workspaceGitRepos],
+  );
+  const showWorkspacePrTrigger =
+    workspaceGitRepos.length > 0 || activeWorktreeCount > 0;
+  const workspacePrBadgeCount = Math.max(
+    activeWorktreeCount,
+    workspaceBotBranchCount,
+  );
 
   const bot = bots.find((item) => item.id === effectiveBotId) ?? bots[0] ?? null;
   const inspectorBot = useMemo(
@@ -613,6 +660,24 @@ export function BotsWorkbench({
                 </button>
               )}
 
+              {showWorkspacePrTrigger && (
+                <button
+                  type="button"
+                  title="审阅本项目内部 Git 分支 PR 与管理隔离工作树"
+                  aria-label="打开分支 PR 与隔离工作树管理"
+                  onClick={() => setWorkspacePrOpen(true)}
+                  className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-full bg-[#F5F5F7] px-3 text-xs font-medium text-[#424245] transition-colors hover:bg-[#E8E8ED] hover:text-[#1D1D1F]"
+                >
+                  <GitPullRequest className="size-3.5 text-[#0071E3]" />
+                  <span>分支 PR</span>
+                  {workspacePrBadgeCount > 0 && (
+                    <span className="num rounded-full bg-[#EEF5FE] px-1.5 py-0.2 text-[10px] font-semibold text-[#0071E3]">
+                      {workspacePrBadgeCount}
+                    </span>
+                  )}
+                </button>
+              )}
+
               {/* Voice / TTS Settings Quick Trigger */}
               <button
                 type="button"
@@ -811,6 +876,18 @@ export function BotsWorkbench({
                 setBlackboardOpen(true);
               }
             }}
+          />
+        </Suspense>
+      )}
+
+      {workspacePrOpen && (
+        <Suspense fallback={null}>
+          <RemoteChangesModal
+            open={workspacePrOpen}
+            workspaceId={effectiveWorkspaceId}
+            initialTab="pr"
+            hubLocked={hubLocked}
+            onClose={() => setWorkspacePrOpen(false)}
           />
         </Suspense>
       )}

@@ -13,6 +13,7 @@ import {
 import { hubWs, resetHubWsForTests, type NodeBotStreamEvent } from "@/lib/hub-ws";
 import {
   apiAdoptRemoteBot,
+  apiCleanupGitWorktree,
   apiCreateInternalGitRepo,
   apiCreateRemoteBot,
   apiDeleteInternalGitBranch,
@@ -22,9 +23,11 @@ import {
   apiFetchInternalGitRepos,
   apiFetchRemoteBotMessages,
   apiFetchRemoteNodeLogs,
+  apiGetInternalGitBranchDiff,
   apiGrepRemoteBotFiles,
   apiInspectRemoteBotChanges,
   apiInterruptRemoteBot,
+  apiListGitWorktrees,
   apiListInternalGitBranches,
   apiListRemoteBotFiles,
   apiMergeInternalGitBranch,
@@ -40,16 +43,20 @@ import {
   apiUpdateRemoteBot,
   buildEdgeNodeUpgradeGuide,
   buildHubNodeWsUrl,
+  extractHeadMismatchDetails,
   extractMergeConflictFiles,
   fetchEdgeNodes,
   fetchHubDoctor,
+  formatWorktreeStatusMeta,
   normalizeBranchFileStatus,
   runHubDoctorFix,
   shouldShowDirtyBehindBranchHint,
   type EdgeNodeView,
+  type GitWorktreeView,
   type NodeBotView,
 } from "./api";
 import {
+  EMPTY_GIT_WORKTREES,
   EMPTY_INTERNAL_GIT_REPOS,
   EMPTY_REMOTE_STREAM,
   reduceRemoteStreamEvent,
@@ -1292,5 +1299,195 @@ describe("HUB-25 — Edge Nodes REST API, single-WS subscribeNodeBot multiplexin
       }),
     ).toBe(false);
     expect(shouldShowDirtyBehindBranchHint(null)).toBe(false);
+  });
+
+  test("10) HUB-39: expectedHeadSha anti-drift gate (409 HEAD_MISMATCH), baseCommit/headCommit, isolated Git worktrees list/cleanup & status formatting", async () => {
+    const sampleWorktree: GitWorktreeView = {
+      taskId: "task-wt-1",
+      title: "HUB-39 frontend worktree",
+      taskStatus: "in_progress",
+      assigneeBotId: "bot-web",
+      assigneeBotName: "hub前端",
+      repoName: "hub-bot",
+      branch: "bot/hub-39-web",
+      baseBranch: "main",
+      baseCommit: "ca48035000000000000000000000000000000000",
+      pushedCommit: "a1b2c3d000000000000000000000000000000000",
+      status: "active",
+      worktreePath: "/tmp/hub-bot/worktrees/ws-default/bot-hub-39-web",
+      exists: true,
+      dirtyCount: 2,
+      aheadCount: 1,
+      createdAt: "2026-12-26T12:00:00.000Z",
+      pushedAt: "2026-12-26T12:15:00.000Z",
+    };
+
+    const calls: Array<{ method: string; url: string; body?: unknown }> = [];
+    let worktreesList: GitWorktreeView[] = [sampleWorktree];
+
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      const method = (init?.method ?? "GET").toUpperCase();
+      const body = init?.body ? JSON.parse(String(init.body)) : undefined;
+      calls.push({ method, url, body });
+
+      if (url === "/api/git/repos/ws-default/hub-bot/diff?base=main&head=bot%2Fhub-39-web" && method === "GET") {
+        return envelopeOk({
+          workspaceId: "ws-default",
+          name: "hub-bot",
+          base: "main",
+          head: "bot/hub-39-web",
+          baseCommit: "ca48035000000000000000000000000000000000",
+          headCommit: "a1b2c3d000000000000000000000000000000000",
+          aheadCount: 1,
+          behindCount: 0,
+          files: [{ path: "packages/hub-web/src/features/nodes/api.ts", status: "M" }],
+          diff: "",
+          truncated: false,
+        });
+      }
+
+      if (url === "/api/git/repos/ws-default/hub-bot/merge" && method === "POST") {
+        const reqBody = body as { expectedHeadSha?: string; sourceBranch?: string };
+        if (reqBody.expectedHeadSha === "1111111") {
+          return Response.json(
+            {
+              ok: false,
+              requestId: "req-head-mismatch",
+              error: {
+                code: "HEAD_MISMATCH",
+                message: "分支头指针已推进，请重新审阅最新 Diff 后再合入",
+                details: {
+                  expectedHeadSha: "1111111",
+                  actualHeadSha: "a1b2c3d000000000000000000000000000000000",
+                  sourceBranch: "bot/hub-39-web",
+                },
+              },
+            },
+            { status: 409 },
+          );
+        }
+        return envelopeOk({
+          workspaceId: "ws-default",
+          name: "hub-bot",
+          sourceBranch: reqBody.sourceBranch ?? "bot/hub-39-web",
+          targetBranch: "main",
+          strategy: "merge",
+          baseCommit: "ca48035",
+          sourceCommit: "a1b2c3d",
+          mergedCommit: "f00ba1234567",
+          deletedSourceBranch: true,
+          localSyncStatus: "synced",
+          cleanedWorktreeTaskIds: ["task-wt-1"],
+          worktreeCleanupWarnings: [],
+        });
+      }
+
+      if (url === "/api/git/worktrees?workspaceId=ws-default" && method === "GET") {
+        return envelopeOk({
+          workspaceId: "ws-default",
+          worktrees: worktreesList,
+        });
+      }
+
+      if (url === "/api/git/worktrees/task-wt-1?force=false" && method === "DELETE") {
+        return Response.json(
+          {
+            ok: false,
+            requestId: "req-wt-dirty",
+            error: {
+              code: "CONFLICT",
+              message: "worktree 存在 2 个未提交改动，拒绝自动清理",
+            },
+          },
+          { status: 409 },
+        );
+      }
+
+      if (url === "/api/git/worktrees/task-wt-1?force=true" && method === "DELETE") {
+        worktreesList = [
+          { ...sampleWorktree, status: "cleaned", exists: false, dirtyCount: 0, aheadCount: 0 },
+        ];
+        return envelopeOk({
+          cleaned: true,
+          taskId: "task-wt-1",
+          branch: "bot/hub-39-web",
+          deletedLocalBranch: true,
+        });
+      }
+
+      return envelopeErr("NOT_FOUND", `unexpected ${method} ${url}`, 404);
+    }) as typeof fetch;
+
+    // 1. Diff returns baseCommit & headCommit
+    const diffRes = await apiGetInternalGitBranchDiff("ws-default", "hub-bot", "main", "bot/hub-39-web");
+    expect(diffRes.baseCommit).toBe("ca48035000000000000000000000000000000000");
+    expect(diffRes.headCommit).toBe("a1b2c3d000000000000000000000000000000000");
+
+    // 2. Merge with stale expectedHeadSha triggers 409 HEAD_MISMATCH (and NOT MERGE_CONFLICT)
+    let mismatchErr: unknown = null;
+    try {
+      await apiMergeInternalGitBranch("ws-default", "hub-bot", {
+        sourceBranch: "bot/hub-39-web",
+        targetBranch: "main",
+        expectedHeadSha: "1111111",
+      });
+    } catch (err) {
+      mismatchErr = err;
+    }
+    expect(extractHeadMismatchDetails(mismatchErr)).toEqual({
+      expectedHeadSha: "1111111",
+      actualHeadSha: "a1b2c3d000000000000000000000000000000000",
+      sourceBranch: "bot/hub-39-web",
+    });
+    expect(extractMergeConflictFiles(mismatchErr)).toBeNull();
+    expect(extractHeadMismatchDetails(new Error("other"))).toBeNull();
+
+    // 3. Merge with matching expectedHeadSha succeeds & returns cleanedWorktreeTaskIds
+    const mergeRes = await apiMergeInternalGitBranch("ws-default", "hub-bot", {
+      sourceBranch: "bot/hub-39-web",
+      targetBranch: "main",
+      expectedHeadSha: "a1b2c3d000000000000000000000000000000000",
+      deleteSourceBranch: true,
+    });
+    expect(mergeRes.cleanedWorktreeTaskIds).toEqual(["task-wt-1"]);
+    const mergeCall = calls.find(
+      (c) =>
+        c.method === "POST" &&
+        c.url === "/api/git/repos/ws-default/hub-bot/merge" &&
+        (c.body as { expectedHeadSha?: string })?.expectedHeadSha ===
+          "a1b2c3d000000000000000000000000000000000",
+    );
+    expect(mergeCall).toBeDefined();
+
+    // 4. List worktrees + store sync + safe 409 guard + force cleanup
+    const wtList = await apiListGitWorktrees("ws-default");
+    expect(wtList.worktrees).toHaveLength(1);
+    expect(wtList.worktrees[0]?.branch).toBe("bot/hub-39-web");
+
+    await useNodesStore.getState().refreshGitWorktrees("ws-default");
+    expect(
+      useNodesStore.getState().worktreesByWorkspace["ws-default"] ?? EMPTY_GIT_WORKTREES,
+    ).toHaveLength(1);
+
+    let dirtyErrStatus = 0;
+    try {
+      await apiCleanupGitWorktree("task-wt-1", false);
+    } catch (err) {
+      dirtyErrStatus = err instanceof HubApiClientError ? err.status : 0;
+    }
+    expect(dirtyErrStatus).toBe(409);
+
+    const cleaned = await useNodesStore.getState().cleanupGitWorktree("ws-default", "task-wt-1", true);
+    expect(cleaned.cleaned).toBe(true);
+    expect(cleaned.deletedLocalBranch).toBe(true);
+    expect(
+      useNodesStore.getState().worktreesByWorkspace["ws-default"]?.[0]?.status,
+    ).toBe("cleaned");
+
+    // 5. Worktree status badge formatting (zero green classes)
+    expect(formatWorktreeStatusMeta("active").label).toBe("隔离开发中");
+    expect(formatWorktreeStatusMeta("merged").label).toBe("已合入");
+    expect(formatWorktreeStatusMeta("cleaned").label).toBe("已清理");
   });
 });

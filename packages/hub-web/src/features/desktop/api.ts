@@ -12,7 +12,12 @@ import {
   unwrapApiResponse,
 } from "@/lib/auth-api";
 import { hubWs } from "@/lib/hub-ws";
-import type { BotRoleTier, SwarmTaskRecord, SwarmTaskStatus } from "@/features/bots/catalog";
+import type {
+  BotRoleTier,
+  SwarmTaskRecord,
+  SwarmTaskStatus,
+  SwarmTaskWorktreeRecord,
+} from "@/features/bots/catalog";
 
 // ── Shared Table Reference ──────────────────────────────────────────────────
 
@@ -505,6 +510,7 @@ export interface ProjectTableRowLinkedTask {
   assigneeBotId: string;
   assigneeBotName: string;
   updatedAt: string;
+  worktree?: SwarmTaskWorktreeRecord;
 }
 
 export interface ProjectTableRowDetailResult {
