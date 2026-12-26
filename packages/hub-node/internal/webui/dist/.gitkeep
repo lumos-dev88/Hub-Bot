@@ -1,0 +1,2 @@
+# Placeholder kept in git so `//go:embed all:dist` compiles cleanly without frontend build artifacts.
+# Built files from packages/hub-node-web/dist are copied here by `make sync-web` and remain gitignored.

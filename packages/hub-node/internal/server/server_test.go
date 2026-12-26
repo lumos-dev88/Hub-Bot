@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -19,6 +20,7 @@ import (
 	"github.com/lumos-dev88/hub-bot/packages/hub-node/internal/domain"
 	"github.com/lumos-dev88/hub-bot/packages/hub-node/internal/runtime"
 	"github.com/lumos-dev88/hub-bot/packages/hub-node/internal/store"
+	"github.com/lumos-dev88/hub-bot/packages/hub-node/internal/webui"
 )
 
 // TestServerMockACPHelper provides a real stdio ACP mock subprocess for end-to-end HTTP+WS tests.
@@ -409,18 +411,32 @@ func TestSingleMultiplexedWSSwitchBotZeroDisconnect(t *testing.T) {
 func TestEmptyWebDistDoesNotLeakCWDAndBlocksForeignOrigin(t *testing.T) {
 	ts, _ := newTestServer(t, "", "")
 
-	// When WebDist is empty, GET /go.mod or GET / must return JSON 404, never CWD files.
-	resp, env := doJSON(t, http.MethodGet, ts.URL+"/go.mod", nil, nil)
-	if resp.StatusCode != http.StatusNotFound || env["ok"] != false {
-		t.Fatalf("expected 404 for /go.mod with empty WebDist, got %d %+v", resp.StatusCode, env)
-	}
-	resp, env = doJSON(t, http.MethodGet, ts.URL+"/", nil, nil)
-	if resp.StatusCode != http.StatusNotFound || env["ok"] != false {
-		t.Fatalf("expected 404 for / with empty WebDist, got %d %+v", resp.StatusCode, env)
+	// When WebDist is empty:
+	// - Without synced embedded dist, GET /go.mod and GET / must return JSON 404 (never CWD files).
+	// - With synced embedded dist, GET /go.mod falls back to embedded SPA HTML and NEVER leaks CWD go.mod.
+	if _, hasEmbedded := webui.EmbeddedDistFS(); hasEmbedded {
+		resp, err := http.Get(ts.URL + "/go.mod")
+		if err != nil {
+			t.Fatalf("GET /go.mod: %v", err)
+		}
+		rawBody, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK || !strings.Contains(resp.Header.Get("Content-Type"), "text/html") || strings.Contains(string(rawBody), "module github.com/lumos-dev88") {
+			t.Fatalf("expected embedded SPA fallback without leaking CWD go.mod, got %d %q", resp.StatusCode, resp.Header.Get("Content-Type"))
+		}
+	} else {
+		resp, env := doJSON(t, http.MethodGet, ts.URL+"/go.mod", nil, nil)
+		if resp.StatusCode != http.StatusNotFound || env["ok"] != false {
+			t.Fatalf("expected 404 for /go.mod with empty WebDist, got %d %+v", resp.StatusCode, env)
+		}
+		resp, env = doJSON(t, http.MethodGet, ts.URL+"/", nil, nil)
+		if resp.StatusCode != http.StatusNotFound || env["ok"] != false {
+			t.Fatalf("expected 404 for / with empty WebDist, got %d %+v", resp.StatusCode, env)
+		}
 	}
 
 	// Foreign browser Origin must be rejected with 403 on /api/* and /ws.
-	resp, env = doJSON(t, http.MethodPost, ts.URL+"/api/bots", map[string]any{
+	resp, env := doJSON(t, http.MethodPost, ts.URL+"/api/bots", map[string]any{
 		"name":       "evil",
 		"framework":  "custom",
 		"command":    "/bin/true",
