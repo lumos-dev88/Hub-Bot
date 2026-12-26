@@ -869,6 +869,18 @@ export type HubGlobalEvent =
       topicId: string;
       status: GroupDiscussionStatus;
       round: number;
+    }
+  | {
+      type: "edge_node_updated";
+      ts: string;
+      nodeId: string;
+      reason:
+        | "paired"
+        | "revoked"
+        | "connected"
+        | "disconnected"
+        | "bots_updated"
+        | "info_updated";
     };
 
 export type GlobalEventsConnectionState =

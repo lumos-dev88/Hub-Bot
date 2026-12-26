@@ -145,6 +145,7 @@ func NewManager(opts ManagerOptions) (*Manager, error) {
 	uplinkOpts := uplink.Options{
 		InitialConfig: nodeCfg.HubUplink,
 		HelloProvider: m.buildHelloPayload,
+		Handler:       m,
 		OnStatusChange: func(_ domain.HubUplinkView) {
 			m.emitNodeEvent(domain.NodeEvent{
 				Type: "node_updated",
@@ -167,7 +168,6 @@ func NewManager(opts ManagerOptions) (*Manager, error) {
 		}
 	}
 	m.uplink = uplink.NewClient(uplinkOpts)
-	m.uplink.Start(rootCtx)
 
 	persistedBots, err := opts.Store.ListBots()
 	if err != nil {
@@ -181,6 +181,7 @@ func NewManager(opts ManagerOptions) (*Manager, error) {
 		}
 	}
 
+	m.uplink.Start(rootCtx)
 	return m, nil
 }
 
@@ -205,6 +206,12 @@ func (m *Manager) registerSlotLocked(rec domain.NodeBotRecord) *botSlot {
 func (m *Manager) Logger() *Logger {
 	return m.logger
 }
+
+func (m *Manager) QueryLogs(limit int, botID string, level string) []domain.NodeLogEntry {
+	return m.logger.Query(limit, botID, level)
+}
+
+var _ uplink.CommandHandler = (*Manager)(nil)
 
 // Shutdown stops uplink and all running Bot runners cleanly.
 func (m *Manager) Shutdown(ctx context.Context) {
@@ -299,15 +306,16 @@ func (m *Manager) buildHelloPayload() uplink.HelloPayload {
 	m.mu.RUnlock()
 	host, _ := os.Hostname()
 	return uplink.HelloPayload{
-		Type:     "node_hello",
-		NodeID:   cfg.NodeID,
-		Name:     cfg.Name,
-		Hostname: host,
-		OS:       goruntime.GOOS,
-		Arch:     goruntime.GOARCH,
-		Version:  buildinfo.Version,
-		Bots:     m.ListBots(),
-		TS:       nowISO(),
+		Type:               "node_hello",
+		NodeID:             cfg.NodeID,
+		Name:               cfg.Name,
+		Hostname:           host,
+		OS:                 goruntime.GOOS,
+		Arch:               goruntime.GOARCH,
+		Version:            buildinfo.Version,
+		Bots:               m.ListBots(),
+		DetectedFrameworks: m.detectFn(),
+		TS:                 nowISO(),
 	}
 }
 

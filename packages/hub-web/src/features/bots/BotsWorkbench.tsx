@@ -2,6 +2,7 @@ import { Suspense, lazy, useCallback, useEffect, useMemo, useState } from "react
 import { Check, FolderGit2, Layers, PanelRight, Plus, Volume2 } from "lucide-react";
 import { Avatar } from "@/icons";
 import { useDesktopStore } from "@/features/desktop/useDesktopStore";
+import { useNodesStore } from "@/features/nodes/useNodesStore";
 import { BotContextDrawer } from "@/features/native-chat/BotContextDrawer";
 import { HubStatusBar } from "@/features/native-chat/HubStatusBar";
 import { NativeChatView } from "@/features/native-chat/NativeChatView";
@@ -48,6 +49,9 @@ const ProjectTablesView = lazy(() =>
 );
 const ProjectGroupView = lazy(() =>
   import("@/features/desktop/ProjectGroupView").then((m) => ({ default: m.ProjectGroupView })),
+);
+const EdgeNodesView = lazy(() =>
+  import("@/features/nodes/EdgeNodesView").then((m) => ({ default: m.EdgeNodesView })),
 );
 const CommandPaletteModal = lazy(() =>
   import("@/features/desktop/CommandPaletteModal").then((m) => ({
@@ -189,6 +193,11 @@ export function BotsWorkbench({
       }),
     [effectiveWorkspaceId, connectWorkspaceEvents, refreshBots],
   );
+
+  // Initial edge nodes fetch so L0 sidebar badge displays live online device count
+  useEffect(() => {
+    void useNodesStore.getState().refreshNodes();
+  }, []);
 
   const bot = bots.find((item) => item.id === effectiveBotId) ?? bots[0] ?? null;
   const inspectorBot = useMemo(
@@ -381,6 +390,10 @@ export function BotsWorkbench({
                 setActiveView("chat");
               }}
             />
+          </Suspense>
+        ) : activeView === "nodes" ? (
+          <Suspense fallback={<ViewLoadingFallback />}>
+            <EdgeNodesView hubLocked={hubLocked} />
           </Suspense>
         ) : !bot ? (
           <div className="flex h-full flex-col items-center justify-center gap-3 px-6 text-center">

@@ -1,0 +1,214 @@
+/**
+ * Hub-Bot — Edge Node Federation REST Routes (`/api/nodes/*`)
+ *
+ * All responses follow standard `ApiEnvelope` + `X-Request-Id`.
+ * Mutating routes enforce `423 HUB_LOCKED` (in addition to gateway-level guard).
+ */
+
+import { getBotManager, type BotRuntimeManager } from "../bots/manager.js";
+import {
+  AppError,
+  apiError,
+  apiErrorFromUnknown,
+  apiOk,
+  resolveRequestId,
+} from "../core/http.js";
+import {
+  nullishToUndefined,
+  parseBodyWithSchema,
+  requiredTrimmedString,
+  z,
+} from "../core/schema.js";
+
+const PairNodeBodySchema = z
+  .object({
+    label: nullishToUndefined(z.string({ error: "字段 label 必须是字符串" })),
+  })
+  .optional();
+
+const RemoteBotCreateBodySchema = z
+  .object({
+    name: requiredTrimmedString("缺少 Bot 名称 name"),
+    framework: requiredTrimmedString("缺少 Bot 框架 framework"),
+    workingDir: nullishToUndefined(z.string({ error: "字段 workingDir 必须是字符串" })),
+    command: nullishToUndefined(z.string({ error: "字段 command 必须是字符串" })),
+    args: nullishToUndefined(z.array(z.string({ error: "args 元素必须是字符串" }))),
+    model: nullishToUndefined(z.string({ error: "字段 model 必须是字符串" })),
+    autoStart: nullishToUndefined(z.boolean({ error: "字段 autoStart 必须是布尔值" })),
+  })
+  .passthrough();
+
+const RemoteBotUpdateBodySchema = z
+  .object({
+    name: nullishToUndefined(z.string({ error: "字段 name 必须是字符串" })),
+    framework: nullishToUndefined(z.string({ error: "字段 framework 必须是字符串" })),
+    workingDir: nullishToUndefined(z.string({ error: "字段 workingDir 必须是字符串" })),
+    command: nullishToUndefined(z.string({ error: "字段 command 必须是字符串" })),
+    args: nullishToUndefined(z.array(z.string({ error: "args 元素必须是字符串" }))),
+    model: nullishToUndefined(z.string({ error: "字段 model 必须是字符串" })),
+  })
+  .passthrough();
+
+const RemoteBotPromptBodySchema = z.object({
+  text: requiredTrimmedString("消息内容 text 不能为空"),
+});
+
+function parseOptionalLimit(raw: string | null, defaultVal: number, maxVal: number): number {
+  if (!raw || !raw.trim()) return defaultVal;
+  const parsed = Number.parseInt(raw.trim(), 10);
+  if (!Number.isFinite(parsed) || parsed < 1) return defaultVal;
+  return Math.min(maxVal, parsed);
+}
+
+function assertNotLocked(manager: BotRuntimeManager): void {
+  if (manager.isHubLocked()) {
+    throw AppError.locked("Hub 当前处于紧急锁定状态，已暂停边缘节点写入操作");
+  }
+}
+
+export async function handleNodeRoutes(
+  req: Request,
+  routePath: string,
+  manager: BotRuntimeManager = getBotManager(),
+  requestId: string = resolveRequestId(req),
+): Promise<Response | null> {
+  if (routePath !== "/nodes" && !routePath.startsWith("/nodes/")) {
+    return null;
+  }
+
+  const method = req.method.toUpperCase();
+  const url = new URL(req.url);
+
+  try {
+    // GET /api/nodes
+    if (method === "GET" && routePath === "/nodes") {
+      return apiOk(requestId, { nodes: manager.edgeNodes.listNodes() });
+    }
+
+    // POST /api/nodes/pair
+    if (method === "POST" && routePath === "/nodes/pair") {
+      assertNotLocked(manager);
+      let body: { label?: string } = {};
+      const rawText = await req.text();
+      if (rawText.trim()) {
+        let parsedJson: unknown;
+        try {
+          parsedJson = JSON.parse(rawText);
+        } catch {
+          throw new AppError(400, "INVALID_JSON", "请求体不是合法的 JSON");
+        }
+        const checked = PairNodeBodySchema.safeParse(parsedJson);
+        if (!checked.success) {
+          throw AppError.badRequest(
+            checked.error.issues[0]?.message || "配对参数不合法",
+            "VALIDATION_ERROR",
+          );
+        }
+        body = checked.data ?? {};
+      }
+      const paired = manager.edgeNodes.pairNode(body.label);
+      return apiOk(requestId, paired, { status: 201 });
+    }
+
+    // DELETE /api/nodes/:nodeKey
+    const deleteNodeMatch = /^\/nodes\/([^/]+)$/.exec(routePath);
+    if (deleteNodeMatch && method === "DELETE") {
+      assertNotLocked(manager);
+      const nodeKey = decodeURIComponent(deleteNodeMatch[1]!);
+      const result = manager.edgeNodes.revokeNode(nodeKey);
+      return apiOk(requestId, result);
+    }
+
+    // GET /api/nodes/:nodeKey/logs?limit=200&botId=&level=
+    const logsMatch = /^\/nodes\/([^/]+)\/logs$/.exec(routePath);
+    if (logsMatch && method === "GET") {
+      const nodeKey = decodeURIComponent(logsMatch[1]!);
+      const limit = parseOptionalLimit(url.searchParams.get("limit"), 200, 1000);
+      const botId = url.searchParams.get("botId")?.trim() || undefined;
+      const level = url.searchParams.get("level")?.trim() || undefined;
+      const data = await manager.edgeNodes.callRpc(nodeKey, "get_logs", {
+        limit,
+        ...(botId ? { botId } : {}),
+        ...(level ? { level } : {}),
+      });
+      return apiOk(requestId, data);
+    }
+
+    // POST /api/nodes/:nodeKey/bots
+    const createBotMatch = /^\/nodes\/([^/]+)\/bots$/.exec(routePath);
+    if (createBotMatch && method === "POST") {
+      assertNotLocked(manager);
+      const nodeKey = decodeURIComponent(createBotMatch[1]!);
+      const body = await parseBodyWithSchema(req, RemoteBotCreateBodySchema);
+      const data = await manager.edgeNodes.callRpc(nodeKey, "create_bot", body);
+      return apiOk(requestId, data, { status: 201 });
+    }
+
+    // PATCH / DELETE /api/nodes/:nodeKey/bots/:botId
+    const botItemMatch = /^\/nodes\/([^/]+)\/bots\/([^/]+)$/.exec(routePath);
+    if (botItemMatch) {
+      const nodeKey = decodeURIComponent(botItemMatch[1]!);
+      const botId = decodeURIComponent(botItemMatch[2]!);
+
+      if (method === "PATCH") {
+        assertNotLocked(manager);
+        const body = await parseBodyWithSchema(req, RemoteBotUpdateBodySchema);
+        const data = await manager.edgeNodes.callRpc(nodeKey, "update_bot", {
+          ...body,
+          botId,
+        });
+        return apiOk(requestId, data);
+      }
+
+      if (method === "DELETE") {
+        assertNotLocked(manager);
+        const data = await manager.edgeNodes.callRpc(nodeKey, "delete_bot", { botId });
+        return apiOk(requestId, data);
+      }
+    }
+
+    // /api/nodes/:nodeKey/bots/:botId/(start|stop|restart|interrupt|messages|prompt)
+    const botActionMatch = /^\/nodes\/([^/]+)\/bots\/([^/]+)\/(start|stop|restart|interrupt|messages|prompt)$/.exec(
+      routePath,
+    );
+    if (botActionMatch) {
+      const nodeKey = decodeURIComponent(botActionMatch[1]!);
+      const botId = decodeURIComponent(botActionMatch[2]!);
+      const action = botActionMatch[3]!;
+
+      if (action === "messages" && method === "GET") {
+        const limit = parseOptionalLimit(url.searchParams.get("limit"), 100, 1000);
+        const data = await manager.edgeNodes.callRpc(nodeKey, "get_messages", { botId, limit });
+        return apiOk(requestId, data);
+      }
+
+      if (action === "prompt" && method === "POST") {
+        assertNotLocked(manager);
+        const body = await parseBodyWithSchema(req, RemoteBotPromptBodySchema);
+        const data = await manager.edgeNodes.callRpc(nodeKey, "send_prompt", {
+          botId,
+          text: body.text,
+        });
+        return apiOk(requestId, data, { status: 202 });
+      }
+
+      if (method === "POST" && (action === "start" || action === "stop" || action === "restart" || action === "interrupt")) {
+        assertNotLocked(manager);
+        const rpcMethod =
+          action === "start"
+            ? "start_bot"
+            : action === "stop"
+              ? "stop_bot"
+              : action === "restart"
+                ? "restart_bot"
+                : "interrupt_bot";
+        const data = await manager.edgeNodes.callRpc(nodeKey, rpcMethod, { botId });
+        return apiOk(requestId, data);
+      }
+    }
+
+    return apiError(requestId, 404, "ROUTE_NOT_FOUND", `未找到边缘节点路由: ${req.method} ${routePath}`);
+  } catch (err) {
+    return apiErrorFromUnknown(requestId, err);
+  }
+}

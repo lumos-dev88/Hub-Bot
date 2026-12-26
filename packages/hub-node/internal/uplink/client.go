@@ -20,25 +20,28 @@ const (
 	defaultInitialBackoff    = 1 * time.Second
 	defaultMaxBackoff        = 30 * time.Second
 	dialTimeout              = 10 * time.Second
+	maxUplinkReadBytes       = 4 * 1024 * 1024
 )
 
 // HelloPayload is sent immediately upon establishing an outbound federation WSS connection.
 type HelloPayload struct {
-	Type     string               `json:"type"`
-	NodeID   string               `json:"nodeId"`
-	Name     string               `json:"name"`
-	Hostname string               `json:"hostname"`
-	OS       string               `json:"os"`
-	Arch     string               `json:"arch"`
-	Version  string               `json:"version"`
-	Bots     []domain.NodeBotView `json:"bots"`
-	TS       string               `json:"ts"`
+	Type               string                     `json:"type"`
+	NodeID             string                     `json:"nodeId"`
+	Name               string                     `json:"name"`
+	Hostname           string                     `json:"hostname"`
+	OS                 string                     `json:"os"`
+	Arch               string                     `json:"arch"`
+	Version            string                     `json:"version"`
+	Bots               []domain.NodeBotView       `json:"bots"`
+	DetectedFrameworks []domain.DetectedFramework `json:"detectedFrameworks"`
+	TS                 string                     `json:"ts"`
 }
 
 // Options configures the federation uplink WSS client.
 type Options struct {
 	InitialConfig     domain.HubUplinkConfig
 	HelloProvider     func() HelloPayload
+	Handler           CommandHandler
 	OnStatusChange    func(domain.HubUplinkView)
 	Log               func(level domain.LogLevel, msg string)
 	HeartbeatInterval time.Duration
@@ -62,6 +65,7 @@ type Client struct {
 	stopCh chan struct{}
 	doneCh chan struct{}
 
+	started   bool
 	startOnce sync.Once
 	stopOnce  sync.Once
 }
@@ -95,6 +99,9 @@ func (c *Client) log(level domain.LogLevel, msg string) {
 // Start launches the background uplink supervisor loop.
 func (c *Client) Start(ctx context.Context) {
 	c.startOnce.Do(func() {
+		c.mu.Lock()
+		c.started = true
+		c.mu.Unlock()
 		go c.run(ctx)
 	})
 }
@@ -106,7 +113,12 @@ func (c *Client) Stop() {
 		c.cancelActiveConn()
 		c.signalWake()
 	})
-	<-c.doneCh
+	c.mu.RLock()
+	wasStarted := c.started
+	c.mu.RUnlock()
+	if wasStarted {
+		<-c.doneCh
+	}
 }
 
 // UpdateConfig hot-reloads hub uplink settings and triggers reconnect or clean disconnect.
@@ -323,7 +335,25 @@ func (c *Client) connectAndServe(ctx context.Context, targetURL string, token st
 	if err != nil {
 		return false, err
 	}
-	defer conn.Close(websocket.StatusNormalClosure, "hub-node uplink closing")
+	conn.SetReadLimit(maxUplinkReadBytes)
+
+	sessionCtx, cancelSession := context.WithCancel(ctx)
+	session := newUplinkSession(conn, c.opts.Handler, c.log)
+	readDone := make(chan struct{})
+	readerStarted := false
+	writerStarted := false
+	defer func() {
+		cancelSession()
+		_ = conn.Close(websocket.StatusNormalClosure, "hub-node uplink closing")
+		if readerStarted {
+			<-readDone
+		}
+		session.cleanup()
+		session.rpcWG.Wait()
+		if writerStarted {
+			<-session.writeDone
+		}
+	}()
 
 	var hello HelloPayload
 	if c.opts.HelloProvider != nil {
@@ -334,28 +364,43 @@ func (c *Client) connectAndServe(ctx context.Context, targetURL string, token st
 	if hello.Bots == nil {
 		hello.Bots = []domain.NodeBotView{}
 	}
+	if hello.DetectedFrameworks == nil {
+		hello.DetectedFrameworks = []domain.DetectedFramework{}
+	}
 
 	rawHello, err := json.Marshal(hello)
 	if err != nil {
 		return false, fmt.Errorf("marshal node_hello: %w", err)
 	}
-	writeCtx, cancelWrite := context.WithTimeout(ctx, 5*time.Second)
+	writeCtx, cancelWrite := context.WithTimeout(sessionCtx, 5*time.Second)
 	err = conn.Write(writeCtx, websocket.MessageText, rawHello)
 	cancelWrite()
 	if err != nil {
 		return false, fmt.Errorf("send node_hello: %w", err)
 	}
 
+	// Start the single serialized writer goroutine after handshake write succeeds.
+	writerStarted = true
+	session.startWriter(sessionCtx)
+
 	c.setStatus(domain.UplinkStatusConnected, "", time.Now().UTC().Format(time.RFC3339Nano))
 	c.log(domain.LogInfo, fmt.Sprintf("hub uplink connected to %s", sanitizeURLForLog(targetURL)))
 
+	// Subscribe to local node/bot changes after reporting connected so node_hello isn't immediately duplicated.
+	session.attachNodeSubscription()
+
 	readErrCh := make(chan error, 1)
+	readerStarted = true
 	go func() {
+		defer close(readDone)
 		for {
-			_, _, rErr := conn.Read(ctx)
+			msgType, data, rErr := conn.Read(sessionCtx)
 			if rErr != nil {
 				readErrCh <- rErr
 				return
+			}
+			if msgType == websocket.MessageText || msgType == websocket.MessageBinary {
+				session.handleFrame(sessionCtx, data)
 			}
 		}
 	}()
@@ -371,13 +416,13 @@ func (c *Client) connectAndServe(ctx context.Context, targetURL string, token st
 			return true, nil
 		case rErr := <-readErrCh:
 			return true, rErr
+		case wErr := <-session.writeErrCh:
+			return true, fmt.Errorf("uplink write: %w", wErr)
 		case <-ticker.C:
-			pingCtx, cancelPing := context.WithTimeout(ctx, 5*time.Second)
-			pErr := conn.Ping(pingCtx)
-			cancelPing()
-			if pErr != nil {
-				return true, fmt.Errorf("heartbeat ping: %w", pErr)
-			}
+			session.enqueue(map[string]any{
+				"type": "ping",
+				"ts":   time.Now().UTC().Format(time.RFC3339Nano),
+			})
 		}
 	}
 }

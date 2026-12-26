@@ -57,6 +57,7 @@ import { BotMemoryStore } from "./bot-memory.js";
 import { BotHandoffStore } from "./bot-handoff.js";
 import { QuietHoursStore } from "./quiet-hours.js";
 import { ProjectTableStore } from "./project-tables.js";
+import { EdgeNodeRegistry } from "../nodes/registry.js";
 import { BotStore, type ActivePairCode } from "./store.js";
 import { ScoutService, ensureSafeScoutReposDir, type ScoutTrippedModelView } from "./scout.js";
 import type { ScoutBatchSnapshot } from "./scout-pool.js";
@@ -513,6 +514,7 @@ export class BotRuntimeManager {
   readonly announcements: WorkspaceAnnouncementStore;
   readonly groupChat: WorkspaceGroupChatStore;
   readonly tables: ProjectTableStore;
+  readonly edgeNodes: EdgeNodeRegistry;
   readonly memory: BotMemoryStore;
   readonly handoffs: BotHandoffStore;
   readonly tts: TtsService;
@@ -656,6 +658,18 @@ export class BotRuntimeManager {
           workspaceId: ev.workspaceId,
           tableId: ev.tableId,
           ...(ev.rowId ? { rowId: ev.rowId } : {}),
+          reason: ev.reason,
+        });
+      },
+    });
+    this.edgeNodes = new EdgeNodeRegistry({
+      hubDir: this.store.hubDir,
+      now: () => this.nowFn(),
+      onEvent: (ev) => {
+        this.emitGlobalEvent({
+          type: "edge_node_updated",
+          ts: this.nowFn().toISOString(),
+          nodeId: ev.nodeId,
           reason: ev.reason,
         });
       },
@@ -1446,6 +1460,7 @@ export class BotRuntimeManager {
     this.streamCoalescer.disposeAll();
     this.timers.stop();
     this.scout.stop();
+    this.edgeNodes.stop();
     const ids = [...this.slots.keys()];
     await Promise.all(ids.map((id) => this.stopBot(id, false)));
     this.slots.clear();

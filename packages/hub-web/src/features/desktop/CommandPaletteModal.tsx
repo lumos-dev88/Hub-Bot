@@ -16,6 +16,7 @@ import {
   Layers,
   LayoutList,
   Search,
+  Server,
   Sun,
   UserRound,
   X,
@@ -154,6 +155,8 @@ function CommandPaletteModalBody({
           return <LayoutList className="size-4 text-[#0071E3]" />;
         case "group":
           return <Hash className="size-4 text-[#0071E3]" />;
+        case "nodes":
+          return <Server className="size-4 text-[#0071E3]" />;
       }
     }
     if (item.action.type === "blackboard") {

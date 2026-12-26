@@ -8,6 +8,7 @@ import {
   MoreHorizontal,
   Plus,
   Search,
+  Server,
   Sun,
   X,
 } from "lucide-react";
@@ -100,6 +101,7 @@ export function BotSidebar({
     { id: "my-day", label: "我的一天", count: desktopCounts.openTodoCount, icon: Sun },
     { id: "tables", label: "项目规划", count: desktopCounts.activeTableRowCount, icon: LayoutList },
     { id: "group", label: "项目同步群", count: desktopCounts.groupUnreadCount, icon: Hash },
+    { id: "nodes", label: "边缘设备", count: desktopCounts.onlineNodeCount, icon: Server },
   ];
 
   function renderAgentNode(

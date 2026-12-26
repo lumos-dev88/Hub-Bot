@@ -1,0 +1,530 @@
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { connectBotWs } from "@/features/bots/api";
+import { connectGlobalEvents, type HubGlobalEvent } from "@/features/desktop/api";
+import { buildCommandPaletteItems, filterCommandPaletteItems } from "@/features/desktop/command-palette";
+import { useDesktopStore } from "@/features/desktop/useDesktopStore";
+import {
+  HubApiClientError,
+  emitAuthState,
+  resetAuthEventState,
+} from "@/lib/auth-api";
+import { hubWs, resetHubWsForTests, type NodeBotStreamEvent } from "@/lib/hub-ws";
+import {
+  apiCreateRemoteBot,
+  apiDeleteRemoteBot,
+  apiFetchEdgeNodes,
+  apiFetchRemoteBotMessages,
+  apiFetchRemoteNodeLogs,
+  apiInterruptRemoteBot,
+  apiPairEdgeNode,
+  apiRestartRemoteBot,
+  apiRevokeEdgeNode,
+  apiSendRemoteBotPrompt,
+  apiStartRemoteBot,
+  apiStopRemoteBot,
+  apiUpdateRemoteBot,
+  buildHubNodeWsUrl,
+  type EdgeNodeView,
+  type NodeBotView,
+} from "./api";
+import {
+  EMPTY_REMOTE_STREAM,
+  reduceRemoteStreamEvent,
+  remoteBotKey,
+  useNodesStore,
+} from "./useNodesStore";
+
+function envelopeOk<T>(data: T, status = 200): Response {
+  return Response.json({ ok: true, data, requestId: "req-nodes-test" }, { status });
+}
+
+function envelopeErr(code: string, message: string, status: number): Response {
+  return Response.json(
+    { ok: false, error: { code, message }, requestId: "req-nodes-err" },
+    { status },
+  );
+}
+
+function sampleRemoteBot(id = "nbot-1", status: NodeBotView["runtime"]["status"] = "running"): NodeBotView {
+  return {
+    bot: {
+      id,
+      name: `Remote ${id}`,
+      description: "edge worker",
+      framework: "antigravity",
+      workingDir: "/workspace/app",
+      enabled: true,
+      createdAt: "2026-12-26T05:00:00.000Z",
+      updatedAt: "2026-12-26T05:00:00.000Z",
+    },
+    runtime: {
+      status,
+      activeTurns: 0,
+      pid: 4321,
+      currentModelId: "gemini-4-neon-high",
+      updatedAt: "2026-12-26T05:00:00.000Z",
+    },
+  };
+}
+
+function sampleNode(id = "pair-1", online = true, bots: NodeBotView[] = [sampleRemoteBot()]): EdgeNodeView {
+  return {
+    id,
+    pairingId: id,
+    nodeId: `node-${id}`,
+    label: "MacBook-Dev",
+    name: "MacBook-Dev",
+    online,
+    hostname: "macbook.local",
+    os: "darwin",
+    arch: "arm64",
+    version: "0.1.0",
+    tokenPreview: "hn_***",
+    bots,
+    detectedFrameworks: [
+      {
+        id: "antigravity",
+        label: "Antigravity (ACP)",
+        command: "agy",
+        args: ["acp"],
+        available: true,
+        resolvedPath: "/usr/local/bin/agy",
+      },
+      {
+        id: "opencode",
+        label: "OpenCode (ACP)",
+        command: "opencode",
+        args: ["acp"],
+        available: false,
+      },
+    ],
+    createdAt: "2026-12-26T05:00:00.000Z",
+    connectedAt: online ? "2026-12-26T05:10:00.000Z" : undefined,
+    lastSeenAt: "2026-12-26T05:20:00.000Z",
+  };
+}
+
+class MockWebSocket {
+  static OPEN = 1;
+  static CLOSED = 3;
+  static instances: MockWebSocket[] = [];
+
+  readonly url: string;
+  readyState = 0;
+  onopen: (() => void) | null = null;
+  onmessage: ((ev: { data: string }) => void) | null = null;
+  onerror: (() => void) | null = null;
+  onclose: ((ev: { code: number }) => void) | null = null;
+  sent: string[] = [];
+  closeCalls = 0;
+
+  constructor(url: string) {
+    this.url = url;
+    MockWebSocket.instances.push(this);
+  }
+
+  open(): void {
+    this.readyState = MockWebSocket.OPEN;
+    this.onopen?.();
+  }
+
+  receive(payload: object): void {
+    this.onmessage?.({ data: JSON.stringify(payload) });
+  }
+
+  triggerClose(code = 1006): void {
+    this.readyState = MockWebSocket.CLOSED;
+    this.onclose?.({ code });
+  }
+
+  send(data: string): void {
+    this.sent.push(data);
+  }
+
+  close(code = 1000): void {
+    this.closeCalls += 1;
+    if (this.readyState !== MockWebSocket.CLOSED) {
+      this.readyState = MockWebSocket.CLOSED;
+      this.onclose?.({ code });
+    }
+  }
+}
+
+describe("HUB-25 — Edge Nodes REST API, single-WS subscribeNodeBot multiplexing & store sync", () => {
+  const originalFetch = globalThis.fetch;
+  const originalWebSocket = globalThis.WebSocket;
+
+  beforeEach(() => {
+    MockWebSocket.instances = [];
+    resetHubWsForTests();
+    resetAuthEventState();
+    useNodesStore.getState().reset();
+    useDesktopStore.getState().reset();
+    (globalThis as unknown as { WebSocket: typeof WebSocket }).WebSocket =
+      MockWebSocket as unknown as typeof WebSocket;
+  });
+
+  afterEach(() => {
+    useNodesStore.getState().reset();
+    useDesktopStore.getState().reset();
+    resetHubWsForTests();
+    resetAuthEventState();
+    globalThis.fetch = originalFetch;
+    globalThis.WebSocket = originalWebSocket;
+  });
+
+  test("1) REST API client covers all 13 /api/nodes endpoints, ApiEnvelope unwrapping & 503 NODE_OFFLINE error", async () => {
+    const calls: Array<{ method: string; url: string; body?: unknown }> = [];
+    const node = sampleNode("pair-1", true);
+    const bot = sampleRemoteBot("nbot-1");
+
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      const method = (init?.method ?? "GET").toUpperCase();
+      const body = init?.body ? JSON.parse(String(init.body)) : undefined;
+      calls.push({ method, url, body });
+
+      if (url === "/api/nodes" && method === "GET") return envelopeOk({ nodes: [node] });
+      if (url === "/api/nodes/pair" && method === "POST") {
+        return envelopeOk({ node, nodeToken: "hn_secret1234567890abcdef123456", wsPath: "/ws/node" }, 201);
+      }
+      if (url === "/api/nodes/pair-1" && method === "DELETE") {
+        return envelopeOk({ deleted: true, id: "pair-1" });
+      }
+      if (url === "/api/nodes/pair-1/bots" && method === "POST") return envelopeOk(bot, 201);
+      if (url === "/api/nodes/pair-1/bots/nbot-1" && method === "PATCH") return envelopeOk(bot);
+      if (url === "/api/nodes/pair-1/bots/nbot-1" && method === "DELETE") {
+        return envelopeOk({ deleted: true, id: "nbot-1" });
+      }
+      if (url === "/api/nodes/pair-1/bots/nbot-1/start" && method === "POST") return envelopeOk(bot);
+      if (url === "/api/nodes/pair-1/bots/nbot-1/stop" && method === "POST") {
+        return envelopeOk(sampleRemoteBot("nbot-1", "stopped"));
+      }
+      if (url === "/api/nodes/pair-1/bots/nbot-1/restart" && method === "POST") return envelopeOk(bot);
+      if (url === "/api/nodes/pair-1/bots/nbot-1/interrupt" && method === "POST") {
+        return envelopeOk({ interrupted: true });
+      }
+      if (url.startsWith("/api/nodes/pair-1/bots/nbot-1/messages") && method === "GET") {
+        return envelopeOk({ botId: "nbot-1", messages: [] });
+      }
+      if (url === "/api/nodes/pair-1/bots/nbot-1/prompt" && method === "POST") {
+        return envelopeOk({ turnId: "turn-1", botId: "nbot-1", accepted: true }, 202);
+      }
+      if (url.startsWith("/api/nodes/pair-1/logs") && method === "GET") {
+        return envelopeOk({
+          entries: [
+            {
+              id: "log-1",
+              ts: "2026-12-26T05:25:00.000Z",
+              level: "info",
+              module: "runtime",
+              botId: "nbot-1",
+              message: "bot started",
+            },
+          ],
+        });
+      }
+      if (url === "/api/nodes/pair-offline/bots/nbot-1/start") {
+        return envelopeErr("NODE_OFFLINE", "边缘设备不在线", 503);
+      }
+      return envelopeErr("NOT_FOUND", `unexpected ${method} ${url}`, 404);
+    }) as typeof fetch;
+
+    const listRes = await apiFetchEdgeNodes();
+    expect(listRes.nodes).toHaveLength(1);
+
+    const pairRes = await apiPairEdgeNode({ label: "MacBook-Dev" });
+    expect(pairRes.nodeToken.startsWith("hn_")).toBe(true);
+    expect(buildHubNodeWsUrl(pairRes.wsPath)).toBe("ws://127.0.0.1:9900/ws/node");
+
+    await apiCreateRemoteBot("pair-1", {
+      name: "Remote nbot-1",
+      framework: "antigravity",
+      workingDir: "/workspace/app",
+    });
+    await apiUpdateRemoteBot("pair-1", "nbot-1", { description: "updated" });
+    await apiStartRemoteBot("pair-1", "nbot-1");
+    await apiStopRemoteBot("pair-1", "nbot-1");
+    await apiRestartRemoteBot("pair-1", "nbot-1");
+    expect((await apiInterruptRemoteBot("pair-1", "nbot-1")).interrupted).toBe(true);
+    expect((await apiFetchRemoteBotMessages("pair-1", "nbot-1", 50)).botId).toBe("nbot-1");
+    expect((await apiSendRemoteBotPrompt("pair-1", "nbot-1", "ping")).accepted).toBe(true);
+    const logsRes = await apiFetchRemoteNodeLogs("pair-1", { limit: 100, level: "info", botId: "nbot-1" });
+    expect(logsRes.entries).toHaveLength(1);
+    await apiDeleteRemoteBot("pair-1", "nbot-1");
+    await apiRevokeEdgeNode("pair-1");
+
+    // Verify 503 NODE_OFFLINE error unwrapping
+    let caught: unknown = null;
+    try {
+      await apiStartRemoteBot("pair-offline", "nbot-1");
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toBeInstanceOf(HubApiClientError);
+    expect((caught as HubApiClientError).code).toBe("NODE_OFFLINE");
+    expect((caught as HubApiClientError).status).toBe(503);
+
+    expect(calls.some((c) => c.url === "/api/nodes/pair-1/logs?limit=100&botId=nbot-1&level=info")).toBe(true);
+  });
+
+  test("2) hubWs.subscribeNodeBot shares single /ws with workspace & local bot, switches remote bots with zero disconnect, filters stale frames, and re-subscribes on reconnect", async () => {
+    const wsEvents: HubGlobalEvent[] = [];
+    const localBotEvents: string[] = [];
+    const remoteAEvents: NodeBotStreamEvent[] = [];
+    const remoteBEvents: NodeBotStreamEvent[] = [];
+    let remoteBReconnects = 0;
+    let remoteBAuthErrors = 0;
+
+    const wsHandle = connectGlobalEvents("ws-hub", {
+      baseRetryMs: 15,
+      maxRetryMs: 30,
+      random: () => 0.5,
+      onEvent: (ev) => wsEvents.push(ev),
+    });
+    const localHandle = connectBotWs("local-bot-1", {
+      onEvent: (ev) => localBotEvents.push(ev.type),
+    });
+    const remoteA = hubWs.subscribeNodeBot("pair-1", "nbot-a", {
+      onEvent: (ev) => remoteAEvents.push(ev),
+    });
+
+    // Strictly ONE WebSocket across workspace + local bot + remote edge bot
+    expect(MockWebSocket.instances).toHaveLength(1);
+    const ws1 = MockWebSocket.instances[0]!;
+    expect(ws1.url.endsWith("/ws")).toBe(true);
+    ws1.open();
+
+    expect(ws1.sent.map((s) => JSON.parse(s))).toEqual([
+      { type: "sub_workspace", workspaceId: "ws-hub" },
+      { type: "sub_bot", botId: "local-bot-1" },
+      { type: "sub_node_bot", nodeId: "pair-1", botId: "nbot-a" },
+    ]);
+
+    // Uplink commands send exact protocol frames
+    expect(remoteA.sendPrompt("hello edge")).toBe(true);
+    expect(remoteA.interrupt()).toBe(true);
+    expect(ws1.sent.slice(3).map((s) => JSON.parse(s))).toEqual([
+      { type: "node_bot_send", nodeId: "pair-1", botId: "nbot-a", text: "hello edge" },
+      { type: "node_bot_interrupt", nodeId: "pair-1", botId: "nbot-a" },
+    ]);
+
+    // Switch remote bot across different edge node with ZERO disconnect
+    remoteA.close();
+    const remoteB = hubWs.subscribeNodeBot("pair-2", "nbot-b", {
+      baseRetryMs: 15,
+      maxRetryMs: 30,
+      random: () => 0.5,
+      onEvent: (ev) => remoteBEvents.push(ev),
+      onReconnect: () => {
+        remoteBReconnects += 1;
+      },
+      onAuthError: () => {
+        remoteBAuthErrors += 1;
+      },
+    });
+    await Promise.resolve();
+
+    expect(ws1.closeCalls).toBe(0);
+    expect(MockWebSocket.instances).toHaveLength(1);
+    expect(JSON.parse(ws1.sent.at(-1)!)).toEqual({
+      type: "sub_node_bot",
+      nodeId: "pair-2",
+      botId: "nbot-b",
+    });
+
+    // Stale frames from (pair-1, nbot-a) or wrong nodeId must be dropped; fresh (pair-2, nbot-b) delivered; never leaks to localBotEvents!
+    ws1.receive({
+      type: "node_bot_event",
+      nodeId: "pair-1",
+      botId: "nbot-a",
+      event: { type: "delta", text: "stale-a" },
+    });
+    ws1.receive({
+      type: "node_bot_event",
+      nodeId: "pair-1",
+      botId: "nbot-b",
+      event: { type: "delta", text: "wrong-node" },
+    });
+    ws1.receive({
+      type: "node_bot_event",
+      nodeId: "pair-2",
+      botId: "nbot-b",
+      event: { type: "delta", text: "fresh-b" },
+    });
+    ws1.receive({
+      type: "workspace_event",
+      event: {
+        type: "edge_node_updated",
+        ts: "2026-12-26T05:30:00.000Z",
+        nodeId: "pair-2",
+        reason: "bots_updated",
+      },
+    });
+
+    expect(remoteAEvents).toEqual([]);
+    expect(localBotEvents).toEqual([]);
+    expect(remoteBEvents).toEqual([{ type: "delta", text: "fresh-b" }]);
+    expect(wsEvents).toHaveLength(1);
+    expect(wsEvents[0]?.type).toBe("edge_node_updated");
+
+    // Transient disconnect -> reconnect automatically re-subscribes all active slots including sub_node_bot
+    ws1.triggerClose(1006);
+    await new Promise((r) => setTimeout(r, 35));
+    expect(MockWebSocket.instances).toHaveLength(2);
+    const ws2 = MockWebSocket.instances[1]!;
+    ws2.open();
+    expect(ws2.sent.map((s) => JSON.parse(s))).toEqual([
+      { type: "sub_workspace", workspaceId: "ws-hub" },
+      { type: "sub_bot", botId: "local-bot-1" },
+      { type: "sub_node_bot", nodeId: "pair-2", botId: "nbot-b" },
+    ]);
+    expect(remoteBReconnects).toBe(1);
+
+    // Terminal 4401 halts reconnect and heals cleanly on re-auth
+    ws2.triggerClose(4401);
+    await new Promise((r) => setTimeout(r, 40));
+    expect(MockWebSocket.instances).toHaveLength(2);
+    expect(remoteBAuthErrors).toBe(1);
+
+    emitAuthState(false);
+    expect(MockWebSocket.instances).toHaveLength(3);
+    const ws3 = MockWebSocket.instances[2]!;
+    ws3.open();
+    expect(ws3.sent.map((s) => JSON.parse(s))).toContainEqual({
+      type: "sub_node_bot",
+      nodeId: "pair-2",
+      botId: "nbot-b",
+    });
+
+    // Unsubscribing remote bot sends unsub_node_bot while keeping shared WS open for remaining subscribers
+    remoteB.close();
+    await Promise.resolve();
+    expect(ws3.closeCalls).toBe(0);
+    expect(JSON.parse(ws3.sent.at(-1)!)).toEqual({
+      type: "unsub_node_bot",
+      nodeId: "pair-2",
+      botId: "nbot-b",
+    });
+
+    // Closing remaining subscribers tears down underlying socket
+    localHandle.close();
+    wsHandle.close();
+    await Promise.resolve();
+    expect(ws3.closeCalls).toBe(1);
+  });
+
+  test("3) reduceRemoteStreamEvent & useNodesStore handle full turn lifecycle and edge_node_updated syncs sidebar onlineNodeCount", async () => {
+    // Pure reducer verification
+    let stream = EMPTY_REMOTE_STREAM;
+    stream = reduceRemoteStreamEvent(stream, { type: "turn_start", turnId: "t1" }).nextStream;
+    expect(stream.isStreaming).toBe(true);
+    stream = reduceRemoteStreamEvent(stream, { type: "reasoning_delta", text: "检查状态" }).nextStream;
+    stream = reduceRemoteStreamEvent(stream, { type: "tool_start", toolId: "c1", toolName: "shell" }).nextStream;
+    stream = reduceRemoteStreamEvent(stream, { type: "tool_end", toolId: "c1", ok: true }).nextStream;
+    stream = reduceRemoteStreamEvent(stream, { type: "delta", text: "一切正常" }).nextStream;
+    const endRes = reduceRemoteStreamEvent(stream, {
+      type: "turn_end",
+      turnId: "t1",
+      ts: "2026-12-26T05:31:00.000Z",
+    });
+    expect(endRes.nextStream.isStreaming).toBe(false);
+    expect(endRes.finalizedMessage?.text).toBe("一切正常");
+    expect(endRes.finalizedMessage?.reasoning).toBe("检查状态");
+    expect(endRes.finalizedMessage?.tools).toEqual([{ id: "c1", name: "shell", status: "done" }]);
+
+    // Store + edge_node_updated global event integration
+    const onlineNode = sampleNode("pair-1", true);
+    const offlineNode = sampleNode("pair-2", false, []);
+    let nodesFetches = 0;
+
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url === "/api/nodes") {
+        nodesFetches += 1;
+        return envelopeOk({ nodes: [onlineNode, offlineNode] });
+      }
+      if (url.startsWith("/api/nodes/pair-1/bots/nbot-1/messages")) {
+        return envelopeOk({
+          botId: "nbot-1",
+          messages: [
+            {
+              id: "m1",
+              botId: "nbot-1",
+              role: "user",
+              text: "你好",
+              status: "done",
+              ts: "2026-12-26T05:30:00.000Z",
+            },
+          ],
+        });
+      }
+      return envelopeErr("NOT_FOUND", url, 404);
+    }) as typeof fetch;
+
+    // Trigger edge_node_updated through useDesktopStore.handleGlobalEvent
+    let edgeCallbackReason = "";
+    useDesktopStore.getState().handleGlobalEvent(
+      "ws-default",
+      {
+        type: "edge_node_updated",
+        ts: "2026-12-26T05:32:00.000Z",
+        nodeId: "pair-1",
+        reason: "connected",
+      },
+      {
+        onEdgeNodeUpdated: (ev) => {
+          edgeCallbackReason = ev.reason;
+        },
+      },
+    );
+
+    await new Promise((r) => setTimeout(r, 15));
+    expect(edgeCallbackReason).toBe("connected");
+    expect(nodesFetches).toBe(1);
+    expect(useNodesStore.getState().nodes).toHaveLength(2);
+    // Sidebar onlineNodeCount automatically stays in sync!
+    expect(useDesktopStore.getState().counts.onlineNodeCount).toBe(1);
+
+    // Connect remote bot via store and stream a live turn
+    const cleanup = useNodesStore.getState().connectRemoteBot("pair-1", "nbot-1");
+    const ws = MockWebSocket.instances[0]!;
+    ws.open();
+    await new Promise((r) => setTimeout(r, 10));
+
+    await useNodesStore.getState().sendRemotePrompt("pair-1", "nbot-1", "检查磁盘");
+    expect(ws.sent.map((s) => JSON.parse(s))).toContainEqual({
+      type: "node_bot_send",
+      nodeId: "pair-1",
+      botId: "nbot-1",
+      text: "检查磁盘",
+    });
+
+    ws.receive({
+      type: "node_bot_event",
+      nodeId: "pair-1",
+      botId: "nbot-1",
+      event: { type: "delta", text: "剩余 120GB" },
+    });
+    expect(useNodesStore.getState().streamByKey[remoteBotKey("pair-1", "nbot-1")]?.text).toBe(
+      "剩余 120GB",
+    );
+
+    cleanup();
+    await Promise.resolve();
+    expect(ws.closeCalls).toBe(1);
+  });
+
+  test("4) CommandPalette includes 边缘设备 (nodes) view with Chinese & English search", () => {
+    const items = buildCommandPaletteItems({
+      workspaceName: "hub-bot",
+      bots: [],
+      tableRows: [],
+    });
+    const zhHit = filterCommandPaletteItems(items, "边缘设备");
+    expect(zhHit[0]?.action).toEqual({ type: "view", view: "nodes" });
+
+    const enHit = filterCommandPaletteItems(items, "hub-node");
+    expect(enHit[0]?.action).toEqual({ type: "view", view: "nodes" });
+  });
+});

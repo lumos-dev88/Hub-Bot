@@ -23,6 +23,7 @@ import { handleActionRoutes } from "./routes/actions.js";
 import { handleTodoRoutes } from "./routes/todos.js";
 import { handleSettingsRoutes } from "./routes/settings.js";
 import { handleTtsRoutes } from "./routes/tts.js";
+import { handleNodeRoutes } from "./routes/nodes.js";
 import { getBotManager, type BotRuntimeManager } from "./bots/manager.js";
 import { handleBotMcpRequest } from "./mcp/mcp-endpoint.js";
 import {
@@ -53,6 +54,7 @@ function isIdempotencyBypassPath(routePath: string): boolean {
     routePath === "/mcp" ||
     routePath.startsWith("/mcp/") ||
     routePath === "/ws" ||
+    routePath === "/ws/node" ||
     routePath === "/lock" ||
     routePath === "/unlock" ||
     routePath === "/dashboard-auth" ||
@@ -79,12 +81,24 @@ export function startHttpServer(
 
     websocket: {
       open(ws) {
+        if (ws.data?.kind === "edge_node") {
+          manager.edgeNodes.handleNodeWsOpen(ws);
+          return;
+        }
         handleBotWsOpen(ws, manager);
       },
       message(ws, msg) {
+        if (ws.data?.kind === "edge_node") {
+          manager.edgeNodes.handleNodeWsMessage(ws, msg);
+          return;
+        }
         handleBotWsMessage(ws, msg, manager);
       },
       close(ws) {
+        if (ws.data?.kind === "edge_node") {
+          manager.edgeNodes.handleNodeWsClose(ws);
+          return;
+        }
         handleBotWsClose(ws);
       },
       sendPings: true,
@@ -127,12 +141,20 @@ export function startHttpServer(
       // ── Auth ────────────────────────────────────────────────────────────
       const apiToken = readAuthToken();
       const isWsUpgrade = req.method === "GET" && routePath === "/ws";
+      const isEdgeNodeWsUpgrade = req.method === "GET" && routePath === "/ws/node";
       const isPublicHealthCheck = req.method === "GET" && routePath === "/health";
       const isDashboardAuthReq = req.method === "POST" && routePath === "/dashboard-auth";
       const isDashboardLogoutReq = req.method === "POST" && routePath === "/dashboard-logout";
       const hasDashboardCookie = hasDashboardSession(req, apiToken);
 
-      if (apiToken && !isPublicHealthCheck && !isStaticAsset && !isDashboardAuthReq && !isDashboardLogoutReq) {
+      if (
+        apiToken &&
+        !isEdgeNodeWsUpgrade &&
+        !isPublicHealthCheck &&
+        !isStaticAsset &&
+        !isDashboardAuthReq &&
+        !isDashboardLogoutReq
+      ) {
         let providedToken = "";
         if (isWsUpgrade) {
           providedToken = url.searchParams.get("token") ?? "";
@@ -148,6 +170,33 @@ export function startHttpServer(
 
       // ── Routes ──────────────────────────────────────────────────────────
       try {
+        // Edge Node Federation WebSocket (`/ws/node` — authenticated strictly via per-node pairing token)
+        if (isEdgeNodeWsUpgrade) {
+          const authHeader = req.headers.get("Authorization") ?? "";
+          const bearerToken = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : "";
+          const nodeToken = bearerToken || (url.searchParams.get("token") ?? "").trim();
+          const pairing = manager.edgeNodes.authenticateNodeToken(nodeToken);
+          if (!pairing) {
+            return finish(apiError(requestId, 401, "UNAUTHORIZED", "无效或已吊销的边缘节点配对令牌"));
+          }
+          const ok = srv.upgrade(req, {
+            data: {
+              kind: "edge_node",
+              botId: "",
+              pairingId: pairing.pairingId,
+            },
+          });
+          if (ok) {
+            httpLogger.info(`Edge node WebSocket upgraded`, {
+              requestId,
+              pairingId: pairing.pairingId,
+              path: url.pathname,
+            });
+            return undefined as unknown as Response;
+          }
+          return finish(apiError(requestId, 500, "INTERNAL_ERROR", "边缘节点 WebSocket 升级失败"));
+        }
+
         // Multiplexed or Per-Bot WebSocket (`/ws`, `/ws?workspaceId=<id>`, `/ws?bot=<botId>`)
         if (isWsUpgrade) {
           const botId = url.searchParams.get("bot")?.trim() || "";
@@ -157,6 +206,7 @@ export function startHttpServer(
           }
           const ok = srv.upgrade(req, {
             data: {
+              kind: "browser",
               botId,
               ...(workspaceId ? { workspaceId } : {}),
             },
@@ -231,6 +281,9 @@ export function startHttpServer(
 
           const ttsRes = await handleTtsRoutes(req, routePath, manager, requestId);
           if (ttsRes) return ttsRes;
+
+          const nodeRes = await handleNodeRoutes(req, routePath, manager, requestId);
+          if (nodeRes) return nodeRes;
 
           const botRes = await handleBotRoutes(req, routePath, manager, requestId);
           if (botRes) return botRes;

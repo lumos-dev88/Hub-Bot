@@ -78,6 +78,14 @@ export function buildCommandPaletteItems(
       action: { type: "view", view: "group" },
     },
     {
+      id: "view:nodes",
+      group: "views",
+      title: "边缘设备",
+      subtitle: "跨设备多 Bot 控制端、节点配对与远程流式对话",
+      keywords: ["nodes", "edge", "remote", "device", "hub-node", "边缘", "设备", "节点", "配对", "远程"],
+      action: { type: "view", view: "nodes" },
+    },
+    {
       id: "view:blackboard",
       group: "views",
       title: "共享黑板 & 蜂群邮箱",

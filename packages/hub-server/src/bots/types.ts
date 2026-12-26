@@ -280,6 +280,12 @@ export type HubGlobalEvent =
       topicId: string;
       status: GroupDiscussionStatus;
       round: number;
+    }
+  | {
+      type: "edge_node_updated";
+      ts: string;
+      nodeId: string;
+      reason: "paired" | "revoked" | "connected" | "disconnected" | "bots_updated" | "info_updated";
     };
 
 export interface TableRowRef {
@@ -1076,10 +1082,14 @@ export interface HubServerConfig {
 }
 
 export interface WsBotSocketData {
+  kind?: "browser" | "edge_node";
   botId: string;
   workspaceId?: string;
+  pairingId?: string;
+  nodeBotKey?: { nodeId: string; botId: string };
   unsubscribeBot?: () => void;
   unsubscribeWorkspace?: () => void;
+  unsubscribeNodeBot?: () => void;
 }
 
 import type { GroupDiscussionStatus } from "./group-chat.js";

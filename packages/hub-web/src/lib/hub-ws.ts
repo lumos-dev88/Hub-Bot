@@ -1,16 +1,17 @@
 /**
- * Hub-Bot Web — Global Singleton Multiplexed WebSocket Client (`contract/hub-23-multiplex-ws-v1`)
+ * Hub-Bot Web — Global Singleton Multiplexed WebSocket Client (`contract/hub-23-multiplex-ws-v1` + `contract/hub-node-federation-v1`)
  *
  * Maintains at most ONE full-duplex `WebSocket` (`/ws`) per browser tab, multiplexing:
  *   - Workspace global events (`sub_workspace` / `unsub_workspace` -> `workspace_event` frames)
- *   - Active Bot realtime chat stream (`sub_bot` / `unsub_bot` + uplink commands with `botId`)
+ *   - Active Local Bot realtime chat stream (`sub_bot` / `unsub_bot` + uplink commands with `botId`)
+ *   - Active Edge Node Remote Bot realtime stream (`sub_node_bot` / `unsub_node_bot` / `node_bot_send` / `node_bot_interrupt` -> `node_bot_event`)
  *
  * Key guarantees:
- *   - Switching Bots sends `sub_bot` over the existing open socket (zero disconnect/reconnect)
- *   - Drops stale in-flight frames whose `botId` does not match the active bot subscription
+ *   - Switching Local or Remote Bots sends `sub_bot` / `sub_node_bot` over the existing open socket (zero disconnect/reconnect)
+ *   - Drops stale in-flight frames whose `botId` or `(nodeId, botId)` does not match the active subscription
  *   - Single 25s ping heartbeat, single exponential backoff + ±25% jitter reconnect loop
  *   - Single terminal `4001/4401` auth halt + `HUB_AUTH_EVENT` (`required: false`) auto self-heal
- *   - Automatically re-sends active `sub_workspace` + `sub_bot` on reconnect and triggers `onReconnect`
+ *   - Automatically re-sends active `sub_workspace` + `sub_bot` + `sub_node_bot` on reconnect and triggers `onReconnect`
  */
 
 import {
@@ -52,6 +53,43 @@ export interface HubWsBotSubscriptionOptions {
   random?: () => number;
 }
 
+export interface NodeBotStreamEvent {
+  type:
+    | "connected"
+    | "turn_start"
+    | "delta"
+    | "reasoning_delta"
+    | "tool_start"
+    | "tool_end"
+    | "turn_end"
+    | "error";
+  turnId?: string;
+  text?: string;
+  toolId?: string;
+  toolName?: string;
+  ok?: boolean;
+  message?: string;
+  status?: string;
+  activeTurns?: number;
+  ts?: string;
+}
+
+export interface HubWsNodeBotSubscriptionOptions {
+  onEvent: (event: NodeBotStreamEvent) => void;
+  onConnectionChange?: (state: "connecting" | "connected" | "reconnecting" | "closed") => void;
+  onReconnect?: () => void;
+  onAuthError?: () => void;
+  baseRetryMs?: number;
+  maxRetryMs?: number;
+  random?: () => number;
+}
+
+export interface HubWsNodeBotSubscriptionHandle {
+  sendPrompt: (text: string) => boolean;
+  interrupt: () => boolean;
+  close: () => void;
+}
+
 export interface HubWsWorkspaceHandle {
   close: () => void;
 }
@@ -71,6 +109,13 @@ interface BotSubSlot {
   botId: string;
   options: HubWsBotSubscriptionOptions;
   lastSeq: number | null;
+  closed: boolean;
+}
+
+interface NodeBotSubSlot {
+  nodeId: string;
+  botId: string;
+  options: HubWsNodeBotSubscriptionOptions;
   closed: boolean;
 }
 
@@ -106,10 +151,16 @@ class HubMultiplexWsClient {
 
   private workspaceSub: WorkspaceSubSlot | null = null;
   private botSub: BotSubSlot | null = null;
+  private nodeBotSub: NodeBotSubSlot | null = null;
 
   private idleCheckScheduled = false;
   private pendingUnsubWorkspace = false;
   private pendingUnsubBotId: string | null = null;
+  private pendingUnsubNodeBot: { nodeId: string; botId: string } | null = null;
+
+  private hasActiveSubscriber(): boolean {
+    return Boolean(this.workspaceSub || this.botSub || this.nodeBotSub);
+  }
 
   private authListenerAttached = false;
   private readonly handleAuthEvent = (ev: Event) => {
@@ -117,13 +168,14 @@ class HubMultiplexWsClient {
     if (
       detail?.required === false &&
       (this.haltedOnAuth || this.state === "closed") &&
-      (this.workspaceSub || this.botSub)
+      this.hasActiveSubscriber()
     ) {
       this.haltedOnAuth = false;
       this.reconnectAttempt = 0;
       this.openSocket();
       this.workspaceSub?.options.onReconnect?.();
       this.botSub?.options.onReconnect?.();
+      this.nodeBotSub?.options.onReconnect?.();
     }
   };
 
@@ -176,6 +228,14 @@ class HubMultiplexWsClient {
     });
   }
 
+  private sendSubNodeBot(slot: NodeBotSubSlot): void {
+    this.sendRaw({
+      type: "sub_node_bot",
+      nodeId: slot.nodeId,
+      botId: slot.botId,
+    });
+  }
+
   private resolveRetryConfig(): {
     baseRetryMs: number;
     maxRetryMs: number;
@@ -183,18 +243,23 @@ class HubMultiplexWsClient {
   } {
     const baseRetryMs = Math.max(
       10,
-      this.botSub?.options.baseRetryMs ??
+      this.nodeBotSub?.options.baseRetryMs ??
+        this.botSub?.options.baseRetryMs ??
         this.workspaceSub?.options.baseRetryMs ??
         DEFAULT_BASE_RETRY_MS,
     );
     const maxRetryMs = Math.max(
       baseRetryMs,
-      this.botSub?.options.maxRetryMs ??
+      this.nodeBotSub?.options.maxRetryMs ??
+        this.botSub?.options.maxRetryMs ??
         this.workspaceSub?.options.maxRetryMs ??
         DEFAULT_MAX_RETRY_MS,
     );
     const random =
-      this.botSub?.options.random ?? this.workspaceSub?.options.random ?? Math.random;
+      this.nodeBotSub?.options.random ??
+      this.botSub?.options.random ??
+      this.workspaceSub?.options.random ??
+      Math.random;
     return { baseRetryMs, maxRetryMs, random };
   }
 
@@ -205,6 +270,9 @@ class HubMultiplexWsClient {
     }
     if (this.botSub && !this.botSub.closed && next !== "idle") {
       this.botSub.options.onConnectionChange?.(next);
+    }
+    if (this.nodeBotSub && !this.nodeBotSub.closed && next !== "idle") {
+      this.nodeBotSub.options.onConnectionChange?.(next);
     }
   }
 
@@ -217,6 +285,7 @@ class HubMultiplexWsClient {
       emitAuthState(true, "会话已过期，请重新登录");
       this.workspaceSub?.options.onAuthError?.();
       this.botSub?.options.onAuthError?.();
+      this.nodeBotSub?.options.onAuthError?.();
     }
   }
 
@@ -230,6 +299,7 @@ class HubMultiplexWsClient {
     this.haltedOnAuth = false;
     this.pendingUnsubWorkspace = false;
     this.pendingUnsubBotId = null;
+    this.pendingUnsubNodeBot = null;
     current?.close();
   }
 
@@ -238,7 +308,7 @@ class HubMultiplexWsClient {
     this.idleCheckScheduled = true;
     queueMicrotask(() => {
       this.idleCheckScheduled = false;
-      if (!this.workspaceSub && !this.botSub) {
+      if (!this.hasActiveSubscriber()) {
         this.closeSocketForIdle();
         return;
       }
@@ -251,12 +321,21 @@ class HubMultiplexWsClient {
         this.pendingUnsubBotId = null;
         this.sendRaw({ type: "unsub_bot", botId });
       }
+      if (this.pendingUnsubNodeBot && !this.nodeBotSub) {
+        const target = this.pendingUnsubNodeBot;
+        this.pendingUnsubNodeBot = null;
+        this.sendRaw({
+          type: "unsub_node_bot",
+          nodeId: target.nodeId,
+          botId: target.botId,
+        });
+      }
     });
   }
 
   private openSocket(): void {
     if (typeof WebSocket === "undefined") return;
-    if (!this.workspaceSub && !this.botSub) return;
+    if (!this.hasActiveSubscriber()) return;
 
     if (isAuthRequired()) {
       this.stopAsTerminal(true);
@@ -276,7 +355,7 @@ class HubMultiplexWsClient {
 
     currentSocket.onopen = () => {
       if (this.socket !== currentSocket) return;
-      if (!this.workspaceSub && !this.botSub) {
+      if (!this.hasActiveSubscriber()) {
         this.closeSocketForIdle();
         return;
       }
@@ -286,6 +365,7 @@ class HubMultiplexWsClient {
       this.haltedOnAuth = false;
       this.pendingUnsubWorkspace = false;
       this.pendingUnsubBotId = null;
+      this.pendingUnsubNodeBot = null;
 
       if (this.workspaceSub && !this.workspaceSub.closed) {
         this.sendSubWorkspace(this.workspaceSub);
@@ -293,12 +373,16 @@ class HubMultiplexWsClient {
       if (this.botSub && !this.botSub.closed) {
         this.sendSubBot(this.botSub);
       }
+      if (this.nodeBotSub && !this.nodeBotSub.closed) {
+        this.sendSubNodeBot(this.nodeBotSub);
+      }
 
       this.setState("connected");
 
       if (wasReconnect) {
         this.workspaceSub?.options.onReconnect?.();
         this.botSub?.options.onReconnect?.();
+        this.nodeBotSub?.options.onReconnect?.();
       }
 
       if (this.pingTimer !== null) clearInterval(this.pingTimer);
@@ -334,6 +418,27 @@ class HubMultiplexWsClient {
           if (this.workspaceSub && !this.workspaceSub.closed) {
             this.workspaceSub.options.onEvent(inner as HubGlobalEvent);
           }
+        }
+        return;
+      }
+
+      if (type === "node_bot_event") {
+        const activeNodeBot = this.nodeBotSub;
+        if (!activeNodeBot || activeNodeBot.closed) return;
+        const frameNodeId = typeof frame.nodeId === "string" ? frame.nodeId : "";
+        const frameBotId = typeof frame.botId === "string" ? frame.botId : "";
+        // Drop stale in-flight frames from a previously subscribed remote node/bot
+        if (frameNodeId !== activeNodeBot.nodeId || frameBotId !== activeNodeBot.botId) {
+          return;
+        }
+        const inner = frame.event;
+        if (
+          inner &&
+          typeof inner === "object" &&
+          !Array.isArray(inner) &&
+          typeof (inner as { type?: unknown }).type === "string"
+        ) {
+          activeNodeBot.options.onEvent(inner as NodeBotStreamEvent);
         }
         return;
       }
@@ -380,7 +485,7 @@ class HubMultiplexWsClient {
       }
       this.socket = null;
 
-      if (!this.workspaceSub && !this.botSub) {
+      if (!this.hasActiveSubscriber()) {
         this.state = "idle";
         return;
       }
@@ -494,9 +599,70 @@ class HubMultiplexWsClient {
     };
   }
 
+  subscribeNodeBot(
+    nodeId: string,
+    botId: string,
+    options: HubWsNodeBotSubscriptionOptions,
+  ): HubWsNodeBotSubscriptionHandle {
+    this.pendingUnsubNodeBot = null;
+    if (this.nodeBotSub && !this.nodeBotSub.closed) {
+      this.nodeBotSub.closed = true;
+      this.nodeBotSub.options.onConnectionChange?.("closed");
+    }
+
+    const slot: NodeBotSubSlot = {
+      nodeId,
+      botId,
+      options,
+      closed: false,
+    };
+    this.nodeBotSub = slot;
+    this.ensureAuthListener();
+
+    if (this.socket && this.socket.readyState === WebSocket.OPEN) {
+      this.sendSubNodeBot(slot);
+      slot.options.onConnectionChange?.("connected");
+    } else if (!this.socket && this.reconnectTimer === null) {
+      this.openSocket();
+    } else if (this.state !== "idle") {
+      slot.options.onConnectionChange?.(this.state);
+    }
+
+    return {
+      sendPrompt: (text: string) => {
+        if (slot.closed || this.nodeBotSub !== slot) return false;
+        return this.sendRaw({
+          type: "node_bot_send",
+          nodeId: slot.nodeId,
+          botId: slot.botId,
+          text,
+        });
+      },
+      interrupt: () => {
+        if (slot.closed || this.nodeBotSub !== slot) return false;
+        return this.sendRaw({
+          type: "node_bot_interrupt",
+          nodeId: slot.nodeId,
+          botId: slot.botId,
+        });
+      },
+      close: () => {
+        if (slot.closed) return;
+        slot.closed = true;
+        slot.options.onConnectionChange?.("closed");
+        if (this.nodeBotSub === slot) {
+          this.nodeBotSub = null;
+          this.pendingUnsubNodeBot = { nodeId: slot.nodeId, botId: slot.botId };
+          this.scheduleIdleCheck();
+        }
+      },
+    };
+  }
+
   resetForTests(): void {
     this.workspaceSub = null;
     this.botSub = null;
+    this.nodeBotSub = null;
     this.closeSocketForIdle();
   }
 }

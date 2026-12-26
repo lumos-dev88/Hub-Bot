@@ -10,6 +10,7 @@
  */
 
 import { create } from "zustand";
+import { useNodesStore } from "@/features/nodes/useNodesStore";
 import {
   apiAddProjectTableRowComment,
   apiCloseGroupTopic,
@@ -78,7 +79,7 @@ import {
   type WorkspaceAnnouncementRecord,
 } from "./api";
 
-export type DesktopView = "chat" | "group" | "actions" | "my-day" | "tables";
+export type DesktopView = "chat" | "group" | "actions" | "my-day" | "tables" | "nodes";
 
 export type ActionFilterTab =
   | "all"
@@ -99,6 +100,7 @@ export interface DesktopSidebarCounts {
   scheduledTimerCount: number;
   announcementCount: number;
   groupUnreadCount: number;
+  onlineNodeCount: number;
 }
 
 export interface DesktopDataSlice {
@@ -150,6 +152,9 @@ export interface DesktopDataSlice {
 
 export interface ConnectWorkspaceEventsCallbacks {
   onWorkspaceUpdated?: () => void;
+  onEdgeNodeUpdated?: (
+    event: Extract<HubGlobalEvent, { type: "edge_node_updated" }>,
+  ) => void;
   baseRetryMs?: number;
   maxRetryMs?: number;
 }
@@ -260,6 +265,7 @@ const EMPTY_COUNTS: DesktopSidebarCounts = {
   scheduledTimerCount: 0,
   announcementCount: 0,
   groupUnreadCount: 0,
+  onlineNodeCount: 0,
 };
 
 const INITIAL_STATE: DesktopDataSlice = {
@@ -1085,6 +1091,11 @@ export const useDesktopStore = create<DesktopStore>((set, get) => ({
       void get().refreshGroupMessages(workspaceId);
       return;
     }
+    if (event.type === "edge_node_updated") {
+      void useNodesStore.getState().refreshNodes();
+      callbacks?.onEdgeNodeUpdated?.(event);
+      return;
+    }
     if (event.type === "workspace_updated") {
       void get().refreshAnnouncements(workspaceId);
       callbacks?.onWorkspaceUpdated?.();
@@ -1112,6 +1123,9 @@ export const useDesktopStore = create<DesktopStore>((set, get) => ({
       onReconnect: () => {
         if (!disposed && get().activeWorkspaceId === workspaceId) {
           void get().refreshWorkspaceOverview(workspaceId);
+          if (get().activeView === "nodes" || useNodesStore.getState().nodes.length > 0) {
+            void useNodesStore.getState().refreshNodes();
+          }
         }
       },
       onEvent: (event) => {
@@ -1147,3 +1161,12 @@ export const useDesktopStore = create<DesktopStore>((set, get) => ({
     });
   },
 }));
+
+useNodesStore.subscribe((state) => {
+  const nextOnline = state.nodes.filter((n) => n.online).length;
+  if (useDesktopStore.getState().counts.onlineNodeCount !== nextOnline) {
+    useDesktopStore.setState((prev) => ({
+      counts: { ...prev.counts, onlineNodeCount: nextOnline },
+    }));
+  }
+});

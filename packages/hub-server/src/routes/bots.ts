@@ -1229,7 +1229,7 @@ const activeBotSockets = new Set<ServerWebSocket<WsBotSocketData>>();
 
 export function matchesWorkspaceEventFilter(ev: HubGlobalEvent, filterWorkspaceId?: string): boolean {
   if (!filterWorkspaceId) return true;
-  if (ev.type === "connected") return true;
+  if (ev.type === "connected" || ev.type === "edge_node_updated") return true;
   if ((ev.type === "todo_updated" || ev.type === "timer_updated") && ev.scope === "personal") {
     return true;
   }
@@ -1258,10 +1258,25 @@ function unsubscribeWorkspaceOnly(ws: ServerWebSocket<WsBotSocketData>): void {
   }
 }
 
+function unsubscribeNodeBotOnly(ws: ServerWebSocket<WsBotSocketData>): void {
+  if (ws.data?.unsubscribeNodeBot) {
+    try {
+      ws.data.unsubscribeNodeBot();
+    } catch {
+      // ignore unsubscribe error
+    }
+    ws.data.unsubscribeNodeBot = undefined;
+  }
+  if (ws.data) {
+    ws.data.nodeBotKey = undefined;
+  }
+}
+
 function detachBotWs(ws: ServerWebSocket<WsBotSocketData>): void {
   activeBotSockets.delete(ws);
   unsubscribeBotOnly(ws);
   unsubscribeWorkspaceOnly(ws);
+  unsubscribeNodeBotOnly(ws);
 }
 
 export function safeSendBotWs(
@@ -1422,6 +1437,7 @@ export function handleBotWsMessage(
   let parsed: {
     type?: string;
     botId?: string;
+    nodeId?: string;
     workspaceId?: string;
     text?: string;
     deliveryMode?: "queue" | "steer";
@@ -1483,6 +1499,175 @@ export function handleBotWsMessage(
       unsubscribeBotOnly(ws);
       ws.data.botId = "";
     }
+    return;
+  }
+
+  if (parsed.type === "sub_node_bot") {
+    const reqNodeId = typeof parsed.nodeId === "string" ? parsed.nodeId.trim() : "";
+    const reqBotId = typeof parsed.botId === "string" ? parsed.botId.trim() : "";
+    if (!reqNodeId || !reqBotId) {
+      safeSendBotWs(ws, {
+        type: "error",
+        botId: reqBotId,
+        code: "VALIDATION_ERROR",
+        message: "sub_node_bot 缺少 nodeId 或 botId",
+      });
+      return;
+    }
+    try {
+      unsubscribeNodeBotOnly(ws);
+      const sub = manager.edgeNodes.subscribeNodeBot(reqNodeId, reqBotId, (event) => {
+        safeSendBotWs(ws, {
+          type: "node_bot_event",
+          nodeId: sub.pairingId,
+          botId: reqBotId,
+          event,
+        });
+      });
+      ws.data.nodeBotKey = { nodeId: sub.pairingId, botId: reqBotId };
+      ws.data.unsubscribeNodeBot = sub.unsubscribe;
+      safeSendBotWs(ws, {
+        type: "node_bot_event",
+        nodeId: sub.pairingId,
+        botId: reqBotId,
+        event: sub.initialEvent,
+      });
+    } catch (err) {
+      const code = err instanceof AppError ? err.code : "BOT_ERROR";
+      const message = err instanceof Error ? err.message : String(err);
+      safeSendBotWs(ws, {
+        type: "error",
+        botId: reqBotId,
+        code,
+        message,
+      });
+    }
+    return;
+  }
+
+  if (parsed.type === "unsub_node_bot") {
+    const reqNodeId = typeof parsed.nodeId === "string" ? parsed.nodeId.trim() : "";
+    const reqBotId = typeof parsed.botId === "string" ? parsed.botId.trim() : "";
+    const current = ws.data.nodeBotKey;
+    if (!current) return;
+    const resolvedReqPairing = reqNodeId ? manager.edgeNodes.resolveNode(reqNodeId)?.pairingId ?? reqNodeId : "";
+    const nodeMatches = !reqNodeId || resolvedReqPairing === current.nodeId || reqNodeId === current.nodeId;
+    const botMatches = !reqBotId || reqBotId === current.botId;
+    if (nodeMatches && botMatches) {
+      unsubscribeNodeBotOnly(ws);
+    }
+    return;
+  }
+
+  if (parsed.type === "node_bot_send") {
+    const reqNodeId =
+      (typeof parsed.nodeId === "string" ? parsed.nodeId.trim() : "") ||
+      ws.data.nodeBotKey?.nodeId ||
+      "";
+    const reqBotId =
+      (typeof parsed.botId === "string" ? parsed.botId.trim() : "") ||
+      ws.data.nodeBotKey?.botId ||
+      "";
+    const text = typeof parsed.text === "string" ? parsed.text.trim() : "";
+    if (manager.isHubLocked()) {
+      safeSendBotWs(ws, {
+        type: "node_bot_event",
+        nodeId: reqNodeId,
+        botId: reqBotId,
+        event: {
+          type: "error",
+          code: "HUB_LOCKED",
+          message: "Hub 当前处于紧急锁定状态，已暂停向边缘节点 Bot 发送消息",
+          ts: manager.now().toISOString(),
+        },
+      });
+      return;
+    }
+    if (!reqNodeId || !reqBotId) {
+      safeSendBotWs(ws, {
+        type: "error",
+        botId: reqBotId,
+        code: "VALIDATION_ERROR",
+        message: "node_bot_send 缺少 nodeId 或 botId",
+      });
+      return;
+    }
+    if (!text) {
+      safeSendBotWs(ws, {
+        type: "error",
+        botId: reqBotId,
+        code: "EMPTY_MESSAGE",
+        message: "消息内容不能为空",
+      });
+      return;
+    }
+    const resolvedPairingId = manager.edgeNodes.resolveNode(reqNodeId)?.pairingId ?? reqNodeId;
+    void manager.edgeNodes.callRpc(reqNodeId, "send_prompt", { botId: reqBotId, text }).catch((err) => {
+      const code = err instanceof AppError ? err.code : "ADAPTER_ERROR";
+      const message = err instanceof Error ? err.message : String(err);
+      safeSendBotWs(ws, {
+        type: "node_bot_event",
+        nodeId: resolvedPairingId,
+        botId: reqBotId,
+        event: {
+          type: "error",
+          code,
+          message,
+          ts: manager.now().toISOString(),
+        },
+      });
+    });
+    return;
+  }
+
+  if (parsed.type === "node_bot_interrupt") {
+    const reqNodeId =
+      (typeof parsed.nodeId === "string" ? parsed.nodeId.trim() : "") ||
+      ws.data.nodeBotKey?.nodeId ||
+      "";
+    const reqBotId =
+      (typeof parsed.botId === "string" ? parsed.botId.trim() : "") ||
+      ws.data.nodeBotKey?.botId ||
+      "";
+    if (manager.isHubLocked()) {
+      safeSendBotWs(ws, {
+        type: "node_bot_event",
+        nodeId: reqNodeId,
+        botId: reqBotId,
+        event: {
+          type: "error",
+          code: "HUB_LOCKED",
+          message: "Hub 当前处于紧急锁定状态，已暂停中断边缘节点 Bot",
+          ts: manager.now().toISOString(),
+        },
+      });
+      return;
+    }
+    if (!reqNodeId || !reqBotId) {
+      safeSendBotWs(ws, {
+        type: "error",
+        botId: reqBotId,
+        code: "VALIDATION_ERROR",
+        message: "node_bot_interrupt 缺少 nodeId 或 botId",
+      });
+      return;
+    }
+    const resolvedPairingId = manager.edgeNodes.resolveNode(reqNodeId)?.pairingId ?? reqNodeId;
+    void manager.edgeNodes.callRpc(reqNodeId, "interrupt_bot", { botId: reqBotId }).catch((err) => {
+      const code = err instanceof AppError ? err.code : "ADAPTER_ERROR";
+      const message = err instanceof Error ? err.message : String(err);
+      safeSendBotWs(ws, {
+        type: "node_bot_event",
+        nodeId: resolvedPairingId,
+        botId: reqBotId,
+        event: {
+          type: "error",
+          code,
+          message,
+          ts: manager.now().toISOString(),
+        },
+      });
+    });
     return;
   }
 

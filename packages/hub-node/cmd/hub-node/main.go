@@ -25,6 +25,8 @@ func main() {
 		dataDir     = flag.String("data-dir", envOrDefault("HUB_NODE_DIR", ""), "Node state directory (default ~/.hub-node)")
 		webDist     = flag.String("web-dist", envOrDefault("HUB_NODE_WEB_DIST", ""), "Optional static SPA dist directory")
 		apiToken    = flag.String("api-token", envOrDefault("HUB_NODE_API_TOKEN", ""), "Optional Bearer token for /api/* and /ws")
+		hubURL      = flag.String("hub-url", envOrDefault("HUB_NODE_HUB_URL", ""), "Optional Center Hub /ws/node URL (enables outbound uplink on startup)")
+		nodeToken   = flag.String("node-token", envOrDefault("HUB_NODE_TOKEN", ""), "Optional Center Hub pairing token (hn_...)")
 		logLevel    = flag.String("log-level", envOrDefault("HUB_NODE_LOG_LEVEL", "info"), "Log level: debug|info|warn|error")
 		autoStart   = flag.Bool("auto-start", true, "Auto-start enabled bots on daemon startup")
 		showVersion = flag.Bool("version", false, "Print version and exit")
@@ -40,6 +42,25 @@ func main() {
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "[FATAL] open store: %v\n", err)
 		os.Exit(1)
+	}
+
+	if trimmedHubURL, trimmedToken := strings.TrimSpace(*hubURL), strings.TrimSpace(*nodeToken); trimmedHubURL != "" || trimmedToken != "" {
+		cfg, cfgErr := st.LoadOrInitNodeConfig()
+		if cfgErr != nil {
+			fmt.Fprintf(os.Stderr, "[FATAL] load node config: %v\n", cfgErr)
+			os.Exit(1)
+		}
+		if trimmedHubURL != "" {
+			cfg.HubUplink.HubURL = trimmedHubURL
+			cfg.HubUplink.Enabled = true
+		}
+		if trimmedToken != "" {
+			cfg.HubUplink.NodeToken = trimmedToken
+		}
+		if saveErr := st.SaveNodeConfig(cfg); saveErr != nil {
+			fmt.Fprintf(os.Stderr, "[FATAL] save uplink bootstrap config: %v\n", saveErr)
+			os.Exit(1)
+		}
 	}
 
 	logger := runtime.NewLogger(runtime.LoggerOptions{

@@ -4,12 +4,16 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"strings"
 	"sync"
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/coder/websocket"
 
 	"github.com/lumos-dev88/hub-bot/packages/hub-node/internal/acp"
 	"github.com/lumos-dev88/hub-bot/packages/hub-node/internal/domain"
@@ -324,6 +328,149 @@ func TestNodeConfigTokenRulesAndLogRedaction(t *testing.T) {
 	}
 	if info3.HubUplink.HasNodeToken || info3.HubUplink.NodeTokenPreview != "" {
 		t.Fatalf("expected token cleared, got %+v", info3.HubUplink)
+	}
+}
+
+func TestManagerFederationUplinkEndToEnd(t *testing.T) {
+	framesCh := make(chan map[string]any, 64)
+	connCh := make(chan *websocket.Conn, 1)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
+		if err != nil {
+			return
+		}
+		connCh <- conn
+		for {
+			_, data, err := conn.Read(r.Context())
+			if err != nil {
+				return
+			}
+			var m map[string]any
+			if err := json.Unmarshal(data, &m); err == nil {
+				framesCh <- m
+			}
+		}
+	}))
+	defer srv.Close()
+
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	cfg, _ := st.LoadNodeConfig()
+	cfg.HubUplink = domain.HubUplinkConfig{
+		Enabled:   true,
+		HubURL:    "ws" + strings.TrimPrefix(srv.URL, "http"),
+		NodeToken: "hn_e2etest123",
+	}
+	if err := st.SaveNodeConfig(cfg); err != nil {
+		t.Fatalf("SaveNodeConfig: %v", err)
+	}
+
+	mgr, err := NewManager(ManagerOptions{
+		Store:         st,
+		Logger:        NewLogger(LoggerOptions{FilePath: st.LogFilePath()}),
+		RunnerFactory: mockACPFactory(t),
+		ListenAddr:    "127.0.0.1:0",
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer mgr.Shutdown(context.Background())
+
+	conn := <-connCh
+	hello := <-framesCh
+	if hello["type"] != "node_hello" {
+		t.Fatalf("expected node_hello, got %+v", hello)
+	}
+	if _, ok := hello["detectedFrameworks"].([]any); !ok {
+		t.Fatalf("expected detectedFrameworks in node_hello, got %+v", hello)
+	}
+
+	sendCenter := func(payload map[string]any) {
+		raw, _ := json.Marshal(payload)
+		if err := conn.Write(context.Background(), websocket.MessageText, raw); err != nil {
+			t.Fatalf("write center frame: %v", err)
+		}
+	}
+	waitRPC := func(reqID string) map[string]any {
+		deadline := time.After(5 * time.Second)
+		for {
+			select {
+			case f := <-framesCh:
+				if f["type"] == "rpc_response" && f["reqId"] == reqID {
+					return f
+				}
+			case <-deadline:
+				t.Fatalf("timed out waiting for rpc_response %s", reqID)
+			}
+		}
+	}
+
+	// Create + start remote bot via RPC
+	sendCenter(map[string]any{
+		"type":   "rpc_request",
+		"reqId":  "c1",
+		"method": "create_bot",
+		"params": map[string]any{
+			"name":       "RemoteBot",
+			"framework":  "custom",
+			"command":    "/usr/bin/true",
+			"workingDir": t.TempDir(),
+			"enabled":    false,
+		},
+	})
+	rCreate := waitRPC("c1")
+	if rCreate["ok"] != true {
+		t.Fatalf("create_bot rpc failed: %+v", rCreate)
+	}
+	botID := rCreate["data"].(map[string]any)["bot"].(map[string]any)["id"].(string)
+
+	sendCenter(map[string]any{
+		"type":   "rpc_request",
+		"reqId":  "c2",
+		"method": "start_bot",
+		"params": map[string]any{"botId": botID},
+	})
+	if rStart := waitRPC("c2"); rStart["ok"] != true {
+		t.Fatalf("start_bot rpc failed: %+v", rStart)
+	}
+
+	// Subscribe + prompt -> receive real ACP stream over uplink
+	sendCenter(map[string]any{"type": "sub_bot", "botId": botID})
+	sendCenter(map[string]any{
+		"type":   "rpc_request",
+		"reqId":  "c3",
+		"method": "send_prompt",
+		"params": map[string]any{"botId": botID, "text": "federation-ping"},
+	})
+
+	var sawTurnEnd bool
+	deadline := time.After(5 * time.Second)
+	for !sawTurnEnd {
+		select {
+		case f := <-framesCh:
+			if f["type"] == "bot_event" && f["botId"] == botID {
+				ev := f["event"].(map[string]any)
+				if ev["type"] == "turn_end" && ev["text"] == "reply:federation-ping" {
+					sawTurnEnd = true
+				}
+			}
+		case <-deadline:
+			t.Fatal("timed out waiting for remote bot_event turn_end")
+		}
+	}
+
+	// Delete bot via RPC -> node_updated pushes empty bots snapshot
+	sendCenter(map[string]any{
+		"type":   "rpc_request",
+		"reqId":  "c4",
+		"method": "delete_bot",
+		"params": map[string]any{"botId": botID},
+	})
+	if rDel := waitRPC("c4"); rDel["ok"] != true {
+		t.Fatalf("delete_bot rpc failed: %+v", rDel)
 	}
 }
 
