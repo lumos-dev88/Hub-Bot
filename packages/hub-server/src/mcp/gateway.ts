@@ -107,27 +107,55 @@ interface JsonRpcResponseEnvelope {
   error?: { code?: number; message?: string; data?: unknown };
 }
 
+export const MAX_MCP_TOOL_NAME_LENGTH = 64;
+
+/**
+ * Deterministically normalizes any MCP tool name to match `^[A-Za-z0-9_-]{1,64}$`.
+ * Names longer than `maxLen` are truncated and suffixed with `_<8-char-sha256>`.
+ */
+export function normalizeMcpToolName(
+  rawName: string,
+  hashSeed?: string,
+  maxLen = MAX_MCP_TOOL_NAME_LENGTH,
+): string {
+  const safe =
+    rawName
+      .trim()
+      .replace(/[^A-Za-z0-9_-]+/g, "_")
+      .replace(/^_+|_+$/g, "") || "tool";
+  const cap = Math.max(12, maxLen);
+  if (safe.length <= cap) {
+    return safe;
+  }
+  const hash = crypto
+    .createHash("sha256")
+    .update(hashSeed ?? rawName, "utf-8")
+    .digest("hex")
+    .slice(0, 8);
+  const prefix = safe.slice(0, cap - (hash.length + 1)).replace(/_+$/g, "") || "tool";
+  return `${prefix}_${hash}`;
+}
+
 /**
  * Generates an LLM/ACP-safe tool name `mcp__<slug>__<tool>` guaranteed to match
- * `^[A-Za-z0-9_-]{1,64}$`. If longer than 64 chars, truncates and appends a 6-char SHA-256 hash.
+ * `^[A-Za-z0-9_-]{1,64}$`. If longer than 64 chars, truncates and appends an 8-char SHA-256 hash.
  */
 export function buildNamespacedMcpToolName(slug: string, originalToolName: string): string {
+  const safeSlug =
+    slug
+      .trim()
+      .replace(/[^A-Za-z0-9_-]+/g, "_")
+      .replace(/^_+|_+$/g, "") || "srv";
   const safeTool =
     originalToolName
       .trim()
       .replace(/[^A-Za-z0-9_-]+/g, "_")
       .replace(/^_+|_+$/g, "") || "tool";
-  const candidate = `mcp__${slug}__${safeTool}`;
-  if (candidate.length <= 64) {
-    return candidate;
-  }
-  const hash = crypto
-    .createHash("sha256")
-    .update(`${slug}:${originalToolName}`, "utf-8")
-    .digest("hex")
-    .slice(0, 6);
-  const prefix = candidate.slice(0, 64 - 7).replace(/_+$/g, "");
-  return `${prefix}_${hash}`;
+  return normalizeMcpToolName(
+    `mcp__${safeSlug}__${safeTool}`,
+    `${safeSlug}:${originalToolName}`,
+    MAX_MCP_TOOL_NAME_LENGTH,
+  );
 }
 
 function buildIsolatedStdioEnv(customEnv?: Record<string, string>): NodeJS.ProcessEnv {
@@ -453,6 +481,7 @@ export class McpGatewayManager {
   private readonly toolCacheTtlMs: number;
   private readonly onEvent?: (ev: { serverId?: string; reason: McpGatewayEventReason }) => void;
   private readonly runtimes = new Map<string, GatewayServerRuntime>();
+  private readonly reverseToolRoutes = new Map<string, { serverId: string; originalName: string }>();
   private httpReqSeq = 1;
 
   constructor(opts: McpGatewayManagerOptions) {
@@ -515,7 +544,26 @@ export class McpGatewayManager {
     };
   }
 
+  private clearServerReverseRoutes(serverId: string): void {
+    for (const [toolName, route] of this.reverseToolRoutes.entries()) {
+      if (route.serverId === serverId) {
+        this.reverseToolRoutes.delete(toolName);
+      }
+    }
+  }
+
+  private rebuildServerReverseRoutes(serverId: string, tools: CachedUpstreamTool[]): void {
+    this.clearServerReverseRoutes(serverId);
+    for (const tool of tools) {
+      this.reverseToolRoutes.set(tool.namespacedName, {
+        serverId,
+        originalName: tool.name,
+      });
+    }
+  }
+
   private async disposeServerRuntime(serverId: string, clearStats = false): Promise<void> {
+    this.clearServerReverseRoutes(serverId);
     const rt = this.runtimes.get(serverId);
     if (!rt) return;
     if (rt.stdioClient) {
@@ -779,8 +827,9 @@ export class McpGatewayManager {
             .createHash("sha256")
             .update(`${server.slug}:${origName}:${discovered.length}`, "utf-8")
             .digest("hex")
-            .slice(0, 6);
-          namespacedName = `${namespacedName.slice(0, 57)}_${dedupHash}`;
+            .slice(0, 8);
+          const prefix = namespacedName.slice(0, MAX_MCP_TOOL_NAME_LENGTH - 9).replace(/_+$/g, "") || "mcp";
+          namespacedName = `${prefix}_${dedupHash}`;
         }
         seenNames.add(namespacedName);
         const description = typeof item.description === "string" ? item.description.trim() : "";
@@ -804,6 +853,7 @@ export class McpGatewayManager {
       rt.lastCheckedAt = nowIso;
       rt.lastLatencyMs = latencyMs;
       rt.lastError = undefined;
+      this.rebuildServerReverseRoutes(server.id, discovered);
       return discovered;
     } catch (err) {
       const latencyMs = Math.max(0, Math.round(performance.now() - startedMs));
@@ -953,10 +1003,25 @@ export class McpGatewayManager {
       if (res.status !== "fulfilled") continue;
       const { server, tools } = res.value;
       for (const tool of tools) {
-        if (seen.has(tool.namespacedName)) continue;
-        seen.add(tool.namespacedName);
+        let exposedName = tool.namespacedName;
+        if (seen.has(exposedName)) {
+          const disambigHash = crypto
+            .createHash("sha256")
+            .update(`${server.id}:${server.slug}:${tool.name}`, "utf-8")
+            .digest("hex")
+            .slice(0, 8);
+          const prefix =
+            exposedName.slice(0, MAX_MCP_TOOL_NAME_LENGTH - 9).replace(/_+$/g, "") || "mcp";
+          exposedName = `${prefix}_${disambigHash}`;
+          if (seen.has(exposedName)) continue;
+        }
+        seen.add(exposedName);
+        this.reverseToolRoutes.set(exposedName, {
+          serverId: server.id,
+          originalName: tool.name,
+        });
         out.push({
-          name: tool.namespacedName,
+          name: exposedName,
           description: `[${server.name}] ${tool.description || tool.name}`,
           inputSchema: tool.inputSchema,
         });
@@ -1001,25 +1066,45 @@ export class McpGatewayManager {
     }
 
     const authorized = this.resolveAuthorizedServersForBot(bot);
+    const authorizedById = new Map(authorized.map((s) => [s.id, s]));
     let matchedServer: McpServerRecord | null = null;
     let matchedTool: CachedUpstreamTool | null = null;
 
-    // 1. Check already-cached tools first (fast path)
-    for (const server of authorized) {
-      if (!namespacedToolName.startsWith(`mcp__${server.slug}__`)) continue;
-      const rt = this.runtimes.get(server.id);
-      const hit = rt?.tools.find((t) => t.namespacedName === namespacedToolName);
-      if (hit) {
-        matchedServer = server;
-        matchedTool = hit;
-        break;
+    // 1. Direct O(1) reverse route lookup (supports truncated slugs & cross-server disambiguation)
+    const directRoute = this.reverseToolRoutes.get(namespacedToolName);
+    if (directRoute) {
+      const candidateServer = authorizedById.get(directRoute.serverId);
+      if (candidateServer) {
+        const rt = this.runtimes.get(candidateServer.id);
+        const hit =
+          rt?.tools.find((t) => t.name === directRoute.originalName) ??
+          rt?.tools.find((t) => t.namespacedName === namespacedToolName);
+        if (hit) {
+          matchedServer = candidateServer;
+          matchedTool = hit;
+        }
       }
     }
 
-    // 2. If not found in cache, refresh matching slug server(s) lazily
+    // 2. Scan already-cached tools across all authorized servers (no fragile slug prefix assumption)
     if (!matchedServer) {
       for (const server of authorized) {
-        if (!namespacedToolName.startsWith(`mcp__${server.slug}__`)) continue;
+        const rt = this.runtimes.get(server.id);
+        const hit = rt?.tools.find((t) => t.namespacedName === namespacedToolName);
+        if (hit) {
+          matchedServer = server;
+          matchedTool = hit;
+          break;
+        }
+      }
+    }
+
+    // 3. If not found in cache, refresh matching authorized servers lazily (including long-slug candidates)
+    if (!matchedServer) {
+      for (const server of authorized) {
+        const fullPrefix = `mcp__${server.slug}__`;
+        const truncSafePrefix = fullPrefix.slice(0, Math.min(fullPrefix.length, MAX_MCP_TOOL_NAME_LENGTH - 9));
+        if (!namespacedToolName.startsWith(truncSafePrefix)) continue;
         try {
           const tools = await this.getCachedOrFetchTools(server, false);
           const hit = tools.find((t) => t.namespacedName === namespacedToolName);

@@ -8,9 +8,9 @@
  *     with per-key removal toggle; NEVER echoes plaintext secret values.
  */
 
-import { useState, type FormEvent } from "react";
+import { useMemo, useState, type FormEvent } from "react";
 import { Dialog as DialogPrimitive } from "radix-ui";
-import { Lock, X } from "lucide-react";
+import { ChevronDown, Lock, X } from "lucide-react";
 import { Checkbox } from "@/components/ui/checkbox";
 import {
   Select,
@@ -20,6 +20,8 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import {
+  DEFAULT_MCP_TIMEOUT_MS,
+  countMcpAdvancedCustomizations,
   parseEnvLines,
   parseHeaderLines,
   parseReadOnlyToolsInput,
@@ -77,9 +79,10 @@ function McpServerModalBody({
   );
   const [scope, setScope] = useState<McpServerScope>(() => initialServer?.scope ?? "global");
   const [timeoutMsText, setTimeoutMsText] = useState(() =>
-    String(initialServer?.timeoutMs ?? 30_000),
+    String(initialServer?.timeoutMs ?? DEFAULT_MCP_TIMEOUT_MS),
   );
   const [enabled, setEnabled] = useState(() => initialServer?.enabled ?? true);
+  const [advancedOpen, setAdvancedOpen] = useState(false);
 
   // HTTP transport fields
   const [url, setUrl] = useState(() => initialServer?.url ?? "");
@@ -101,8 +104,48 @@ function McpServerModalBody({
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const existingHeaderKeys = initialServer?.headerKeys ?? [];
-  const existingEnvKeys = initialServer?.envKeys ?? [];
+  const existingHeaderKeys = useMemo(
+    () => initialServer?.headerKeys ?? [],
+    [initialServer?.headerKeys],
+  );
+  const existingEnvKeys = useMemo(
+    () => initialServer?.envKeys ?? [],
+    [initialServer?.envKeys],
+  );
+
+  const advancedCustomCount = useMemo(
+    () =>
+      countMcpAdvancedCustomizations({
+        transport,
+        mountMode,
+        scope,
+        timeoutMsText,
+        readOnlyToolsInput,
+        existingHeaderKeys,
+        clearedHeaderKeys,
+        headersInput,
+        argsInput,
+        cwd,
+        existingEnvKeys,
+        clearedEnvKeys,
+        envInput,
+      }),
+    [
+      transport,
+      mountMode,
+      scope,
+      timeoutMsText,
+      readOnlyToolsInput,
+      existingHeaderKeys,
+      clearedHeaderKeys,
+      headersInput,
+      argsInput,
+      cwd,
+      existingEnvKeys,
+      clearedEnvKeys,
+      envInput,
+    ],
+  );
 
   function toggleClearedHeaderKey(key: string) {
     setClearedHeaderKeys((prev) =>
@@ -128,6 +171,7 @@ function McpServerModalBody({
 
     const parsedTimeout = Number(timeoutMsText.trim());
     if (!Number.isFinite(parsedTimeout) || parsedTimeout < 2_000 || parsedTimeout > 120_000) {
+      setAdvancedOpen(true);
       setError("超时时间须在 2000 至 120000 毫秒之间");
       return;
     }
@@ -142,6 +186,7 @@ function McpServerModalBody({
       }
       const { headers, error: headerErr } = parseHeaderLines(headersInput);
       if (headerErr) {
+        setAdvancedOpen(true);
         setError(headerErr);
         return;
       }
@@ -184,6 +229,7 @@ function McpServerModalBody({
     }
     const { env, error: envErr } = parseEnvLines(envInput);
     if (envErr) {
+      setAdvancedOpen(true);
       setError(envErr);
       return;
     }
@@ -327,248 +373,48 @@ function McpServerModalBody({
                 </div>
               </div>
 
-              {/* Transport-Specific Fields */}
+              {/* Transport Core Entry (always visible) */}
               {transport === "http" ? (
-                <div className="space-y-3 rounded-[14px] bg-[#F5F5F7] p-4">
-                  <div className="space-y-1.5">
-                    <label
-                      htmlFor="mcp-http-url"
-                      className="block text-xs font-medium text-[#1D1D1F]"
-                    >
-                      端点 URL <span className="text-[#D70015]">*</span>
-                    </label>
-                    <input
-                      id="mcp-http-url"
-                      value={url}
-                      onChange={(e) => {
-                        setUrl(e.target.value);
-                        if (error) setError(null);
-                      }}
-                      placeholder="https://mcp.example.com/v1"
-                      className="h-9 w-full rounded-[10px] border border-transparent bg-white px-3 font-mono text-xs text-[#1D1D1F] placeholder:text-[#86868B] outline-none focus:border-[#0071E3] focus:shadow-[0_0_0_1px_#0071E3]"
-                    />
-                  </div>
-
-                  {existingHeaderKeys.length > 0 && (
-                    <div className="space-y-1.5">
-                      <div className="flex items-center gap-1.5 text-[11px] font-medium text-[#424245]">
-                        <Lock className="size-3 text-[#6E6E73]" />
-                        <span>已保存请求头（仅显示键名，点击标记删除）</span>
-                      </div>
-                      <div className="flex flex-wrap gap-1.5">
-                        {existingHeaderKeys.map((key) => {
-                          const markedDelete = clearedHeaderKeys.includes(key);
-                          return (
-                            <button
-                              key={key}
-                              type="button"
-                              onClick={() => toggleClearedHeaderKey(key)}
-                              className={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 font-mono text-[11px] transition-colors ${
-                                markedDelete
-                                  ? "bg-[#FFF1F0] text-[#D70015] line-through"
-                                  : "bg-white text-[#424245] hover:bg-[#EBEBF0]"
-                              }`}
-                            >
-                              <span>{key}</span>
-                              <X className="size-3" />
-                            </button>
-                          );
-                        })}
-                      </div>
-                    </div>
-                  )}
-
-                  <div className="space-y-1.5">
-                    <label
-                      htmlFor="mcp-http-headers"
-                      className="block text-xs font-medium text-[#1D1D1F]"
-                    >
-                      {initialServer ? "新增或覆盖请求头（逐行 Key: Value，留空保持原值）" : "请求头（可选，逐行 Key: Value）"}
-                    </label>
-                    <textarea
-                      id="mcp-http-headers"
-                      value={headersInput}
-                      onChange={(e) => setHeadersInput(e.target.value)}
-                      rows={3}
-                      placeholder={"Authorization: Bearer sk-...\nX-Custom-Header: value"}
-                      className="w-full resize-y rounded-[10px] border border-transparent bg-white px-3 py-2 font-mono text-xs text-[#1D1D1F] placeholder:text-[#86868B] outline-none focus:border-[#0071E3] focus:shadow-[0_0_0_1px_#0071E3]"
-                    />
-                  </div>
+                <div className="space-y-1.5">
+                  <label
+                    htmlFor="mcp-http-url"
+                    className="block text-xs font-medium text-[#1D1D1F]"
+                  >
+                    端点 URL <span className="text-[#D70015]">*</span>
+                  </label>
+                  <input
+                    id="mcp-http-url"
+                    value={url}
+                    onChange={(e) => {
+                      setUrl(e.target.value);
+                      if (error) setError(null);
+                    }}
+                    placeholder="https://mcp.example.com/v1"
+                    className="h-9 w-full rounded-[10px] border border-transparent bg-[#F5F5F7] px-3 font-mono text-xs text-[#1D1D1F] placeholder:text-[#86868B] outline-none focus:border-[#0071E3] focus:bg-white focus:shadow-[0_0_0_1px_#0071E3]"
+                  />
                 </div>
               ) : (
-                <div className="space-y-3 rounded-[14px] bg-[#F5F5F7] p-4">
-                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                    <div className="space-y-1.5">
-                      <label
-                        htmlFor="mcp-stdio-cmd"
-                        className="block text-xs font-medium text-[#1D1D1F]"
-                      >
-                        启动命令 <span className="text-[#D70015]">*</span>
-                      </label>
-                      <input
-                        id="mcp-stdio-cmd"
-                        value={command}
-                        onChange={(e) => {
-                          setCommand(e.target.value);
-                          if (error) setError(null);
-                        }}
-                        placeholder="例如：npx / uvx / node"
-                        className="h-9 w-full rounded-[10px] border border-transparent bg-white px-3 font-mono text-xs text-[#1D1D1F] placeholder:text-[#86868B] outline-none focus:border-[#0071E3] focus:shadow-[0_0_0_1px_#0071E3]"
-                      />
-                    </div>
-                    <div className="space-y-1.5">
-                      <label
-                        htmlFor="mcp-stdio-args"
-                        className="block text-xs font-medium text-[#1D1D1F]"
-                      >
-                        启动参数（空格分隔）
-                      </label>
-                      <input
-                        id="mcp-stdio-args"
-                        value={argsInput}
-                        onChange={(e) => setArgsInput(e.target.value)}
-                        placeholder="-y @modelcontextprotocol/server-github"
-                        className="h-9 w-full rounded-[10px] border border-transparent bg-white px-3 font-mono text-xs text-[#1D1D1F] placeholder:text-[#86868B] outline-none focus:border-[#0071E3] focus:shadow-[0_0_0_1px_#0071E3]"
-                      />
-                    </div>
-                  </div>
-
-                  <div className="space-y-1.5">
-                    <label
-                      htmlFor="mcp-stdio-cwd"
-                      className="block text-xs font-medium text-[#1D1D1F]"
-                    >
-                      工作目录（可选）
-                    </label>
-                    <input
-                      id="mcp-stdio-cwd"
-                      value={cwd}
-                      onChange={(e) => setCwd(e.target.value)}
-                      placeholder="留空默认中心 Hub 运行目录"
-                      className="h-9 w-full rounded-[10px] border border-transparent bg-white px-3 font-mono text-xs text-[#1D1D1F] placeholder:text-[#86868B] outline-none focus:border-[#0071E3] focus:shadow-[0_0_0_1px_#0071E3]"
-                    />
-                  </div>
-
-                  {existingEnvKeys.length > 0 && (
-                    <div className="space-y-1.5">
-                      <div className="flex items-center gap-1.5 text-[11px] font-medium text-[#424245]">
-                        <Lock className="size-3 text-[#6E6E73]" />
-                        <span>已保存环境变量（仅显示键名，点击标记删除）</span>
-                      </div>
-                      <div className="flex flex-wrap gap-1.5">
-                        {existingEnvKeys.map((key) => {
-                          const markedDelete = clearedEnvKeys.includes(key);
-                          return (
-                            <button
-                              key={key}
-                              type="button"
-                              onClick={() => toggleClearedEnvKey(key)}
-                              className={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 font-mono text-[11px] transition-colors ${
-                                markedDelete
-                                  ? "bg-[#FFF1F0] text-[#D70015] line-through"
-                                  : "bg-white text-[#424245] hover:bg-[#EBEBF0]"
-                              }`}
-                            >
-                              <span>{key}</span>
-                              <X className="size-3" />
-                            </button>
-                          );
-                        })}
-                      </div>
-                    </div>
-                  )}
-
-                  <div className="space-y-1.5">
-                    <label
-                      htmlFor="mcp-stdio-env"
-                      className="block text-xs font-medium text-[#1D1D1F]"
-                    >
-                      {initialServer ? "新增或覆盖环境变量（逐行 KEY=VALUE，留空保持原值）" : "环境变量（可选，逐行 KEY=VALUE）"}
-                    </label>
-                    <textarea
-                      id="mcp-stdio-env"
-                      value={envInput}
-                      onChange={(e) => setEnvInput(e.target.value)}
-                      rows={3}
-                      placeholder={"GITHUB_PERSONAL_ACCESS_TOKEN=ghp_...\nNODE_ENV=production"}
-                      className="w-full resize-y rounded-[10px] border border-transparent bg-white px-3 py-2 font-mono text-xs text-[#1D1D1F] placeholder:text-[#86868B] outline-none focus:border-[#0071E3] focus:shadow-[0_0_0_1px_#0071E3]"
-                    />
-                  </div>
+                <div className="space-y-1.5">
+                  <label
+                    htmlFor="mcp-stdio-cmd"
+                    className="block text-xs font-medium text-[#1D1D1F]"
+                  >
+                    启动命令 <span className="text-[#D70015]">*</span>
+                  </label>
+                  <input
+                    id="mcp-stdio-cmd"
+                    value={command}
+                    onChange={(e) => {
+                      setCommand(e.target.value);
+                      if (error) setError(null);
+                    }}
+                    placeholder="例如：npx / uvx / node"
+                    className="h-9 w-full rounded-[10px] border border-transparent bg-[#F5F5F7] px-3 font-mono text-xs text-[#1D1D1F] placeholder:text-[#86868B] outline-none focus:border-[#0071E3] focus:bg-white focus:shadow-[0_0_0_1px_#0071E3]"
+                  />
                 </div>
               )}
 
-              {/* Mount Policy, Scope & Timeout */}
-              <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
-                <div className="space-y-1.5">
-                  <label className="block text-xs font-medium text-[#1D1D1F]">挂载策略</label>
-                  <Select
-                    value={mountMode}
-                    onValueChange={(v) => setMountMode(v as McpMountMode)}
-                  >
-                    <SelectTrigger aria-label="选择挂载策略" className="h-9 w-full rounded-[10px]">
-                      <SelectValue />
-                    </SelectTrigger>
-                    <SelectContent>
-                      <SelectItem value="selected">按员工授权</SelectItem>
-                      <SelectItem value="all">全员自动挂载</SelectItem>
-                    </SelectContent>
-                  </Select>
-                </div>
-
-                <div className="space-y-1.5">
-                  <label className="block text-xs font-medium text-[#1D1D1F]">可见范围</label>
-                  <Select
-                    value={scope}
-                    onValueChange={(v) => setScope(v as McpServerScope)}
-                  >
-                    <SelectTrigger aria-label="选择可见范围" className="h-9 w-full rounded-[10px]">
-                      <SelectValue />
-                    </SelectTrigger>
-                    <SelectContent>
-                      <SelectItem value="global">全局共享</SelectItem>
-                      <SelectItem value="workspace">仅当前项目</SelectItem>
-                    </SelectContent>
-                  </Select>
-                </div>
-
-                <div className="space-y-1.5">
-                  <label
-                    htmlFor="mcp-timeout-ms"
-                    className="block text-xs font-medium text-[#1D1D1F]"
-                  >
-                    超时（ms）
-                  </label>
-                  <input
-                    id="mcp-timeout-ms"
-                    type="number"
-                    min={2000}
-                    max={120000}
-                    step={1000}
-                    value={timeoutMsText}
-                    onChange={(e) => setTimeoutMsText(e.target.value)}
-                    className="num h-9 w-full rounded-[10px] border border-transparent bg-[#F5F5F7] px-3 font-mono text-xs text-[#1D1D1F] outline-none focus:border-[#0071E3] focus:bg-white focus:shadow-[0_0_0_1px_#0071E3]"
-                  />
-                </div>
-              </div>
-
-              {/* Read-Only Whitelist for 423 HUB_LOCKED */}
-              <div className="space-y-1.5">
-                <label
-                  htmlFor="mcp-readonly-tools"
-                  className="block text-xs font-medium text-[#1D1D1F]"
-                >
-                  锁定只读白名单（可选，逗号或换行分隔）
-                </label>
-                <input
-                  id="mcp-readonly-tools"
-                  value={readOnlyToolsInput}
-                  onChange={(e) => setReadOnlyToolsInput(e.target.value)}
-                  placeholder="例如：list_issues, search_docs（Hub 紧急锁定时仍放行）"
-                  className="h-9 w-full rounded-[10px] border border-transparent bg-[#F5F5F7] px-3 font-mono text-xs text-[#1D1D1F] placeholder:text-[#86868B] outline-none focus:border-[#0071E3] focus:bg-white focus:shadow-[0_0_0_1px_#0071E3]"
-                />
-              </div>
-
-              {/* Enabled Toggle */}
+              {/* Enabled Toggle (core) */}
               <label className="inline-flex cursor-pointer items-center gap-2.5 text-xs text-[#1D1D1F]">
                 <Checkbox
                   checked={enabled}
@@ -576,6 +422,255 @@ function McpServerModalBody({
                 />
                 <span>启用此 MCP Server（保存后可被已授权员工使用）</span>
               </label>
+
+              {/* HUB-33: Default-Collapsed Advanced Settings Disclosure */}
+              <div className="overflow-hidden rounded-[14px] border border-[#E8E8ED] bg-[#F5F5F7]">
+                <button
+                  type="button"
+                  aria-expanded={advancedOpen}
+                  onClick={() => setAdvancedOpen((prev) => !prev)}
+                  className="flex w-full items-center justify-between gap-3 px-4 py-3 text-left transition-colors hover:bg-[#EBEBF0]/70"
+                >
+                  <div className="min-w-0">
+                    <div className="text-xs font-semibold text-[#1D1D1F]">高级设置</div>
+                    <div className="mt-0.5 text-[11px] text-[#6E6E73]">
+                      {transport === "http"
+                        ? "自定义请求头、挂载范围、超时与锁定只读白名单"
+                        : "启动参数、工作目录、环境变量、挂载范围与超时"}
+                    </div>
+                  </div>
+                  <div className="flex shrink-0 items-center gap-2">
+                    {advancedCustomCount > 0 ? (
+                      <span className="num rounded-full bg-[#EEF5FE] px-2 py-0.5 text-[11px] font-medium text-[#0066CC]">
+                        已自定义 · {advancedCustomCount} 项
+                      </span>
+                    ) : (
+                      <span className="text-[11px] text-[#86868B]">默认配置</span>
+                    )}
+                    <ChevronDown
+                      className={`size-4 text-[#6E6E73] transition-transform duration-200 ${
+                        advancedOpen ? "rotate-180" : ""
+                      }`}
+                    />
+                  </div>
+                </button>
+
+                {advancedOpen && (
+                  <div className="space-y-4 border-t border-[#E8E8ED] p-4">
+                    {transport === "http" ? (
+                      <>
+                        {existingHeaderKeys.length > 0 && (
+                          <div className="space-y-1.5">
+                            <div className="flex items-center gap-1.5 text-[11px] font-medium text-[#424245]">
+                              <Lock className="size-3 text-[#6E6E73]" />
+                              <span>已保存请求头（仅显示键名，点击标记删除）</span>
+                            </div>
+                            <div className="flex flex-wrap gap-1.5">
+                              {existingHeaderKeys.map((key) => {
+                                const markedDelete = clearedHeaderKeys.includes(key);
+                                return (
+                                  <button
+                                    key={key}
+                                    type="button"
+                                    onClick={() => toggleClearedHeaderKey(key)}
+                                    className={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 font-mono text-[11px] transition-colors ${
+                                      markedDelete
+                                        ? "bg-[#FFF1F0] text-[#D70015] line-through"
+                                        : "bg-white text-[#424245] hover:bg-[#EBEBF0]"
+                                    }`}
+                                  >
+                                    <span>{key}</span>
+                                    <X className="size-3" />
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          </div>
+                        )}
+
+                        <div className="space-y-1.5">
+                          <label
+                            htmlFor="mcp-http-headers"
+                            className="block text-xs font-medium text-[#1D1D1F]"
+                          >
+                            {initialServer
+                              ? "新增或覆盖请求头（逐行 Key: Value，留空保持原值）"
+                              : "请求头（可选，逐行 Key: Value）"}
+                          </label>
+                          <textarea
+                            id="mcp-http-headers"
+                            value={headersInput}
+                            onChange={(e) => setHeadersInput(e.target.value)}
+                            rows={3}
+                            placeholder={"Authorization: Bearer sk-...\nX-Custom-Header: value"}
+                            className="w-full resize-y rounded-[10px] border border-transparent bg-white px-3 py-2 font-mono text-xs text-[#1D1D1F] placeholder:text-[#86868B] outline-none focus:border-[#0071E3] focus:shadow-[0_0_0_1px_#0071E3]"
+                          />
+                        </div>
+                      </>
+                    ) : (
+                      <>
+                        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                          <div className="space-y-1.5">
+                            <label
+                              htmlFor="mcp-stdio-args"
+                              className="block text-xs font-medium text-[#1D1D1F]"
+                            >
+                              启动参数（空格分隔）
+                            </label>
+                            <input
+                              id="mcp-stdio-args"
+                              value={argsInput}
+                              onChange={(e) => setArgsInput(e.target.value)}
+                              placeholder="-y @modelcontextprotocol/server-github"
+                              className="h-9 w-full rounded-[10px] border border-transparent bg-white px-3 font-mono text-xs text-[#1D1D1F] placeholder:text-[#86868B] outline-none focus:border-[#0071E3] focus:shadow-[0_0_0_1px_#0071E3]"
+                            />
+                          </div>
+                          <div className="space-y-1.5">
+                            <label
+                              htmlFor="mcp-stdio-cwd"
+                              className="block text-xs font-medium text-[#1D1D1F]"
+                            >
+                              工作目录（可选）
+                            </label>
+                            <input
+                              id="mcp-stdio-cwd"
+                              value={cwd}
+                              onChange={(e) => setCwd(e.target.value)}
+                              placeholder="留空默认中心 Hub 运行目录"
+                              className="h-9 w-full rounded-[10px] border border-transparent bg-white px-3 font-mono text-xs text-[#1D1D1F] placeholder:text-[#86868B] outline-none focus:border-[#0071E3] focus:shadow-[0_0_0_1px_#0071E3]"
+                            />
+                          </div>
+                        </div>
+
+                        {existingEnvKeys.length > 0 && (
+                          <div className="space-y-1.5">
+                            <div className="flex items-center gap-1.5 text-[11px] font-medium text-[#424245]">
+                              <Lock className="size-3 text-[#6E6E73]" />
+                              <span>已保存环境变量（仅显示键名，点击标记删除）</span>
+                            </div>
+                            <div className="flex flex-wrap gap-1.5">
+                              {existingEnvKeys.map((key) => {
+                                const markedDelete = clearedEnvKeys.includes(key);
+                                return (
+                                  <button
+                                    key={key}
+                                    type="button"
+                                    onClick={() => toggleClearedEnvKey(key)}
+                                    className={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 font-mono text-[11px] transition-colors ${
+                                      markedDelete
+                                        ? "bg-[#FFF1F0] text-[#D70015] line-through"
+                                        : "bg-white text-[#424245] hover:bg-[#EBEBF0]"
+                                    }`}
+                                  >
+                                    <span>{key}</span>
+                                    <X className="size-3" />
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          </div>
+                        )}
+
+                        <div className="space-y-1.5">
+                          <label
+                            htmlFor="mcp-stdio-env"
+                            className="block text-xs font-medium text-[#1D1D1F]"
+                          >
+                            {initialServer
+                              ? "新增或覆盖环境变量（逐行 KEY=VALUE，留空保持原值）"
+                              : "环境变量（可选，逐行 KEY=VALUE）"}
+                          </label>
+                          <textarea
+                            id="mcp-stdio-env"
+                            value={envInput}
+                            onChange={(e) => setEnvInput(e.target.value)}
+                            rows={3}
+                            placeholder={"GITHUB_PERSONAL_ACCESS_TOKEN=ghp_...\nNODE_ENV=production"}
+                            className="w-full resize-y rounded-[10px] border border-transparent bg-white px-3 py-2 font-mono text-xs text-[#1D1D1F] placeholder:text-[#86868B] outline-none focus:border-[#0071E3] focus:shadow-[0_0_0_1px_#0071E3]"
+                          />
+                        </div>
+                      </>
+                    )}
+
+                    {/* Mount Policy, Scope & Timeout */}
+                    <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                      <div className="space-y-1.5">
+                        <label className="block text-xs font-medium text-[#1D1D1F]">挂载策略</label>
+                        <Select
+                          value={mountMode}
+                          onValueChange={(v) => setMountMode(v as McpMountMode)}
+                        >
+                          <SelectTrigger
+                            aria-label="选择挂载策略"
+                            className="h-9 w-full rounded-[10px] bg-white"
+                          >
+                            <SelectValue />
+                          </SelectTrigger>
+                          <SelectContent>
+                            <SelectItem value="selected">按员工授权</SelectItem>
+                            <SelectItem value="all">全员自动挂载</SelectItem>
+                          </SelectContent>
+                        </Select>
+                      </div>
+
+                      <div className="space-y-1.5">
+                        <label className="block text-xs font-medium text-[#1D1D1F]">可见范围</label>
+                        <Select
+                          value={scope}
+                          onValueChange={(v) => setScope(v as McpServerScope)}
+                        >
+                          <SelectTrigger
+                            aria-label="选择可见范围"
+                            className="h-9 w-full rounded-[10px] bg-white"
+                          >
+                            <SelectValue />
+                          </SelectTrigger>
+                          <SelectContent>
+                            <SelectItem value="global">全局共享</SelectItem>
+                            <SelectItem value="workspace">仅当前项目</SelectItem>
+                          </SelectContent>
+                        </Select>
+                      </div>
+
+                      <div className="space-y-1.5">
+                        <label
+                          htmlFor="mcp-timeout-ms"
+                          className="block text-xs font-medium text-[#1D1D1F]"
+                        >
+                          超时（ms）
+                        </label>
+                        <input
+                          id="mcp-timeout-ms"
+                          type="number"
+                          min={2000}
+                          max={120000}
+                          step={1000}
+                          value={timeoutMsText}
+                          onChange={(e) => setTimeoutMsText(e.target.value)}
+                          className="num h-9 w-full rounded-[10px] border border-transparent bg-white px-3 font-mono text-xs text-[#1D1D1F] outline-none focus:border-[#0071E3] focus:shadow-[0_0_0_1px_#0071E3]"
+                        />
+                      </div>
+                    </div>
+
+                    {/* Read-Only Whitelist for 423 HUB_LOCKED */}
+                    <div className="space-y-1.5">
+                      <label
+                        htmlFor="mcp-readonly-tools"
+                        className="block text-xs font-medium text-[#1D1D1F]"
+                      >
+                        锁定只读白名单（可选，逗号或换行分隔）
+                      </label>
+                      <input
+                        id="mcp-readonly-tools"
+                        value={readOnlyToolsInput}
+                        onChange={(e) => setReadOnlyToolsInput(e.target.value)}
+                        placeholder="例如：list_issues, search_docs（Hub 紧急锁定时仍放行）"
+                        className="h-9 w-full rounded-[10px] border border-transparent bg-white px-3 font-mono text-xs text-[#1D1D1F] placeholder:text-[#86868B] outline-none focus:border-[#0071E3] focus:shadow-[0_0_0_1px_#0071E3]"
+                      />
+                    </div>
+                  </div>
+                )}
+              </div>
 
               {error && (
                 <div className="rounded-[12px] bg-[#FFF1F0] px-3.5 py-2.5 text-xs text-[#D70015]">

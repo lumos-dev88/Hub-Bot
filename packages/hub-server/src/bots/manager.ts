@@ -503,6 +503,7 @@ interface BotSlot {
   parkCount: number;
   restartCount: number;
   hasStartedAdapter: boolean;
+  awaitingEdgeReconnect?: boolean;
 }
 
 function buildBotMcpServers(botId: string, hubDir: string): AcpHttpMcpServer[] {
@@ -580,6 +581,10 @@ export class BotRuntimeManager {
   private readonly postRestartHandledBots = new Set<string>();
   private readonly idleAdapterParkMs: number;
   private readonly crashRecoveryDelayMs: number;
+  private readonly edgeReconnectGraceMs: number;
+  private readonly startedAtMs: number;
+  private readonly seenConnectedEdgeNodes = new Set<string>();
+  private edgeReconnectGraceTimer: ReturnType<typeof setTimeout> | null = null;
   private crashRecoveryTimer: ReturnType<typeof setTimeout> | null = null;
   private readonly activeDirLeases: ActiveDirectoryLease[] = [];
   private readonly dirLeaseWaiters: Array<() => void> = [];
@@ -632,6 +637,7 @@ export class BotRuntimeManager {
     crashRecoveryMaxAgeMs?: number;
     crashRecoveryMaxAttempts?: number;
     crashRecoveryWindowMs?: number;
+    edgeReconnectGraceMs?: number;
     log?: (msg: string) => void;
     logError?: (msg: string) => void;
   }) {
@@ -664,6 +670,11 @@ export class BotRuntimeManager {
     this.customLog = opts?.log;
     this.customLogError = opts?.logError;
     this.nowFn = opts?.timerOptions?.now ?? (() => new Date());
+    this.startedAtMs = this.nowFn().getTime();
+    this.edgeReconnectGraceMs = Math.max(
+      0,
+      opts?.edgeReconnectGraceMs !== undefined ? opts.edgeReconnectGraceMs : 30_000,
+    );
     this.quietHours = new QuietHoursStore(this.store.hubDir);
     this.memory = new BotMemoryStore({
       getMemoryDir: (botId) => this.store.memoryDir(botId),
@@ -745,7 +756,10 @@ export class BotRuntimeManager {
           reason: ev.reason,
         });
         if (ev.reason === "connected") {
-          this.wakeEdgeBotsWithUnreadMail(ev.nodeId);
+          this.seenConnectedEdgeNodes.add(ev.nodeId);
+          void this.promotePendingEdgeBotsForNode(ev.nodeId).finally(() => {
+            this.wakeEdgeBotsWithUnreadMail(ev.nodeId);
+          });
         }
       },
     });
@@ -1133,6 +1147,8 @@ export class BotRuntimeManager {
       (m) => this.logErr(m, { module: "wechat", botId, channel: "wechat" }),
       () => this.isHubLockedFn(),
       this.tts,
+      undefined,
+      { sendTextFn: this.sendWechatTextFn },
     );
   }
 
@@ -1179,10 +1195,65 @@ export class BotRuntimeManager {
 
   // ── Lifecycle ─────────────────────────────────────────────────────────────
 
+  private isWithinEdgeReconnectGraceWindow(): boolean {
+    return (
+      this.edgeReconnectGraceMs > 0 &&
+      this.nowFn().getTime() - this.startedAtMs < this.edgeReconnectGraceMs
+    );
+  }
+
+  private scheduleEdgeReconnectGraceExpiry(): void {
+    if (this.shuttingDown || this.edgeReconnectGraceTimer || this.edgeReconnectGraceMs <= 0) return;
+    const remainingMs = Math.max(
+      5,
+      this.edgeReconnectGraceMs - (this.nowFn().getTime() - this.startedAtMs),
+    );
+    this.edgeReconnectGraceTimer = setTimeout(() => {
+      this.edgeReconnectGraceTimer = null;
+      if (this.shuttingDown) return;
+      for (const [botId, slot] of this.slots.entries()) {
+        if (!slot.awaitingEdgeReconnect) continue;
+        const bot = this.store.getBot(botId);
+        const nodeId = bot?.executionHost?.kind === "edge" ? bot.executionHost.nodeId : undefined;
+        const online = nodeId ? Boolean(this.edgeNodes.getNodeView(nodeId)?.online) : false;
+        if (!online) {
+          slot.awaitingEdgeReconnect = false;
+          this.logInfo(`边缘节点冷启动重连宽限期已过，Bot ${botId} 当前保持离线等待上线`, {
+            botId,
+            ...(nodeId ? { nodeId } : {}),
+          });
+        }
+      }
+    }, remainingMs);
+    this.edgeReconnectGraceTimer.unref?.();
+  }
+
+  private async promotePendingEdgeBotsForNode(nodeId: string): Promise<void> {
+    if (this.shuttingDown) return;
+    const bots = this.store.listEdgeBotsByNode(nodeId);
+    for (const bot of bots) {
+      if (!bot.enabled) continue;
+      const slot = this.slots.get(bot.id);
+      if (!slot?.awaitingEdgeReconnect) continue;
+      slot.awaitingEdgeReconnect = false;
+      slot.lastError = undefined;
+      this.logInfo(`边缘节点已重连上线，正在自动恢复边缘员工 Bot ${bot.id} (${bot.name})`, {
+        botId: bot.id,
+        nodeId,
+      });
+      await this.startBot(bot.id).catch((err) => {
+        this.logErr(`边缘节点重连后恢复 Bot ${bot.id} (${bot.name}) 失败: ${String(err)}`, {
+          botId: bot.id,
+          nodeId,
+        });
+      });
+    }
+  }
+
   async startEnabledBots(): Promise<void> {
     for (const bot of this.store.listBots()) {
       if (bot.enabled) {
-        await this.startBot(bot.id).catch((err) => {
+        await this.startBot(bot.id, { coldStart: true }).catch((err) => {
           this.logErr(`启动 Bot ${bot.id} (${bot.name}) 失败: ${String(err)}`, { botId: bot.id });
         });
       }
@@ -1386,7 +1457,7 @@ export class BotRuntimeManager {
     return false;
   }
 
-  async startBot(botId: string): Promise<BotRuntimeView> {
+  async startBot(botId: string, opts?: { coldStart?: boolean }): Promise<BotRuntimeView> {
     const bot = this.store.getBot(botId);
     if (!bot) throw AppError.notFound("BOT_NOT_FOUND", `Bot 不存在: ${botId}`);
 
@@ -1406,7 +1477,33 @@ export class BotRuntimeManager {
       slot.lastMemoryFingerprint = undefined;
       slot.contextUsage = undefined;
     }
-    if (slot.adapter && !slot.adapter.health().ok) {
+
+    // HUB-33: During Hub cold start / restart grace window, if an edge employee's node hasn't
+    // completed its initial /ws/node reconnect yet, mark it as awaiting reconnect instead of
+    // logging a false "Agent 启动失败" error.
+    if (bot.executionHost?.kind === "edge") {
+      const edgeNodeId = bot.executionHost.nodeId;
+      const nodeView = this.edgeNodes.getNodeView(edgeNodeId);
+      const shouldDeferReconnect =
+        !nodeView?.online &&
+        this.isWithinEdgeReconnectGraceWindow() &&
+        (opts?.coldStart === true || !this.seenConnectedEdgeNodes.has(edgeNodeId));
+      if (shouldDeferReconnect) {
+        slot.awaitingEdgeReconnect = true;
+        slot.lastError = undefined;
+        this.scheduleEdgeReconnectGraceExpiry();
+        this.logInfo(
+          `Bot ${bot.id} (${bot.name}) 等待边缘节点「${nodeView?.name || bot.executionHost.nodeLabel || edgeNodeId}」重连（冷启动宽限期内）`,
+          { botId: bot.id, nodeId: edgeNodeId, framework: bot.framework },
+        );
+      } else {
+        slot.awaitingEdgeReconnect = false;
+      }
+    } else {
+      slot.awaitingEdgeReconnect = false;
+    }
+
+    if (slot.adapter && !slot.adapter.health().ok && !slot.awaitingEdgeReconnect) {
       try {
         const savedSession = this.store.getSavedSession(bot.id);
         const selectedDirs = this.store.getSelectedDirs(bot.id);
@@ -1526,6 +1623,10 @@ export class BotRuntimeManager {
 
   async stopAll(): Promise<void> {
     this.shuttingDown = true;
+    if (this.edgeReconnectGraceTimer) {
+      clearTimeout(this.edgeReconnectGraceTimer);
+      this.edgeReconnectGraceTimer = null;
+    }
     if (this.crashRecoveryTimer) {
       clearTimeout(this.crashRecoveryTimer);
       this.crashRecoveryTimer = null;
@@ -5305,6 +5406,15 @@ export class BotRuntimeManager {
               source: ev.source,
               ...(ev.summary ? { summary: ev.summary } : {}),
             });
+          } else if (ev.type === "status_hint") {
+            slot.lastActivityAt = eventNow;
+            activeTurn.lastActivityAt = eventNow;
+            this.logInfo(ev.message, {
+              botId,
+              phase: ev.phase,
+              ...(ev.usedTokens !== undefined ? { usedTokens: ev.usedTokens } : {}),
+              ...(ev.windowTokens !== undefined ? { windowTokens: ev.windowTokens } : {}),
+            });
           } else if (ev.type === "context_usage") {
             const percentage =
               ev.windowTokens && ev.windowTokens > 0
@@ -5754,12 +5864,21 @@ export class BotRuntimeManager {
     return next;
   }
 
-  async deliverToolReply(botId: string, text: string): Promise<{ delivered: boolean; note: string }> {
+  async deliverToolReply(
+    botId: string,
+    text: string,
+    opts?: { channel?: "auto" | "wechat" | "dingtalk" | "feishu"; to?: string },
+  ): Promise<{ delivered: boolean; note: string; channel?: string }> {
     const bot = this.store.getBot(botId);
     if (!bot) throw AppError.notFound("BOT_NOT_FOUND", `Bot 不存在: ${botId}`);
 
     const slot = this.slots.get(botId);
     const turn = slot?.activeTurn;
+    const requestedChannel = opts?.channel;
+    const explicitTo = opts?.to?.trim() || undefined;
+    const hasExplicitExternalTarget = Boolean(
+      (requestedChannel && requestedChannel !== "auto") || explicitTo,
+    );
 
     const recordChannelSendTool = (targetTurn: ActiveChannelTurn): void => {
       const nowMs = this.nowFn().getTime();
@@ -5810,6 +5929,124 @@ export class BotRuntimeManager {
       });
     };
 
+    const appendTimelineTool = (channelLabel: string): void => {
+      this.store.appendMessage(botId, {
+        role: "bot",
+        channel: channelLabel,
+        sender: bot.name,
+        text: "",
+        meta: `${bot.framework} · ${channelLabel}`,
+        tools: [
+          {
+            toolId: "channel-send-1",
+            name: "send_channel_reply",
+            status: "done",
+            summary: text,
+          },
+        ],
+      });
+    };
+
+    const isExternalTextChannel = (ch: string | undefined): ch is ExternalVoiceChannel =>
+      ch === "wechat" || ch === "dingtalk" || ch === "feishu";
+    const getExternalRunner = (ch: ExternalVoiceChannel): BotChannelRunner | null => {
+      if (!slot) return null;
+      return ch === "wechat" ? slot.wechat : ch === "dingtalk" ? slot.dingtalk : slot.feishu;
+    };
+    const isConnectedTextRunner = (ch: ExternalVoiceChannel): boolean => {
+      const r = getExternalRunner(ch);
+      return Boolean(r && r.sendText && r.status.connected);
+    };
+    const hasMountedTextRunner = (ch: ExternalVoiceChannel): boolean => {
+      const r = getExternalRunner(ch);
+      return Boolean(r && r.sendText);
+    };
+
+    const resolveBestExternalTextChannel = (): ExternalVoiceChannel | null => {
+      const preferred: ExternalVoiceChannel[] = [];
+      if (isExternalTextChannel(turn?.channel)) preferred.push(turn.channel);
+      if (isExternalTextChannel(slot?.lastExternalChannel) && !preferred.includes(slot.lastExternalChannel)) {
+        preferred.push(slot.lastExternalChannel);
+      }
+      const defaultOrder: ExternalVoiceChannel[] = ["wechat", "dingtalk", "feishu"];
+      const candidates: ExternalVoiceChannel[] = [
+        ...preferred,
+        ...defaultOrder.filter((ch) => !preferred.includes(ch)),
+      ];
+      const connected = candidates.find((ch) => isConnectedTextRunner(ch));
+      if (connected) return connected;
+      const mounted = candidates.find((ch) => hasMountedTextRunner(ch));
+      if (mounted) return mounted;
+      if (this.getWechatNotifyTarget(botId)) return "wechat";
+      return null;
+    };
+
+    const sendViaExternalTextChannel = async (
+      targetChannel: ExternalVoiceChannel,
+      toTarget?: string,
+    ): Promise<void> => {
+      if (this.isHubLockedFn()) {
+        throw AppError.locked("Hub 当前已锁定，禁止向外发送渠道回复");
+      }
+      const runner = getExternalRunner(targetChannel);
+      if (targetChannel === "wechat") {
+        if (runner?.sendText && (runner.status.connected || Boolean(this.runnerFactories.createWechatRunner))) {
+          await runner.sendText(text, toTarget);
+          return;
+        }
+        if (this.getWechatNotifyTarget(botId) || toTarget) {
+          await this.sendProactiveWechatText(botId, text, undefined, toTarget);
+          return;
+        }
+        if (runner?.sendText) {
+          await runner.sendText(text, toTarget);
+          return;
+        }
+        throw AppError.conflict("CONFLICT", `Bot「${bot.name}」未绑定可用的微信账号或接收者`);
+      }
+
+      if (!runner?.sendText) {
+        throw AppError.conflict(
+          "CONFLICT",
+          `当前 Bot 的 ${targetChannel} 渠道未绑定或未运行，无法发送文本消息`,
+        );
+      }
+      await runner.sendText(text, toTarget);
+    };
+
+    const channelDisplayName = (ch: ExternalVoiceChannel): string =>
+      ch === "wechat" ? "微信" : ch === "dingtalk" ? "钉钉" : "飞书";
+
+    // 1. Explicit target channel (`wechat` | `dingtalk` | `feishu`) or explicit recipient `to`
+    if (hasExplicitExternalTarget) {
+      if (this.isHubLockedFn()) {
+        throw AppError.locked("Hub 当前已锁定，禁止向外发送渠道回复");
+      }
+      const targetChannel: ExternalVoiceChannel | null =
+        requestedChannel && requestedChannel !== "auto"
+          ? requestedChannel
+          : resolveBestExternalTextChannel();
+      if (!targetChannel) {
+        throw AppError.conflict(
+          "CONFLICT",
+          "当前 Bot 未绑定或未上线任何支持文本主动推送的外部渠道（wechat / dingtalk / feishu）",
+        );
+      }
+      await sendViaExternalTextChannel(targetChannel, explicitTo);
+      if (turn) {
+        turn.toolReplied = true;
+        recordChannelSendTool(turn);
+      } else {
+        appendTimelineTool(targetChannel);
+      }
+      return {
+        delivered: true,
+        channel: targetChannel,
+        note: `已通过${channelDisplayName(targetChannel)}主动推送回复${turn ? "并记录到本轮工具流" : ""}`,
+      };
+    }
+
+    // 2. Active inbound turn with bound reply sink (default path)
     if (turn?.sink) {
       if (this.isHubLockedFn()) {
         throw AppError.locked("Hub 当前已锁定，禁止向外发送渠道回复");
@@ -5817,44 +6054,55 @@ export class BotRuntimeManager {
       await turn.sink(text, turn.botMessageId);
       turn.toolReplied = true;
       recordChannelSendTool(turn);
-      return { delivered: true, note: `已通过 ${turn.channel} 渠道发送回复` };
+      return { delivered: true, channel: turn.channel, note: `已通过 ${turn.channel} 渠道发送回复` };
     }
 
+    const ASYNC_PROACTIVE_CHANNELS = new Set(["group", "mailbox", "timer", "action-reply", "scout"]);
+
+    // 3. Active turn without sink (async internal turns or explicit channel="auto")
     if (turn) {
-      if (
-        (turn.channel === "mailbox" ||
-          turn.channel === "timer" ||
-          turn.channel === "action-reply" ||
-          turn.channel === "scout") &&
-        bot.tier === "leader" &&
-        !this.isHubLockedFn() &&
-        this.getWechatNotifyTarget(botId)
-      ) {
-        await this.sendProactiveWechatText(botId, text);
-        turn.toolReplied = true;
-        recordChannelSendTool(turn);
-        return { delivered: true, note: "已通过微信主动推送回复并记录到本轮工具流" };
+      const explicitAuto = requestedChannel === "auto";
+      const isEligibleAsyncTurn =
+        ASYNC_PROACTIVE_CHANNELS.has(turn.channel) && (bot.tier === "leader" || explicitAuto);
+      if (explicitAuto && this.isHubLockedFn()) {
+        throw AppError.locked("Hub 当前已锁定，禁止向外发送渠道回复");
+      }
+      if ((isEligibleAsyncTurn || explicitAuto) && !this.isHubLockedFn()) {
+        const targetChannel = resolveBestExternalTextChannel();
+        if (targetChannel) {
+          await sendViaExternalTextChannel(targetChannel);
+          turn.toolReplied = true;
+          recordChannelSendTool(turn);
+          return {
+            delivered: true,
+            channel: targetChannel,
+            note: `已通过${channelDisplayName(targetChannel)}主动推送回复并记录到本轮工具流`,
+          };
+        }
       }
       turn.toolReplied = true;
       recordChannelSendTool(turn);
       return { delivered: false, note: "当前无外部渠道上下文，已记录到本轮工具流" };
     }
 
-    this.store.appendMessage(botId, {
-      role: "bot",
-      channel: "dashboard",
-      sender: bot.name,
-      text: "",
-      meta: `${bot.framework} · dashboard`,
-      tools: [
-        {
-          toolId: "channel-send-1",
-          name: "send_channel_reply",
-          status: "done",
-          summary: text,
-        },
-      ],
-    });
+    // 4. Out-of-turn call (no active turn): route proactively for leader or explicit channel="auto"
+    if (requestedChannel === "auto" && this.isHubLockedFn()) {
+      throw AppError.locked("Hub 当前已锁定，禁止向外发送渠道回复");
+    }
+    if ((requestedChannel === "auto" || bot.tier === "leader") && !this.isHubLockedFn()) {
+      const targetChannel = resolveBestExternalTextChannel();
+      if (targetChannel) {
+        await sendViaExternalTextChannel(targetChannel);
+        appendTimelineTool(targetChannel);
+        return {
+          delivered: true,
+          channel: targetChannel,
+          note: `已通过${channelDisplayName(targetChannel)}主动推送回复并记录到控制台时间线`,
+        };
+      }
+    }
+
+    appendTimelineTool("dashboard");
     return { delivered: false, note: "当前无外部渠道上下文，回复已记录到控制台时间线" };
   }
 
@@ -6043,6 +6291,7 @@ export class BotRuntimeManager {
     botId: string,
     text: string,
     sendWechatText?: typeof sendText,
+    toOverride?: string,
   ): Promise<{ delivered: boolean; toUserId: string; chunks: number }> {
     if (this.isHubLockedFn()) {
       throw AppError.locked("Hub 当前处于紧急锁定状态，禁止主动发送微信消息");
@@ -6056,29 +6305,34 @@ export class BotRuntimeManager {
       throw AppError.badRequest("微信推送文本不能为空", "VALIDATION_ERROR", { field: "text" });
     }
     const target = this.getWechatNotifyTarget(botId);
-    if (!target) {
+    const account = target ? null : this.store.getWechatAccount(botId);
+    const baseUrl = target?.baseUrl || account?.baseUrl;
+    const token = target?.token || account?.token;
+    const toUserId = toOverride?.trim() || target?.toUserId || account?.userId;
+    const contextToken = target?.contextToken || "";
+    if (!baseUrl || !token || !toUserId) {
       throw AppError.conflict("CONFLICT", `Bot「${bot.name}」未绑定可用的微信账号或接收者`);
     }
 
     const chunks = chunkText(cleaned).length;
     const sender = sendWechatText ?? this.sendWechatTextFn;
     try {
-      await sender(target.baseUrl, target.token, target.toUserId, cleaned, target.contextToken);
+      await sender(baseUrl, token, toUserId, cleaned, contextToken);
       this.logInfo("主动微信文本推送成功", {
         module: "wechat",
         botId,
         channel: "wechat",
-        toUserId: target.toUserId,
+        toUserId,
         length: cleaned.length,
         chunks,
       });
-      return { delivered: true, toUserId: target.toUserId, chunks };
+      return { delivered: true, toUserId, chunks };
     } catch (err) {
       this.logErr(`主动微信文本推送失败: ${err instanceof Error ? err.message : String(err)}`, {
         module: "wechat",
         botId,
         channel: "wechat",
-        toUserId: target.toUserId,
+        toUserId,
       });
       throw err;
     }
@@ -6453,18 +6707,27 @@ export class BotRuntimeManager {
       const nodeView = this.edgeNodes.getNodeView(edgeNodeId);
       const matchedRemote = nodeView?.bots.find((b) => b.bot?.id === edgeRemoteBotId);
       const online = Boolean(nodeView?.online);
+      const awaitingReconnect = Boolean(
+        !online && slot?.awaitingEdgeReconnect && this.isWithinEdgeReconnectGraceWindow(),
+      );
       edgeHost = {
         nodeId: edgeNodeId,
         nodeName: nodeView?.name || bot.executionHost.nodeLabel || edgeNodeId,
         remoteBotId: edgeRemoteBotId,
         online,
+        ...(awaitingReconnect ? { reconnecting: true } : {}),
         ...(nodeView?.os ? { os: nodeView.os } : {}),
         ...(nodeView?.arch ? { arch: nodeView.arch } : {}),
         ...(nodeView?.gitEngine ? { gitEngine: nodeView.gitEngine } : {}),
       };
       if (!online) {
-        edgeFallbackStatus = "stopped";
-        edgeFallbackError = "边缘设备离线";
+        if (awaitingReconnect) {
+          edgeFallbackStatus = "starting";
+          edgeFallbackError = undefined;
+        } else {
+          edgeFallbackStatus = "stopped";
+          edgeFallbackError = "边缘设备离线";
+        }
       } else if (matchedRemote) {
         const rs = matchedRemote.runtime?.status;
         edgeFallbackStatus =
@@ -6480,17 +6743,20 @@ export class BotRuntimeManager {
       }
     }
 
+    const isAwaitingEdgeReconnect = Boolean(edgeHost?.reconnecting);
     const runtimeStatus: BotRuntimeView["runtime"]["status"] = !bot.enabled
       ? "stopped"
-      : adapterHealth
-        ? adapterHealth.status
-        : edgeFallbackStatus !== undefined
-          ? edgeFallbackStatus
-          : slot?.parkedAt
-            ? "running"
-            : slot?.lastError
-              ? "error"
-              : "stopped";
+      : isAwaitingEdgeReconnect
+        ? "starting"
+        : adapterHealth
+          ? adapterHealth.status
+          : edgeFallbackStatus !== undefined
+            ? edgeFallbackStatus
+            : slot?.parkedAt
+              ? "running"
+              : slot?.lastError
+                ? "error"
+                : "stopped";
 
     const channels: BotChannelSummary[] = [];
 
@@ -6572,7 +6838,9 @@ export class BotRuntimeManager {
           edgeFallbackSessionId ??
           parkedMeta?.sessionId ??
           this.store.getSavedSessionId(bot.id),
-        lastError: adapterHealth?.lastError ?? edgeFallbackError ?? slot?.lastError,
+        lastError: isAwaitingEdgeReconnect
+          ? undefined
+          : (adapterHealth?.lastError ?? edgeFallbackError ?? slot?.lastError),
         activeTurns: slot?.activeTurns ?? 0,
         ...(effectiveCurrentModelId ? { currentModelId: effectiveCurrentModelId } : {}),
         ...(effectiveAvailableModels?.length ? { availableModels: effectiveAvailableModels } : {}),

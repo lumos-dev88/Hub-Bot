@@ -1,6 +1,6 @@
 import React, { useMemo, useState } from "react";
 import { Dialog as DialogPrimitive } from "radix-ui";
-import { X } from "lucide-react";
+import { ChevronDown, X } from "lucide-react";
 import { Checkbox } from "@/components/ui/checkbox";
 import {
   Select,
@@ -21,6 +21,7 @@ import {
   AGENT_FRAMEWORKS,
   AVATAR_SHAPES,
   BOT_ROLE_TIERS,
+  countBotAdvancedCustomizations,
   defaultFrameworkConfig,
   getModelOptionsForBot,
   type AgentFrameworkId,
@@ -128,6 +129,7 @@ function BotModalContent({
     const opts = getModelOptionsForBot(initialBot.framework, initialBot.availableModels);
     return !opts.some((o) => o.modelId === m);
   });
+  const [advancedOpen, setAdvancedOpen] = useState(false);
   const [error, setError] = useState("");
 
   const isEditingEdgeBot = initialBot?.executionHost?.kind === "edge";
@@ -146,6 +148,19 @@ function BotModalContent({
       ),
     [mcpServers, initialBot?.workspaceId, workspaceId],
   );
+
+  const explicitBoundMcpIds = mcpServerIds.filter((id) =>
+    visibleMcpServers.some((s) => s.id === id && s.mountMode !== "all"),
+  );
+
+  const advancedCustomCount = countBotAdvancedCustomizations({
+    framework,
+    frameworkConfig,
+    mcpServerIds: explicitBoundMcpIds,
+    isEdge: Boolean(selectedEdgeNode),
+  });
+
+  const hasAdvancedFields = framework !== "custom" || visibleMcpServers.length > 0;
 
   function toggleMcpServerId(serverId: string) {
     setMcpServerIds((prev) =>
@@ -754,17 +769,6 @@ function BotModalContent({
                         />
                       </div>
                     )}
-                    <div>
-                      <label style={labelStyle}>模型 ID（可选）</label>
-                      <input
-                        value={frameworkConfig.model ?? ""}
-                        onChange={(e) =>
-                          setFrameworkConfig((prev) => ({ ...prev, model: e.target.value }))
-                        }
-                        placeholder="留空跟随目标设备默认模型"
-                        style={{ ...inputStyle, fontFamily: "var(--mono)" }}
-                      />
-                    </div>
                   </div>
                 </>
               ) : (
@@ -827,95 +831,9 @@ function BotModalContent({
                       gap: 12,
                     }}
                   >
-                    <div style={{ fontSize: 12, fontWeight: 600, color: "var(--text-1)" }}>框架参数配置</div>
+                    <div style={{ fontSize: 12, fontWeight: 600, color: "var(--text-1)" }}>核心工作区配置</div>
 
-                    {(framework === "antigravity" || framework === "claude-code" || framework === "opencode") && (
-                      <>
-                        {renderModelField()}
-                        <div>
-                          <label style={labelStyle}>
-                            项目工作目录{framework === "antigravity" ? "（传给 `agy acp`）" : ""}
-                          </label>
-                          <input
-                            value={frameworkConfig.workingDir ?? ""}
-                            onChange={(e) =>
-                              setFrameworkConfig((prev) => ({ ...prev, workingDir: e.target.value }))
-                            }
-                            placeholder="~/代码（留空默认主目录）"
-                            style={{ ...inputStyle, fontFamily: "var(--mono)" }}
-                          />
-                        </div>
-                        {framework !== "opencode" && (
-                          <label
-                            style={{
-                              display: "flex",
-                              alignItems: "center",
-                              gap: 10,
-                              padding: "9px 11px",
-                              borderRadius: 9,
-                              background: "var(--bg-1)",
-                              border: "1px solid var(--border)",
-                              cursor: "pointer",
-                              fontSize: 12.5,
-                              color: "var(--text-1)",
-                            }}
-                          >
-                            <input
-                              type="checkbox"
-                              checked={Boolean(frameworkConfig.skipPermissions)}
-                              onChange={(e) =>
-                                setFrameworkConfig((prev) => ({ ...prev, skipPermissions: e.target.checked }))
-                              }
-                            />
-                            <span>
-                              自动允许工具调用（启动参数加 <code>--dangerously-skip-permissions</code>）
-                            </span>
-                          </label>
-                        )}
-                      </>
-                    )}
-
-                    {framework === "codex" && (
-                      <>
-                        {renderModelField()}
-                        <div>
-                          <label style={labelStyle}>项目工作目录</label>
-                          <input
-                            value={frameworkConfig.workingDir ?? ""}
-                            onChange={(e) =>
-                              setFrameworkConfig((prev) => ({ ...prev, workingDir: e.target.value }))
-                            }
-                            placeholder="~/代码/project"
-                            style={{ ...inputStyle, fontFamily: "var(--mono)" }}
-                          />
-                        </div>
-                        <div>
-                          <label style={labelStyle}>审批策略</label>
-                          <Select
-                            value={frameworkConfig.approvalMode ?? "ask"}
-                            onValueChange={(val) =>
-                              setFrameworkConfig((prev) => ({
-                                ...prev,
-                                approvalMode: val as BotFrameworkConfig["approvalMode"],
-                              }))
-                            }
-                          >
-                            <SelectTrigger
-                              aria-label="审批策略"
-                              className="h-[38px] w-full rounded-[9px] border border-[#D2D2D7] bg-white px-3 text-[13px] hover:bg-white"
-                            >
-                              <SelectValue />
-                            </SelectTrigger>
-                            <SelectContent>
-                              <SelectItem value="ask">高风险操作需确认</SelectItem>
-                              <SelectItem value="auto">沙箱内自动执行</SelectItem>
-                            </SelectContent>
-                          </Select>
-                        </div>
-                      </>
-                    )}
-
-                    {framework === "custom" && (
+                    {framework === "custom" ? (
                       <>
                         <div>
                           <label style={labelStyle}>ACP 启动命令或 Webhook 地址</label>
@@ -943,113 +861,247 @@ function BotModalContent({
                           />
                         </div>
                       </>
+                    ) : (
+                      <div>
+                        <label style={labelStyle}>
+                          项目工作目录{framework === "antigravity" ? "（传给 `agy acp`）" : ""}
+                        </label>
+                        <input
+                          value={frameworkConfig.workingDir ?? ""}
+                          onChange={(e) =>
+                            setFrameworkConfig((prev) => ({ ...prev, workingDir: e.target.value }))
+                          }
+                          placeholder={framework === "codex" ? "~/代码/project" : "~/代码（留空默认主目录）"}
+                          style={{ ...inputStyle, fontFamily: "var(--mono)" }}
+                        />
+                      </div>
                     )}
                   </div>
                 </>
               )}
 
-              {/* External MCP Server Authorization (shared by both local and edge employees) */}
-              {visibleMcpServers.length > 0 && (
+              {/* HUB-33: Default-collapsed Advanced Settings Disclosure */}
+              {hasAdvancedFields && (
                 <div
                   style={{
-                    padding: 14,
                     borderRadius: 12,
                     background: "var(--bg-2)",
                     border: "1px solid var(--border-soft)",
-                    display: "flex",
-                    flexDirection: "column",
-                    gap: 10,
+                    overflow: "hidden",
                   }}
                 >
-                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
-                    <span style={{ fontSize: 12, fontWeight: 600, color: "var(--text-1)" }}>
-                      外部 MCP Server 授权
-                    </span>
-                    <span style={{ fontSize: 11, color: "var(--text-3)" }}>
-                      经中心统一网关聚合下发，本机与边缘员工共用
-                    </span>
-                  </div>
-                  <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-                    {visibleMcpServers.map((srv) => {
-                      const isAutoAll = srv.mountMode === "all";
-                      const isChecked = isAutoAll || mcpServerIds.includes(srv.id);
-                      return (
-                        <label
-                          key={srv.id}
-                          style={{
-                            display: "flex",
-                            alignItems: "center",
-                            justifyContent: "space-between",
-                            gap: 10,
-                            padding: "8px 10px",
-                            borderRadius: 9,
-                            background: "var(--bg)",
-                            border: "1px solid var(--border-soft)",
-                            cursor: isAutoAll ? "default" : "pointer",
-                          }}
-                        >
-                          <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
-                            <Checkbox
-                              checked={isChecked}
-                              disabled={isAutoAll}
-                              onCheckedChange={() => {
-                                if (!isAutoAll) toggleMcpServerId(srv.id);
-                              }}
-                            />
-                            <div style={{ minWidth: 0 }}>
-                              <div
-                                style={{
-                                  fontSize: 12.5,
-                                  fontWeight: 500,
-                                  color: "var(--text-0)",
-                                  display: "flex",
-                                  alignItems: "center",
-                                  gap: 6,
-                                }}
-                              >
-                                <span>{srv.name}</span>
-                                <span
-                                  style={{
-                                    fontSize: 10,
-                                    fontFamily: "var(--mono)",
-                                    color: "var(--text-3)",
-                                  }}
-                                >
-                                  {srv.transport.toUpperCase()} · {srv.runtime.toolCount} 工具
-                                </span>
-                              </div>
-                              {srv.description && (
-                                <div
-                                  style={{
-                                    fontSize: 11,
-                                    color: "var(--text-3)",
-                                    marginTop: 1,
-                                  }}
-                                >
-                                  {srv.description}
-                                </div>
-                              )}
-                            </div>
-                          </div>
-                          {isAutoAll && (
-                            <span
+                  <button
+                    type="button"
+                    aria-expanded={advancedOpen}
+                    onClick={() => setAdvancedOpen((prev) => !prev)}
+                    className="flex w-full items-center justify-between gap-3 px-3.5 py-3 text-left transition-colors hover:bg-[#EBEBF0]/60"
+                  >
+                    <div className="min-w-0">
+                      <div className="text-xs font-semibold tracking-normal text-[#1D1D1F]">
+                        高级设置
+                      </div>
+                      <div className="mt-0.5 text-[11px] tracking-normal text-[#6E6E73]">
+                        {selectedEdgeNode
+                          ? "模型覆盖与外部 MCP Server 授权"
+                          : "模型选择、工具权限策略与外部 MCP 授权"}
+                      </div>
+                    </div>
+                    <div className="flex shrink-0 items-center gap-2">
+                      {advancedCustomCount > 0 ? (
+                        <span className="num rounded-full bg-[#EEF5FE] px-2 py-0.5 text-[11px] font-medium text-[#0066CC]">
+                          已自定义 · {advancedCustomCount} 项
+                        </span>
+                      ) : (
+                        <span className="text-[11px] text-[#86868B]">默认配置</span>
+                      )}
+                      <ChevronDown
+                        className={`size-4 text-[#6E6E73] transition-transform duration-200 ${
+                          advancedOpen ? "rotate-180" : ""
+                        }`}
+                      />
+                    </div>
+                  </button>
+
+                  {advancedOpen && (
+                    <div
+                      style={{
+                        padding: "12px 14px 14px",
+                        borderTop: "1px solid var(--border-soft)",
+                        display: "flex",
+                        flexDirection: "column",
+                        gap: 12,
+                      }}
+                    >
+                      {selectedEdgeNode ? (
+                        <div>
+                          <label style={labelStyle}>模型 ID（可选）</label>
+                          <input
+                            value={frameworkConfig.model ?? ""}
+                            onChange={(e) =>
+                              setFrameworkConfig((prev) => ({ ...prev, model: e.target.value }))
+                            }
+                            placeholder="留空跟随目标设备默认模型"
+                            style={{ ...inputStyle, fontFamily: "var(--mono)" }}
+                          />
+                        </div>
+                      ) : (
+                        <>
+                          {renderModelField()}
+
+                          {(framework === "antigravity" || framework === "claude-code") && (
+                            <label
                               style={{
-                                flexShrink: 0,
-                                fontSize: 10.5,
-                                fontWeight: 500,
-                                padding: "2px 8px",
-                                borderRadius: 980,
-                                background: "#EEF5FE",
-                                color: "#0066CC",
+                                display: "flex",
+                                alignItems: "center",
+                                gap: 10,
+                                padding: "9px 11px",
+                                borderRadius: 9,
+                                background: "var(--bg-1)",
+                                border: "1px solid var(--border)",
+                                cursor: "pointer",
+                                fontSize: 12.5,
+                                color: "var(--text-1)",
                               }}
                             >
-                              全员自动挂载
-                            </span>
+                              <Checkbox
+                                checked={Boolean(frameworkConfig.skipPermissions)}
+                                onCheckedChange={(checked) =>
+                                  setFrameworkConfig((prev) => ({
+                                    ...prev,
+                                    skipPermissions: checked === true,
+                                  }))
+                                }
+                              />
+                              <span>
+                                自动允许工具调用（启动参数加 <code>--dangerously-skip-permissions</code>）
+                              </span>
+                            </label>
                           )}
-                        </label>
-                      );
-                    })}
-                  </div>
+
+                          {framework === "codex" && (
+                            <div>
+                              <label style={labelStyle}>审批策略</label>
+                              <Select
+                                value={frameworkConfig.approvalMode ?? "ask"}
+                                onValueChange={(val) =>
+                                  setFrameworkConfig((prev) => ({
+                                    ...prev,
+                                    approvalMode: val as BotFrameworkConfig["approvalMode"],
+                                  }))
+                                }
+                              >
+                                <SelectTrigger
+                                  aria-label="审批策略"
+                                  className="h-[38px] w-full rounded-[9px] border border-[#D2D2D7] bg-white px-3 text-[13px] hover:bg-white"
+                                >
+                                  <SelectValue />
+                                </SelectTrigger>
+                                <SelectContent>
+                                  <SelectItem value="ask">高风险操作需确认</SelectItem>
+                                  <SelectItem value="auto">沙箱内自动执行</SelectItem>
+                                </SelectContent>
+                              </Select>
+                            </div>
+                          )}
+                        </>
+                      )}
+
+                      {/* External MCP Server Authorization (shared by both local and edge employees) */}
+                      {visibleMcpServers.length > 0 && (
+                        <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
+                            <span style={{ fontSize: 12, fontWeight: 600, color: "var(--text-1)" }}>
+                              外部 MCP Server 授权
+                            </span>
+                            <span style={{ fontSize: 11, color: "var(--text-3)" }}>
+                              经中心统一网关聚合下发，本机与边缘员工共用
+                            </span>
+                          </div>
+                          <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                            {visibleMcpServers.map((srv) => {
+                              const isAutoAll = srv.mountMode === "all";
+                              const isChecked = isAutoAll || mcpServerIds.includes(srv.id);
+                              return (
+                                <label
+                                  key={srv.id}
+                                  style={{
+                                    display: "flex",
+                                    alignItems: "center",
+                                    justifyContent: "space-between",
+                                    gap: 10,
+                                    padding: "8px 10px",
+                                    borderRadius: 9,
+                                    background: "var(--bg)",
+                                    border: "1px solid var(--border-soft)",
+                                    cursor: isAutoAll ? "default" : "pointer",
+                                  }}
+                                >
+                                  <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
+                                    <Checkbox
+                                      checked={isChecked}
+                                      disabled={isAutoAll}
+                                      onCheckedChange={() => {
+                                        if (!isAutoAll) toggleMcpServerId(srv.id);
+                                      }}
+                                    />
+                                    <div style={{ minWidth: 0 }}>
+                                      <div
+                                        style={{
+                                          fontSize: 12.5,
+                                          fontWeight: 500,
+                                          color: "var(--text-0)",
+                                          display: "flex",
+                                          alignItems: "center",
+                                          gap: 6,
+                                        }}
+                                      >
+                                        <span>{srv.name}</span>
+                                        <span
+                                          style={{
+                                            fontSize: 10,
+                                            fontFamily: "var(--mono)",
+                                            color: "var(--text-3)",
+                                          }}
+                                        >
+                                          {srv.transport.toUpperCase()} · {srv.runtime.toolCount} 工具
+                                        </span>
+                                      </div>
+                                      {srv.description && (
+                                        <div
+                                          style={{
+                                            fontSize: 11,
+                                            color: "var(--text-3)",
+                                            marginTop: 1,
+                                          }}
+                                        >
+                                          {srv.description}
+                                        </div>
+                                      )}
+                                    </div>
+                                  </div>
+                                  {isAutoAll && (
+                                    <span
+                                      style={{
+                                        flexShrink: 0,
+                                        fontSize: 10.5,
+                                        fontWeight: 500,
+                                        padding: "2px 8px",
+                                        borderRadius: 980,
+                                        background: "#EEF5FE",
+                                        color: "#0066CC",
+                                      }}
+                                    >
+                                      全员自动挂载
+                                    </span>
+                                  )}
+                                </label>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  )}
                 </div>
               )}
             </div>

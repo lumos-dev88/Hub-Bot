@@ -21,9 +21,17 @@ import {
 const SEND_CHANNEL_REPLY_ZOD = defineZodMcpTool({
   name: "send_channel_reply",
   description:
-    "向当前会话来源的外部通道（如 DevTailor 浏览器侧边栏、微信、钉钉、飞书）发送一条简短的人话消息（如中途进度或最终结论，尽量简洁）。不要把原始终端输出、长日志、整段代码或长表格直接塞进外部通道；完整细节留在主输出即可。",
+    "向外部通道（如 DevTailor 浏览器侧边栏、微信、钉钉、飞书）发送一条简短的人话文本消息（如中途进度、圆桌收口结论或异步主动推送）。不要把原始终端输出、长日志、整段代码或长表格直接塞进外部通道；完整细节留在主输出即可。在同步群(group)/邮箱(mailbox)/定时(timer)/快筛(scout)等异步内部轮次中，支持省略参数自动路由或显式指定 channel 与 to 主动推送。",
   schema: z.object({
     text: requiredTrimmedString("text").describe("要发给用户的简洁回复正文"),
+    channel: z
+      .enum(["auto", "wechat", "dingtalk", "feishu"])
+      .optional()
+      .describe("可选：目标外部渠道（auto=优先当前渠道或最近活跃已绑定外部渠道；也可显式指定 wechat / dingtalk / feishu）"),
+    to: z
+      .string()
+      .optional()
+      .describe("可选：指定目标接收人或群会话 ID（省略则路由至该渠道最近活跃会话）"),
   }),
 });
 
@@ -147,7 +155,10 @@ export const HUB_CORE_GROUP: BotToolGroup = {
       const parsed = SEND_CHANNEL_REPLY_ZOD.parseArgs(args);
       if (!parsed.ok) return parsed.error;
       try {
-        const outcome = await ctx.manager.deliverToolReply(ctx.botId, parsed.data.text);
+        const outcome = await ctx.manager.deliverToolReply(ctx.botId, parsed.data.text, {
+          ...(parsed.data.channel ? { channel: parsed.data.channel } : {}),
+          ...(parsed.data.to?.trim() ? { to: parsed.data.to.trim() } : {}),
+        });
         return { content: [{ type: "text", text: outcome.note }] };
       } catch (err) {
         return {

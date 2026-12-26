@@ -3,6 +3,7 @@ import { AlertCircle, RefreshCw } from "lucide-react";
 import { AuthUnlockView } from "@/components/AuthUnlockView";
 import { BotFormModal } from "@/components/BotFormModal";
 import { BotsConsoleView } from "@/components/BotsConsoleView";
+import { ErrorBoundary } from "@/components/ErrorBoundary";
 import { LogsView } from "@/components/LogsView";
 import { SettingsView } from "@/components/SettingsView";
 import { Sidebar } from "@/components/Sidebar";
@@ -14,6 +15,20 @@ import { cn } from "@/lib/utils";
 import { useNodeStore } from "@/store/useNodeStore";
 
 export default function App() {
+  return (
+    <ErrorBoundary
+      onResetHome={() => {
+        const store = useNodeStore.getState();
+        store.closeBotChat();
+        store.setActiveView("bots");
+      }}
+    >
+      <NodeAppShell />
+    </ErrorBoundary>
+  );
+}
+
+function NodeAppShell() {
   const activeView = useNodeStore((s) => s.activeView);
   const selectedBotId = useNodeStore((s) => s.selectedBotId);
   const nodeInfo = useNodeStore((s) => s.nodeInfo);

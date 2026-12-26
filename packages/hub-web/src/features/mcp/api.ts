@@ -209,6 +209,8 @@ export function parseEnvLines(raw: string): {
   return { env };
 }
 
+export const DEFAULT_MCP_TIMEOUT_MS = 30_000;
+
 /**
  * Parses comma / newline / semicolon separated read-only tool names into a unique array.
  */
@@ -218,6 +220,61 @@ export function parseReadOnlyToolsInput(raw: string): string[] {
     .map((s) => s.trim())
     .filter(Boolean);
   return Array.from(new Set(items));
+}
+
+/**
+ * Counts how many non-default / populated advanced MCP Server settings are present
+ * so the collapsed "高级设置" disclosure can surface an accurate badge.
+ */
+export function countMcpAdvancedCustomizations(params: {
+  transport: McpTransportType;
+  mountMode: McpMountMode;
+  scope: McpServerScope;
+  timeoutMsText: string;
+  readOnlyToolsInput: string;
+  existingHeaderKeys?: readonly string[];
+  clearedHeaderKeys?: readonly string[];
+  headersInput?: string;
+  argsInput?: string;
+  cwd?: string;
+  existingEnvKeys?: readonly string[];
+  clearedEnvKeys?: readonly string[];
+  envInput?: string;
+}): number {
+  let count = 0;
+
+  if (params.transport === "http") {
+    const remainingHeaders = (params.existingHeaderKeys ?? []).filter(
+      (k) => !(params.clearedHeaderKeys ?? []).includes(k),
+    );
+    if (remainingHeaders.length > 0 || Boolean(params.headersInput?.trim())) {
+      count += 1;
+    }
+  } else {
+    if (params.argsInput?.trim()) count += 1;
+    if (params.cwd?.trim()) count += 1;
+    const remainingEnvs = (params.existingEnvKeys ?? []).filter(
+      (k) => !(params.clearedEnvKeys ?? []).includes(k),
+    );
+    if (remainingEnvs.length > 0 || Boolean(params.envInput?.trim())) {
+      count += 1;
+    }
+  }
+
+  if (params.mountMode !== "selected") count += 1;
+  if (params.scope !== "global") count += 1;
+  const trimmedTimeout = params.timeoutMsText.trim();
+  const parsedTimeout = Number(trimmedTimeout);
+  if (
+    trimmedTimeout.length > 0 &&
+    (!Number.isFinite(parsedTimeout) || parsedTimeout !== DEFAULT_MCP_TIMEOUT_MS)
+  ) {
+    count += 1;
+  }
+  if (parseReadOnlyToolsInput(params.readOnlyToolsInput).length > 0) {
+    count += 1;
+  }
+  return count;
 }
 
 // ── REST API Functions ──────────────────────────────────────────────────────

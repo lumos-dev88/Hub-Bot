@@ -42,6 +42,12 @@ export interface AcpLaunchSpec {
   maxStdoutLineBytes?: number;
   stderrTouchThrottleMs?: number;
   stopGraceMs?: number;
+  /** Context ratio (used/window) above which quiet-period compaction grace applies (default 0.75). */
+  highContextRatioThreshold?: number;
+  /** Multiplier applied to prompt idle timeout while above highContextRatioThreshold (default 2). */
+  highContextGraceMultiplier?: number;
+  /** Quiet-period interval before emitting a non-intrusive compacting_suspected status hint (default 20_000ms). */
+  highContextQuietHeartbeatMs?: number;
 }
 
 const acpLogger = createLogger({ module: "acp-adapter" });
@@ -50,6 +56,11 @@ const STDERR_TOUCH_THROTTLE_MS = 5_000;
 const ACP_STDIN_EOF_GRACE_MS = 500;
 const ACP_STOP_GRACE_MS = 2_000;
 const ACP_KILL_GRACE_MS = 2_000;
+const COMPACTION_CLIFF_MIN_PREV_TOKENS = 16_000;
+const COMPACTION_CLIFF_DROP_RATIO = 0.6;
+const HIGH_CONTEXT_RATIO_THRESHOLD = 0.75;
+const HIGH_CONTEXT_IDLE_GRACE_MULTIPLIER = 2;
+const HIGH_CONTEXT_QUIET_HEARTBEAT_MS = 20_000;
 
 const SEALED_ENV_KEYS = [
   "ANTIGRAVITY_CONVERSATION_ID",
@@ -237,7 +248,9 @@ export class AcpAdapter implements BotAgentAdapter {
   private supportsCompact: boolean | undefined;
   private contextUsage: BotContextUsage | undefined;
   private knownContextWindowTokens: number | undefined;
+  private lastObservedUsedTokens: number | undefined;
   private compactionUsageIsStale = false;
+  private lastContentActivityAt = 0;
   private lastError: string | undefined;
   private resolvedCommand: string | undefined;
   private nextRpcId = 1;
@@ -424,6 +437,14 @@ export class AcpAdapter implements BotAgentAdapter {
     }
   }
 
+  private isHighContextWatermark(): boolean {
+    const used = this.contextUsage?.usedTokens ?? this.lastObservedUsedTokens;
+    const win = this.contextUsage?.windowTokens ?? this.knownContextWindowTokens;
+    if (used === undefined || win === undefined || win <= 0) return false;
+    const threshold = this.spec.highContextRatioThreshold ?? HIGH_CONTEXT_RATIO_THRESHOLD;
+    return used / win >= threshold;
+  }
+
   async sendPrompt(
     input: PromptInput,
     onEvent?: (ev: NormalizedAgentEvent) => void,
@@ -434,6 +455,44 @@ export class AcpAdapter implements BotAgentAdapter {
 
     this.activePromptBuffer = "";
     this.activePromptListener = onEvent ?? null;
+    this.lastContentActivityAt = Date.now();
+
+    const idleTimeoutMs = this.spec.promptTimeoutMs ?? RPC_PROMPT_IDLE_TIMEOUT_MS;
+    const maxTotalMs =
+      this.spec.maxPromptDurationMs ?? Math.max(idleTimeoutMs * 10, RPC_PROMPT_MAX_TOTAL_MS);
+    const graceMultiplier = Math.max(
+      1,
+      this.spec.highContextGraceMultiplier ?? HIGH_CONTEXT_IDLE_GRACE_MULTIPLIER,
+    );
+    const resolveEffectiveIdleTimeoutMs = (): number =>
+      this.isHighContextWatermark()
+        ? Math.min(maxTotalMs, Math.round(idleTimeoutMs * graceMultiplier))
+        : idleTimeoutMs;
+
+    const quietHeartbeatMs = Math.max(
+      10,
+      this.spec.highContextQuietHeartbeatMs ?? HIGH_CONTEXT_QUIET_HEARTBEAT_MS,
+    );
+    let lastHintSentAt = 0;
+    const quietHeartbeatTimer = setInterval(() => {
+      if (!this.activePromptListener || !this.isHighContextWatermark()) return;
+      const now = Date.now();
+      if (now - this.lastContentActivityAt < quietHeartbeatMs) return;
+      if (lastHintSentAt > 0 && now - lastHintSentAt < quietHeartbeatMs) return;
+      lastHintSentAt = now;
+      this.activePromptListener({
+        type: "status_hint",
+        phase: "compacting_suspected",
+        message: "上下文水位较高，底层引擎可能正在自动压缩或深度思考，请稍候（请勿频繁中断）…",
+        ...(this.contextUsage?.usedTokens !== undefined
+          ? { usedTokens: this.contextUsage.usedTokens }
+          : {}),
+        ...(this.contextUsage?.windowTokens !== undefined
+          ? { windowTokens: this.contextUsage.windowTokens }
+          : {}),
+      });
+    }, quietHeartbeatMs);
+    quietHeartbeatTimer.unref?.();
 
     try {
       type AcpPromptBlock =
@@ -471,17 +530,18 @@ export class AcpAdapter implements BotAgentAdapter {
         promptBlocks = [{ type: "text", text: input.text }];
       }
 
-      const idleTimeoutMs = this.spec.promptTimeoutMs ?? RPC_PROMPT_IDLE_TIMEOUT_MS;
-      const maxTotalMs =
-        this.spec.maxPromptDurationMs ?? Math.max(idleTimeoutMs * 10, RPC_PROMPT_MAX_TOTAL_MS);
       const res = (await this.rpcCall(
         "session/prompt",
         {
           sessionId: this.sessionId,
           prompt: promptBlocks,
         },
-        idleTimeoutMs,
-        { slidingIdle: true, maxTotalMs },
+        resolveEffectiveIdleTimeoutMs(),
+        {
+          slidingIdle: true,
+          maxTotalMs,
+          resolveIdleTimeoutMs: resolveEffectiveIdleTimeoutMs,
+        },
       )) as { stopReason?: string; output?: string } | undefined;
 
       const finalText = this.activePromptBuffer.trim() || (typeof res?.output === "string" ? res.output : "");
@@ -499,6 +559,7 @@ export class AcpAdapter implements BotAgentAdapter {
       onEvent?.({ type: "error", code: "ACP_PROMPT_ERROR", message });
       throw err;
     } finally {
+      clearInterval(quietHeartbeatTimer);
       this.activePromptListener = null;
     }
   }
@@ -571,6 +632,7 @@ export class AcpAdapter implements BotAgentAdapter {
 
     this.ctx.workingDir = resolvedCwd;
     this.contextUsage = undefined;
+    this.lastObservedUsedTokens = undefined;
     this.compactionUsageIsStale = false;
     const desiredModel = (opts.model ?? this.ctx.config.model)?.trim();
     if (desiredModel && this.sessionId && desiredModel !== this.currentModelId) {
@@ -593,6 +655,7 @@ export class AcpAdapter implements BotAgentAdapter {
   async resetSession(): Promise<void> {
     const oldSessionId = this.sessionId;
     this.contextUsage = undefined;
+    this.lastObservedUsedTokens = undefined;
     this.compactionUsageIsStale = false;
 
     if (!this.proc || this.status !== "running" || !this.ctx) {
@@ -665,6 +728,7 @@ export class AcpAdapter implements BotAgentAdapter {
     try {
       const res = await this.sendPrompt({ text: promptText }, onEvent);
       this.contextUsage = undefined;
+      this.lastObservedUsedTokens = undefined;
       onEvent?.({
         type: "context_compacted",
         source: "acp_compact",
@@ -743,28 +807,35 @@ export class AcpAdapter implements BotAgentAdapter {
     method: string,
     params: Record<string, unknown>,
     timeoutMs: number,
-    opts?: { slidingIdle?: boolean; maxTotalMs?: number },
+    opts?: {
+      slidingIdle?: boolean;
+      maxTotalMs?: number;
+      resolveIdleTimeoutMs?: () => number;
+    },
   ): Promise<unknown> {
     const id = this.nextRpcId++;
     return new Promise((resolve, reject) => {
       const startedAt = Date.now();
       const maxTotalMs = opts?.maxTotalMs ?? timeoutMs;
       const deadlineMs = startedAt + maxTotalMs;
+      const currentIdleMs = () =>
+        Math.max(1, opts?.resolveIdleTimeoutMs ? opts.resolveIdleTimeoutMs() : timeoutMs);
 
       const makeTimer = (delayMs: number) =>
         setTimeout(() => {
           if (!this.pending.has(id)) return;
           this.pending.delete(id);
           const elapsed = Date.now() - startedAt;
-          const hitCap = Boolean(opts?.slidingIdle && Date.now() >= deadlineMs && elapsed > timeoutMs);
-          reject(new AcpRpcTimeoutError(method, hitCap ? maxTotalMs : timeoutMs));
+          const activeIdle = currentIdleMs();
+          const hitCap = Boolean(opts?.slidingIdle && Date.now() >= deadlineMs && elapsed > activeIdle);
+          reject(new AcpRpcTimeoutError(method, hitCap ? maxTotalMs : activeIdle));
         }, Math.max(0, delayMs));
 
       const entry: PendingRpc = {
         method,
         resolve,
         reject,
-        timer: makeTimer(opts?.slidingIdle ? Math.min(timeoutMs, maxTotalMs) : timeoutMs),
+        timer: makeTimer(opts?.slidingIdle ? Math.min(currentIdleMs(), maxTotalMs) : timeoutMs),
       };
 
       if (opts?.slidingIdle) {
@@ -778,7 +849,7 @@ export class AcpAdapter implements BotAgentAdapter {
             return;
           }
           clearTimeout(entry.timer);
-          entry.timer = makeTimer(Math.min(timeoutMs, remainingTotal));
+          entry.timer = makeTimer(Math.min(currentIdleMs(), remainingTotal));
         };
       }
 
@@ -902,17 +973,40 @@ export class AcpAdapter implements BotAgentAdapter {
             : undefined;
       if (rawUsed !== undefined && Number.isFinite(rawUsed) && rawUsed >= 0) {
         const usedTokens = Math.round(rawUsed);
+        const prevUsed = this.lastObservedUsedTokens ?? this.contextUsage?.usedTokens;
+        if (
+          prevUsed !== undefined &&
+          prevUsed >= COMPACTION_CLIFF_MIN_PREV_TOKENS &&
+          usedTokens < prevUsed * COMPACTION_CLIFF_DROP_RATIO
+        ) {
+          this.lastContentActivityAt = Date.now();
+          acpLogger.info("检测到 ACP 上下文 usedTokens 显著骤降，触发底层自动压缩边界事件", {
+            framework: this.framework,
+            botId: this.ctx?.botId,
+            prevUsedTokens: prevUsed,
+            nextUsedTokens: usedTokens,
+          });
+          this.activePromptListener?.({
+            type: "context_compacted",
+            source: "acp_usage_cliff",
+            summary: `上下文使用量从 ${prevUsed} 骤降至 ${usedTokens} tokens（底层自动压缩）`,
+          });
+        }
+
         const windowTokens = this.knownContextWindowTokens;
         const percentage =
           windowTokens && windowTokens > 0
             ? Math.min(100, Math.max(0, Math.round((usedTokens / windowTokens) * 100)))
             : undefined;
+        this.lastObservedUsedTokens = usedTokens;
         this.contextUsage = {
           usedTokens,
           ...(windowTokens ? { windowTokens } : {}),
           ...(percentage !== undefined ? { percentage } : {}),
           updatedAt: new Date().toISOString(),
         };
+        // Re-evaluate idle timeout window immediately if usage crossed into high-context watermark mid-turn
+        this.touchPendingPrompts();
         this.activePromptListener?.({
           type: "context_usage",
           usedTokens,
@@ -924,6 +1018,8 @@ export class AcpAdapter implements BotAgentAdapter {
 
     if (kind.toLowerCase().includes("compact")) {
       this.contextUsage = undefined;
+      this.lastObservedUsedTokens = undefined;
+      this.lastContentActivityAt = Date.now();
       const summary =
         typeof update.summary === "string"
           ? update.summary
@@ -946,6 +1042,7 @@ export class AcpAdapter implements BotAgentAdapter {
           ? update.text
           : "";
       if (chunk) {
+        this.lastContentActivityAt = Date.now();
         this.activePromptListener?.({ type: "reasoning_delta", text: chunk });
       }
       return;
@@ -959,6 +1056,7 @@ export class AcpAdapter implements BotAgentAdapter {
           ? update.text
           : "";
       if (chunk) {
+        this.lastContentActivityAt = Date.now();
         this.activePromptBuffer += chunk;
         this.activePromptListener?.({ type: "delta", text: chunk });
       }
@@ -966,6 +1064,7 @@ export class AcpAdapter implements BotAgentAdapter {
     }
 
     if (kind === "tool_call") {
+      this.lastContentActivityAt = Date.now();
       const toolId = String(update.toolCallId ?? "");
       const name = String(update.title ?? update.name ?? "tool");
       this.activePromptListener?.({ type: "tool_start", toolId, name });
@@ -975,6 +1074,7 @@ export class AcpAdapter implements BotAgentAdapter {
     if (kind === "tool_call_update") {
       const status = String(update.status ?? "");
       if (status === "completed" || status === "failed") {
+        this.lastContentActivityAt = Date.now();
         this.activePromptListener?.({
           type: "tool_end",
           toolId: String(update.toolCallId ?? ""),
@@ -1081,6 +1181,7 @@ export class AcpAdapter implements BotAgentAdapter {
         this.proc = null;
         this.loadedSessions.clear();
         this.contextUsage = undefined;
+        this.lastObservedUsedTokens = undefined;
         this.compactionUsageIsStale = false;
         if (this.status === "running" || this.status === "starting") {
           this.status = "stopped";

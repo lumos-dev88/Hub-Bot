@@ -8,9 +8,12 @@ import { requestHubRestart, type HubRestartRequest, type HubRestartResponse } fr
 import { getBotManager, type BotRuntimeManager } from "../bots/manager.js";
 import { buildCollabChannelInstructions } from "../bots/prompt-builders.js";
 import { callToolForBot, listToolsForBot } from "./tool-groups.js";
+import { MAX_MCP_TOOL_NAME_LENGTH, normalizeMcpToolName } from "./gateway.js";
 
 const MCP_PROTOCOL_VERSION = "2025-03-26";
 const mcpLogger = createLogger({ module: "mcp" });
+const VALID_EXPOSED_MCP_TOOL_RE = /^[A-Za-z0-9_-]{1,64}$/;
+const botEndpointToolAliases = new Map<string, Map<string, string>>();
 
 function jsonRpcOk(id: unknown, result: unknown): Response {
   return Response.json({ jsonrpc: "2.0", id, result });
@@ -102,18 +105,30 @@ export async function handleBotMcpRequest(
       const builtinTools = listToolsForBot(toolCtx);
       const bot = manager.store.getBot(botId);
       const externalTools = bot ? await manager.mcpGateway.listExternalToolsForBot(bot) : [];
-      const seen = new Set(builtinTools.map((t) => t.name));
-      const merged = [...builtinTools];
-      for (const tool of externalTools) {
-        if (seen.has(tool.name)) continue;
-        seen.add(tool.name);
-        merged.push(tool);
+      const aliasMap = new Map<string, string>();
+      const seen = new Set<string>();
+      const merged = [];
+      for (const rawTool of [...builtinTools, ...externalTools]) {
+        let exposedName = rawTool.name;
+        if (!VALID_EXPOSED_MCP_TOOL_RE.test(exposedName) || exposedName.length > MAX_MCP_TOOL_NAME_LENGTH) {
+          exposedName = normalizeMcpToolName(rawTool.name, `${botId}:${rawTool.name}`, MAX_MCP_TOOL_NAME_LENGTH);
+          aliasMap.set(exposedName, rawTool.name);
+        }
+        if (seen.has(exposedName)) continue;
+        seen.add(exposedName);
+        merged.push(exposedName === rawTool.name ? rawTool : { ...rawTool, name: exposedName });
+      }
+      if (aliasMap.size > 0) {
+        botEndpointToolAliases.set(botId, aliasMap);
+      } else {
+        botEndpointToolAliases.delete(botId);
       }
       return jsonRpcOk(msg.id, { tools: merged });
     }
 
     case "tools/call": {
-      const name = typeof msg.params?.name === "string" ? msg.params.name : "";
+      const rawName = typeof msg.params?.name === "string" ? msg.params.name : "";
+      const name = botEndpointToolAliases.get(botId)?.get(rawName) ?? rawName;
       const args = (msg.params?.arguments ?? {}) as Record<string, unknown>;
       if (name.startsWith("mcp__")) {
         const bot = manager.store.getBot(botId);

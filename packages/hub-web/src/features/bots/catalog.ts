@@ -652,6 +652,40 @@ export function defaultFrameworkConfig(framework: AgentFrameworkId): BotFramewor
   }
 }
 
+/**
+ * Counts how many non-default / populated advanced Step-2 settings are configured
+ * for a Bot so the collapsed "高级设置" disclosure can surface an accurate badge.
+ */
+export function countBotAdvancedCustomizations(params: {
+  framework: AgentFrameworkId;
+  frameworkConfig: BotFrameworkConfig;
+  mcpServerIds: readonly string[];
+  isEdge?: boolean;
+}): number {
+  let count = 0;
+  if (params.framework !== "custom" && Boolean(params.frameworkConfig.model?.trim())) {
+    count += 1;
+  }
+  if (
+    !params.isEdge &&
+    (params.framework === "antigravity" || params.framework === "claude-code") &&
+    Boolean(params.frameworkConfig.skipPermissions)
+  ) {
+    count += 1;
+  }
+  if (
+    !params.isEdge &&
+    params.framework === "codex" &&
+    params.frameworkConfig.approvalMode === "auto"
+  ) {
+    count += 1;
+  }
+  if (params.mcpServerIds.length > 0) {
+    count += 1;
+  }
+  return count;
+}
+
 export function getModelOptionsForBot(
   framework: AgentFrameworkId,
   availableModels?: BotModelOption[],

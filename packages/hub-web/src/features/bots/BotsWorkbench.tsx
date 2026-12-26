@@ -8,7 +8,9 @@ import { useNodesStore } from "@/features/nodes/useNodesStore";
 import { BotContextDrawer } from "@/features/native-chat/BotContextDrawer";
 import { HubStatusBar } from "@/features/native-chat/HubStatusBar";
 import { NativeChatView } from "@/features/native-chat/NativeChatView";
+import { WsReconnectBanner } from "@/features/native-chat/WsReconnectBanner";
 import { globalTtsPlayer } from "@/features/native-chat/useTtsPlayer";
+import { hubWs } from "@/lib/hub-ws";
 import { apiUpdateBot } from "./api";
 import {
   BotContextMenu,
@@ -153,6 +155,7 @@ export function BotsWorkbench({
   const activeView = useDesktopStore((s) => s.activeView);
   const setActiveView = useDesktopStore((s) => s.setActiveView);
   const desktopCounts = useDesktopStore((s) => s.counts);
+  const eventsConnectionState = useDesktopStore((s) => s.eventsConnectionState);
   const selectedTableRows = useDesktopStore((s) => s.selectedTableRows);
 
   // Global ⌘K / Ctrl+K shortcut for Command Palette (ignores IME composition)
@@ -417,6 +420,12 @@ export function BotsWorkbench({
       />
 
       <main className="flex min-w-0 flex-1 flex-col bg-[#FFFFFF]">
+        <WsReconnectBanner
+          connectionState={eventsConnectionState}
+          onRetry={() => {
+            hubWs.reconnectNow();
+          }}
+        />
         {activeView === "actions" ? (
           <Suspense fallback={<ViewLoadingFallback />}>
             <ActionsView

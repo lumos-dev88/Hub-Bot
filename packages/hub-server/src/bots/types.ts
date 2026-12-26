@@ -27,6 +27,7 @@ export interface BotEdgeHostRuntimeView {
   nodeName: string;
   remoteBotId: string;
   online: boolean;
+  reconnecting?: boolean;
   os?: string;
   arch?: string;
   gitEngine?: GitEngineInfo;
@@ -731,8 +732,15 @@ export type NormalizedAgentEvent =
   | { type: "approval_request"; requestId: string; toolName: string; summary: string }
   | {
       type: "context_compacted";
-      source: "claude_boundary" | "codex_compaction" | "acp_compact";
+      source: "claude_boundary" | "codex_compaction" | "acp_compact" | "acp_usage_cliff";
       summary?: string;
+    }
+  | {
+      type: "status_hint";
+      phase: "compacting_suspected";
+      message: string;
+      usedTokens?: number;
+      windowTokens?: number;
     }
   | { type: "context_usage"; usedTokens: number; windowTokens?: number }
   | { type: "done"; finalText: string; sessionId?: string }

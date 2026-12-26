@@ -659,6 +659,40 @@ class HubMultiplexWsClient {
     };
   }
 
+  getState(): HubWsConnectionState {
+    return this.state;
+  }
+
+  /**
+   * Immediately cancels any pending exponential backoff timer and opens a fresh
+   * WebSocket connection when at least one subscriber is active.
+   */
+  reconnectNow(): boolean {
+    if (!this.hasActiveSubscriber() || isAuthRequired()) {
+      return false;
+    }
+    if (this.socket && this.socket.readyState === WebSocket.OPEN) {
+      return true;
+    }
+    if (this.reconnectTimer !== null) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    if (this.pingTimer !== null) {
+      clearInterval(this.pingTimer);
+      this.pingTimer = null;
+    }
+    if (this.socket) {
+      const stale = this.socket;
+      this.socket = null;
+      stale.close();
+    }
+    this.haltedOnAuth = false;
+    this.reconnectAttempt = Math.max(1, this.reconnectAttempt);
+    this.openSocket();
+    return true;
+  }
+
   resetForTests(): void {
     this.workspaceSub = null;
     this.botSub = null;
