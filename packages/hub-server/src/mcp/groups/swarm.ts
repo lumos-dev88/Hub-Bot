@@ -14,6 +14,7 @@ import {
   requiredTrimmedString,
   z,
 } from "../../core/schema.js";
+import { resolveDepartmentLeaderId } from "../../bots/org-hierarchy.js";
 import type { BotRoleTier } from "../../bots/types.js";
 import { cleanDirList, type BotMcpToolDefinition, type BotToolGroup } from "../types.js";
 
@@ -180,7 +181,11 @@ const PUBLISH_ANNOUNCEMENT_ZOD = defineZodMcpTool({
     pinnedForNewBots: z.boolean().optional().describe("可选：是否为新人常驻必读信（默认 false；每项目活跃上限 5 条）"),
     blackboardRefs: z.array(z.string()).optional().describe("可选：关联的项目共享黑板 key 列表"),
     expiresAt: z.string().nullable().optional().describe("可选：过期时间（ISO 8601 字符串，传 null 清除过期时间）"),
-    autoWake: z.boolean().optional().describe("可选：是否立即异步唤醒同项目其他已启用 Bot（默认 false 静默入箱，仅紧急变更传 true）"),
+    scope: z
+      .enum(["global", "dept"] as const)
+      .optional()
+      .describe("可选：公告作用范围（global=项目全局公告，默认；dept=仅本 L1 汇报树部门公告，拥有独立 5 条置顶/20 条活跃配额且仅注入本部门成员）"),
+    autoWake: z.boolean().optional().describe("可选：是否立即异步唤醒目标范围内其他已启用 Bot（默认 false 静默入箱，仅紧急变更传 true；dept 仅唤醒本部门成员）"),
     delete: z.boolean().optional().describe("可选：为 true 时按 key 下架该公告"),
   }),
 });
@@ -328,10 +333,23 @@ export const HUB_SWARM_MAILBOX_GROUP: BotToolGroup = {
             messages.filter((m) => m.status === "unread").map((m) => m.id),
           );
         }
+        const botDeptLeaderId = selfBot
+          ? resolveDepartmentLeaderId(ctx.manager.store, selfBot.workspaceId, ctx.botId)
+          : undefined;
         const unreadAnnouncements = selfBot
           ? markAsRead
-            ? ctx.manager.announcements.consumeUnreadForBot(selfBot.workspaceId, ctx.botId, selfBot.createdAt)
-            : ctx.manager.announcements.peekUnreadForBot(selfBot.workspaceId, ctx.botId, selfBot.createdAt)
+            ? ctx.manager.announcements.consumeUnreadForBot(
+                selfBot.workspaceId,
+                ctx.botId,
+                selfBot.createdAt,
+                botDeptLeaderId,
+              )
+            : ctx.manager.announcements.peekUnreadForBot(
+                selfBot.workspaceId,
+                ctx.botId,
+                selfBot.createdAt,
+                botDeptLeaderId,
+              )
           : [];
         return {
           content: [
@@ -386,6 +404,7 @@ export const HUB_SWARM_MAILBOX_GROUP: BotToolGroup = {
             resultSummary: parsed.data.resultSummary,
           },
           callerWorkspaceId,
+          ctx.botId,
         );
         return { content: [{ type: "text", text: JSON.stringify({ task }, null, 2) }] };
       } catch (err) {
@@ -563,6 +582,7 @@ export const HUB_SWARM_MAILBOX_GROUP: BotToolGroup = {
           pinnedForNewBots: parsed.data.pinnedForNewBots,
           blackboardRefs: parsed.data.blackboardRefs,
           expiresAt: parsed.data.expiresAt,
+          scope: parsed.data.scope,
           autoWake: parsed.data.autoWake ?? false,
           callerBotId: ctx.botId,
           callerName: selfBot.name,
@@ -571,6 +591,12 @@ export const HUB_SWARM_MAILBOX_GROUP: BotToolGroup = {
           content: [{ type: "text", text: JSON.stringify(result, null, 2) }],
         };
       } catch (err) {
+        if (err instanceof AppError) {
+          return {
+            isError: true,
+            content: [{ type: "text", text: `发布项目公告失败: [${err.status} ${err.code}] ${err.message}` }],
+          };
+        }
         return {
           isError: true,
           content: [{ type: "text", text: `发布项目公告失败: ${err instanceof Error ? err.message : String(err)}` }],

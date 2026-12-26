@@ -533,7 +533,15 @@ export interface BotBlackboardEntry {
   authorBotName: string;
   scopedDirs?: string[];
   updatedAt: string;
+  /** Optional owning L1 department leader Bot ID; omitted/undefined means public entry. */
+  ownerLeaderBotId?: string;
+  /** Optional owning L1 department leader display name (refreshed dynamically on read). */
+  ownerLeaderName?: string;
+  /** True when L0 explicitly cleared ownership back to public, preventing author-based lazy backfill. */
+  ownerCleared?: boolean;
 }
+
+export type WorkspaceAnnouncementScope = "global" | "dept";
 
 export interface WorkspaceAnnouncementRecord {
   key: string;
@@ -549,6 +557,12 @@ export interface WorkspaceAnnouncementRecord {
   updatedAt: string;
   expiresAt?: string;
   readBy: Record<string, number>;
+  /** Announcement visibility scope: "global" (default / legacy) or "dept" (L1 department scoped). */
+  scope?: WorkspaceAnnouncementScope;
+  /** Required when scope === "dept": owning L1 leader Bot ID. */
+  ownerLeaderBotId?: string;
+  /** Optional owning L1 leader display name. */
+  ownerLeaderName?: string;
 }
 
 export interface BotCollabSummary {

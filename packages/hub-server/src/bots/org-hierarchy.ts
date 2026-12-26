@@ -61,3 +61,24 @@ export function listDepartmentMembers(
       (b.id === cleanLeaderId || resolveDepartmentLeaderId(store, workspaceId, b.id) === cleanLeaderId),
   );
 }
+
+/**
+ * Checks whether `targetBotId` is within `leaderBotId`'s governable scope:
+ *   - `leaderBotId` itself
+ *   - Any L2/L3 subordinate under `leaderBotId`'s reporting tree
+ *   - Any unassigned Bot whose reporting chain does NOT reach any L1 leader (`resolveDepartmentLeaderId === undefined`)
+ * Returns `false` ONLY when `targetBotId` belongs to another L1 department (or invalid empty IDs).
+ */
+export function isBotInLeaderScopeOrUnassigned(
+  store: BotHierarchyLookup,
+  workspaceId: string,
+  leaderBotId: string,
+  targetBotId: string,
+): boolean {
+  const cleanLeaderId = leaderBotId?.trim();
+  const cleanTargetId = targetBotId?.trim();
+  if (!cleanLeaderId || !cleanTargetId) return false;
+  if (cleanTargetId === cleanLeaderId) return true;
+  const targetDeptLeaderId = resolveDepartmentLeaderId(store, workspaceId, cleanTargetId);
+  return targetDeptLeaderId === undefined || targetDeptLeaderId === cleanLeaderId;
+}

@@ -17,7 +17,10 @@ import type {
   UpsertTableRowInput,
 } from "./project-tables.js";
 import { buildWorkspaceAnnouncementsBlock } from "./prompt-builders.js";
-import { resolveDepartmentLeaderId as resolveDepartmentLeaderIdFromStore } from "./org-hierarchy.js";
+import {
+  listDepartmentMembers,
+  resolveDepartmentLeaderId as resolveDepartmentLeaderIdFromStore,
+} from "./org-hierarchy.js";
 import type { BotStore } from "./store.js";
 import type {
   ActionItemRecord,
@@ -34,6 +37,7 @@ import type {
   SwarmTaskStatus,
   SwarmTaskWorktreeRecord,
   WorkspaceAnnouncementRecord,
+  WorkspaceAnnouncementScope,
 } from "./types.js";
 
 export interface PublishWorkspaceAnnouncementInput {
@@ -44,6 +48,8 @@ export interface PublishWorkspaceAnnouncementInput {
   pinnedForNewBots?: boolean;
   blackboardRefs?: string[];
   expiresAt?: string | null;
+  scope?: WorkspaceAnnouncementScope;
+  ownerLeaderBotId?: string;
   autoWake?: boolean;
   callerBotId?: string;
   callerName?: string;
@@ -858,8 +864,9 @@ export class WorkspaceOpsCoordinator {
     }
 
     const callerBotId = input.callerBotId?.trim() || "human";
+    const isL0 = callerBotId === "human" || callerBotId === "system";
     let callerName = input.callerName?.trim() || "Human";
-    if (callerBotId !== "human" && callerBotId !== "system") {
+    if (!isL0) {
       const caller = this.host.store.getBot(callerBotId);
       if (!caller) {
         throw AppError.notFound("BOT_NOT_FOUND", `发起方 Bot 不存在: ${callerBotId}`);
@@ -873,6 +880,58 @@ export class WorkspaceOpsCoordinator {
       callerName = caller.name;
     }
 
+    const existing = this.host.announcements.getAnnouncement(input.workspaceId, input.key);
+    if (!isL0 && existing) {
+      const existingScope = existing.scope ?? "global";
+      if (existingScope === "dept" && existing.ownerLeaderBotId !== callerBotId) {
+        throw AppError.forbidden("无权修改其他部门的专属公告");
+      }
+      if (existingScope === "global" && existing.createdByBotId !== callerBotId) {
+        throw AppError.forbidden("无权覆盖管理员（L0）或其他 L1 发布的全局公告");
+      }
+    }
+
+    const effectiveScope: WorkspaceAnnouncementScope =
+      input.scope ?? existing?.scope ?? "global";
+    if (effectiveScope !== "global" && effectiveScope !== "dept") {
+      throw AppError.badRequest("公告范围 scope 仅支持 global 或 dept", "VALIDATION_ERROR", {
+        field: "scope",
+      });
+    }
+
+    let ownerLeaderBotId: string | undefined;
+    let ownerLeaderName: string | undefined;
+    if (effectiveScope === "dept") {
+      if (!isL0) {
+        const requestedOwner = input.ownerLeaderBotId?.trim();
+        if (requestedOwner && requestedOwner !== callerBotId) {
+          throw AppError.forbidden("L1 领导人仅可发布本部门公告，不能代其他部门发布");
+        }
+        ownerLeaderBotId = callerBotId;
+        ownerLeaderName = callerName;
+      } else {
+        const targetLeaderId =
+          input.ownerLeaderBotId?.trim() || existing?.ownerLeaderBotId?.trim() || "";
+        if (!targetLeaderId) {
+          throw AppError.badRequest(
+            "发布部门公告必须指定归属 L1 领导人 ownerLeaderBotId",
+            "VALIDATION_ERROR",
+            { field: "ownerLeaderBotId" },
+          );
+        }
+        const ownerBot = this.host.store.getBot(targetLeaderId);
+        if (!ownerBot || ownerBot.workspaceId !== input.workspaceId || ownerBot.tier !== "leader") {
+          throw AppError.badRequest(
+            `指定的部门公告归属 L1 领导人不存在或非当前项目 leader: ${targetLeaderId}`,
+            "VALIDATION_ERROR",
+            { field: "ownerLeaderBotId" },
+          );
+        }
+        ownerLeaderBotId = ownerBot.id;
+        ownerLeaderName = ownerBot.name;
+      }
+    }
+
     const announcement = this.host.announcements.upsertAnnouncement(
       input.workspaceId,
       {
@@ -882,15 +941,26 @@ export class WorkspaceOpsCoordinator {
         pinnedForNewBots: input.pinnedForNewBots,
         blackboardRefs: input.blackboardRefs,
         expiresAt: input.expiresAt,
+        scope: effectiveScope,
+        ownerLeaderBotId,
+        ownerLeaderName,
       },
       { botId: callerBotId, name: callerName },
     );
 
     let wakeScheduledCount = 0;
     if (input.autoWake === true && !this.host.isShuttingDown()) {
-      const targets = this.host.store
-        .listBots(announcement.workspaceId)
-        .filter((b) => b.enabled && b.id !== callerBotId);
+      const allBots = this.host.store.listBots(announcement.workspaceId);
+      const pool =
+        announcement.scope === "dept" && announcement.ownerLeaderBotId
+          ? listDepartmentMembers(
+              this.host.store,
+              announcement.workspaceId,
+              announcement.ownerLeaderBotId,
+              allBots,
+            )
+          : allBots;
+      const targets = pool.filter((b) => b.enabled && b.id !== callerBotId);
       for (const target of targets) {
         this.scheduleAnnouncementWakeup(announcement.workspaceId, target.id, announcement.title);
         wakeScheduledCount++;
@@ -910,7 +980,8 @@ export class WorkspaceOpsCoordinator {
     }
 
     const callerBotId = input.callerBotId?.trim() || "human";
-    if (callerBotId !== "human" && callerBotId !== "system") {
+    const isL0 = callerBotId === "human" || callerBotId === "system";
+    if (!isL0) {
       const caller = this.host.store.getBot(callerBotId);
       if (!caller) {
         throw AppError.notFound("BOT_NOT_FOUND", `发起方 Bot 不存在: ${callerBotId}`);
@@ -920,6 +991,16 @@ export class WorkspaceOpsCoordinator {
       }
       if (caller.workspaceId !== input.workspaceId) {
         throw AppError.forbidden("禁止跨项目下架全局公告");
+      }
+      const existing = this.host.announcements.getAnnouncement(input.workspaceId, input.key);
+      if (existing) {
+        const existingScope = existing.scope ?? "global";
+        if (existingScope === "dept" && existing.ownerLeaderBotId !== callerBotId) {
+          throw AppError.forbidden("无权删除其他部门的专属公告");
+        }
+        if (existingScope === "global" && existing.createdByBotId !== callerBotId) {
+          throw AppError.forbidden("无权删除管理员（L0）或其他 L1 发布的全局公告");
+        }
       }
     }
 
@@ -940,10 +1021,12 @@ export class WorkspaceOpsCoordinator {
         const latestBot = this.host.store.getBot(botId);
         if (!latestBot || !latestBot.enabled || latestBot.workspaceId !== workspaceId) return;
 
+        const botDeptLeaderId = this.resolveDepartmentLeaderId(workspaceId, botId);
         const unread = this.host.announcements.peekUnreadForBot(
           workspaceId,
           botId,
           latestBot.createdAt,
+          botDeptLeaderId,
         );
         if (unread.length === 0) return;
 

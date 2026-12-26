@@ -49,6 +49,8 @@ const UpsertAnnouncementBodySchema = z.object({
     .array(z.string({ error: "字段 blackboardRefs 必须是字符串数组" }))
     .optional(),
   expiresAt: z.string({ error: "字段 expiresAt 必须是字符串" }).nullable().optional(),
+  scope: z.enum(["global", "dept"], { error: "字段 scope 仅支持 global 或 dept" }).optional(),
+  ownerLeaderBotId: nullishToUndefined(z.string({ error: "字段 ownerLeaderBotId 必须是字符串" })),
   autoWake: z.boolean({ error: "字段 autoWake 必须是布尔值" }).optional(),
 });
 
@@ -216,7 +218,22 @@ export async function handleWorkspaceRoutes(
     if (req.method === "GET" && segments.length === 3 && segments[2] === "announcements") {
       const url = new URL(req.url);
       const includeExpired = url.searchParams.get("includeExpired") === "true";
-      const announcements = manager.announcements.listAnnouncements(workspaceId, { includeExpired });
+      const rawScope = url.searchParams.get("scope")?.trim();
+      let scope: "global" | "dept" | undefined;
+      if (rawScope) {
+        if (rawScope !== "global" && rawScope !== "dept") {
+          throw AppError.badRequest("查询参数 scope 仅支持 global 或 dept", "VALIDATION_ERROR", {
+            field: "scope",
+          });
+        }
+        scope = rawScope;
+      }
+      const ownerLeaderBotId = url.searchParams.get("ownerLeaderBotId")?.trim() || undefined;
+      const announcements = manager.announcements.listAnnouncements(workspaceId, {
+        includeExpired,
+        ...(scope ? { scope } : {}),
+        ...(ownerLeaderBotId ? { ownerLeaderBotId } : {}),
+      });
       return apiOk(requestId, { workspaceId, announcements });
     }
 
@@ -235,6 +252,8 @@ export async function handleWorkspaceRoutes(
         pinnedForNewBots: body.pinnedForNewBots,
         blackboardRefs: body.blackboardRefs,
         expiresAt: body.expiresAt,
+        scope: body.scope,
+        ownerLeaderBotId: body.ownerLeaderBotId,
         autoWake: body.autoWake ?? false,
         callerBotId: "human",
         callerName: "Human",

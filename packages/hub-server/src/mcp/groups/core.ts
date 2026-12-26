@@ -346,6 +346,8 @@ export const HUB_COLLAB_GROUP: BotToolGroup = {
         title: e.title,
         authorBotId: e.authorBotId,
         authorBotName: e.authorBotName,
+        ...(e.ownerLeaderBotId ? { ownerLeaderBotId: e.ownerLeaderBotId } : {}),
+        ...(e.ownerLeaderName ? { ownerLeaderName: e.ownerLeaderName } : {}),
         scopedDirs: e.scopedDirs ?? [],
         updatedAt: e.updatedAt,
         preview: e.content.slice(0, 160),
@@ -364,17 +366,23 @@ export const HUB_COLLAB_GROUP: BotToolGroup = {
       if (!parsed.ok) return parsed.error;
       const author = ctx.manager.store.getBot(ctx.botId);
       try {
-        const entry = ctx.manager.store.upsertBlackboardEntry({
+        const entry = ctx.manager.upsertBlackboardEntryForCaller({
           workspaceId: author?.workspaceId,
           key: parsed.data.key,
           title: parsed.data.title?.trim() || undefined,
           content: parsed.data.content,
-          authorBotId: ctx.botId,
-          authorBotName: author?.name || ctx.botId,
+          callerBotId: ctx.botId,
+          callerBotName: author?.name || ctx.botId,
           scopedDirs: cleanDirList(parsed.data.scopedDirs),
         });
         return { content: [{ type: "text", text: JSON.stringify({ saved: true, entry }, null, 2) }] };
       } catch (err) {
+        if (err instanceof AppError) {
+          return {
+            isError: true,
+            content: [{ type: "text", text: `写入共享黑板失败: [${err.status} ${err.code}] ${err.message}` }],
+          };
+        }
         return {
           isError: true,
           content: [{ type: "text", text: `写入共享黑板失败: ${err instanceof Error ? err.message : String(err)}` }],

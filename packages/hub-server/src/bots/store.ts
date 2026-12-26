@@ -32,6 +32,7 @@ import { resolveBotsRootDir, resolveHubDir } from "../core/env.js";
 import { AppError } from "../core/http.js";
 import { StatValidatedJsonlCache } from "../core/jsonl-cache.js";
 import { createLogger } from "../core/logger.js";
+import { resolveDepartmentLeaderId } from "./org-hierarchy.js";
 import {
   DEFAULT_WORKSPACE_ID,
   type BotBlackboardEntry,
@@ -1135,7 +1136,7 @@ export class BotStore {
     return path.join(this.hubDir, "state", "blackboard", "entries.json");
   }
 
-  listBlackboardEntries(workspaceId?: string): BotBlackboardEntry[] {
+  private readRawBlackboardEntries(): BotBlackboardEntry[] {
     const raw = readJsonSafeWithQuarantine<unknown>(this.blackboardFile(), [], {
       validate: Array.isArray,
       logger: storeLogger,
@@ -1143,15 +1144,69 @@ export class BotStore {
     if (!Array.isArray(raw)) return [];
     const fallbackWsId = this.defaultWorkspaceId();
     const botWsMap = new Map(this.listBots().map((b) => [b.id, b.workspaceId]));
-    const normalized = (raw as BotBlackboardEntry[]).map((e) => ({
+    return (raw as BotBlackboardEntry[]).map((e) => ({
       ...e,
       workspaceId:
         typeof e.workspaceId === "string" && e.workspaceId.trim()
           ? e.workspaceId.trim()
           : botWsMap.get(e.authorBotId) ?? fallbackWsId,
     }));
+  }
+
+  private enrichBlackboardEntry(
+    e: BotBlackboardEntry,
+    botById: ReadonlyMap<string, BotRecord>,
+  ): BotBlackboardEntry {
+    const wsId = e.workspaceId;
+    const explicitOwnerId = typeof e.ownerLeaderBotId === "string" ? e.ownerLeaderBotId.trim() : "";
+    if (explicitOwnerId) {
+      const ownerBot = botById.get(explicitOwnerId);
+      const ownerName =
+        ownerBot && ownerBot.workspaceId === wsId
+          ? ownerBot.name
+          : e.ownerLeaderName?.trim() || undefined;
+      const out: BotBlackboardEntry = {
+        ...e,
+        ownerLeaderBotId: explicitOwnerId,
+        ...(ownerName ? { ownerLeaderName: ownerName } : {}),
+      };
+      delete out.ownerCleared;
+      return out;
+    }
+
+    if (
+      !e.ownerCleared &&
+      e.authorBotId &&
+      e.authorBotId !== "human" &&
+      e.authorBotId !== "dashboard" &&
+      e.authorBotId !== "system"
+    ) {
+      const inferredLeaderId = resolveDepartmentLeaderId(this, wsId, e.authorBotId);
+      if (inferredLeaderId) {
+        const leaderBot = botById.get(inferredLeaderId);
+        return {
+          ...e,
+          ownerLeaderBotId: inferredLeaderId,
+          ...(leaderBot?.name ? { ownerLeaderName: leaderBot.name } : {}),
+        };
+      }
+    }
+
+    const out: BotBlackboardEntry = { ...e };
+    delete out.ownerLeaderBotId;
+    delete out.ownerLeaderName;
+    if (!e.ownerCleared) {
+      delete out.ownerCleared;
+    }
+    return out;
+  }
+
+  listBlackboardEntries(workspaceId?: string): BotBlackboardEntry[] {
+    const raw = this.readRawBlackboardEntries();
+    const botById = new Map(this.listBots().map((b) => [b.id, b]));
     const filterWs = workspaceId?.trim();
-    return filterWs ? normalized.filter((e) => e.workspaceId === filterWs) : normalized;
+    const scoped = filterWs ? raw.filter((e) => e.workspaceId === filterWs) : raw;
+    return scoped.map((e) => this.enrichBlackboardEntry(e, botById));
   }
 
   getBlackboardEntry(key: string, workspaceId?: string): BotBlackboardEntry | null {
@@ -1168,6 +1223,9 @@ export class BotStore {
     authorBotId: string;
     authorBotName: string;
     scopedDirs?: string[];
+    ownerLeaderBotId?: string | null;
+    ownerLeaderName?: string;
+    ownerCleared?: boolean;
   }): BotBlackboardEntry {
     const key = input.key.trim();
     if (!key || !/^[a-zA-Z0-9._:/-]{1,80}$/.test(key)) {
@@ -1185,7 +1243,21 @@ export class BotStore {
       input.workspaceId?.trim() ||
       this.getBot(input.authorBotId)?.workspaceId ||
       this.defaultWorkspaceId();
-    const all = this.listBlackboardEntries();
+    const all = this.readRawBlackboardEntries();
+
+    const clearOwner =
+      input.ownerCleared === true ||
+      input.ownerLeaderBotId === null ||
+      (typeof input.ownerLeaderBotId === "string" && input.ownerLeaderBotId.trim() === "");
+    const cleanOwnerId =
+      !clearOwner && typeof input.ownerLeaderBotId === "string"
+        ? input.ownerLeaderBotId.trim()
+        : "";
+    const resolvedOwnerName =
+      cleanOwnerId
+        ? input.ownerLeaderName?.trim() || this.getBot(cleanOwnerId)?.name || undefined
+        : undefined;
+
     const entry: BotBlackboardEntry = {
       workspaceId: wsId,
       key,
@@ -1195,17 +1267,21 @@ export class BotStore {
       authorBotName: input.authorBotName,
       ...(input.scopedDirs && input.scopedDirs.length > 0 ? { scopedDirs: input.scopedDirs } : {}),
       updatedAt: new Date().toISOString(),
+      ...(cleanOwnerId ? { ownerLeaderBotId: cleanOwnerId } : {}),
+      ...(resolvedOwnerName ? { ownerLeaderName: resolvedOwnerName } : {}),
+      ...(clearOwner ? { ownerCleared: true } : {}),
     };
     const idx = all.findIndex((e) => e.workspaceId === wsId && e.key === key);
     const next = idx === -1 ? [entry, ...all] : all.map((e, i) => (i === idx ? entry : e));
     writeJsonAtomic(this.blackboardFile(), next, 0o600);
-    return entry;
+    const botById = new Map(this.listBots().map((b) => [b.id, b]));
+    return this.enrichBlackboardEntry(entry, botById);
   }
 
   deleteBlackboardEntry(key: string, workspaceId?: string): boolean {
     const normalized = key.trim();
     const filterWs = workspaceId?.trim();
-    const all = this.listBlackboardEntries();
+    const all = this.readRawBlackboardEntries();
     const next = all.filter(
       (e) => !(e.key === normalized && (!filterWs || e.workspaceId === filterWs)),
     );

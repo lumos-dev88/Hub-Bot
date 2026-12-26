@@ -183,12 +183,16 @@ export function buildWorkspaceAnnouncementsBlock(
   ].join(" ");
 
   const itemBlocks = announcements.map((a) => {
+    const isDept = a.scope === "dept";
+    const deptLabel = a.ownerLeaderName?.trim() || a.ownerLeaderBotId?.trim();
     const attrs = [
       `key=${JSON.stringify(a.key)}`,
       `version=${JSON.stringify(String(a.version))}`,
       `pinned=${JSON.stringify(String(a.pinnedForNewBots))}`,
       `author=${JSON.stringify(a.createdByName)}`,
       `updated_at=${JSON.stringify(a.updatedAt)}`,
+      ...(isDept ? [`scope="dept"`] : []),
+      ...(isDept && deptLabel ? [`department=${JSON.stringify(deptLabel)}`] : []),
       ...(a.blackboardRefs && a.blackboardRefs.length > 0
         ? [`blackboard_refs=${JSON.stringify(a.blackboardRefs.join(","))}`]
         : []),

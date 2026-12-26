@@ -41,7 +41,10 @@ import {
   WorkspaceGroupChatStore,
   makeDepartmentChannelId,
 } from "./group-chat.js";
-import { resolveDepartmentLeaderId } from "./org-hierarchy.js";
+import {
+  isBotInLeaderScopeOrUnassigned,
+  resolveDepartmentLeaderId,
+} from "./org-hierarchy.js";
 import { GroupChatCoordinator } from "./group-chat-coordinator.js";
 import { MemoryHandoffCoordinator } from "./memory-handoff-coordinator.js";
 import {
@@ -211,6 +214,7 @@ import type {
   SwarmTaskWorktreeRecord,
   TableRowRef,
   TaskInterruptionReason,
+  BotBlackboardEntry,
   WorkspaceAnnouncementRecord,
   WorkspaceDraftInput,
   WorkspaceRecord,
@@ -3331,6 +3335,13 @@ export class BotRuntimeManager {
           field: "reportsTo",
         });
       }
+      if (
+        leaderBot &&
+        managerHit.id !== leaderBot.id &&
+        resolveDepartmentLeaderId(this.store, leaderBot.workspaceId, managerHit.id) !== leaderBot.id
+      ) {
+        throw AppError.forbidden("无权将新招募员工挂靠至其他 L1 部门汇报线下");
+      }
       resolvedReportsTo = managerHit.id;
     } else if (leaderBot) {
       resolvedReportsTo = leaderBot.id;
@@ -3434,6 +3445,9 @@ export class BotRuntimeManager {
         if (target.tier === "leader" && caller.id !== target.id) {
           throw AppError.forbidden("无权调整同级其他领导人（leader）的组织信息或启停状态");
         }
+        if (!isBotInLeaderScopeOrUnassigned(this.store, caller.workspaceId, caller.id, target.id)) {
+          throw AppError.forbidden("无权调整其他 L1 部门下属员工，请由管理员（L0）跨部门调岗");
+        }
       }
     } else {
       target = this.store.findBotByIdOrName(input.targetBotId);
@@ -3480,6 +3494,14 @@ export class BotRuntimeManager {
         throw AppError.badRequest(`当前项目内未找到指定的汇报上级: ${resolvedReportsTo}`, "VALIDATION_ERROR", {
           field: "reportsTo",
         });
+      }
+      if (
+        caller &&
+        caller.tier === "leader" &&
+        mgr.id !== caller.id &&
+        resolveDepartmentLeaderId(this.store, caller.workspaceId, mgr.id) !== caller.id
+      ) {
+        throw AppError.forbidden("无权将员工汇报线调整至其他 L1 部门下，请由管理员（L0）操作");
       }
       resolvedReportsTo = mgr.id;
     }
@@ -4555,6 +4577,15 @@ export class BotRuntimeManager {
         `负责人「${callerBot.name}」仅可向本组直属员工派单（目标「${assignee.name}」不在你的汇报线下，请发信联系对方负责人或上报领导人）`,
       );
     }
+    if (
+      callerBot &&
+      callerBot.tier === "leader" &&
+      !isBotInLeaderScopeOrUnassigned(this.store, callerBot.workspaceId, callerBot.id, assignee.id)
+    ) {
+      throw AppError.forbidden(
+        `目标「${assignee.name}」归属其他 L1 部门，请通过 send_message 或 # 项目大群 联系对方 L1 协作`,
+      );
+    }
 
     let validatedTableRef: TableRowRef | undefined;
     if (input.tableRef) {
@@ -4657,6 +4688,15 @@ export class BotRuntimeManager {
     if (callerBot && callerBot.tier === "lead" && assignee.id !== callerBot.id && assignee.reportsTo !== callerBot.id) {
       throw AppError.forbidden(
         `负责人「${callerBot.name}」仅可向本组直属员工派单（目标「${assignee.name}」不在你的汇报线下，请发信联系对方负责人或上报领导人）`,
+      );
+    }
+    if (
+      callerBot &&
+      callerBot.tier === "leader" &&
+      !isBotInLeaderScopeOrUnassigned(this.store, callerBot.workspaceId, callerBot.id, assignee.id)
+    ) {
+      throw AppError.forbidden(
+        `目标「${assignee.name}」归属其他 L1 部门，请通过 send_message 或 # 项目大群 联系对方 L1 协作`,
       );
     }
 
@@ -5071,7 +5111,49 @@ export class BotRuntimeManager {
       guidedDirs?: string[];
     },
     workspaceId?: string,
+    callerBotId?: string,
   ): SwarmTaskRecord {
+    const cleanCallerId = callerBotId?.trim();
+    if (cleanCallerId && cleanCallerId !== "human") {
+      const caller = this.store.getBot(cleanCallerId);
+      if (!caller) {
+        throw AppError.notFound("BOT_NOT_FOUND", `发起方 Bot 不存在: ${cleanCallerId}`);
+      }
+      const existingTask = this.store.getSwarmTask(taskId, workspaceId ?? caller.workspaceId);
+      if (existingTask) {
+        const isDirectParticipant =
+          existingTask.assigneeBotId === caller.id || existingTask.creatorBotId === caller.id;
+        let allowed = isDirectParticipant;
+        if (!allowed && caller.tier === "leader" && caller.workspaceId === existingTask.workspaceId) {
+          const assigneeInScope = isBotInLeaderScopeOrUnassigned(
+            this.store,
+            existingTask.workspaceId,
+            caller.id,
+            existingTask.assigneeBotId,
+          );
+          const creatorIsBot =
+            existingTask.creatorBotId !== "human" &&
+            existingTask.creatorBotId !== "system" &&
+            Boolean(this.store.getBot(existingTask.creatorBotId));
+          const creatorInScope =
+            creatorIsBot &&
+            isBotInLeaderScopeOrUnassigned(
+              this.store,
+              existingTask.workspaceId,
+              caller.id,
+              existingTask.creatorBotId,
+            );
+          allowed = assigneeInScope || creatorInScope;
+        } else if (!allowed && caller.tier === "lead" && caller.workspaceId === existingTask.workspaceId) {
+          const assigneeBot = this.store.getBot(existingTask.assigneeBotId);
+          allowed = Boolean(assigneeBot && assigneeBot.reportsTo === caller.id);
+        }
+        if (!allowed) {
+          throw AppError.forbidden("无权修改其他部门的任务状态");
+        }
+      }
+    }
+
     const updated = this.store.updateSwarmTask(taskId, patch, workspaceId);
 
     // P1 DAG auto-unlock: when a task becomes completed, scan blocked downstream tasks in the same workspace.
@@ -5822,10 +5904,16 @@ export class BotRuntimeManager {
         }
         const latestBot = this.store.getBot(botId) ?? bot;
         const workspace = this.store.getWorkspace(latestBot.workspaceId);
+        const botDeptLeaderId = resolveDepartmentLeaderId(
+          this.store,
+          latestBot.workspaceId,
+          botId,
+        );
         const unreadAnnouncements = this.announcements.peekUnreadForBot(
           latestBot.workspaceId,
           botId,
           latestBot.createdAt,
+          botDeptLeaderId,
         );
         if (this.store.listMessages(botId, 1).length === 0) {
           const workspaceBots = this.store.listBots(latestBot.workspaceId);
@@ -7144,6 +7232,138 @@ export class BotRuntimeManager {
   }
   deleteWorkspaceAnnouncement(...args: Parameters<WorkspaceOpsCoordinator["deleteWorkspaceAnnouncement"]>) {
     return this.workspaceOpsCoordinator.deleteWorkspaceAnnouncement(...args);
+  }
+
+  /**
+   * HUB-46 Pillar 2: Unified blackboard write entrypoint enforcing department anti-overwrite.
+   * - L0 (`human` / `dashboard` / `system`, or HTTP `isAdminOverride: true`): full access; supports
+   *   setting `ownerLeaderBotId` or clearing to public via `ownerLeaderBotId: null | ""` (`ownerCleared: true`).
+   * - Bot MCP callers: cross-department overwrite of an owned entry throws 403 FORBIDDEN;
+   *   same-department updates preserve original owner; public entries stay public; new entries bind caller's L1.
+   */
+  upsertBlackboardEntryForCaller(input: {
+    workspaceId?: string;
+    key: string;
+    title?: string;
+    content: string;
+    callerBotId: string;
+    callerBotName?: string;
+    scopedDirs?: string[];
+    ownerLeaderBotId?: string | null;
+    isAdminOverride?: boolean;
+  }): BotBlackboardEntry {
+    const callerId = input.callerBotId?.trim() || "dashboard";
+    const isL0 =
+      input.isAdminOverride === true ||
+      callerId === "human" ||
+      callerId === "dashboard" ||
+      callerId === "system";
+    const callerBot = !isL0 ? this.store.getBot(callerId) : this.store.getBot(callerId);
+    const wsId =
+      input.workspaceId?.trim() ||
+      callerBot?.workspaceId ||
+      this.store.defaultWorkspaceId();
+    const authorName = input.callerBotName?.trim() || callerBot?.name || (isL0 ? "控制台" : callerId);
+
+    const existing = this.store.getBlackboardEntry(input.key, wsId);
+
+    if (isL0) {
+      let ownerLeaderBotId: string | null | undefined;
+      let ownerLeaderName: string | undefined;
+      let ownerCleared: boolean | undefined;
+
+      if (input.ownerLeaderBotId === null || (typeof input.ownerLeaderBotId === "string" && input.ownerLeaderBotId.trim() === "")) {
+        ownerLeaderBotId = null;
+        ownerCleared = true;
+      } else if (typeof input.ownerLeaderBotId === "string" && input.ownerLeaderBotId.trim()) {
+        const cleanOwnerId = input.ownerLeaderBotId.trim();
+        const ownerBot = this.store.getBot(cleanOwnerId);
+        if (!ownerBot || ownerBot.workspaceId !== wsId || ownerBot.tier !== "leader") {
+          throw AppError.badRequest(
+            `指定的黑板归属部门领导人不存在或非当前项目 L1 领导人: ${cleanOwnerId}`,
+            "VALIDATION_ERROR",
+            { field: "ownerLeaderBotId" },
+          );
+        }
+        ownerLeaderBotId = ownerBot.id;
+        ownerLeaderName = ownerBot.name;
+        ownerCleared = false;
+      } else if (existing) {
+        if (existing.ownerLeaderBotId) {
+          ownerLeaderBotId = existing.ownerLeaderBotId;
+          ownerLeaderName = existing.ownerLeaderName;
+        } else if (existing.ownerCleared) {
+          ownerCleared = true;
+        }
+      }
+
+      return this.store.upsertBlackboardEntry({
+        workspaceId: wsId,
+        key: input.key,
+        title: input.title,
+        content: input.content,
+        authorBotId: callerId,
+        authorBotName: authorName,
+        scopedDirs: input.scopedDirs,
+        ownerLeaderBotId,
+        ownerLeaderName,
+        ownerCleared,
+      });
+    }
+
+    const callerDeptLeaderId = resolveDepartmentLeaderId(this.store, wsId, callerId);
+
+    if (existing) {
+      const effectiveOwnerId = existing.ownerLeaderBotId;
+      if (effectiveOwnerId) {
+        if (callerDeptLeaderId !== effectiveOwnerId) {
+          const ownerName =
+            existing.ownerLeaderName || this.store.getBot(effectiveOwnerId)?.name || effectiveOwnerId;
+          throw AppError.forbidden(
+            `该黑板条目归属「${ownerName}」部门，跨部门仅支持只读，禁止覆盖；请另起新 key 或联系对方部门修改`,
+          );
+        }
+        return this.store.upsertBlackboardEntry({
+          workspaceId: wsId,
+          key: input.key,
+          title: input.title,
+          content: input.content,
+          authorBotId: callerId,
+          authorBotName: authorName,
+          scopedDirs: input.scopedDirs,
+          ownerLeaderBotId: effectiveOwnerId,
+          ownerLeaderName: existing.ownerLeaderName || this.store.getBot(effectiveOwnerId)?.name,
+        });
+      }
+
+      // Existing public entry: allow update while preserving public status
+      return this.store.upsertBlackboardEntry({
+        workspaceId: wsId,
+        key: input.key,
+        title: input.title,
+        content: input.content,
+        authorBotId: callerId,
+        authorBotName: authorName,
+        scopedDirs: input.scopedDirs,
+        ownerCleared: existing.ownerCleared || Boolean(callerDeptLeaderId),
+      });
+    }
+
+    // Creating a new entry: bind caller's department L1 if present, else public
+    const ownerLeaderName = callerDeptLeaderId
+      ? this.store.getBot(callerDeptLeaderId)?.name
+      : undefined;
+    return this.store.upsertBlackboardEntry({
+      workspaceId: wsId,
+      key: input.key,
+      title: input.title,
+      content: input.content,
+      authorBotId: callerId,
+      authorBotName: authorName,
+      scopedDirs: input.scopedDirs,
+      ...(callerDeptLeaderId ? { ownerLeaderBotId: callerDeptLeaderId } : {}),
+      ...(ownerLeaderName ? { ownerLeaderName } : {}),
+    });
   }
   restoreOpenDiscussionTimers() {
     return this.groupChatCoordinator.restoreOpenDiscussionTimers();

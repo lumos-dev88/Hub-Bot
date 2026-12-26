@@ -18,7 +18,7 @@ import path from "node:path";
 import { readJsonSafeWithQuarantine, writeJsonAtomicSafe } from "../core/atomic-store.js";
 import { AppError } from "../core/http.js";
 import { createLogger } from "../core/logger.js";
-import type { WorkspaceAnnouncementRecord } from "./types.js";
+import type { WorkspaceAnnouncementRecord, WorkspaceAnnouncementScope } from "./types.js";
 
 export const VALID_WORKSPACE_ID_RE = /^[a-zA-Z0-9_-]{1,64}$/;
 export const VALID_ANNOUNCEMENT_KEY_RE = /^[a-zA-Z0-9._:/-]{1,64}$/;
@@ -45,7 +45,35 @@ function isExpiredAt(entry: WorkspaceAnnouncementRecord, nowMs: number): boolean
   return expMs <= nowMs;
 }
 
-function isVisibleToBot(entry: WorkspaceAnnouncementRecord, botCreatedAt?: string): boolean {
+function normalizeAnnouncementScope(entry: {
+  scope?: WorkspaceAnnouncementScope;
+  ownerLeaderBotId?: string;
+}): WorkspaceAnnouncementScope {
+  return entry.scope === "dept" && typeof entry.ownerLeaderBotId === "string" && entry.ownerLeaderBotId.trim()
+    ? "dept"
+    : "global";
+}
+
+function quotaBucketKey(entry: {
+  scope?: WorkspaceAnnouncementScope;
+  ownerLeaderBotId?: string;
+}): string {
+  const scope = normalizeAnnouncementScope(entry);
+  return scope === "dept" ? `dept:${entry.ownerLeaderBotId!.trim()}` : "global";
+}
+
+function isVisibleToBot(
+  entry: WorkspaceAnnouncementRecord,
+  botCreatedAt?: string,
+  botDeptLeaderId?: string,
+): boolean {
+  const scope = normalizeAnnouncementScope(entry);
+  if (scope === "dept") {
+    const cleanBotDept = botDeptLeaderId?.trim();
+    if (!cleanBotDept || cleanBotDept !== entry.ownerLeaderBotId?.trim()) {
+      return false;
+    }
+  }
   if (entry.pinnedForNewBots) return true;
   if (!botCreatedAt) return true;
   const botMs = Date.parse(botCreatedAt);
@@ -95,6 +123,9 @@ export interface UpsertAnnouncementInput {
   pinnedForNewBots?: boolean;
   blackboardRefs?: string[];
   expiresAt?: string | null;
+  scope?: WorkspaceAnnouncementScope;
+  ownerLeaderBotId?: string;
+  ownerLeaderName?: string;
 }
 
 export interface AnnouncementCaller {
@@ -106,7 +137,10 @@ export interface ListAnnouncementsOptions {
   includeExpired?: boolean;
   botId?: string;
   botCreatedAt?: string;
+  botDeptLeaderId?: string;
   unreadOnly?: boolean;
+  scope?: WorkspaceAnnouncementScope;
+  ownerLeaderBotId?: string;
 }
 
 export interface WorkspaceAnnouncementStoreOptions {
@@ -178,6 +212,16 @@ export class WorkspaceAnnouncementStore {
       if (typeof rec.key !== "string" || typeof rec.title !== "string" || typeof rec.body !== "string") {
         continue;
       }
+      const scope = normalizeAnnouncementScope({
+        scope: rec.scope,
+        ownerLeaderBotId: typeof rec.ownerLeaderBotId === "string" ? rec.ownerLeaderBotId : undefined,
+      });
+      const ownerLeaderBotId =
+        scope === "dept" && typeof rec.ownerLeaderBotId === "string" ? rec.ownerLeaderBotId.trim() : undefined;
+      const ownerLeaderName =
+        scope === "dept" && typeof rec.ownerLeaderName === "string" && rec.ownerLeaderName.trim()
+          ? rec.ownerLeaderName.trim()
+          : undefined;
       out.push({
         key: rec.key,
         workspaceId: typeof rec.workspaceId === "string" ? rec.workspaceId : workspaceId,
@@ -193,6 +237,9 @@ export class WorkspaceAnnouncementStore {
         createdAt: typeof rec.createdAt === "string" ? rec.createdAt : new Date(0).toISOString(),
         updatedAt: typeof rec.updatedAt === "string" ? rec.updatedAt : new Date(0).toISOString(),
         ...(typeof rec.expiresAt === "string" && rec.expiresAt ? { expiresAt: rec.expiresAt } : {}),
+        scope,
+        ...(ownerLeaderBotId ? { ownerLeaderBotId } : {}),
+        ...(ownerLeaderName ? { ownerLeaderName } : {}),
         readBy:
           rec.readBy && typeof rec.readBy === "object" && !Array.isArray(rec.readBy)
             ? Object.fromEntries(
@@ -272,22 +319,48 @@ export class WorkspaceAnnouncementStore {
     const pinnedForNewBots =
       input.pinnedForNewBots !== undefined ? Boolean(input.pinnedForNewBots) : (existing?.pinnedForNewBots ?? false);
 
+    const rawScope = input.scope ?? existing?.scope ?? "global";
+    if (rawScope !== "global" && rawScope !== "dept") {
+      throw AppError.badRequest("公告范围 scope 仅允许 global 或 dept", "VALIDATION_ERROR", {
+        field: "scope",
+      });
+    }
+    const scope: WorkspaceAnnouncementScope = rawScope;
+    const ownerLeaderBotId =
+      scope === "dept" ? (input.ownerLeaderBotId?.trim() || existing?.ownerLeaderBotId?.trim() || "") : "";
+    if (scope === "dept" && !ownerLeaderBotId) {
+      throw AppError.badRequest("部门公告必须指定归属 L1 领导人 ownerLeaderBotId", "VALIDATION_ERROR", {
+        field: "ownerLeaderBotId",
+      });
+    }
+    const ownerLeaderName =
+      scope === "dept"
+        ? input.ownerLeaderName?.trim() || existing?.ownerLeaderName?.trim() || undefined
+        : undefined;
+
+    const targetBucket = quotaBucketKey({ scope, ownerLeaderBotId });
     const isNextActive = !expiresAt || Date.parse(expiresAt) > nowMs;
     if (isNextActive) {
-      const otherActive = all.filter((item) => item.key !== key && !isExpiredAt(item, nowMs));
+      const otherActiveInBucket = all.filter(
+        (item) => item.key !== key && !isExpiredAt(item, nowMs) && quotaBucketKey(item) === targetBucket,
+      );
       if (pinnedForNewBots) {
-        const otherActivePinned = otherActive.filter((item) => item.pinnedForNewBots).length;
+        const otherActivePinned = otherActiveInBucket.filter((item) => item.pinnedForNewBots).length;
         if (otherActivePinned >= MAX_ACTIVE_PINNED_ANNOUNCEMENTS) {
           throw AppError.conflict(
             "CONFLICT",
-            `该项目常驻新人公告（pinnedForNewBots: true）已达上限 ${MAX_ACTIVE_PINNED_ANNOUNCEMENTS} 条，请按已有 key 覆盖更新或先下架旧公告`,
+            scope === "dept"
+              ? `该部门常驻新人公告（pinnedForNewBots: true）已达上限 ${MAX_ACTIVE_PINNED_ANNOUNCEMENTS} 条，请按已有 key 覆盖更新或先下架旧公告`
+              : `该项目常驻新人公告（pinnedForNewBots: true）已达上限 ${MAX_ACTIVE_PINNED_ANNOUNCEMENTS} 条，请按已有 key 覆盖更新或先下架旧公告`,
           );
         }
       }
-      if (otherActive.length >= MAX_ACTIVE_ANNOUNCEMENTS) {
+      if (otherActiveInBucket.length >= MAX_ACTIVE_ANNOUNCEMENTS) {
         throw AppError.conflict(
           "CONFLICT",
-          `该项目活跃公告数量已达上限 ${MAX_ACTIVE_ANNOUNCEMENTS} 条，请覆盖已有 key 或先下架过期/旧公告`,
+          scope === "dept"
+            ? `该部门活跃公告数量已达上限 ${MAX_ACTIVE_ANNOUNCEMENTS} 条，请覆盖已有 key 或先下架过期/旧公告`
+            : `该项目活跃公告数量已达上限 ${MAX_ACTIVE_ANNOUNCEMENTS} 条，请覆盖已有 key 或先下架过期/旧公告`,
         );
       }
     }
@@ -311,6 +384,9 @@ export class WorkspaceAnnouncementStore {
       createdAt: existing?.createdAt ?? nowIso,
       updatedAt: nowIso,
       ...(expiresAt ? { expiresAt } : {}),
+      scope,
+      ...(scope === "dept" && ownerLeaderBotId ? { ownerLeaderBotId } : {}),
+      ...(scope === "dept" && ownerLeaderName ? { ownerLeaderName } : {}),
       readBy,
     };
 
@@ -343,10 +419,13 @@ export class WorkspaceAnnouncementStore {
     const nowMs = this.nowFn().getTime();
     const all = this.loadAll(cleanWsId);
 
+    const filterOwnerId = opts.ownerLeaderBotId?.trim();
     const filtered = all.filter((item) => {
       if (!opts.includeExpired && isExpiredAt(item, nowMs)) return false;
+      if (opts.scope && normalizeAnnouncementScope(item) !== opts.scope) return false;
+      if (filterOwnerId && item.ownerLeaderBotId?.trim() !== filterOwnerId) return false;
       if (opts.botId) {
-        if (!isVisibleToBot(item, opts.botCreatedAt)) return false;
+        if (!isVisibleToBot(item, opts.botCreatedAt, opts.botDeptLeaderId)) return false;
         if (opts.unreadOnly && (item.readBy[opts.botId] ?? 0) >= item.version) return false;
       }
       return true;
@@ -371,7 +450,12 @@ export class WorkspaceAnnouncementStore {
     return true;
   }
 
-  peekUnreadForBot(workspaceId: string, botId: string, botCreatedAt?: string): WorkspaceAnnouncementRecord[] {
+  peekUnreadForBot(
+    workspaceId: string,
+    botId: string,
+    botCreatedAt?: string,
+    botDeptLeaderId?: string,
+  ): WorkspaceAnnouncementRecord[] {
     const cleanWsId = this.assertValidWorkspaceId(workspaceId);
     if (!botId?.trim()) return [];
     const nowMs = this.nowFn().getTime();
@@ -379,14 +463,19 @@ export class WorkspaceAnnouncementStore {
     const matched = all.filter(
       (item) =>
         !isExpiredAt(item, nowMs) &&
-        isVisibleToBot(item, botCreatedAt) &&
+        isVisibleToBot(item, botCreatedAt, botDeptLeaderId) &&
         (item.readBy[botId] ?? 0) < item.version,
     );
     return sortAnnouncements(matched).map(cloneRecord);
   }
 
-  peekUnreadCountForBot(workspaceId: string, botId: string, botCreatedAt?: string): number {
-    return this.peekUnreadForBot(workspaceId, botId, botCreatedAt).length;
+  peekUnreadCountForBot(
+    workspaceId: string,
+    botId: string,
+    botCreatedAt?: string,
+    botDeptLeaderId?: string,
+  ): number {
+    return this.peekUnreadForBot(workspaceId, botId, botCreatedAt, botDeptLeaderId).length;
   }
 
   markReadForBot(
@@ -421,7 +510,12 @@ export class WorkspaceAnnouncementStore {
     return updatedCount;
   }
 
-  consumeUnreadForBot(workspaceId: string, botId: string, botCreatedAt?: string): WorkspaceAnnouncementRecord[] {
+  consumeUnreadForBot(
+    workspaceId: string,
+    botId: string,
+    botCreatedAt?: string,
+    botDeptLeaderId?: string,
+  ): WorkspaceAnnouncementRecord[] {
     const cleanWsId = this.assertValidWorkspaceId(workspaceId);
     if (!botId?.trim()) return [];
     const nowMs = this.nowFn().getTime();
@@ -431,7 +525,7 @@ export class WorkspaceAnnouncementStore {
 
     for (const item of all) {
       if (isExpiredAt(item, nowMs)) continue;
-      if (!isVisibleToBot(item, botCreatedAt)) continue;
+      if (!isVisibleToBot(item, botCreatedAt, botDeptLeaderId)) continue;
       if ((item.readBy[botId] ?? 0) >= item.version) continue;
       item.readBy[botId] = item.version;
       matched.push(item);

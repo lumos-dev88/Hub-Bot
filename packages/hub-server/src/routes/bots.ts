@@ -174,6 +174,7 @@ const UpsertBlackboardBodySchema = z.object({
   content: requiredTrimmedString("黑板内容"),
   title: optString("title"),
   authorBotId: optString("authorBotId"),
+  ownerLeaderBotId: z.string({ error: "字段 ownerLeaderBotId 必须是字符串" }).nullable().optional(),
   scopedDirs: optStringArray("scopedDirs"),
 });
 
@@ -550,14 +551,16 @@ export async function handleBotRoutes(
         const body = await parseBodyWithSchema(req, UpsertBlackboardBodySchema);
         const authorBotId = body.authorBotId ?? "dashboard";
         const authorBot = manager.store.getBot(authorBotId);
-        const entry = manager.store.upsertBlackboardEntry({
+        const entry = manager.upsertBlackboardEntryForCaller({
           workspaceId: body.workspaceId ?? authorBot?.workspaceId,
           key: body.key,
           title: body.title,
           content: body.content,
-          authorBotId,
-          authorBotName: authorBot?.name ?? "控制台",
+          callerBotId: authorBotId,
+          callerBotName: authorBot?.name ?? "控制台",
           scopedDirs: body.scopedDirs,
+          ownerLeaderBotId: body.ownerLeaderBotId,
+          isAdminOverride: true,
         });
         return apiOk(requestId, { entry });
       }
