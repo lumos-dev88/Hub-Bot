@@ -58,6 +58,11 @@ export const RESTART_HUB_TOOL = {
         type: "boolean",
         description: "可选：是否在重启就绪后自动唤醒当前 Bot 续跑，默认 true；传 false 可关闭",
       },
+      requestId: {
+        type: "string",
+        description:
+          "可选：多 L1 协同审批或等待在跑任务排空时返回的协同请求 ID（rreq-...）；收到系统排空/审批通过回执后携带此 ID 复调以正式触发重启",
+      },
     },
     required: ["confirm", "reason"],
   },
@@ -106,9 +111,13 @@ export interface ActiveBusyBotWarning {
 export interface HubRestartResponse {
   accepted: boolean;
   message: string;
+  status?: "accepted" | "pending_coordination" | "rejected";
+  requestId?: string;
   jobId?: string;
   backupDir?: string;
   activeBotsWarning?: ActiveBusyBotWarning[];
+  waitingBusyBots?: ActiveBusyBotWarning[];
+  pendingApproverBotIds?: string[];
 }
 
 interface WatchdogJobSpec {

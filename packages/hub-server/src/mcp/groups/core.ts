@@ -3,6 +3,7 @@
  */
 
 import { isLocked } from "../../core/config.js";
+import { AppError } from "../../core/http.js";
 import {
   GroupMessageKindSchema,
   defineZodMcpTool,
@@ -116,7 +117,22 @@ const READ_GROUP_MESSAGES_ZOD = defineZodMcpTool({
   }),
 });
 
+const RESPOND_RESTART_REQUEST_ZOD = defineZodMcpTool({
+  name: "respond_restart_request",
+  description:
+    "【仅本机 L1 领导人 leader 专属】审批同级在线 L1 发起的 Hub 安全重启协同申请（decision='approve' 同意放行；decision='reject' 暂缓拒绝并说明原因）。全部在线同级 L1 同意且在跑任务排空后，系统将自动唤醒发起人继续执行重启。",
+  schema: z.object({
+    requestId: requiredTrimmedString("requestId").describe("协同重启请求 ID（如 rreq-...）"),
+    decision: z
+      .enum(["approve", "reject"])
+      .describe("审批结论：approve=同意重启；reject=暂缓拒绝"),
+    reason: z.string().optional().describe("可选：审批附言或拒绝原因"),
+  }),
+});
+
 export const SEND_CHANNEL_REPLY_TOOL: BotMcpToolDefinition = SEND_CHANNEL_REPLY_ZOD.definition;
+export const RESPOND_RESTART_REQUEST_TOOL: BotMcpToolDefinition =
+  RESPOND_RESTART_REQUEST_ZOD.definition;
 export const GET_CHAT_HISTORY_TOOL: BotMcpToolDefinition = GET_CHAT_HISTORY_ZOD.definition;
 export const BLACKBOARD_READ_TOOL: BotMcpToolDefinition = BLACKBOARD_READ_ZOD.definition;
 export const BLACKBOARD_WRITE_TOOL: BotMcpToolDefinition = BLACKBOARD_WRITE_ZOD.definition;
@@ -131,13 +147,17 @@ export const HUB_CORE_GROUP: BotToolGroup = {
   // (regardless of Bot tier); keep callable & lock-guarded for backward compatibility.
   hiddenCompatToolNames: ["send_channel_reply"],
   listTools: (ctx) => {
-    const isEdgeBot = ctx.manager.store.getBot(ctx.botId)?.executionHost?.kind === "edge";
+    const self = ctx.manager.store.getBot(ctx.botId);
+    const isEdgeBot = self?.executionHost?.kind === "edge";
     const tools: BotMcpToolDefinition[] = [];
     if (hasAnyBoundChannelForBot(ctx.manager, ctx.botId)) {
       tools.push(SEND_CHANNEL_REPLY_TOOL);
     }
     if (!isEdgeBot) {
       tools.push(RESTART_HUB_TOOL);
+      if (self?.tier === "leader") {
+        tools.push(RESPOND_RESTART_REQUEST_TOOL);
+      }
     }
     tools.push(GET_CHAT_HISTORY_TOOL);
     return tools;
@@ -181,31 +201,73 @@ export const HUB_CORE_GROUP: BotToolGroup = {
           content: [{ type: "text", text: "重启被拒绝: [423 HUB_LOCKED] Hub 当前已锁定，请先解除锁定后再执行重启" }],
         };
       }
-      const activeBotsWarning = ctx.manager.listActiveBusyBots(ctx.botId);
-      const result = ctx.restartHandler({
+      const result = ctx.manager.restartCoordinator.evaluateOrRequestRestart({
+        requesterBotId: ctx.botId,
         confirm: args.confirm === true,
         reason: typeof args.reason === "string" ? args.reason : "",
-        sync: args.sync === true,
+        sync: typeof args.sync === "boolean" ? args.sync : undefined,
         sourceDir: typeof args.sourceDir === "string" ? args.sourceDir : undefined,
-        botId: ctx.botId,
-        originChannel: ctx.manager.getActiveTurnChannel(ctx.botId),
         resumePrompt: typeof args.resumePrompt === "string" ? args.resumePrompt : undefined,
         autoResume: typeof args.autoResume === "boolean" ? args.autoResume : undefined,
-        ...(ctx.manager.hasActiveTurn(ctx.botId) ? { delayMs: 3_000 } : {}),
-        notifyWechat: ctx.manager.getWechatNotifyTarget(ctx.botId),
+        originChannel: ctx.manager.getActiveTurnChannel(ctx.botId),
+        requestId: typeof args.requestId === "string" ? args.requestId : undefined,
+        executeNow: (params) =>
+          ctx.restartHandler({
+            confirm: params.confirm,
+            reason: params.reason,
+            sync: params.sync,
+            sourceDir: params.sourceDir,
+            botId: ctx.botId,
+            originChannel: params.originChannel,
+            resumePrompt: params.resumePrompt,
+            autoResume: params.autoResume,
+            ...(ctx.manager.hasActiveTurn(ctx.botId) ? { delayMs: 3_000 } : {}),
+            notifyWechat: ctx.manager.getWechatNotifyTarget(ctx.botId),
+          }),
       });
-      if (activeBotsWarning.length > 0) {
-        result.activeBotsWarning = activeBotsWarning;
-        const names = activeBotsWarning.map((b) => b.botName).join("、");
-        result.message = `${result.message}\n⚠️ 注意：检测到其他活跃任务 Bot（${names}），重启将中断其当前回合并在恢复后自动续跑`;
-      }
-      if (result.accepted) {
-        ctx.manager.markRestartRequested(ctx.botId);
-      }
+      const isPending = result.status === "pending_coordination";
       return {
-        ...(result.accepted ? {} : { isError: true }),
+        ...(result.accepted || isPending ? {} : { isError: true }),
         content: [{ type: "text", text: result.message }],
       };
+    }
+
+    if (name === "respond_restart_request") {
+      if (lockedCheck()) {
+        return {
+          isError: true,
+          content: [{ type: "text", text: "审批重启申请失败: [423 HUB_LOCKED] Hub 当前已锁定，请先解除锁定" }],
+        };
+      }
+      const parsed = RESPOND_RESTART_REQUEST_ZOD.parseArgs(args);
+      if (!parsed.ok) return parsed.error;
+      try {
+        const res = ctx.manager.restartCoordinator.respondToRestartRequest({
+          responderBotId: ctx.botId,
+          requestId: parsed.data.requestId,
+          decision: parsed.data.decision,
+          reason: parsed.data.reason,
+        });
+        return {
+          content: [{ type: "text", text: JSON.stringify(res, null, 2) }],
+        };
+      } catch (err) {
+        if (err instanceof AppError) {
+          return {
+            isError: true,
+            content: [{ type: "text", text: `审批重启申请失败: [${err.status} ${err.code}] ${err.message}` }],
+          };
+        }
+        return {
+          isError: true,
+          content: [
+            {
+              type: "text",
+              text: `审批重启申请失败: ${err instanceof Error ? err.message : String(err)}`,
+            },
+          ],
+        };
+      }
     }
 
     if (name === "get_chat_history") {

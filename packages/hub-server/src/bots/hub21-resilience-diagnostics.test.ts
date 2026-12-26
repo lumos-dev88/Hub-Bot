@@ -444,7 +444,7 @@ describe("HUB-21 — Roundtable restart recovery, restart_hub preflight, stale r
     }
   });
 
-  it("warns about other active busy bots on restart_hub without blocking confirm: true", async () => {
+  it("blocks immediate restart_hub while other bots are busy, sends drain wakeup receipt on settle, and accepts retry with requestId", async () => {
     const hubDir = makeTempDir("hub-h21-restart-preflight-");
     const store = new BotStore(hubDir);
     const leader = store.createBot({ name: "架构师", framework: "custom", tier: "leader", enabled: true });
@@ -492,35 +492,62 @@ describe("HUB-21 — Roundtable restart recovery, restart_hub preflight, stale r
       // Excluding self omits worker when queried by worker
       expect(manager.listActiveBusyBots(worker.id)).toHaveLength(0);
 
-      const capturedRef: { resp: HubRestartResponse | null } = { resp: null };
-      const toolResult = await callToolForBot(
-        {
-          botId: leader.id,
-          manager,
-          isHubLocked: () => false,
-          restartHandler: () => {
-            const resp: HubRestartResponse = {
-              accepted: true,
-              jobId: "job-test-1",
-              message: "已受理安全重启请求 (job-test-1)",
-            };
-            capturedRef.resp = resp;
-            return resp;
-          },
+      let restartExecCount = 0;
+      const restartCtx = {
+        botId: leader.id,
+        manager,
+        isHubLocked: () => false,
+        restartHandler: (): HubRestartResponse => {
+          restartExecCount++;
+          return {
+            accepted: true,
+            jobId: "job-test-1",
+            message: "已受理安全重启请求 (job-test-1)",
+          };
         },
-        "restart_hub",
-        { confirm: true, reason: "上线 HUB-21" },
-      );
+      };
 
-      expect(toolResult).not.toBeNull();
-      expect(toolResult!.isError).toBeUndefined();
-      expect(toolResult!.content[0]?.text).toContain("已受理安全重启请求");
-      expect(toolResult!.content[0]?.text).toContain("⚠️ 注意：检测到其他活跃任务 Bot（后端干活中）");
-      expect(capturedRef.resp?.activeBotsWarning).toHaveLength(1);
-      expect(capturedRef.resp?.activeBotsWarning?.[0]?.botId).toBe(worker.id);
+      // Step 1: While worker is busy, restart_hub enters pending_coordination (non-error) without killing worker
+      const firstResult = await callToolForBot(restartCtx, "restart_hub", {
+        confirm: true,
+        reason: "上线 HUB-21",
+      });
+      expect(firstResult).not.toBeNull();
+      expect(firstResult!.isError).toBeUndefined();
+      expect(firstResult!.content[0]?.text).toContain("已登记协同安全重启请求");
+      expect(firstResult!.content[0]?.text).toContain("后端干活中");
+      expect(restartExecCount).toBe(0);
 
+      const pendingReq = manager.restartCoordinator.listRequests()[0];
+      expect(pendingReq).toBeDefined();
+      expect(pendingReq?.status).toBe("pending");
+      expect(pendingReq?.waitingBusyBots[0]?.botId).toBe(worker.id);
+
+      // Step 2: Finish worker turn -> system:restart-coordinator automatically sends wakeup receipt to leader
       releaseWorkerTurn();
       await pendingTurn;
+
+      await waitFor(() =>
+        store
+          .listMailboxMessages(leader.id, { status: "all" })
+          .some((m) => m.fromBotId === "system:restart-coordinator" && m.subject.includes(pendingReq!.id)),
+      );
+      const receiptMail = store
+        .listMailboxMessages(leader.id, { status: "all" })
+        .find((m) => m.fromBotId === "system:restart-coordinator" && m.subject.includes(pendingReq!.id));
+      expect(receiptMail?.subject).toContain("重启就绪");
+      expect(receiptMail?.body).toContain(pendingReq!.id);
+
+      // Step 3: Re-invoke restart_hub with requestId -> now accepted and executed!
+      const secondResult = await callToolForBot(restartCtx, "restart_hub", {
+        confirm: true,
+        reason: "上线 HUB-21",
+        requestId: pendingReq!.id,
+      });
+      expect(secondResult).not.toBeNull();
+      expect(secondResult!.isError).toBeUndefined();
+      expect(secondResult!.content[0]?.text).toContain("已受理安全重启请求");
+      expect(restartExecCount).toBe(1);
     } finally {
       releaseWorkerTurn?.();
       await manager.stopAll();

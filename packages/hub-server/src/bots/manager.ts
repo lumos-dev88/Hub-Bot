@@ -31,6 +31,7 @@ import {
 import { BotDingTalkRunner } from "../channels/dingtalk/index.js";
 import { BotFeishuRunner } from "../channels/feishu/index.js";
 import { consumePendingPostRestartHook, type ActiveBusyBotWarning } from "./hub-restart.js";
+import { RestartCoordinator } from "./restart-coordinator.js";
 import { ActionQueueStore } from "./action-queue.js";
 import { WorkspaceAnnouncementStore } from "./announcements.js";
 import {
@@ -198,6 +199,7 @@ import type {
   ProjectTableRowView,
   ProjectTableSchema,
   PromptResult,
+  RestartRequestRecord,
   ScheduledTimerRecord,
   SwarmTaskIsolationMode,
   SwarmTaskRecord,
@@ -496,6 +498,7 @@ export interface HubDiagnosticsSnapshot {
     summarizingCount: number;
   };
   mcpGateway: McpGatewayStats;
+  restartRequests: RestartRequestRecord[];
 }
 
 interface BotSlot {
@@ -590,6 +593,7 @@ export class BotRuntimeManager {
   readonly handoffs: BotHandoffStore;
   readonly tts: TtsService;
   readonly turnRecovery: TurnRecoveryStore;
+  readonly restartCoordinator: RestartCoordinator;
   private readonly slots = new Map<string, BotSlot>();
   private readonly memoryHandoffCoordinator: MemoryHandoffCoordinator;
   private readonly workspaceOpsCoordinator: WorkspaceOpsCoordinator;
@@ -658,6 +662,7 @@ export class BotRuntimeManager {
     crashRecoveryMaxAttempts?: number;
     crashRecoveryWindowMs?: number;
     edgeReconnectGraceMs?: number;
+    restartRequestTtlMs?: number;
     log?: (msg: string) => void;
     logError?: (msg: string) => void;
   }) {
@@ -953,6 +958,20 @@ export class BotRuntimeManager {
         this.dispatchPrompt(botId, promptText, "action-reply", "human", undefined, undefined, opts),
       logErr: (msg, ctx) => this.logErr(msg, ctx),
     });
+
+    this.restartCoordinator = new RestartCoordinator(
+      {
+        getBot: (botId) => this.store.getBot(botId) ?? undefined,
+        listOnlinePeerLeaders: (workspaceId, excludeBotId) =>
+          this.listOnlinePeerLeaders(workspaceId, excludeBotId),
+        isPeerLeaderOnline: (botId) => this.isPeerLeaderOnline(botId),
+        listActiveBusyBots: (excludeBotId) => this.listActiveBusyBots(excludeBotId),
+        markRestartRequested: (botId) => this.markRestartRequested(botId),
+        sendMailboxMessage: (input) => this.sendMailboxMessage(input),
+        now: () => this.nowFn(),
+      },
+      { ttlMs: opts?.restartRequestTtlMs },
+    );
 
     this.groupChatCoordinator = new GroupChatCoordinator({
       store: this.store,
@@ -1851,6 +1870,23 @@ export class BotRuntimeManager {
     return result;
   }
 
+  isPeerLeaderOnline(botId: string): boolean {
+    const bot = this.store.getBot(botId);
+    if (!bot || !bot.enabled || bot.tier !== "leader" || bot.executionHost?.kind === "edge") {
+      return false;
+    }
+    const slot = this.slots.get(bot.id);
+    const adapterHealth = slot?.adapter?.health();
+    return adapterHealth?.status === "running" || Boolean(slot?.parkedAt && !slot?.lastError);
+  }
+
+  listOnlinePeerLeaders(workspaceId: string, excludeBotId: string): BotRecord[] {
+    const excluded = excludeBotId.trim();
+    return this.store
+      .listBots(workspaceId)
+      .filter((bot) => bot.id !== excluded && this.isPeerLeaderOnline(bot.id));
+  }
+
   getDiagnosticsSnapshot(): HubDiagnosticsSnapshot {
     const allBots = this.store.listBots();
     const bots = allBots.map((bot) => {
@@ -1891,6 +1927,7 @@ export class BotRuntimeManager {
       },
       groupDiscussions: this.groupChatCoordinator.getDiscussionDiagnostics(),
       mcpGateway: this.mcpGateway.getStats(),
+      restartRequests: this.restartCoordinator.listRequests(),
     };
   }
 
@@ -3511,8 +3548,16 @@ export class BotRuntimeManager {
     let currentTurnHop = 0;
     let senderWorkspaceId: string | undefined;
 
+    const isSystemSender =
+      input.fromBotId === "human" ||
+      input.fromBotId === "system:watchdog" ||
+      input.fromBotId === "system:restart-coordinator";
+
     if (input.fromBotId === "system:watchdog") {
       fromBotName = "系统看门狗";
+      fromTier = "human";
+    } else if (input.fromBotId === "system:restart-coordinator") {
+      fromBotName = "系统重启协调器";
       fromTier = "human";
     } else if (input.fromBotId !== "human") {
       const sender = this.store.getBot(input.fromBotId);
@@ -3531,7 +3576,7 @@ export class BotRuntimeManager {
     if (!recipient) {
       throw AppError.notFound("BOT_NOT_FOUND", `未找到收件方 Agent Bot: ${input.to}`);
     }
-    if (input.fromBotId !== "human" && input.fromBotId !== "system:watchdog" && input.fromBotId === recipient.id) {
+    if (!isSystemSender && input.fromBotId === recipient.id) {
       throw AppError.badRequest("Bot 不能向自己的邮箱投递消息", "VALIDATION_ERROR", { field: "to" });
     }
 
@@ -3560,7 +3605,7 @@ export class BotRuntimeManager {
     });
 
     // Attach concise tool card summary on sender's active turn if running
-    if (input.fromBotId !== "human" && input.fromBotId !== "system:watchdog") {
+    if (!isSystemSender) {
       const senderTurn = this.slots.get(input.fromBotId)?.activeTurn;
       if (senderTurn) {
         senderTurn.sentMailRecipients.add(recipient.id);
@@ -6431,6 +6476,18 @@ export class BotRuntimeManager {
         if (turn && slot.activeTurn === turn) slot.activeTurn = null;
         if (turnActivated) {
           slot.activeTurns = Math.max(0, slot.activeTurns - 1);
+        }
+        if (
+          turnActivated &&
+          slot.activeTurns === 0 &&
+          slot.queuedMessages.length === 0 &&
+          !this.shuttingDown
+        ) {
+          try {
+            this.restartCoordinator.onBotTurnSettled(botId);
+          } catch {
+            // best-effort drain receipt must never disrupt turn finalization
+          }
         }
         if (slot.activeTurns === 0 && !slot.contextOpInFlight && slot.queuedMessages.length > 0 && !this.shuttingDown) {
           if (turnVerdict === "completed" || slot.steerPending) {

@@ -16,7 +16,20 @@ import {
   validateIdempotencyKey,
 } from "./core/idempotency.js";
 import { createLogger } from "./core/logger.js";
-import { handleDiagnostics, handleHealth, handleLogs, handleStatus } from "./routes/health.js";
+import {
+  handleCancelRestartRequest,
+  handleDiagnostics,
+  handleHealth,
+  handleListRestartRequests,
+  handleLogs,
+  handleStatus,
+  handleSystemEmergencyRestart,
+} from "./routes/health.js";
+import {
+  requestHubRestart,
+  type HubRestartRequest,
+  type HubRestartResponse,
+} from "./bots/hub-restart.js";
 import { handleBotRoutes, handleBotWsClose, handleBotWsMessage, handleBotWsOpen } from "./routes/bots.js";
 import { handleWorkspaceRoutes } from "./routes/workspaces.js";
 import { handleProjectTableRoutes } from "./routes/tables.js";
@@ -80,11 +93,17 @@ function normalizeApiPath(pathname: string): string {
   return pathname;
 }
 
+export interface StartHttpServerOptions {
+  restartHandler?: (req: HubRestartRequest) => HubRestartResponse;
+}
+
 export function startHttpServer(
   config: HubServerConfig,
   manager: BotRuntimeManager = getBotManager(),
+  opts?: StartHttpServerOptions,
 ): Server<WsBotSocketData> {
   const idempotencyCache = new HttpIdempotencyCache();
+  const systemRestartHandler = opts?.restartHandler ?? requestHubRestart;
 
   const server = Bun.serve<WsBotSocketData>({
     port: config.port,
@@ -305,6 +324,9 @@ export function startHttpServer(
         if (req.method === "GET" && routePath === "/diagnostics") return finish(handleDiagnostics(requestId, manager));
         if (req.method === "GET" && routePath === "/doctor") return finish(apiOk(requestId, runHubDoctor(manager)));
         if (req.method === "GET" && routePath === "/logs") return finish(handleLogs(url, requestId));
+        if (req.method === "GET" && routePath === "/system/restart-requests") {
+          return finish(handleListRestartRequests(url, requestId, manager));
+        }
 
         // Dashboard Auth
         if (isDashboardAuthReq) return finish(await handleDashboardAuth(req, apiToken, requestId));
@@ -338,6 +360,20 @@ export function startHttpServer(
         if (botMcpRes) return finish(botMcpRes);
 
         const dispatchBusinessRoutes = async (): Promise<Response | null> => {
+          if (req.method === "POST" && routePath === "/system/restart") {
+            return await handleSystemEmergencyRestart(req, requestId, manager, systemRestartHandler);
+          }
+
+          const cancelRestartMatch = /^\/system\/restart-requests\/([^/]+)\/cancel$/.exec(routePath);
+          if (req.method === "POST" && cancelRestartMatch) {
+            return await handleCancelRestartRequest(
+              req,
+              decodeURIComponent(cancelRestartMatch[1]!),
+              requestId,
+              manager,
+            );
+          }
+
           if (req.method === "POST" && routePath === "/doctor/fix") {
             if (manager.isHubLocked()) {
               return apiError(

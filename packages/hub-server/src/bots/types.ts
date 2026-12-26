@@ -1162,6 +1162,44 @@ export interface HubServerConfig {
   devtailorHost?: string;
 }
 
+export type RestartRequestStatus =
+  | "pending"
+  | "ready"
+  | "executed"
+  | "rejected"
+  | "cancelled"
+  | "expired";
+
+export interface RestartRequestBusyBotSnapshot {
+  botId: string;
+  botName: string;
+  activeTurns: number;
+  statusLabel?: string;
+}
+
+export interface RestartRequestRecord {
+  id: string;
+  workspaceId: string;
+  requesterBotId: string;
+  requesterBotName: string;
+  reason: string;
+  sync: boolean;
+  sourceDir?: string;
+  resumePrompt?: string;
+  autoResume?: boolean;
+  originChannel?: string;
+  requiredApproverBotIds: string[];
+  approvedByBotIds: string[];
+  rejectedBy?: { botId: string; botName: string; reason: string; at: string };
+  waitingBusyBots: RestartRequestBusyBotSnapshot[];
+  drainNotified: boolean;
+  approvalsNotified: boolean;
+  status: RestartRequestStatus;
+  createdAt: string;
+  updatedAt: string;
+  expiresAt: string;
+}
+
 export interface WsBotSocketData {
   kind?: "browser" | "edge_node";
   botId: string;
