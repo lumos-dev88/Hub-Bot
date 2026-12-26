@@ -63,6 +63,11 @@ export interface DashboardAuthData {
   authRequired: boolean;
 }
 
+export interface DashboardAuthSessionData {
+  authenticated: boolean;
+  authRequired: boolean;
+}
+
 export interface DashboardLogoutData {
   authenticated: false;
 }
@@ -261,6 +266,38 @@ export async function fetchHealth(): Promise<HubHealthInfo | null> {
     };
   } catch {
     return null;
+  }
+}
+
+export async function fetchDashboardAuthSession(): Promise<DashboardAuthSessionData> {
+  try {
+    const res = await fetch(apiUrl("/auth/session"), {
+      credentials: credentialsMode(),
+      headers: authHeaders(),
+    });
+    if (res.status === 404) {
+      return { authenticated: true, authRequired: false };
+    }
+    if (res.status === 401) {
+      return { authenticated: false, authRequired: true };
+    }
+    if (!res.ok) {
+      return { authenticated: true, authRequired: false };
+    }
+    const parsed: unknown = await res.json();
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      const record = parsed as Record<string, unknown>;
+      if (record.ok === true && record.data && typeof record.data === "object") {
+        const data = record.data as Record<string, unknown>;
+        return {
+          authenticated: Boolean(data.authenticated),
+          authRequired: Boolean(data.authRequired),
+        };
+      }
+    }
+    return { authenticated: true, authRequired: false };
+  } catch {
+    return { authenticated: true, authRequired: false };
   }
 }
 

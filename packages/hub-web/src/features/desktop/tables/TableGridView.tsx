@@ -269,9 +269,10 @@ export function TableGridView({
     getRowId: (row) => row.id,
   });
 
+  const tableRows = table.getRowModel().rows;
   const tableRowById = useMemo(
-    () => new Map(table.getRowModel().rows.map((r) => [r.original.id, r])),
-    [table],
+    () => new Map(tableRows.map((r) => [r.original.id, r])),
+    [tableRows],
   );
 
   const totalColSpan = columns.length;
