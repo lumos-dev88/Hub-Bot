@@ -9,6 +9,7 @@ export interface HubStatusBarProps {
   workingBotCount: number;
   queuedMessageCount: number;
   unreadActionCount: number;
+  shortcutHint?: string;
 }
 
 /**
@@ -24,6 +25,7 @@ export function HubStatusBar({
   workingBotCount,
   queuedMessageCount,
   unreadActionCount,
+  shortcutHint,
 }: HubStatusBarProps) {
   return (
     <footer className="flex h-6 shrink-0 items-center justify-between gap-4 border-t border-[#E8E8ED] bg-[#F5F5F7] px-4 text-[11px] tabular-nums text-[#6E6E73]">
@@ -58,7 +60,7 @@ export function HubStatusBar({
       </div>
 
       <div className="flex shrink-0 items-center gap-3 text-[#86868B]">
-        <span className="hidden sm:inline">Enter 发送/排队 · ⌘Enter 插队</span>
+        {shortcutHint && <span className="hidden sm:inline">{shortcutHint}</span>}
         <span className="font-mono text-[10.5px]">v{hubVersion}</span>
       </div>
     </footer>

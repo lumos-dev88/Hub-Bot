@@ -533,6 +533,7 @@ export function BotsWorkbench({
         workingBotCount={workingBotCount}
         queuedMessageCount={totalQueuedMessages}
         unreadActionCount={desktopCounts.unreadActionCount}
+        shortcutHint={activeView === "chat" ? "Enter 发送/排队 · ⌘Enter 插队" : undefined}
       />
 
       <TtsSettingsModal

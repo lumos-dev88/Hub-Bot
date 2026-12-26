@@ -10,7 +10,10 @@ import {
   filterTableRows,
   findPrimaryChipColumn,
   findStatusIdBySemantic,
+  formatRowDisplayTitle,
+  getVisibleCustomColumns,
   groupTableRows,
+  isGroupFullyDone,
   normalizeCellInput,
   parseUrlOrRef,
   sortTableRows,
@@ -456,5 +459,68 @@ describe("Phase 6 Slice 3 (HUB-7) — AI Multi-Dimensional Tables & Row Detail M
     expect(useDesktopStore.getState().selectedRowId).toBeNull();
     expect(useDesktopStore.getState().selectedRowDetail).toBeNull();
     expect(patchPayloads.length).toBeGreaterThanOrEqual(3);
+  });
+
+  test("3) HUB-19 helpers: formatRowDisplayTitle deduplication, isGroupFullyDone, grouped column auto-hide, onlyActive filter", () => {
+    const schema = makeSchema();
+
+    // Title code deduplication with various separators and brackets
+    expect(formatRowDisplayTitle("HUB-19", "HUB-19 · 项目规划 UI 深度升级")).toBe("项目规划 UI 深度升级");
+    expect(formatRowDisplayTitle("HUB-19", "hub-19 - 表格看板双视图")).toBe("表格看板双视图");
+    expect(formatRowDisplayTitle("HUB-19", "HUB-19：中文冒号")).toBe("中文冒号");
+    expect(formatRowDisplayTitle("HUB-19", "[HUB-19] 方括号标题")).toBe("方括号标题");
+    expect(formatRowDisplayTitle("HUB-19", "【HUB-19】中文括号标题")).toBe("中文括号标题");
+    expect(formatRowDisplayTitle("HUB-19", "HUB-19 空格分隔")).toBe("空格分隔");
+    // Must not falsely strip prefix of longer numeric code (HUB-1 vs HUB-19)
+    expect(formatRowDisplayTitle("HUB-1", "HUB-19 保持完整")).toBe("HUB-19 保持完整");
+    // Must not return empty string when title is only the code
+    expect(formatRowDisplayTitle("HUB-19", "HUB-19")).toBe("HUB-19");
+    // Plain title untouched
+    expect(formatRowDisplayTitle("HUB-19", "普通需求标题")).toBe("普通需求标题");
+
+    // isGroupFullyDone
+    const rActive = makeRow({ id: "r1", code: "HUB-1", statusId: "active", statusSemantic: "active", statusLabel: "进行中", cells: { milestone: "m2" } });
+    const rDone = makeRow({ id: "r2", code: "HUB-2", statusId: "done", statusSemantic: "done", statusLabel: "已完成", cells: { milestone: "m1" } });
+    const groups = groupTableRows([rActive, rDone], schema, "milestone");
+    expect(isGroupFullyDone(groups[0]!)).toBe(false);
+    expect(isGroupFullyDone(groups[1]!)).toBe(true);
+    expect(
+      isGroupFullyDone({
+        key: "empty",
+        label: "空分组",
+        rows: [],
+        total: 0,
+        doneCount: 0,
+        isAllDone: false,
+      }),
+    ).toBe(false);
+
+    // getVisibleCustomColumns auto-hides grouped custom column & respects user hidden set
+    const hiddenByUser = new Set(["note"]);
+    expect(getVisibleCustomColumns(schema, hiddenByUser, "milestone").map((c) => c.key)).toEqual([
+      "modules",
+      "points",
+      "targetDate",
+      "contractRef",
+    ]);
+    expect(getVisibleCustomColumns(schema, hiddenByUser, "status").map((c) => c.key)).toEqual([
+      "milestone",
+      "modules",
+      "points",
+      "targetDate",
+      "contractRef",
+    ]);
+    expect(getVisibleCustomColumns(schema, new Set(), "none").map((c) => c.key)).toEqual(
+      schema.columns.map((c) => c.key),
+    );
+
+    // filterTableRows with onlyActive excludes done rows
+    const rReview = makeRow({ id: "r3", code: "HUB-3", statusId: "review", statusSemantic: "review", statusLabel: "待我验收" });
+    expect(
+      filterTableRows([rActive, rDone, rReview], schema, { onlyActive: true }).map((r) => r.code),
+    ).toEqual(["HUB-1", "HUB-3"]);
+    expect(
+      filterTableRows([rActive, rDone, rReview], schema, { onlyActive: false }).map((r) => r.code),
+    ).toEqual(["HUB-1", "HUB-2", "HUB-3"]);
   });
 });

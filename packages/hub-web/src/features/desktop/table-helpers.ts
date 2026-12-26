@@ -222,13 +222,19 @@ export function filterTableRows(
     q?: string;
     statusFilter?: string; // "all" | statusId | "semantic:<semantic>"
     chipFilter?: TableChipFilter | null;
+    onlyActive?: boolean;
   },
 ): ProjectTableRowView[] {
   const q = (opts.q ?? "").trim().toLowerCase();
   const statusFilter = opts.statusFilter ?? "all";
   const chip = opts.chipFilter ?? null;
+  const onlyActive = Boolean(opts.onlyActive);
 
   return rows.filter((row) => {
+    if (onlyActive && row.statusSemantic === "done") {
+      return false;
+    }
+
     if (statusFilter !== "all") {
       if (statusFilter.startsWith("semantic:")) {
         if (row.statusSemantic !== statusFilter.slice("semantic:".length)) return false;
@@ -477,4 +483,56 @@ export function formatCompactDate(raw?: string): string {
   const m = /^\d{4}-(\d{2})-(\d{2})/.exec(raw.trim());
   if (m) return `${m[1]}/${m[2]}`;
   return raw;
+}
+
+function escapeRegExp(input: string): string {
+  return input.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/**
+ * Strip redundant leading row code prefix (e.g. `HUB-19 · ...`, `[HUB-19] ...`, `HUB-19 - ...`)
+ * when the code is already shown in a dedicated monospace slot.
+ */
+export function formatRowDisplayTitle(code: string, title: string): string {
+  const trimmedTitle = title.trim();
+  const trimmedCode = code.trim();
+  if (!trimmedTitle || !trimmedCode) return trimmedTitle || title;
+
+  const escaped = escapeRegExp(trimmedCode);
+  const bracketedRe = new RegExp(`^[\\[【]${escaped}[\\]】][\\s·\\-–—:：]*`, "i");
+  const plainRe = new RegExp(`^${escaped}[\\s·\\-–—:：]+`, "i");
+
+  let stripped = trimmedTitle;
+  if (bracketedRe.test(stripped)) {
+    stripped = stripped.replace(bracketedRe, "").trim();
+  } else if (plainRe.test(stripped)) {
+    stripped = stripped.replace(plainRe, "").trim();
+  }
+  return stripped || trimmedTitle;
+}
+
+/**
+ * Returns true when a computed table group contains at least one row and every row is done.
+ */
+export function isGroupFullyDone(group: ComputedTableGroup): boolean {
+  return group.total > 0 && group.doneCount === group.total;
+}
+
+/**
+ * Returns custom columns that should be rendered in the table:
+ *   - Excludes user-hidden columns;
+ *   - Automatically hides the custom column currently used for grouping to prevent visual duplication.
+ */
+export function getVisibleCustomColumns(
+  schema: ProjectTableSchema | null,
+  hiddenColKeys: ReadonlySet<string>,
+  effectiveGroupBy: string,
+): ProjectTableColumn[] {
+  if (!schema) return [];
+  const hideGroupedCol = effectiveGroupBy !== "status" && effectiveGroupBy !== "none";
+  return schema.columns.filter((col) => {
+    if (hiddenColKeys.has(col.key)) return false;
+    if (hideGroupedCol && col.key === effectiveGroupBy) return false;
+    return true;
+  });
 }
