@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { BotRuntimeManager } from "../../bots/manager.js";
 import { BotStore } from "../../bots/store.js";
 import { getUpdates } from "./ilink.js";
 import { BotWechatRunner } from "./runner.js";
@@ -361,5 +362,247 @@ describe("BotWechatRunner & ilink AbortSignal hardening", () => {
     expect(errorCalls).toBe(1);
     expect(Date.now() - startedAt).toBeLessThan(1_000);
     expect(runner.status.connected).toBe(false);
+  });
+
+  it("commits syncBuf immediately upon manager enqueue so a mid-turn restart does NOT replay the WeChat message, and keeps polling mid-turn", async () => {
+    store.saveWechatSyncBuf(botId, "buf-0");
+
+    const receivedBufs: string[] = [];
+    let allowSecondMessage = false;
+    let resolvePendingPoll: () => void = () => {};
+
+    const ilinkServer = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      async fetch(req) {
+        const body = (await req.json()) as { get_updates_buf?: string };
+        const buf = body.get_updates_buf ?? "";
+        receivedBufs.push(buf);
+
+        if (buf === "buf-0") {
+          return Response.json({
+            ret: 0,
+            get_updates_buf: "buf-1",
+            msgs: [
+              {
+                message_id: "wx-approve-1",
+                message_type: MSG_TYPE_USER,
+                from_user_id: "wx-user-1",
+                context_token: "ctx-approve-1",
+                item_list: [{ type: 1, text_item: { text: "可以的" } }],
+              },
+            ],
+          });
+        }
+
+        if (buf === "buf-1") {
+          if (!allowSecondMessage) {
+            await new Promise<void>((resolve) => {
+              resolvePendingPoll = resolve;
+              req.signal.addEventListener("abort", () => resolve(), { once: true });
+            });
+            if (req.signal.aborted) {
+              return new Response(null, { status: 499 });
+            }
+          }
+          if (allowSecondMessage) {
+            return Response.json({
+              ret: 0,
+              get_updates_buf: "buf-2",
+              msgs: [
+                {
+                  message_id: "wx-followup-2",
+                  message_type: MSG_TYPE_USER,
+                  from_user_id: "wx-user-1",
+                  context_token: "ctx-followup-2",
+                  item_list: [{ type: 1, text_item: { text: "顺便看看端口" } }],
+                },
+              ],
+            });
+          }
+        }
+
+        await new Promise<void>((resolve) => {
+          req.signal.addEventListener("abort", () => resolve(), { once: true });
+        });
+        return new Response(null, { status: 499 });
+      },
+    });
+
+    const receivedPrompts: string[] = [];
+    let releaseFirstTurn!: () => void;
+    let firstTurnEntered = false;
+
+    const makeManager = () =>
+      new BotRuntimeManager({
+        store: new BotStore(tmpDir),
+        sendWechatText: async () => {},
+        createAdapter: () => ({
+          framework: "custom",
+          start: async () => {},
+          stop: async () => {},
+          interrupt: async () => {},
+          health: () => ({ ok: true, status: "running", sessionId: "sess-wx" }),
+          sendPrompt: async (input) => {
+            receivedPrompts.push(input.text);
+            if (!firstTurnEntered) {
+              firstTurnEntered = true;
+              await new Promise<void>((resolve) => {
+                releaseFirstTurn = resolve;
+              });
+            }
+            return { finalText: "收到", sessionId: "sess-wx" };
+          },
+        }),
+        log: () => {},
+        logError: () => {},
+      });
+
+    // Update bot account to point to our real local mock iLink HTTP server
+    store.saveWechatAccount(botId, {
+      token: "wx-token-test",
+      baseUrl: `http://127.0.0.1:${ilinkServer.port}`,
+      accountId: "wx-acc-1",
+      userId: "wx-user-1",
+      savedAt: "2026-12-25T00:00:00.000Z",
+    });
+
+    const manager1 = makeManager();
+    let manager2: BotRuntimeManager | null = null;
+    try {
+      await manager1.startBot(botId);
+
+      // Wait for first message "可以的" to enter adapter.sendPrompt (still mid-turn!)
+      await waitFor(() => firstTurnEntered);
+
+      // Even while turn #1 is STILL running, syncBuf MUST already have advanced to buf-1!
+      await waitFor(() => store.getWechatSyncBuf(botId) === "buf-1");
+      expect(store.getWechatSyncBuf(botId)).toBe("buf-1");
+
+      // And mid-turn polling must stay responsive: second message arrives & commits buf-2 while turn #1 is still blocked!
+      allowSecondMessage = true;
+      resolvePendingPoll();
+      await waitFor(() => store.getWechatSyncBuf(botId) === "buf-2");
+      expect(store.getWechatSyncBuf(botId)).toBe("buf-2");
+      expect(store.getWechatSeenIds(botId)).toContain("wx-approve-1");
+      expect(store.getWechatSeenIds(botId)).toContain("wx-followup-2");
+
+      // Simulate Hub restart mid-turn (like restart_hub killing turn #1 before it finishes)
+      await manager1.stopAll();
+      releaseFirstTurn();
+
+      // Boot fresh manager2 on the same tmpDir -> polls with buf-2, MUST NOT replay "可以的"
+      manager2 = makeManager();
+      await manager2.startBot(botId);
+      await waitFor(() => receivedBufs.includes("buf-2"));
+      await new Promise((r) => setTimeout(r, 80));
+
+      const approveCount = receivedPrompts.filter((p) => p.includes("可以的")).length;
+      expect(approveCount).toBe(1);
+    } finally {
+      await manager1.stopAll().catch(() => {});
+      if (manager2) await manager2.stopAll().catch(() => {});
+      ilinkServer.stop(true);
+    }
+  });
+
+  it("persists processed WeChat message_ids across runner restarts to deduplicate stale-cursor replays while retrying failed items", async () => {
+    store.saveWechatSyncBuf(botId, "buf-0");
+
+    const delivered: string[] = [];
+    let failSecond = true;
+
+    const batchResp: GetUpdatesResp = {
+      ret: 0,
+      get_updates_buf: "buf-1",
+      msgs: [
+        {
+          message_id: "persist-msg-1",
+          message_type: MSG_TYPE_USER,
+          from_user_id: "wx-user-1",
+          context_token: "ctx-1",
+          item_list: [{ type: 1, text_item: { text: "第一条已处理" } }],
+        },
+        {
+          message_id: "persist-msg-2",
+          message_type: MSG_TYPE_USER,
+          from_user_id: "wx-user-1",
+          context_token: "ctx-2",
+          item_list: [{ type: 1, text_item: { text: "第二条首次失败" } }],
+        },
+      ],
+    };
+
+    // Runner 1: msg-1 succeeds, msg-2 throws -> syncBuf stays at buf-0, but msg-1 IS persisted in seen-ids.json
+    let r1Polls = 0;
+    const runner1 = new BotWechatRunner(
+      botId,
+      store,
+      async (_sender, text) => {
+        if (text.includes("第二条") && failSecond) {
+          throw new Error("transient failure on msg 2");
+        }
+        delivered.push(text);
+      },
+      () => {},
+      () => {},
+      () => false,
+      undefined,
+      undefined,
+      {
+        backoffBaseMs: 10,
+        getUpdatesFn: async (_b, _t, _s, signal) => {
+          r1Polls += 1;
+          if (r1Polls === 1) return batchResp;
+          return await new Promise<GetUpdatesResp>((_resolve, reject) => {
+            signal?.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
+          });
+        },
+      },
+    );
+    activeRunners.push(runner1);
+
+    runner1.start();
+    await waitFor(() => r1Polls >= 2);
+    runner1.stop();
+
+    expect(delivered).toEqual(["第一条已处理"]);
+    // syncBuf did NOT advance because msg-2 failed
+    expect(store.getWechatSyncBuf(botId)).toBe("buf-0");
+
+    // Simulate full process restart: brand new BotWechatRunner instance on the same store!
+    // iLink replays the exact same stale batch [msg-1, msg-2]
+    failSecond = false;
+    let r2Polls = 0;
+    const runner2 = new BotWechatRunner(
+      botId,
+      store,
+      async (_sender, text) => {
+        delivered.push(text);
+      },
+      () => {},
+      () => {},
+      () => false,
+      undefined,
+      undefined,
+      {
+        backoffBaseMs: 10,
+        getUpdatesFn: async (_b, _t, _s, signal) => {
+          r2Polls += 1;
+          if (r2Polls === 1) return batchResp;
+          return await new Promise<GetUpdatesResp>((_resolve, reject) => {
+            signal?.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
+          });
+        },
+      },
+    );
+    activeRunners.push(runner2);
+
+    runner2.start();
+    await waitFor(() => store.getWechatSyncBuf(botId) === "buf-1");
+    runner2.stop();
+
+    // msg-1 MUST NOT be replayed across restart; msg-2 MUST be delivered on retry!
+    expect(delivered).toEqual(["第一条已处理", "第二条首次失败"]);
   });
 });

@@ -202,6 +202,8 @@ export class BotWechatRunner implements BotChannelRunner {
   private lastError: string | undefined;
   private lastContext: { senderId: string; contextToken: string } | null = null;
   private readonly seen = new Set<string>();
+  private readonly persistedSeen = new Set<string>();
+  private seenHydrated = false;
   private readonly getUpdatesFn: typeof getUpdates;
   private readonly sendTextFn: typeof sendText;
   private readonly downloadMediaFn: BotDownloadMediaFn;
@@ -369,6 +371,38 @@ export class BotWechatRunner implements BotChannelRunner {
     });
   }
 
+  private hydratePersistedSeenIds(): void {
+    if (this.seenHydrated) return;
+    this.seenHydrated = true;
+    const saved = this.store.getWechatSeenIds(this.botId);
+    const tail = saved.length > DEDUP_CAPACITY ? saved.slice(-DEDUP_CAPACITY) : saved;
+    for (const id of tail) {
+      this.seen.add(id);
+      this.persistedSeen.add(id);
+    }
+    while (this.seen.size > DEDUP_CAPACITY) {
+      const first = this.seen.values().next().value;
+      if (!first) break;
+      this.seen.delete(first);
+    }
+  }
+
+  private persistSeenId(msgId?: string): void {
+    if (!msgId) return;
+    if (this.persistedSeen.has(msgId)) return;
+    this.persistedSeen.add(msgId);
+    while (this.persistedSeen.size > DEDUP_CAPACITY) {
+      const first = this.persistedSeen.values().next().value;
+      if (!first) break;
+      this.persistedSeen.delete(first);
+    }
+    try {
+      this.store.saveWechatSeenIds(this.botId, [...this.persistedSeen]);
+    } catch (err) {
+      this.logError(`[bot:${this.botId}:wechat] 持久化已处理消息 ID 失败: ${String(err)}`);
+    }
+  }
+
   private isDuplicate(msgId?: string): boolean {
     if (!msgId) return false;
     if (this.seen.has(msgId)) return true;
@@ -391,6 +425,7 @@ export class BotWechatRunner implements BotChannelRunner {
       if (!this.isCurrentGeneration(gen, ac.signal)) return;
     }
 
+    this.hydratePersistedSeenIds();
     let syncBuf = this.store.getWechatSyncBuf(this.botId);
     let backoffMs = this.backoffBaseMs;
     this.log(`[bot:${this.botId}:wechat] 启动独立长轮询 (account=${account.accountId || "unknown"})`);
@@ -459,6 +494,7 @@ export class BotWechatRunner implements BotChannelRunner {
                 await this.sendTextFn(account.baseUrl, account.token, senderId, cleaned, ctxToken);
               }
             });
+            this.persistSeenId(msgId);
           } catch (err) {
             if (msgId) this.seen.delete(msgId);
             batchFailed = true;

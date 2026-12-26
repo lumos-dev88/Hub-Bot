@@ -1700,6 +1700,21 @@ export class BotStore {
     writeJsonAtomic(file, { buf, updatedAt: new Date().toISOString() }, 0o600);
   }
 
+  getWechatSeenIds(botId: string): string[] {
+    const file = path.join(this.channelDir(botId, "wechat"), "seen-ids.json");
+    const data = readJsonSafeWithQuarantine<{ ids?: unknown }>(file, {}, {
+      validate: isJsonObject,
+      logger: storeLogger,
+    });
+    if (!Array.isArray(data.ids)) return [];
+    return data.ids.filter((id): id is string => typeof id === "string" && id.trim().length > 0);
+  }
+
+  saveWechatSeenIds(botId: string, ids: string[]): void {
+    const file = path.join(this.channelDir(botId, "wechat"), "seen-ids.json");
+    writeJsonAtomic(file, { ids, updatedAt: new Date().toISOString() }, 0o600);
+  }
+
   // ── Per-Bot DingTalk & Feishu Credentials ─────────────────────────────────
 
   getDingTalkCredentials(botId: string): DingTalkBotCredentials | null {

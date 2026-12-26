@@ -1144,7 +1144,18 @@ export class BotRuntimeManager {
       this.store,
       async (senderId, text, replySink) => {
         if (this.isHubLockedFn()) return;
-        await this.dispatchPrompt(botId, text, "wechat", senderId, undefined, replySink);
+        const bot = this.store.getBot(botId);
+        if (!bot || !bot.enabled) return;
+        // Non-blocking enqueue: dispatchPrompt synchronously chains onto slot.queue in FIFO order,
+        // so WeChat pollLoop commits seen-ids.json & sync-buf.json right away instead of holding
+        // the cursor hostage across long AI turns or mid-turn restart_hub calls.
+        void this.dispatchPrompt(botId, text, "wechat", senderId, undefined, replySink).catch((err) => {
+          this.logErr(`处理微信入站消息失败: ${err instanceof Error ? err.message : String(err)}`, {
+            module: "wechat",
+            botId,
+            channel: "wechat",
+          });
+        });
       },
       (m) => this.logInfo(m, { module: "wechat", botId, channel: "wechat" }),
       (m) => this.logErr(m, { module: "wechat", botId, channel: "wechat" }),
