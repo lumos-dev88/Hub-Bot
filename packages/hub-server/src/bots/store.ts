@@ -56,6 +56,7 @@ import {
   type TaskInterruptionReason,
   type WechatBotAccount,
   type WorkspaceDraftInput,
+  type WorkspaceGitSyncConfig,
   type WorkspaceRecord,
 } from "./types.js";
 
@@ -174,20 +175,43 @@ export class BotStore {
     };
   }
 
+  private normalizeWorkspaceGitSync(raw: unknown): WorkspaceGitSyncConfig | undefined {
+    if (!isJsonObject(raw)) return undefined;
+    const obj = raw as Record<string, unknown>;
+    const mode = obj.mode === "external" ? "external" : obj.mode === "internal" ? "internal" : null;
+    if (!mode) return undefined;
+    const repoName = typeof obj.repoName === "string" && obj.repoName.trim() ? obj.repoName.trim() : undefined;
+    const repoUrl = typeof obj.repoUrl === "string" && obj.repoUrl.trim() ? obj.repoUrl.trim() : undefined;
+    const defaultBranch =
+      typeof obj.defaultBranch === "string" && obj.defaultBranch.trim()
+        ? obj.defaultBranch.trim()
+        : undefined;
+    return {
+      mode,
+      ...(repoName ? { repoName } : {}),
+      ...(repoUrl ? { repoUrl } : {}),
+      ...(defaultBranch ? { defaultBranch } : {}),
+    };
+  }
+
   listWorkspaces(): WorkspaceRecord[] {
     const raw = readJsonSafeWithQuarantine<unknown>(this.workspacesFile(), null, {
       validate: Array.isArray,
       logger: storeLogger,
     });
     if (Array.isArray(raw) && raw.length > 0) {
-      return (raw as WorkspaceRecord[]).map((w) => ({
-        id: String(w.id || DEFAULT_WORKSPACE_ID).trim(),
-        name: String(w.name || "默认项目").trim(),
-        description: typeof w.description === "string" ? w.description.trim() : "",
-        ...(typeof w.rootDir === "string" && w.rootDir.trim() ? { rootDir: w.rootDir.trim() } : {}),
-        createdAt: w.createdAt || "2026-01-01T00:00:00.000Z",
-        updatedAt: w.updatedAt || "2026-01-01T00:00:00.000Z",
-      }));
+      return (raw as WorkspaceRecord[]).map((w) => {
+        const gitSync = this.normalizeWorkspaceGitSync(w.gitSync);
+        return {
+          id: String(w.id || DEFAULT_WORKSPACE_ID).trim(),
+          name: String(w.name || "默认项目").trim(),
+          description: typeof w.description === "string" ? w.description.trim() : "",
+          ...(typeof w.rootDir === "string" && w.rootDir.trim() ? { rootDir: w.rootDir.trim() } : {}),
+          ...(gitSync ? { gitSync } : {}),
+          createdAt: w.createdAt || "2026-01-01T00:00:00.000Z",
+          updatedAt: w.updatedAt || "2026-01-01T00:00:00.000Z",
+        };
+      });
     }
     return [this.buildDefaultWorkspace()];
   }
@@ -221,11 +245,13 @@ export class BotStore {
     }
     const existing = this.listWorkspaces();
     const now = new Date().toISOString();
+    const gitSync = this.normalizeWorkspaceGitSync(input.gitSync);
     const record: WorkspaceRecord = {
       id: `ws-${Date.now().toString(36)}-${crypto.randomBytes(3).toString("hex")}`,
       name,
       description: (input.description ?? "").trim(),
       ...(input.rootDir?.trim() ? { rootDir: input.rootDir.trim() } : {}),
+      ...(gitSync ? { gitSync } : {}),
       createdAt: now,
       updatedAt: now,
     };
@@ -246,15 +272,23 @@ export class BotStore {
     }
     const nextRootDir =
       patch.rootDir !== undefined ? patch.rootDir.trim() : cur.rootDir ?? "";
+    const nextGitSync =
+      patch.gitSync !== undefined
+        ? patch.gitSync === null
+          ? undefined
+          : this.normalizeWorkspaceGitSync(patch.gitSync)
+        : cur.gitSync;
     const updated: WorkspaceRecord = {
       ...cur,
       name: nextName,
       description:
         patch.description !== undefined ? patch.description.trim() : cur.description,
       ...(nextRootDir ? { rootDir: nextRootDir } : {}),
+      ...(nextGitSync ? { gitSync: nextGitSync } : {}),
       updatedAt: new Date().toISOString(),
     };
     if (!nextRootDir) delete updated.rootDir;
+    if (!nextGitSync) delete updated.gitSync;
     existing[idx] = updated;
     writeJsonAtomic(this.workspacesFile(), existing, 0o600);
     return updated;

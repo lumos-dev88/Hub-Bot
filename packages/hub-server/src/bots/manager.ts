@@ -57,7 +57,12 @@ import { BotMemoryStore } from "./bot-memory.js";
 import { BotHandoffStore } from "./bot-handoff.js";
 import { QuietHoursStore } from "./quiet-hours.js";
 import { ProjectTableStore } from "./project-tables.js";
-import { InternalGitStore } from "../git/store.js";
+import {
+  InternalGitStore,
+  normalizeGitRepoNameFromDir,
+  resolveGitTopLevel,
+} from "../git/store.js";
+import type { InternalGitRepoInfo } from "../git/types.js";
 import {
   McpGatewayManager,
   type McpGatewayFetchLike,
@@ -1831,6 +1836,235 @@ export class BotRuntimeManager {
     const result = await this.mcpGateway.deleteServer(serverId);
     this.store.removeMcpServerReferences(serverId);
     return result;
+  }
+
+  async resolveWorkspaceGitSource(
+    workspaceId: string,
+    opts?: { repoName?: string; branch?: string },
+  ): Promise<
+    | {
+        mode: "external";
+        workspaceId: string;
+        repoUrl: string;
+        defaultBranch: string;
+      }
+    | {
+        mode: "internal";
+        workspaceId: string;
+        repoName: string;
+        clonePath: string;
+        localDir?: string;
+        defaultBranch?: string;
+      }
+  > {
+    const workspace = this.store.resolveWorkspaceOrThrow(workspaceId);
+    const requestedBranch = opts?.branch?.trim() || workspace.gitSync?.defaultBranch?.trim() || undefined;
+    const requestedRepoName = opts?.repoName?.trim() || workspace.gitSync?.repoName?.trim() || undefined;
+
+    // 1. Explicit external Git remote
+    if (workspace.gitSync?.mode === "external" && workspace.gitSync.repoUrl?.trim()) {
+      return {
+        mode: "external",
+        workspaceId: workspace.id,
+        repoUrl: workspace.gitSync.repoUrl.trim(),
+        defaultBranch: requestedBranch || "main",
+      };
+    }
+
+    // 2. Explicit workspace.rootDir
+    const hubReal = (() => {
+      try {
+        return fs.realpathSync(path.resolve(this.store.hubDir));
+      } catch {
+        return path.resolve(this.store.hubDir);
+      }
+    })();
+    const isInsideHub = (dir: string): boolean => {
+      let realDir: string;
+      try {
+        realDir = fs.realpathSync(path.resolve(dir));
+      } catch {
+        realDir = path.resolve(dir);
+      }
+      return realDir === hubReal || realDir.startsWith(`${hubReal}${path.sep}`);
+    };
+
+    const configuredRoot = workspace.rootDir?.trim();
+    if (configuredRoot) {
+      const absRoot = path.resolve(configuredRoot);
+      const repoName = requestedRepoName || normalizeGitRepoNameFromDir(absRoot);
+      return {
+        mode: "internal",
+        workspaceId: workspace.id,
+        repoName,
+        clonePath: `/git/${workspace.id}/${repoName}.git`,
+        localDir: absRoot,
+        ...(requestedBranch ? { defaultBranch: requestedBranch } : {}),
+      };
+    }
+
+    // 3. Smart inference from local Mac bots in the same workspace (`git rev-parse --show-toplevel`)
+    // Prefer active (`enabled`) local bots so stopped/archived legacy bots pointing at older repos never cause false conflicts.
+    const allLocalBots = this.store
+      .listBots(workspace.id)
+      .filter((b) => b.executionHost?.kind !== "edge");
+    const enabledLocalBots = allLocalBots.filter((b) => b.enabled !== false);
+    const collectGitTopLevels = async (bots: typeof allLocalBots): Promise<Set<string>> => {
+      const dirs = new Set<string>();
+      for (const bot of bots) {
+        for (const dir of this.store.getSelectedDirs(bot.id)) {
+          if (dir.trim()) dirs.add(dir.trim());
+        }
+        if (bot.frameworkConfig.workingDir?.trim()) {
+          dirs.add(bot.frameworkConfig.workingDir.trim());
+        }
+      }
+      const tops = new Set<string>();
+      for (const dir of dirs) {
+        if (isInsideHub(dir)) continue;
+        const top = await resolveGitTopLevel(dir);
+        if (top && !isInsideHub(top)) {
+          tops.add(top);
+        }
+      }
+      return tops;
+    };
+
+    let gitTopLevels = await collectGitTopLevels(enabledLocalBots);
+    if (gitTopLevels.size === 0 && enabledLocalBots.length < allLocalBots.length) {
+      gitTopLevels = await collectGitTopLevels(allLocalBots);
+    }
+
+    if (gitTopLevels.size === 1) {
+      const inferredRoot = [...gitTopLevels][0]!;
+      const repoName = requestedRepoName || normalizeGitRepoNameFromDir(inferredRoot);
+      return {
+        mode: "internal",
+        workspaceId: workspace.id,
+        repoName,
+        clonePath: `/git/${workspace.id}/${repoName}.git`,
+        localDir: inferredRoot,
+        ...(requestedBranch ? { defaultBranch: requestedBranch } : {}),
+      };
+    }
+
+    if (gitTopLevels.size > 1) {
+      if (requestedRepoName) {
+        const existingNamed = await this.gitRepos.getRepo(workspace.id, requestedRepoName);
+        if (existingNamed) {
+          return {
+            mode: "internal",
+            workspaceId: workspace.id,
+            repoName: existingNamed.name,
+            clonePath: existingNamed.clonePath,
+            defaultBranch: requestedBranch || existingNamed.defaultBranch,
+          };
+        }
+      }
+      const candidates = [...gitTopLevels].sort();
+      throw AppError.badRequest(
+        `项目「${workspace.name}」存在多个本地 Git 仓库根目录（${candidates.join("、")}），请在项目设置中明确配置 rootDir 或指定已有 repoName`,
+        "VALIDATION_ERROR",
+        { field: "rootDir", candidates },
+      );
+    }
+
+    // 4. Fall back to existing internal bare repository in this workspace
+    if (requestedRepoName) {
+      const existingNamed = await this.gitRepos.getRepo(workspace.id, requestedRepoName);
+      if (existingNamed) {
+        return {
+          mode: "internal",
+          workspaceId: workspace.id,
+          repoName: existingNamed.name,
+          clonePath: existingNamed.clonePath,
+          defaultBranch: requestedBranch || existingNamed.defaultBranch,
+        };
+      }
+    }
+
+    const existingRepos = await this.gitRepos.listRepos(workspace.id);
+    if (existingRepos.length === 1) {
+      const only = existingRepos[0]!;
+      return {
+        mode: "internal",
+        workspaceId: workspace.id,
+        repoName: only.name,
+        clonePath: only.clonePath,
+        defaultBranch: requestedBranch || only.defaultBranch,
+      };
+    }
+
+    throw AppError.badRequest(
+      `项目「${workspace.name}」未配置 rootDir，且未能从本机员工目录推断出 Git 仓库或找到唯一内部裸仓`,
+      "VALIDATION_ERROR",
+      { field: "workspaceId" },
+    );
+  }
+
+  async syncWorkspaceInternalRepo(
+    workspaceId: string,
+    opts?: { repoName?: string; branch?: string },
+  ): Promise<{
+    mode: "internal" | "external";
+    workspaceId: string;
+    repoName?: string;
+    repoUrl: string;
+    branch: string;
+    headCommit?: string;
+    created: boolean;
+    sourceMode?: "git" | "snapshot";
+    repo?: InternalGitRepoInfo;
+    synced: boolean;
+  }> {
+    const source = await this.resolveWorkspaceGitSource(workspaceId, opts);
+    if (source.mode === "external") {
+      return {
+        mode: "external",
+        workspaceId: source.workspaceId,
+        repoUrl: source.repoUrl,
+        branch: opts?.branch?.trim() || source.defaultBranch,
+        created: false,
+        synced: false,
+      };
+    }
+
+    if (source.localDir) {
+      const res = await this.gitRepos.ensureSyncedFromLocalDir({
+        workspaceId: source.workspaceId,
+        name: source.repoName,
+        localDir: source.localDir,
+        branch: opts?.branch?.trim() || source.defaultBranch,
+      });
+      return {
+        mode: "internal",
+        workspaceId: source.workspaceId,
+        repoName: res.repo.name,
+        repoUrl: res.repo.clonePath,
+        branch: res.branch,
+        ...(res.headCommit ? { headCommit: res.headCommit } : {}),
+        created: res.created,
+        sourceMode: res.sourceMode,
+        repo: res.repo,
+        synced: true,
+      };
+    }
+
+    const existing = await this.gitRepos.getRepo(source.workspaceId, source.repoName);
+    if (!existing) {
+      throw AppError.notFound("REPO_NOT_FOUND", `内部 Git 仓库不存在: ${source.workspaceId}/${source.repoName}`);
+    }
+    return {
+      mode: "internal",
+      workspaceId: source.workspaceId,
+      repoName: existing.name,
+      repoUrl: existing.clonePath,
+      branch: opts?.branch?.trim() || source.defaultBranch || existing.defaultBranch,
+      ...(existing.headCommit ? { headCommit: existing.headCommit } : {}),
+      created: false,
+      repo: existing,
+      synced: true,
+    };
   }
 
   // ── CRUD Wrappers & Top-Level Workspace Isolation ─────────────────────────

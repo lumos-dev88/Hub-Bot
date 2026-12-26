@@ -64,6 +64,7 @@ export {
 } from "./groups/workspace-data.js";
 export {
   NODE_GREP_FILES_TOOL, NODE_INSPECT_CHANGES_TOOL, NODE_READ_FILE_TOOL,
+  PUSH_WORKSPACE_BRANCH_TOOL, SYNC_WORKSPACE_REPO_TOOL,
 } from "./groups/nodes.js";
 
 // ── Unified Lock Policy & Tool Group Registry ───────────────────────────────

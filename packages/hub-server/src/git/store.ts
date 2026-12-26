@@ -9,6 +9,7 @@
  *   - Anti-flag-injection ref validation + `--no-ext-diff` + 256 KB diff cap
  */
 
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -25,6 +26,7 @@ const gitLogger = createLogger({ module: "git" });
 
 export const VALID_GIT_IDENTIFIER_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/;
 const VALID_GIT_REF_RE = /^[a-zA-Z0-9][a-zA-Z0-9._/-]{0,127}$/;
+const VALID_BOT_BRANCH_RE = /^bot\/[a-zA-Z0-9][a-zA-Z0-9._/-]{0,120}$/;
 export const MAX_GIT_DIFF_BYTES = 256 * 1024; // 256 KB
 const DEFAULT_GIT_CMD_TIMEOUT_MS = 20_000;
 
@@ -81,7 +83,7 @@ export function assertValidGitId(raw: string, field: "workspaceId" | "name" | "r
   return trimmed;
 }
 
-export function assertValidGitRef(raw: string, field: "base" | "head"): string {
+export function assertValidGitRef(raw: string, field: "base" | "head" | "branch"): string {
   const trimmed = typeof raw === "string" ? raw.trim() : "";
   if (
     !trimmed ||
@@ -89,7 +91,9 @@ export function assertValidGitRef(raw: string, field: "base" | "head"): string {
     trimmed.startsWith("-") ||
     trimmed.includes("..") ||
     trimmed.includes("//") ||
+    trimmed.includes("@{") ||
     trimmed.endsWith("/") ||
+    trimmed.endsWith(".") ||
     trimmed.endsWith(".lock")
   ) {
     throw AppError.badRequest(`非法的 Git 引用 ${field}: ${trimmed || "(空)"}`, "VALIDATION_ERROR", {
@@ -97,6 +101,83 @@ export function assertValidGitRef(raw: string, field: "base" | "head"): string {
     });
   }
   return trimmed;
+}
+
+/**
+ * Derives a valid `VALID_GIT_IDENTIFIER_RE` repo name from a local directory path.
+ */
+export function normalizeGitRepoNameFromDir(localDir: string): string {
+  const base = path.basename(path.resolve(localDir)).replace(/\.git$/i, "");
+  const ascii = base
+    .toLowerCase()
+    .replace(/[^a-z0-9._-]+/g, "-")
+    .replace(/^[^a-z0-9]+/, "")
+    .replace(/\.{2,}/g, ".")
+    .slice(0, 64)
+    .replace(/[._-]+$/, "");
+  if (ascii && VALID_GIT_IDENTIFIER_RE.test(ascii) && !ascii.includes("..")) {
+    return ascii;
+  }
+  const hash = crypto.createHash("sha256").update(base || "repo", "utf-8").digest("hex").slice(0, 8);
+  return `repo-${hash}`;
+}
+
+/**
+ * Normalizes an edge push branch name to strictly satisfy `hub-node` `ValidateBotBranch`
+ * (always starts with `bot/`, defaults to `bot/${remoteBotId}`).
+ */
+export function normalizeEdgePushBranch(rawBranch: string | undefined, remoteBotId: string): string {
+  const cleanRemoteId = remoteBotId.trim().replace(/[^a-zA-Z0-9._-]+/g, "-") || "edge";
+  let candidate = (rawBranch ?? "").trim();
+  if (candidate.startsWith("refs/heads/")) {
+    candidate = candidate.slice("refs/heads/".length);
+  }
+  if (!candidate) {
+    candidate = `bot/${cleanRemoteId}`;
+  } else if (!candidate.startsWith("bot/")) {
+    candidate = `bot/${candidate.replace(/^\/+/, "")}`;
+  }
+  if (
+    !VALID_BOT_BRANCH_RE.test(candidate) ||
+    candidate.includes("..") ||
+    candidate.includes("//") ||
+    candidate.includes("@{") ||
+    candidate.endsWith("/") ||
+    candidate.endsWith(".") ||
+    candidate.endsWith(".lock")
+  ) {
+    throw AppError.badRequest(
+      `非法的边缘推送分支名: ${candidate}（必须满足 bot/<safe-ref> 规范）`,
+      "VALIDATION_ERROR",
+      { field: "branch" },
+    );
+  }
+  return candidate;
+}
+
+function realpathSafe(p: string): string {
+  const abs = path.resolve(p);
+  try {
+    return fs.realpathSync(abs);
+  } catch {
+    return abs;
+  }
+}
+
+export async function resolveGitTopLevel(dir: string): Promise<string | null> {
+  const trimmed = dir.trim();
+  if (!trimmed) return null;
+  const abs = path.resolve(trimmed);
+  try {
+    if (!fs.existsSync(abs) || !fs.statSync(abs).isDirectory()) return null;
+  } catch {
+    return null;
+  }
+  const res = await runGitCommand(["-C", abs, "rev-parse", "--show-toplevel"], {
+    timeoutMs: 5_000,
+  }).catch(() => ({ code: 1, stdout: "", stderr: "" }));
+  if (res.code !== 0 || !res.stdout.trim()) return null;
+  return realpathSafe(res.stdout.trim());
 }
 
 async function runGitCommand(
@@ -221,6 +302,25 @@ export class InternalGitStore {
     this.gitRoot = path.resolve(opts.hubDir, "git");
   }
 
+  private assertNotInsideHubDir(absLocalDir: string): void {
+    const lexHub = path.resolve(this.hubDir);
+    const realHub = realpathSafe(this.hubDir);
+    const lexTarget = path.resolve(absLocalDir);
+    const realTarget = realpathSafe(absLocalDir);
+
+    const inside = (candidate: string, root: string) =>
+      candidate === root || candidate.startsWith(`${root}${path.sep}`);
+
+    if (
+      inside(lexTarget, lexHub) ||
+      inside(lexTarget, realHub) ||
+      inside(realTarget, lexHub) ||
+      inside(realTarget, realHub)
+    ) {
+      throw AppError.forbidden("禁止将 Hub 状态目录 (<HUB_DIR>) 同步至内部 Git 仓库");
+    }
+  }
+
   repoDir(workspaceId: string, rawName: string): string {
     const cleanWs = assertValidGitId(workspaceId, "workspaceId");
     const cleanName = assertValidGitId(rawName.replace(/\.git$/i, ""), "repo");
@@ -342,9 +442,11 @@ export class InternalGitStore {
     workspaceId: string;
     name: string;
     seedFromDir?: string;
+    branch?: string;
   }): Promise<InternalGitRepoInfo> {
     const cleanWs = assertValidGitId(input.workspaceId, "workspaceId");
     const cleanName = assertValidGitId(input.name.replace(/\.git$/i, ""), "name");
+    const targetBranch = input.branch?.trim() ? assertValidGitRef(input.branch, "branch") : "main";
     const dirPath = this.repoDir(cleanWs, cleanName);
 
     if (fs.existsSync(dirPath)) {
@@ -354,6 +456,7 @@ export class InternalGitStore {
     const seedDir = input.seedFromDir?.trim();
     if (seedDir) {
       const absSeed = path.resolve(seedDir);
+      this.assertNotInsideHubDir(absSeed);
       let st: fs.Stats;
       try {
         st = fs.statSync(absSeed);
@@ -378,14 +481,19 @@ export class InternalGitStore {
       // best-effort on non-POSIX
     }
 
-    const initRes = await runGitCommand(["init", "--bare", "--initial-branch=main", dirPath]);
+    const initRes = await runGitCommand([
+      "init",
+      "--bare",
+      `--initial-branch=${targetBranch}`,
+      dirPath,
+    ]);
     if (initRes.code !== 0) {
       // Fallback for older git versions without --initial-branch
       const fallback = await runGitCommand(["init", "--bare", dirPath]);
       if (fallback.code !== 0) {
         throw AppError.internal(`初始化内部裸仓失败: ${fallback.stderr.trim() || initRes.stderr.trim()}`);
       }
-      await runGitCommand(["--git-dir", dirPath, "symbolic-ref", "HEAD", "refs/heads/main"]);
+      await runGitCommand(["--git-dir", dirPath, "symbolic-ref", "HEAD", `refs/heads/${targetBranch}`]);
     }
 
     try {
@@ -397,7 +505,7 @@ export class InternalGitStore {
 
     if (seedDir) {
       try {
-        await this.seedBareRepoFromDir(dirPath, path.resolve(seedDir));
+        await this.seedBareRepoFromDir(dirPath, path.resolve(seedDir), targetBranch);
       } catch (err) {
         try {
           fs.rmSync(dirPath, { recursive: true, force: true });
@@ -416,7 +524,11 @@ export class InternalGitStore {
     return await this.inspectBareRepo(cleanWs, cleanName, dirPath);
   }
 
-  private async seedBareRepoFromDir(bareDir: string, sourceDir: string): Promise<void> {
+  private async seedBareRepoFromDir(
+    bareDir: string,
+    sourceDir: string,
+    targetBranch = "main",
+  ): Promise<void> {
     const isGitRes = await runGitCommand(["-C", sourceDir, "rev-parse", "--is-inside-work-tree"]);
     const hasHeadRes =
       isGitRes.code === 0 && isGitRes.stdout.trim() === "true"
@@ -424,12 +536,14 @@ export class InternalGitStore {
         : { code: 1, stdout: "", stderr: "" };
 
     if (hasHeadRes.code === 0) {
-      const pushRes = await runGitCommand(["-C", sourceDir, "push", bareDir, "HEAD:refs/heads/main"], {
-        timeoutMs: 45_000,
-      });
+      const pushRes = await runGitCommand(
+        ["-C", sourceDir, "push", bareDir, `HEAD:refs/heads/${targetBranch}`],
+        { timeoutMs: 45_000 },
+      );
       if (pushRes.code !== 0) {
         throw AppError.internal(`从本地 Git 仓库初始化内部裸仓失败: ${pushRes.stderr.trim()}`);
       }
+      await runGitCommand(["--git-dir", bareDir, "symbolic-ref", "HEAD", `refs/heads/${targetBranch}`]);
       return;
     }
 
@@ -440,10 +554,10 @@ export class InternalGitStore {
       const copied = copySafeTreeForSeed(sourceDir, tmpStage);
       if (copied === 0) return;
 
-      const initTmp = await runGitCommand(["init", "--initial-branch=main", tmpStage]);
+      const initTmp = await runGitCommand(["init", `--initial-branch=${targetBranch}`, tmpStage]);
       if (initTmp.code !== 0) {
         await runGitCommand(["init", tmpStage]);
-        await runGitCommand(["-C", tmpStage, "checkout", "-b", "main"]);
+        await runGitCommand(["-C", tmpStage, "checkout", "-b", targetBranch]);
       }
       await runGitCommand(["-C", tmpStage, "config", "user.name", "Hub-Bot"]);
       await runGitCommand(["-C", tmpStage, "config", "user.email", "hub-bot@local"]);
@@ -452,12 +566,14 @@ export class InternalGitStore {
       if (commitRes.code !== 0) {
         throw AppError.internal(`提交初始种子快照失败: ${commitRes.stderr.trim()}`);
       }
-      const pushRes = await runGitCommand(["-C", tmpStage, "push", bareDir, "HEAD:refs/heads/main"], {
-        timeoutMs: 45_000,
-      });
+      const pushRes = await runGitCommand(
+        ["-C", tmpStage, "push", bareDir, `HEAD:refs/heads/${targetBranch}`],
+        { timeoutMs: 45_000 },
+      );
       if (pushRes.code !== 0) {
         throw AppError.internal(`推送初始种子快照失败: ${pushRes.stderr.trim()}`);
       }
+      await runGitCommand(["--git-dir", bareDir, "symbolic-ref", "HEAD", `refs/heads/${targetBranch}`]);
     } finally {
       try {
         fs.rmSync(tmpStage, { recursive: true, force: true });
@@ -465,6 +581,199 @@ export class InternalGitStore {
         // ignore cleanup error
       }
     }
+  }
+
+  async ensureSyncedFromLocalDir(input: {
+    workspaceId: string;
+    name: string;
+    localDir: string;
+    branch?: string;
+  }): Promise<{
+    repo: InternalGitRepoInfo;
+    branch: string;
+    headCommit?: string;
+    created: boolean;
+    sourceMode: "git" | "snapshot";
+  }> {
+    const cleanWs = assertValidGitId(input.workspaceId, "workspaceId");
+    const cleanName = assertValidGitId(input.name.replace(/\.git$/i, ""), "name");
+    const rawLocal = (input.localDir ?? "").trim();
+    if (!rawLocal) {
+      throw AppError.badRequest("localDir 不能为空", "VALIDATION_ERROR", { field: "localDir" });
+    }
+    const absLocal = path.resolve(rawLocal);
+    this.assertNotInsideHubDir(absLocal);
+
+    let st: fs.Stats;
+    try {
+      st = fs.statSync(absLocal);
+    } catch {
+      throw AppError.badRequest(`本地目录不存在: ${rawLocal}`, "VALIDATION_ERROR", {
+        field: "localDir",
+      });
+    }
+    if (!st.isDirectory()) {
+      throw AppError.badRequest(`localDir 不是目录: ${rawLocal}`, "VALIDATION_ERROR", {
+        field: "localDir",
+      });
+    }
+
+    const isGitRes = await runGitCommand(["-C", absLocal, "rev-parse", "--is-inside-work-tree"]);
+    const hasHeadRes =
+      isGitRes.code === 0 && isGitRes.stdout.trim() === "true"
+        ? await runGitCommand(["-C", absLocal, "rev-parse", "--verify", "HEAD"])
+        : { code: 1, stdout: "", stderr: "" };
+    const sourceMode: "git" | "snapshot" = hasHeadRes.code === 0 ? "git" : "snapshot";
+
+    let targetBranch: string;
+    if (input.branch?.trim()) {
+      targetBranch = assertValidGitRef(input.branch, "branch");
+    } else if (sourceMode === "git") {
+      const curBranchRes = await runGitCommand(["-C", absLocal, "symbolic-ref", "--short", "HEAD"]);
+      const detected = curBranchRes.code === 0 ? curBranchRes.stdout.trim() : "";
+      targetBranch = detected ? assertValidGitRef(detected, "branch") : "main";
+    } else {
+      targetBranch = "main";
+    }
+
+    const dirPath = this.repoDir(cleanWs, cleanName);
+    if (!fs.existsSync(dirPath)) {
+      const repo = await this.createRepo({
+        workspaceId: cleanWs,
+        name: cleanName,
+        seedFromDir: absLocal,
+        branch: targetBranch,
+      });
+      const revRes = await runGitCommand([
+        "--git-dir",
+        dirPath,
+        "rev-parse",
+        "--verify",
+        `refs/heads/${targetBranch}`,
+      ]).catch(() => ({ code: 1, stdout: "", stderr: "" }));
+      const headCommit = revRes.code === 0 && revRes.stdout.trim() ? revRes.stdout.trim() : repo.headCommit;
+      return {
+        repo,
+        branch: targetBranch,
+        ...(headCommit ? { headCommit } : {}),
+        created: true,
+        sourceMode,
+      };
+    }
+
+    if (sourceMode === "git") {
+      let srcRef = "HEAD";
+      if (input.branch?.trim()) {
+        const localBranchCheck = await runGitCommand([
+          "-C",
+          absLocal,
+          "rev-parse",
+          "--verify",
+          `refs/heads/${targetBranch}`,
+        ]);
+        if (localBranchCheck.code === 0) {
+          srcRef = `refs/heads/${targetBranch}`;
+        }
+      }
+      const pushRes = await runGitCommand(
+        ["-C", absLocal, "push", "--force", dirPath, `${srcRef}:refs/heads/${targetBranch}`],
+        { timeoutMs: 45_000 },
+      );
+      if (pushRes.code !== 0) {
+        throw AppError.internal(`刷新中心内部裸仓失败: ${pushRes.stderr.trim()}`);
+      }
+      await runGitCommand(["--git-dir", dirPath, "symbolic-ref", "HEAD", `refs/heads/${targetBranch}`]);
+    } else {
+      // Non-Git directory: clone existing branch into tmpdir (preserving history), replace with safe tree, commit if changed
+      const tmpStage = fs.mkdtempSync(path.join(os.tmpdir(), "hub-git-sync-"));
+      try {
+        fs.chmodSync(tmpStage, 0o700);
+        const branchExists = await runGitCommand([
+          "--git-dir",
+          dirPath,
+          "rev-parse",
+          "--verify",
+          `refs/heads/${targetBranch}`,
+        ]);
+        if (branchExists.code === 0) {
+          const cloneRes = await runGitCommand(
+            ["clone", "--branch", targetBranch, "--single-branch", dirPath, tmpStage],
+            { timeoutMs: 30_000 },
+          );
+          if (cloneRes.code !== 0) {
+            throw AppError.internal(`拉取现有快照基线失败: ${cloneRes.stderr.trim()}`);
+          }
+          for (const entry of fs.readdirSync(tmpStage)) {
+            if (entry === ".git") continue;
+            fs.rmSync(path.join(tmpStage, entry), { recursive: true, force: true });
+          }
+        } else {
+          const initTmp = await runGitCommand(["init", `--initial-branch=${targetBranch}`, tmpStage]);
+          if (initTmp.code !== 0) {
+            await runGitCommand(["init", tmpStage]);
+            await runGitCommand(["-C", tmpStage, "checkout", "-b", targetBranch]);
+          }
+        }
+
+        const copied = copySafeTreeForSeed(absLocal, tmpStage);
+        await runGitCommand(["-C", tmpStage, "config", "user.name", "Hub-Bot"]);
+        await runGitCommand(["-C", tmpStage, "config", "user.email", "hub-bot@local"]);
+        await runGitCommand(["-C", tmpStage, "add", "-A"]);
+        const statusRes = await runGitCommand(["-C", tmpStage, "status", "--porcelain"]);
+        const hasChanges = Boolean(statusRes.stdout.trim());
+
+        if (hasChanges || (branchExists.code !== 0 && copied > 0)) {
+          const commitRes = await runGitCommand([
+            "-C",
+            tmpStage,
+            "commit",
+            "-m",
+            "chore: workspace snapshot sync",
+          ]);
+          if (commitRes.code !== 0) {
+            throw AppError.internal(`提交非 Git 目录快照失败: ${commitRes.stderr.trim()}`);
+          }
+          const pushRes = await runGitCommand(
+            ["-C", tmpStage, "push", "--force", dirPath, `HEAD:refs/heads/${targetBranch}`],
+            { timeoutMs: 45_000 },
+          );
+          if (pushRes.code !== 0) {
+            throw AppError.internal(`推送非 Git 目录快照失败: ${pushRes.stderr.trim()}`);
+          }
+          await runGitCommand(["--git-dir", dirPath, "symbolic-ref", "HEAD", `refs/heads/${targetBranch}`]);
+        }
+      } finally {
+        try {
+          fs.rmSync(tmpStage, { recursive: true, force: true });
+        } catch {
+          // ignore cleanup error
+        }
+      }
+    }
+
+    const repo = await this.inspectBareRepo(cleanWs, cleanName, dirPath);
+    const revRes = await runGitCommand([
+      "--git-dir",
+      dirPath,
+      "rev-parse",
+      "--verify",
+      `refs/heads/${targetBranch}`,
+    ]).catch(() => ({ code: 1, stdout: "", stderr: "" }));
+    const headCommit = revRes.code === 0 && revRes.stdout.trim() ? revRes.stdout.trim() : repo.headCommit;
+
+    gitLogger.info("已将本地项目目录同步至中心内部裸仓", {
+      workspaceId: cleanWs,
+      name: cleanName,
+      branch: targetBranch,
+      sourceMode,
+    });
+    return {
+      repo,
+      branch: targetBranch,
+      ...(headCommit ? { headCommit } : {}),
+      created: false,
+      sourceMode,
+    };
   }
 
   async deleteRepo(

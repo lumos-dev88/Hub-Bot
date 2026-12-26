@@ -11,6 +11,7 @@ import {
 } from "../core/http.js";
 import {
   GroupMessageKindSchema,
+  WorkspaceGitSyncConfigSchema,
   nullishToUndefined,
   parseBodyWithSchema,
   requiredTrimmedString,
@@ -22,6 +23,7 @@ const CreateWorkspaceBodySchema = z.object({
   name: requiredTrimmedString("项目名称"),
   description: nullishToUndefined(z.string({ error: "字段 description 必须是字符串" })),
   rootDir: nullishToUndefined(z.string({ error: "字段 rootDir 必须是字符串" })),
+  gitSync: nullishToUndefined(WorkspaceGitSyncConfigSchema),
 });
 
 const UpdateWorkspaceBodySchema = z.object({
@@ -36,6 +38,7 @@ const UpdateWorkspaceBodySchema = z.object({
     .nullable()
     .optional()
     .transform((v) => (v === null ? "" : v)),
+  gitSync: WorkspaceGitSyncConfigSchema.nullable().optional(),
 });
 
 const UpsertAnnouncementBodySchema = z.object({

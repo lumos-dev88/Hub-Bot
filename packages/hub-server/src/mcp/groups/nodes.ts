@@ -6,12 +6,15 @@
  * on single-host setups and zero regression on existing tool-group contracts.
  */
 
+import { isLocked } from "../../core/config.js";
 import { AppError } from "../../core/http.js";
 import { redactSensitiveText } from "../../core/logger.js";
 import { defineZodMcpTool, requiredTrimmedString, z } from "../../core/schema.js";
-import type { BotMcpToolDefinition, BotToolGroup } from "../types.js";
+import { normalizeEdgePushBranch } from "../../git/store.js";
+import { MCP_LOCKED_ERROR_TEXT, type BotMcpToolDefinition, type BotToolGroup } from "../types.js";
 
 const NODE_REVIEW_RPC_TIMEOUT_MS = 15_000;
+const NODE_GIT_RPC_TIMEOUT_MS = 60_000;
 const MAX_MCP_RESULT_CHARS = 32_000;
 
 const NODE_INSPECT_CHANGES_ZOD = defineZodMcpTool({
@@ -52,9 +55,34 @@ const NODE_GREP_FILES_ZOD = defineZodMcpTool({
   }),
 });
 
+const SYNC_WORKSPACE_REPO_ZOD = defineZodMcpTool({
+  name: "sync_workspace_repo",
+  description:
+    "【边缘员工专属】自动将当前项目主仓最新已提交代码刷新到中心内部安全裸仓，并免凭证同步拉取到本机边缘工作区（默认远端名 hub-internal 不覆写原有 origin；空目录自动初始化检出，已有分支仅安全 fetch 不强覆本地改动）。",
+  schema: z.object({
+    branch: z.string().optional().describe("可选：目标分支名（缺省自动对齐项目默认分支或主仓当前分支）"),
+    remoteName: z.string().optional().describe("可选：远端名称（默认 hub-internal，不覆写用户原 origin）"),
+    repoName: z.string().optional().describe("可选：显式指定中心内部裸仓名称"),
+  }),
+});
+
+const PUSH_WORKSPACE_BRANCH_ZOD = defineZodMcpTool({
+  name: "push_workspace_branch",
+  description:
+    "【边缘员工专属】将本机边缘工作区改动自动提交并免凭证推送至中心内部安全裸仓的 bot/* 分支（默认远端名 hub-internal，自动补齐 bot/ 前缀，缺省 bot/<remoteBotId>），便于中心团队直接 diff 审查。",
+  schema: z.object({
+    branch: z.string().optional().describe("可选：推送分支名（未带 bot/ 前缀将自动补齐为 bot/<branch>，缺省 bot/<remoteBotId>）"),
+    commitMessage: z.string().optional().describe("可选：本次自动提交的说明文字"),
+    remoteName: z.string().optional().describe("可选：远端名称（默认 hub-internal，不覆写用户原 origin）"),
+    repoName: z.string().optional().describe("可选：显式指定中心内部裸仓名称"),
+  }),
+});
+
 export const NODE_INSPECT_CHANGES_TOOL: BotMcpToolDefinition = NODE_INSPECT_CHANGES_ZOD.definition;
 export const NODE_READ_FILE_TOOL: BotMcpToolDefinition = NODE_READ_FILE_ZOD.definition;
 export const NODE_GREP_FILES_TOOL: BotMcpToolDefinition = NODE_GREP_FILES_ZOD.definition;
+export const SYNC_WORKSPACE_REPO_TOOL: BotMcpToolDefinition = SYNC_WORKSPACE_REPO_ZOD.definition;
+export const PUSH_WORKSPACE_BRANCH_TOOL: BotMcpToolDefinition = PUSH_WORKSPACE_BRANCH_ZOD.definition;
 
 function formatSafeJsonResult(data: unknown): string {
   const json = JSON.stringify(data, null, 2);
@@ -72,10 +100,187 @@ function formatRpcError(err: unknown): { isError: true; content: Array<{ type: s
 
 export const HUB_NODES_REVIEW_GROUP: BotToolGroup = {
   id: "hub-nodes",
-  label: "边缘节点只读代码审查",
+  label: "边缘节点代码审查与 Git 同步",
   isEnabled: (ctx) => ctx.manager.edgeNodes.listNodes().length > 0,
-  listTools: () => [NODE_INSPECT_CHANGES_TOOL, NODE_READ_FILE_TOOL, NODE_GREP_FILES_TOOL],
+  listTools: (ctx) => {
+    const base = [NODE_INSPECT_CHANGES_TOOL, NODE_READ_FILE_TOOL, NODE_GREP_FILES_TOOL];
+    const self = ctx.manager.store.getBot(ctx.botId);
+    if (self?.executionHost?.kind === "edge") {
+      return [...base, SYNC_WORKSPACE_REPO_TOOL, PUSH_WORKSPACE_BRANCH_TOOL];
+    }
+    return base;
+  },
   async callTool(ctx, name, args) {
+    const lockedCheck = ctx.isHubLocked ?? isLocked;
+
+    if (name === "sync_workspace_repo") {
+      if (lockedCheck()) {
+        return { isError: true, content: [{ type: "text", text: MCP_LOCKED_ERROR_TEXT }] };
+      }
+      const parsed = SYNC_WORKSPACE_REPO_ZOD.parseArgs(args);
+      if (!parsed.ok) return parsed.error;
+
+      const self = ctx.manager.store.getBot(ctx.botId);
+      if (!self || self.executionHost?.kind !== "edge") {
+        return {
+          isError: true,
+          content: [{ type: "text", text: "同步项目源码失败: [403 FORBIDDEN] 仅边缘设备员工可调用 sync_workspace_repo" }],
+        };
+      }
+
+      const { nodeId, remoteBotId } = self.executionHost;
+      const nodeView = ctx.manager.edgeNodes.getNodeView(nodeId);
+      if (!nodeView || !nodeView.online) {
+        return {
+          isError: true,
+          content: [{ type: "text", text: `同步项目源码失败: [503 NODE_OFFLINE] 边缘节点当前不在线` }],
+        };
+      }
+
+      try {
+        const syncRes = await ctx.manager.syncWorkspaceInternalRepo(self.workspaceId, {
+          repoName: parsed.data.repoName,
+          branch: parsed.data.branch,
+        });
+        const remoteName = parsed.data.remoteName?.trim() || "hub-internal";
+        const edgeRes = await ctx.manager.edgeNodes.callRpc<{
+          engine?: string;
+          remoteName?: string;
+          branch?: string;
+          headCommit?: string;
+          synced?: boolean;
+        }>(
+          nodeId,
+          "git_sync",
+          {
+            botId: remoteBotId,
+            repoUrl: syncRes.repoUrl,
+            remoteName,
+            branch: syncRes.branch,
+          },
+          NODE_GIT_RPC_TIMEOUT_MS,
+        );
+
+        const effectiveBranch = edgeRes?.branch || syncRes.branch;
+        const centerHeadCommit = syncRes.headCommit;
+        const edgeHeadCommit = edgeRes?.headCommit;
+        const edgeUpToDate = Boolean(
+          centerHeadCommit && edgeHeadCommit && centerHeadCommit === edgeHeadCommit,
+        );
+        const nextStepHint = edgeUpToDate
+          ? "边缘工作区已与中心最新提交对齐，可直接开展开发工作。"
+          : `已安全拉取远端最新提交至 ${remoteName}/${effectiveBranch}（未强覆本机改动）；如需快进合并请按需执行 git merge --ff-only ${remoteName}/${effectiveBranch}。`;
+
+        return {
+          content: [
+            {
+              type: "text",
+              text: formatSafeJsonResult({
+                repoUrl: syncRes.repoUrl,
+                branch: effectiveBranch,
+                ...(centerHeadCommit ? { centerHeadCommit } : {}),
+                ...(edgeHeadCommit ? { edgeHeadCommit } : {}),
+                edgeUpToDate,
+                ...(edgeRes?.engine ? { engine: edgeRes.engine } : {}),
+                synced: edgeRes?.synced !== false,
+                nextStepHint,
+              }),
+            },
+          ],
+        };
+      } catch (err) {
+        return formatRpcError(err);
+      }
+    }
+
+    if (name === "push_workspace_branch") {
+      if (lockedCheck()) {
+        return { isError: true, content: [{ type: "text", text: MCP_LOCKED_ERROR_TEXT }] };
+      }
+      const parsed = PUSH_WORKSPACE_BRANCH_ZOD.parseArgs(args);
+      if (!parsed.ok) return parsed.error;
+
+      const self = ctx.manager.store.getBot(ctx.botId);
+      if (!self || self.executionHost?.kind !== "edge") {
+        return {
+          isError: true,
+          content: [{ type: "text", text: "推送分支失败: [403 FORBIDDEN] 仅边缘设备员工可调用 push_workspace_branch" }],
+        };
+      }
+
+      const { nodeId, remoteBotId } = self.executionHost;
+      const nodeView = ctx.manager.edgeNodes.getNodeView(nodeId);
+      if (!nodeView || !nodeView.online) {
+        return {
+          isError: true,
+          content: [{ type: "text", text: `推送分支失败: [503 NODE_OFFLINE] 边缘节点当前不在线` }],
+        };
+      }
+
+      try {
+        const normalizedBranch = normalizeEdgePushBranch(parsed.data.branch, remoteBotId);
+        const source = await ctx.manager.resolveWorkspaceGitSource(self.workspaceId, {
+          repoName: parsed.data.repoName,
+        });
+        let repoUrl: string;
+        if (source.mode === "external") {
+          repoUrl = source.repoUrl;
+        } else {
+          const existingBare = await ctx.manager.gitRepos.getRepo(
+            source.workspaceId,
+            source.repoName,
+          );
+          if (existingBare) {
+            repoUrl = existingBare.clonePath;
+          } else {
+            const synced = await ctx.manager.syncWorkspaceInternalRepo(self.workspaceId, {
+              repoName: parsed.data.repoName,
+            });
+            repoUrl = synced.repoUrl;
+          }
+        }
+
+        const remoteName = parsed.data.remoteName?.trim() || "hub-internal";
+        const commitMessage = parsed.data.commitMessage?.trim() || undefined;
+        const pushRes = await ctx.manager.edgeNodes.callRpc<{
+          branch?: string;
+          commitHash?: string;
+          filesCommitted?: number;
+          skippedFiles?: string[];
+          pushed?: boolean;
+        }>(
+          nodeId,
+          "git_push_branch",
+          {
+            botId: remoteBotId,
+            repoUrl,
+            remoteName,
+            branch: normalizedBranch,
+            ...(commitMessage ? { commitMessage } : {}),
+          },
+          NODE_GIT_RPC_TIMEOUT_MS,
+        );
+
+        return {
+          content: [
+            {
+              type: "text",
+              text: formatSafeJsonResult({
+                repoUrl,
+                branch: pushRes?.branch || normalizedBranch,
+                ...(pushRes?.commitHash ? { commitHash: pushRes.commitHash } : {}),
+                filesCommitted: pushRes?.filesCommitted ?? 0,
+                skippedFiles: pushRes?.skippedFiles ?? [],
+                pushed: pushRes?.pushed !== false,
+              }),
+            },
+          ],
+        };
+      } catch (err) {
+        return formatRpcError(err);
+      }
+    }
+
     if (name === "node_inspect_changes") {
       const parsed = NODE_INSPECT_CHANGES_ZOD.parseArgs(args);
       if (!parsed.ok) return parsed.error;

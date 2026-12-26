@@ -25,6 +25,12 @@ const CreateGitRepoBodySchema = z.object({
   seedFromDir: nullishToUndefined(z.string({ error: "字段 seedFromDir 必须是字符串" })),
 });
 
+const SyncWorkspaceGitBodySchema = z.object({
+  workspaceId: nullishToUndefined(z.string({ error: "字段 workspaceId 必须是字符串" })),
+  repoName: nullishToUndefined(z.string({ error: "字段 repoName 必须是字符串" })),
+  branch: nullishToUndefined(z.string({ error: "字段 branch 必须是字符串" })),
+});
+
 export async function handleGitManagementRoutes(
   req: Request,
   routePath: string,
@@ -44,6 +50,37 @@ export async function handleGitManagementRoutes(
       const workspaceId = url.searchParams.get("workspaceId")?.trim() || undefined;
       const repos = await manager.gitRepos.listRepos(workspaceId);
       return apiOk(requestId, { repos });
+    }
+
+    // POST /api/git/repos/sync-workspace
+    if (method === "POST" && routePath === "/git/repos/sync-workspace") {
+      if (manager.isHubLocked()) {
+        throw AppError.locked("Hub 当前处于紧急锁定状态，禁止同步项目内部 Git 仓库");
+      }
+      let body: Partial<z.output<typeof SyncWorkspaceGitBodySchema>> = {};
+      const rawText = await req.text();
+      if (rawText.trim()) {
+        let parsedJson: unknown;
+        try {
+          parsedJson = JSON.parse(rawText);
+        } catch {
+          throw new AppError(400, "INVALID_JSON", "请求体不是合法的 JSON");
+        }
+        const checked = SyncWorkspaceGitBodySchema.safeParse(parsedJson);
+        if (!checked.success) {
+          throw AppError.badRequest(
+            checked.error.issues[0]?.message || "同步参数不合法",
+            "VALIDATION_ERROR",
+          );
+        }
+        body = checked.data;
+      }
+      const workspaceId = body.workspaceId?.trim() || manager.store.defaultWorkspaceId();
+      const result = await manager.syncWorkspaceInternalRepo(workspaceId, {
+        repoName: body.repoName,
+        branch: body.branch,
+      });
+      return apiOk(requestId, result);
     }
 
     // POST /api/git/repos

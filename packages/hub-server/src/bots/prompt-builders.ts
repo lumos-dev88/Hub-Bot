@@ -147,6 +147,13 @@ export function buildWorkspaceOnboardingBlock(params: {
     ? "3. 需要了解陌生代码目录、调用链或影响面时，优先调用 hub-bot 的 scout_run 并发只读快筛，再精读关键文件。"
     : "3. 需要了解代码实现时，按项目目录边界按需查阅相关文件。";
 
+  const edgeGitStep =
+    bot.executionHost?.kind === "edge"
+      ? [
+          "4. 如需将当前项目源码拉取到本机或把本机改动推回中心审查，请直接调用 sync_workspace_repo / push_workspace_branch MCP 工具（零凭证自动走中心安全 Git 通道）。",
+        ]
+      : [];
+
   return [
     `<workspace_onboarding ${attrs}>`,
     `【新人入职一次性指引（仅首轮注入，系统只读提示 no_reply="true"，无需向系统回信）】`,
@@ -156,6 +163,7 @@ export function buildWorkspaceOnboardingBlock(params: {
     "1. 先阅读随本轮附带的项目置顶公告（长期规范）、同步群动态及关键黑板契约（blackboard_read）。",
     "2. 查阅团队组织架构与当前任务板（get_org_chart / list_team_tasks）；1v1 派单/汇报走邮箱（send_message），全员公开里程碑或跨端 @点名对齐 发项目同步群（post_group_message），同一事项严禁双发。",
     step3,
+    ...edgeGitStep,
     "注意：若本轮只是普通寒暄、简单问答或明确单点指令，请直接回复，无需主动扫描代码库。",
     `</workspace_onboarding>`,
   ].join("\n");

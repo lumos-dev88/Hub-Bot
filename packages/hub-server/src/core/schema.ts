@@ -28,6 +28,7 @@ import type {
   TodoScope,
   TodoSource,
   TodoStatus,
+  WorkspaceGitSyncConfig,
 } from "../bots/types.js";
 import type {
   McpMountMode,
@@ -158,6 +159,28 @@ export const McpServerIdsSchema = z.array(
   z.string({ error: "mcpServerIds 元素必须是字符串" }).trim().min(1, "mcpServerIds 元素不能为空"),
   { error: "字段 mcpServerIds 必须是字符串数组" },
 );
+
+export const WorkspaceGitSyncConfigSchema: z.ZodType<WorkspaceGitSyncConfig> = z
+  .object(
+    {
+      mode: z.enum(["internal", "external"] as const, {
+        error: "gitSync.mode 仅支持 internal 或 external",
+      }),
+      repoName: nullishToUndefined(z.string({ error: "字段 gitSync.repoName 必须是字符串" })),
+      repoUrl: nullishToUndefined(z.string({ error: "字段 gitSync.repoUrl 必须是字符串" })),
+      defaultBranch: nullishToUndefined(
+        z.string({ error: "字段 gitSync.defaultBranch 必须是字符串" }),
+      ),
+    },
+    { error: "gitSync 必须是 JSON 对象" },
+  )
+  .transform((obj): WorkspaceGitSyncConfig => {
+    const out: WorkspaceGitSyncConfig = { mode: obj.mode };
+    if (obj.repoName?.trim()) out.repoName = obj.repoName.trim();
+    if (obj.repoUrl?.trim()) out.repoUrl = obj.repoUrl.trim();
+    if (obj.defaultBranch?.trim()) out.defaultBranch = obj.defaultBranch.trim();
+    return out;
+  });
 
 /**
  * Helper for HTTP JSON fields where clients may send `null` to mean "omitted".

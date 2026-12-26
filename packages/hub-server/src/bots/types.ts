@@ -38,11 +38,19 @@ export type BotChannelType = "wechat" | "dingtalk" | "feishu" | "devtailor";
 
 export const DEFAULT_WORKSPACE_ID = "ws-default";
 
+export interface WorkspaceGitSyncConfig {
+  mode: "internal" | "external";
+  repoName?: string;
+  repoUrl?: string;
+  defaultBranch?: string;
+}
+
 export interface WorkspaceRecord {
   id: string;
   name: string;
   description: string;
   rootDir?: string;
+  gitSync?: WorkspaceGitSyncConfig;
   createdAt: string;
   updatedAt: string;
 }
@@ -51,6 +59,7 @@ export interface WorkspaceDraftInput {
   name: string;
   description?: string;
   rootDir?: string;
+  gitSync?: WorkspaceGitSyncConfig | null;
 }
 
 export interface WorkspaceSummary {
