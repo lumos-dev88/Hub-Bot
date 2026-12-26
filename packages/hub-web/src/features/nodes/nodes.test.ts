@@ -1,5 +1,7 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { connectBotWs } from "@/features/bots/api";
+import { defaultFrameworkConfig, getFrameworkMeta } from "@/features/bots/catalog";
+import { deriveBotsFromViews, useBotsStore } from "@/features/bots/useBotsStore";
 import { connectGlobalEvents, type HubGlobalEvent } from "@/features/desktop/api";
 import { buildCommandPaletteItems, filterCommandPaletteItems } from "@/features/desktop/command-palette";
 import { useDesktopStore } from "@/features/desktop/useDesktopStore";
@@ -10,6 +12,7 @@ import {
 } from "@/lib/auth-api";
 import { hubWs, resetHubWsForTests, type NodeBotStreamEvent } from "@/lib/hub-ws";
 import {
+  apiAdoptRemoteBot,
   apiCreateInternalGitRepo,
   apiCreateRemoteBot,
   apiDeleteRemoteBot,
@@ -169,6 +172,7 @@ describe("HUB-25 — Edge Nodes REST API, single-WS subscribeNodeBot multiplexin
     resetAuthEventState();
     useNodesStore.getState().reset();
     useDesktopStore.getState().reset();
+    useBotsStore.getState().reset();
     (globalThis as unknown as { WebSocket: typeof WebSocket }).WebSocket =
       MockWebSocket as unknown as typeof WebSocket;
   });
@@ -176,6 +180,7 @@ describe("HUB-25 — Edge Nodes REST API, single-WS subscribeNodeBot multiplexin
   afterEach(() => {
     useNodesStore.getState().reset();
     useDesktopStore.getState().reset();
+    useBotsStore.getState().reset();
     resetHubWsForTests();
     resetAuthEventState();
     globalThis.fetch = originalFetch;
@@ -801,5 +806,151 @@ describe("HUB-25 — Edge Nodes REST API, single-WS subscribeNodeBot multiplexin
 
     store.setRemoteChatDraft("pair-1", "nbot-1", "");
     expect(useNodesStore.getState().chatDraftByKey[remoteBotKey("pair-1", "nbot-1")]).toBe("");
+  });
+
+  test("7) HUB-27: opencode framework, executionHost/edgeHost derivation, apiAdoptRemoteBot & dual store sync + nodeKey creation", async () => {
+    expect(getFrameworkMeta("opencode").name).toBe("OpenCode");
+    expect(defaultFrameworkConfig("opencode")).toEqual({ workingDir: "~/代码" });
+
+    const createdRequests: Array<{ url: string; body?: unknown }> = [];
+    const adoptedCenterBot = {
+      bot: {
+        id: "bot-edge-win11",
+        workspaceId: "ws-default",
+        name: "Win11 构建员工",
+        description: "边缘构建与回归",
+        tier: "worker" as const,
+        roleTitle: "Windows 研发",
+        reportsTo: "bot-l1",
+        framework: "opencode" as const,
+        frameworkConfig: { workingDir: "C:\\workspace\\app" },
+        executionHost: {
+          kind: "edge" as const,
+          nodeId: "pair-1",
+          remoteBotId: "nbot-1",
+          nodeLabel: "Win11-Dev",
+        },
+        enabled: true,
+        avatarSeed: 120,
+        avatarShape: "orbit",
+        createdAt: "2026-12-26T07:00:00.000Z",
+        updatedAt: "2026-12-26T07:00:00.000Z",
+      },
+      runtime: {
+        status: "running" as const,
+        activeTurns: 0,
+        edgeHost: {
+          nodeId: "pair-1",
+          nodeName: "Win11-Dev",
+          remoteBotId: "nbot-1",
+          online: true,
+          os: "windows",
+          arch: "amd64",
+          gitEngine: { mode: "builtin" as const, systemAvailable: false },
+          gitBranch: "bot/nbot-1",
+          gitDirtyCount: 2,
+        },
+      },
+      channels: [],
+    };
+
+    const nodeWithBinding: EdgeNodeView = {
+      ...sampleNode("pair-1", true),
+      name: "Win11-Dev",
+      os: "windows",
+      adoptedBindings: [
+        {
+          remoteBotId: "nbot-1",
+          centerBotId: "bot-edge-win11",
+          workspaceId: "ws-default",
+          name: "Win11 构建员工",
+          tier: "worker",
+          roleTitle: "Windows 研发",
+        },
+      ],
+    };
+
+    let nodesRefreshCalls = 0;
+    let botsRefreshCalls = 0;
+
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      const method = (init?.method ?? "GET").toUpperCase();
+      const body = init?.body ? JSON.parse(String(init.body)) : undefined;
+      createdRequests.push({ url, body });
+
+      if (url === "/api/nodes/pair-1/bots/nbot-1/adopt" && method === "POST") {
+        return envelopeOk({ bot: adoptedCenterBot }, 201);
+      }
+      if (url === "/api/nodes/pair-1/bots/nbot-dup/adopt" && method === "POST") {
+        return envelopeErr("CONFLICT", "该远端 Bot 已纳编", 409);
+      }
+      if (url === "/api/nodes" && method === "GET") {
+        nodesRefreshCalls += 1;
+        return envelopeOk({ nodes: [nodeWithBinding] });
+      }
+      if (url === "/api/bots" && method === "GET") {
+        botsRefreshCalls += 1;
+        return envelopeOk({ bots: [adoptedCenterBot], workspaces: [] });
+      }
+      if (url === "/api/bots" && method === "POST") {
+        return envelopeOk({ bot: adoptedCenterBot }, 201);
+      }
+      return envelopeErr("NOT_FOUND", `unexpected ${method} ${url}`, 404);
+    }) as typeof fetch;
+
+    // 1. adoptRemoteBot updates both useNodesStore and useBotsStore
+    const adoptedView = await useNodesStore.getState().adoptRemoteBot("pair-1", "nbot-1", {
+      workspaceId: "ws-default",
+      name: "Win11 构建员工",
+      tier: "worker",
+      roleTitle: "Windows 研发",
+      reportsTo: "bot-l1",
+    });
+    expect(adoptedView.bot.id).toBe("bot-edge-win11");
+    expect(nodesRefreshCalls).toBe(1);
+    expect(botsRefreshCalls).toBe(1);
+    expect(useNodesStore.getState().nodes[0]?.adoptedBindings?.[0]?.centerBotId).toBe(
+      "bot-edge-win11",
+    );
+
+    // 2. deriveBotsFromViews preserves executionHost & edgeHost cleanly
+    const derived = deriveBotsFromViews(useBotsStore.getState().serverViews, {});
+    expect(derived).toHaveLength(1);
+    expect(derived[0]?.framework).toBe("opencode");
+    expect(derived[0]?.executionHost).toEqual({
+      kind: "edge",
+      nodeId: "pair-1",
+      remoteBotId: "nbot-1",
+      nodeLabel: "Win11-Dev",
+    });
+    expect(derived[0]?.edgeHost?.nodeName).toBe("Win11-Dev");
+    expect(derived[0]?.edgeHost?.online).toBe(true);
+
+    // 3. 409 CONFLICT error unwrapping
+    let conflictErr: unknown = null;
+    try {
+      await apiAdoptRemoteBot("pair-1", "nbot-dup", { workspaceId: "ws-default" });
+    } catch (err) {
+      conflictErr = err;
+    }
+    expect(conflictErr).toBeInstanceOf(HubApiClientError);
+    expect((conflictErr as HubApiClientError).status).toBe(409);
+
+    // 4. saveBot transmits nodeKey when creating directly on an edge node
+    await useBotsStore.getState().saveBot({
+      workspaceId: "ws-default",
+      name: "Win11 构建员工",
+      description: "边缘构建与回归",
+      tier: "worker",
+      roleTitle: "Windows 研发",
+      framework: "opencode",
+      frameworkConfig: { workingDir: "C:\\workspace\\app" },
+      nodeKey: "pair-1",
+      avatarSeed: 120,
+      avatarShape: "orbit",
+    });
+    const postBotCall = createdRequests.find((r) => r.url === "/api/bots" && r.body);
+    expect((postBotCall?.body as { nodeKey?: string })?.nodeKey).toBe("pair-1");
   });
 });

@@ -85,6 +85,10 @@ const CreateBotBodySchema = z.object({
   avatarSeed: optNumber("avatarSeed"),
   avatarShape: optString("avatarShape"),
   frameworkConfig: nullishToUndefined(BotFrameworkConfigSchema),
+  nodeKey: optString("nodeKey"),
+  command: optString("command"),
+  args: optStringArray("args"),
+  model: optString("model"),
 });
 
 const UpdateBotBodySchema = z.object({
@@ -120,6 +124,10 @@ const RecruitBotBodySchema = z.object({
   framework: nullishToUndefined(AgentFrameworkSchema),
   frameworkConfig: nullishToUndefined(BotFrameworkConfigSchema),
   guidedDirs: optStringArray("guidedDirs"),
+  nodeKey: optString("nodeKey"),
+  command: optString("command"),
+  args: optStringArray("args"),
+  model: optString("model"),
 });
 
 const CreateTaskBodySchema = z.object({
@@ -404,7 +412,11 @@ export async function handleBotRoutes(
   manager: BotRuntimeManager = getBotManager(),
   requestId: string = resolveRequestId(req),
 ): Promise<Response | null> {
-  if (routePath !== "/bots" && !routePath.startsWith("/bots/")) {
+  if (
+    routePath !== "/bots" &&
+    !routePath.startsWith("/bots/") &&
+    routePath !== "/swarm/recruit"
+  ) {
     return null;
   }
 
@@ -433,8 +445,8 @@ export async function handleBotRoutes(
       return apiOk(requestId, manager.getOrgChart(workspaceId));
     }
 
-    // POST /bots/recruit (Three-Tier Swarm staff recruitment)
-    if (req.method === "POST" && routePath === "/bots/recruit") {
+    // POST /bots/recruit & POST /swarm/recruit (Three-Tier Swarm staff recruitment, local or edge node)
+    if (req.method === "POST" && (routePath === "/bots/recruit" || routePath === "/swarm/recruit")) {
       const body = await parseBodyWithSchema(req, RecruitBotBodySchema);
       const recruited = await manager.recruitAgentStaff(body.callerBotId ?? "human", {
         workspaceId: body.workspaceId,
@@ -446,6 +458,10 @@ export async function handleBotRoutes(
         framework: body.framework,
         frameworkConfig: body.frameworkConfig,
         guidedDirs: body.guidedDirs,
+        nodeKey: body.nodeKey,
+        command: body.command,
+        args: body.args,
+        model: body.model,
       });
       return apiOk(requestId, { bot: recruited }, { status: 201 });
     }
@@ -563,9 +579,12 @@ export async function handleBotRoutes(
       return apiOk(requestId, { bot: view });
     }
 
-    // DELETE /bots/:botId
+    // DELETE /bots/:botId(?deleteRemote=true|false)
     if (req.method === "DELETE" && segments.length === 2) {
-      const deleted = await manager.deleteBot(botId);
+      const url = new URL(req.url);
+      const deleteRemoteRaw = url.searchParams.get("deleteRemote")?.trim().toLowerCase();
+      const deleteRemote = deleteRemoteRaw === "true" || deleteRemoteRaw === "1";
+      const deleted = await manager.deleteBot(botId, { deleteRemote });
       if (!deleted) throw AppError.notFound("BOT_NOT_FOUND", `Bot 不存在: ${botId}`);
       return apiOk(requestId, { deleted: true, botId });
     }

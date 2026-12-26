@@ -1,7 +1,8 @@
 import { Suspense, lazy, useCallback, useEffect, useMemo, useState } from "react";
-import { Check, FolderGit2, Layers, PanelRight, Plus, Volume2 } from "lucide-react";
+import { Check, FileDiff, FolderGit2, Layers, PanelRight, Plus, Server, Volume2 } from "lucide-react";
 import { Avatar } from "@/icons";
 import { useDesktopStore } from "@/features/desktop/useDesktopStore";
+import type { EdgeNodeView, NodeBotView } from "@/features/nodes/api";
 import { useNodesStore } from "@/features/nodes/useNodesStore";
 import { BotContextDrawer } from "@/features/native-chat/BotContextDrawer";
 import { HubStatusBar } from "@/features/native-chat/HubStatusBar";
@@ -53,6 +54,11 @@ const ProjectGroupView = lazy(() =>
 const EdgeNodesView = lazy(() =>
   import("@/features/nodes/EdgeNodesView").then((m) => ({ default: m.EdgeNodesView })),
 );
+const RemoteChangesModal = lazy(() =>
+  import("@/features/nodes/RemoteChangesModal").then((m) => ({
+    default: m.RemoteChangesModal,
+  })),
+);
 const CommandPaletteModal = lazy(() =>
   import("@/features/desktop/CommandPaletteModal").then((m) => ({
     default: m.CommandPaletteModal,
@@ -102,6 +108,13 @@ export function BotsWorkbench({
   const [inspectorBotId, setInspectorBotId] = useState<string | null>(null);
   const [workspaceModalOpen, setWorkspaceModalOpen] = useState(false);
   const [editingWorkspace, setEditingWorkspace] = useState<WorkspaceRecord | null>(null);
+  const [edgeChangesOpen, setEdgeChangesOpen] = useState(false);
+  const [composerInject, setComposerInject] = useState<{
+    botId: string;
+    id: number;
+    text: string;
+  } | null>(null);
+  const edgeNodes = useNodesStore((s) => s.nodes);
 
   const workspaces = useBotsStore((s) => s.workspaces);
   const selectedWorkspaceId = useBotsStore((s) => s.selectedWorkspaceId);
@@ -262,6 +275,66 @@ export function BotsWorkbench({
   );
   const activeBotId = bot?.id ?? null;
 
+  // Resolve edge node & remote bot view when active employee runs on an edge device (HUB-27)
+  const activeEdgeChangesTarget = useMemo((): {
+    node: EdgeNodeView;
+    botView: NodeBotView;
+  } | null => {
+    if (!bot) return null;
+    const edgeNodeId =
+      bot.edgeHost?.nodeId ||
+      (bot.executionHost?.kind === "edge" ? bot.executionHost.nodeId : null);
+    const remoteBotId =
+      bot.edgeHost?.remoteBotId ||
+      (bot.executionHost?.kind === "edge" ? bot.executionHost.remoteBotId : null);
+    if (!edgeNodeId || !remoteBotId) return null;
+
+    const liveNode = edgeNodes.find(
+      (n) => n.id === edgeNodeId || n.pairingId === edgeNodeId || n.nodeId === edgeNodeId,
+    );
+    const liveBotView = liveNode?.bots.find((b) => b.bot.id === remoteBotId);
+
+    const node: EdgeNodeView = liveNode ?? {
+      id: edgeNodeId,
+      pairingId: edgeNodeId,
+      label: bot.edgeHost?.nodeName || "边缘设备",
+      name: bot.edgeHost?.nodeName || "边缘设备",
+      online: Boolean(bot.edgeHost?.online),
+      os: bot.edgeHost?.os,
+      arch: bot.edgeHost?.arch,
+      tokenPreview: "hn_***",
+      bots: [],
+      detectedFrameworks: [],
+      gitEngine: bot.edgeHost?.gitEngine,
+      createdAt: bot.createdAt,
+    };
+
+    const botView: NodeBotView = liveBotView ?? {
+      bot: {
+        id: remoteBotId,
+        name: bot.name,
+        description: bot.description,
+        framework:
+          bot.framework === "opencode" || bot.framework === "custom"
+            ? bot.framework
+            : "antigravity",
+        workingDir: bot.frameworkConfig.workingDir || "",
+        model: bot.frameworkConfig.model,
+        enabled: bot.enabled !== false,
+        createdAt: bot.createdAt,
+        updatedAt: bot.updatedAt,
+      },
+      runtime: {
+        status: bot.status === "running" ? "running" : bot.status === "error" ? "error" : "stopped",
+        activeTurns: 0,
+        gitBranch: bot.edgeHost?.gitBranch,
+        gitDirtyCount: bot.edgeHost?.gitDirtyCount,
+        updatedAt: bot.updatedAt,
+      },
+    };
+    return { node, botView };
+  }, [bot, edgeNodes]);
+
   const handleSendToBot = useCallback(
     (
       text: string,
@@ -393,7 +466,16 @@ export function BotsWorkbench({
           </Suspense>
         ) : activeView === "nodes" ? (
           <Suspense fallback={<ViewLoadingFallback />}>
-            <EdgeNodesView hubLocked={hubLocked} />
+            <EdgeNodesView
+              hubLocked={hubLocked}
+              onOpenEmployeeChat={(centerBotId, workspaceId) => {
+                if (workspaceId && workspaceId !== effectiveWorkspaceId) {
+                  selectWorkspace(workspaceId);
+                }
+                selectBot(centerBotId);
+                setActiveView("chat");
+              }}
+            />
           </Suspense>
         ) : !bot ? (
           <div className="flex h-full flex-col items-center justify-center gap-3 px-6 text-center">
@@ -424,52 +506,94 @@ export function BotsWorkbench({
                     {botSubtitle}
                   </span>
                 )}
-              </div>
-
-              <div
-                className="flex min-w-0 items-center gap-1.5 overflow-x-auto py-1"
-                aria-label="当前引导文件夹多选栏"
-              >
-                {projects.map((p) => {
-                  const checked = selectedSet.has(p.id);
-                  return (
-                    <button
-                      key={p.id}
-                      type="button"
-                      title={`${checked ? "已聚焦目录" : "点击勾选聚焦"}: ${p.workingDir || "~/"}`}
-                      onClick={() => void toggleProjectSelection(bot.id, p.id)}
-                      className={`inline-flex shrink-0 items-center gap-1 rounded-full px-2.5 py-0.5 font-mono text-[11px] transition-colors ${
-                        checked
-                          ? "bg-[#EEF5FE] text-[#0066CC]"
-                          : "bg-[#F5F5F7] text-[#6E6E73] hover:text-[#1D1D1F]"
-                      }`}
-                    >
-                      {checked ? (
-                        <Check className="size-3 text-[#0071E3]" />
-                      ) : (
-                        <FolderGit2 className="size-3 opacity-60" />
-                      )}
-                      <span className="max-w-[120px] truncate">{p.name}</span>
-                    </button>
-                  );
-                })}
-                {selectedProjectIds.length === 0 && (
-                  <span className="shrink-0 rounded-full bg-[#F5F5F7] px-2.5 py-0.5 text-[11px] text-[#6E6E73]">
-                    全局访问
+                {(bot.edgeHost || bot.executionHost?.kind === "edge") && (
+                  <span
+                    title={
+                      bot.edgeHost?.online === false
+                        ? "当前边缘设备离线"
+                        : `运行于边缘设备 ${bot.edgeHost?.nodeName ?? ""}`
+                    }
+                    className={`inline-flex shrink-0 items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium ${
+                      bot.edgeHost?.online === false
+                        ? "bg-[#E8E8ED] text-[#6E6E73]"
+                        : "bg-[#F5F5F7] text-[#424245]"
+                    }`}
+                  >
+                    <Server className="size-3 text-[#6E6E73]" />
+                    <span className="max-w-[110px] truncate">
+                      {bot.edgeHost?.nodeName ||
+                        (bot.executionHost?.kind === "edge"
+                          ? bot.executionHost.nodeLabel || "边缘设备"
+                          : "边缘设备")}
+                    </span>
+                    {bot.edgeHost?.online === false && <span>· 离线</span>}
                   </span>
                 )}
-                <button
-                  type="button"
-                  title="添加引导文件夹"
-                  onClick={() => setQuickPickerOpen(true)}
-                  className="inline-flex shrink-0 items-center gap-0.5 rounded-full bg-[#F5F5F7] px-2 py-0.5 text-[11px] text-[#0066CC] transition-colors hover:bg-[#E8E8ED]"
-                >
-                  <Plus className="size-3" />
-                  <span>文件夹</span>
-                </button>
               </div>
 
+              {!activeEdgeChangesTarget && (
+                <div
+                  className="flex min-w-0 items-center gap-1.5 overflow-x-auto py-1"
+                  aria-label="当前引导文件夹多选栏"
+                >
+                  {projects.map((p) => {
+                    const checked = selectedSet.has(p.id);
+                    return (
+                      <button
+                        key={p.id}
+                        type="button"
+                        title={`${checked ? "已聚焦目录" : "点击勾选聚焦"}: ${p.workingDir || "~/"}`}
+                        onClick={() => void toggleProjectSelection(bot.id, p.id)}
+                        className={`inline-flex shrink-0 items-center gap-1 rounded-full px-2.5 py-0.5 font-mono text-[11px] transition-colors ${
+                          checked
+                            ? "bg-[#EEF5FE] text-[#0066CC]"
+                            : "bg-[#F5F5F7] text-[#6E6E73] hover:text-[#1D1D1F]"
+                        }`}
+                      >
+                        {checked ? (
+                          <Check className="size-3 text-[#0071E3]" />
+                        ) : (
+                          <FolderGit2 className="size-3 opacity-60" />
+                        )}
+                        <span className="max-w-[120px] truncate">{p.name}</span>
+                      </button>
+                    );
+                  })}
+                  {selectedProjectIds.length === 0 && (
+                    <span className="shrink-0 rounded-full bg-[#F5F5F7] px-2.5 py-0.5 text-[11px] text-[#6E6E73]">
+                      全局访问
+                    </span>
+                  )}
+                  <button
+                    type="button"
+                    title="添加引导文件夹"
+                    onClick={() => setQuickPickerOpen(true)}
+                    className="inline-flex shrink-0 items-center gap-0.5 rounded-full bg-[#F5F5F7] px-2 py-0.5 text-[11px] text-[#0066CC] transition-colors hover:bg-[#E8E8ED]"
+                  >
+                    <Plus className="size-3" />
+                    <span>文件夹</span>
+                  </button>
+                </div>
+              )}
+
               <div className="flex-1" />
+
+              {activeEdgeChangesTarget && (
+                <button
+                  type="button"
+                  disabled={!activeEdgeChangesTarget.node.online}
+                  title={
+                    activeEdgeChangesTarget.node.online
+                      ? "只读审查边缘设备工作区变更并推送内部 Git 分支"
+                      : "边缘设备离线，暂不可拉取远程变更"
+                  }
+                  onClick={() => setEdgeChangesOpen(true)}
+                  className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-full bg-[#F5F5F7] px-3 text-xs font-medium text-[#424245] transition-colors hover:bg-[#E8E8ED] hover:text-[#1D1D1F] disabled:opacity-45"
+                >
+                  <FileDiff className="size-3.5 text-[#6E6E73]" />
+                  <span>变更</span>
+                </button>
+              )}
 
               {/* Voice / TTS Settings Quick Trigger */}
               <button
@@ -538,6 +662,17 @@ export function BotsWorkbench({
               </button>
             </header>
 
+            {bot.edgeHost?.online === false && (
+              <div
+                role="status"
+                className="flex shrink-0 items-center justify-between gap-3 border-b border-[#EBEBF0] bg-[#FFF4E5] px-6 py-2 text-xs text-[#B64400]"
+              >
+                <span>
+                  边缘设备「{bot.edgeHost.nodeName}」当前离线 — 派单与私信已自动排队，设备重连后将自动唤醒执行。
+                </span>
+              </div>
+            )}
+
             <div className="flex min-h-0 flex-1 overflow-hidden">
               <div className="min-w-0 flex-1">
                 <NativeChatView
@@ -562,6 +697,11 @@ export function BotsWorkbench({
                   onClearProjects={() => void setSelectedProjects(bot.id, [])}
                   onOpenAddFolder={() => setQuickPickerOpen(true)}
                   onOpenTtsSettings={() => setTtsSettingsOpen(true)}
+                  injectedDraft={
+                    composerInject && composerInject.botId === bot.id
+                      ? { id: composerInject.id, text: composerInject.text }
+                      : null
+                  }
                 />
               </div>
 
@@ -592,6 +732,26 @@ export function BotsWorkbench({
                   initialPath={bot.frameworkConfig.workingDir || "~/代码"}
                   onClose={() => setQuickPickerOpen(false)}
                   onConfirm={(proj) => addProject(bot.id, proj)}
+                />
+              </Suspense>
+            )}
+
+            {edgeChangesOpen && activeEdgeChangesTarget && (
+              <Suspense fallback={null}>
+                <RemoteChangesModal
+                  open
+                  workspaceId={effectiveWorkspaceId}
+                  node={activeEdgeChangesTarget.node}
+                  botView={activeEdgeChangesTarget.botView}
+                  hubLocked={hubLocked}
+                  onClose={() => setEdgeChangesOpen(false)}
+                  onFollowUpInChat={(_nodeId, _remoteBotId, filePath) => {
+                    setComposerInject({
+                      botId: bot.id,
+                      id: Date.now(),
+                      text: `请说明 \`${filePath}\` 的变更原因与影响范围：`,
+                    });
+                  }}
                 />
               </Suspense>
             )}

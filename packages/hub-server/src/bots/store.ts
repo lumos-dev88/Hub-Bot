@@ -37,6 +37,7 @@ import {
   type BotBlackboardEntry,
   type BotChannelType,
   type BotDraftInput,
+  type BotExecutionHost,
   type BotMailboxMessage,
   type BotMessageRecord,
   type BotProjectRecord,
@@ -61,7 +62,7 @@ import {
 export { resolveHubDir };
 
 const VALID_BOT_ID = /^[a-zA-Z0-9_-]{1,64}$/;
-const VALID_FRAMEWORKS = new Set(["antigravity", "claude-code", "codex", "custom"]);
+const VALID_FRAMEWORKS = new Set(["antigravity", "claude-code", "codex", "opencode", "custom"]);
 const VALID_ROLE_TIERS = new Set<BotRoleTier>(["leader", "lead", "worker"]);
 const VALID_TASK_STATUSES = new Set<SwarmTaskStatus>([
   "pending",
@@ -293,6 +294,27 @@ export class BotStore {
 
   // ── Bot CRUD & Three-Tier Hierarchy (Leader -> Lead -> Worker) ────────────
 
+  private normalizeExecutionHost(raw: unknown): BotExecutionHost | undefined {
+    if (!raw || typeof raw !== "object") return undefined;
+    const obj = raw as Record<string, unknown>;
+    if (obj.kind === "local") {
+      return { kind: "local" };
+    }
+    if (obj.kind === "edge") {
+      const nodeId = typeof obj.nodeId === "string" ? obj.nodeId.trim() : "";
+      const remoteBotId = typeof obj.remoteBotId === "string" ? obj.remoteBotId.trim() : "";
+      if (!nodeId || !remoteBotId) return undefined;
+      const nodeLabel = typeof obj.nodeLabel === "string" ? obj.nodeLabel.trim() : "";
+      return {
+        kind: "edge",
+        nodeId,
+        remoteBotId,
+        ...(nodeLabel ? { nodeLabel } : {}),
+      };
+    }
+    return undefined;
+  }
+
   private normalizeBotRecord(
     raw: Partial<BotRecord> & { id: string; name: string },
     fallbackWorkspaceId: string,
@@ -309,7 +331,8 @@ export class BotStore {
         : typeof raw.reportsTo === "string" && raw.reportsTo.trim()
           ? raw.reportsTo.trim()
           : undefined;
-    return {
+    const executionHost = this.normalizeExecutionHost(raw.executionHost);
+    const out: BotRecord = {
       ...(raw as BotRecord),
       workspaceId,
       tier,
@@ -317,7 +340,10 @@ export class BotStore {
         ? { roleTitle: raw.roleTitle.trim() }
         : {}),
       ...(reportsTo ? { reportsTo } : {}),
+      ...(executionHost ? { executionHost } : {}),
     };
+    if (!executionHost) delete out.executionHost;
+    return out;
   }
 
   private validateHierarchy(
@@ -398,6 +424,28 @@ export class BotStore {
     );
   }
 
+  findEdgeBotBinding(nodeId: string, remoteBotId: string): BotRecord | null {
+    const cleanNodeId = nodeId.trim();
+    const cleanRemoteId = remoteBotId.trim();
+    if (!cleanNodeId || !cleanRemoteId) return null;
+    return (
+      this.listBots().find(
+        (b) =>
+          b.executionHost?.kind === "edge" &&
+          b.executionHost.nodeId === cleanNodeId &&
+          b.executionHost.remoteBotId === cleanRemoteId,
+      ) ?? null
+    );
+  }
+
+  listEdgeBotsByNode(nodeId: string): BotRecord[] {
+    const cleanNodeId = nodeId.trim();
+    if (!cleanNodeId) return [];
+    return this.listBots().filter(
+      (b) => b.executionHost?.kind === "edge" && b.executionHost.nodeId === cleanNodeId,
+    );
+  }
+
   createBot(input: BotDraftInput): BotRecord {
     const name = (input.name ?? "").trim();
     if (!name) throw AppError.badRequest("Bot 名称不能为空", "VALIDATION_ERROR", { field: "name" });
@@ -414,8 +462,9 @@ export class BotStore {
     const tier: BotRoleTier = input.tier ?? "worker";
     const reportsTo = this.validateHierarchy(existing, id, ws.id, tier, input.reportsTo);
     const roleTitle = input.roleTitle?.trim();
+    const executionHost = this.normalizeExecutionHost(input.executionHost);
     const cfg = { ...(input.frameworkConfig ?? {}) };
-    if (!cfg.workingDir && ws.rootDir && input.framework !== "custom") {
+    if (!cfg.workingDir && ws.rootDir && input.framework !== "custom" && executionHost?.kind !== "edge") {
       cfg.workingDir = ws.rootDir;
     }
 
@@ -429,6 +478,7 @@ export class BotStore {
       ...(reportsTo ? { reportsTo } : {}),
       framework: input.framework,
       frameworkConfig: cfg,
+      ...(executionHost ? { executionHost } : {}),
       enabled: input.enabled ?? true,
       avatarSeed: typeof input.avatarSeed === "number" ? input.avatarSeed : 162,
       avatarShape: input.avatarShape || "flower",
@@ -478,6 +528,11 @@ export class BotStore {
     const nextRoleTitle =
       patch.roleTitle !== undefined ? patch.roleTitle.trim() : current.roleTitle;
 
+    const nextExecutionHost =
+      patch.executionHost !== undefined
+        ? this.normalizeExecutionHost(patch.executionHost)
+        : current.executionHost;
+
     const updated: BotRecord = {
       ...current,
       workspaceId: nextWorkspaceId,
@@ -488,6 +543,7 @@ export class BotStore {
       reportsTo: nextReportsTo,
       framework: patch.framework ?? current.framework,
       frameworkConfig: patch.frameworkConfig ? { ...patch.frameworkConfig } : current.frameworkConfig,
+      ...(nextExecutionHost ? { executionHost: nextExecutionHost } : {}),
       enabled: patch.enabled !== undefined ? patch.enabled : current.enabled,
       avatarSeed: patch.avatarSeed !== undefined ? patch.avatarSeed : current.avatarSeed,
       avatarShape: patch.avatarShape ?? current.avatarShape,
@@ -495,6 +551,7 @@ export class BotStore {
     };
     if (!updated.roleTitle) delete updated.roleTitle;
     if (!updated.reportsTo) delete updated.reportsTo;
+    if (!nextExecutionHost) delete updated.executionHost;
 
     all[idx] = updated;
     if (workspaceChanged) {

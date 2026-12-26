@@ -17,6 +17,8 @@ import {
   type HubWsNodeBotSubscriptionOptions,
   type NodeBotStreamEvent,
 } from "@/lib/hub-ws";
+import type { ServerBotView } from "@/features/bots/api";
+import type { BotRoleTier } from "@/features/bots/catalog";
 
 export type {
   HubWsNodeBotSubscriptionHandle,
@@ -80,6 +82,15 @@ export interface NodeBotView {
   runtime: NodeBotRuntime;
 }
 
+export interface EdgeNodeAdoptedBinding {
+  remoteBotId: string;
+  centerBotId: string;
+  workspaceId: string;
+  name: string;
+  tier: BotRoleTier;
+  roleTitle?: string;
+}
+
 export interface EdgeNodeView {
   id: string;
   pairingId: string;
@@ -95,9 +106,19 @@ export interface EdgeNodeView {
   bots: NodeBotView[];
   detectedFrameworks: DetectedFramework[];
   gitEngine?: GitEngineInfo;
+  adoptedBindings?: EdgeNodeAdoptedBinding[];
   createdAt: string;
   connectedAt?: string;
   lastSeenAt?: string;
+}
+
+export interface AdoptRemoteBotInput {
+  workspaceId?: string;
+  name?: string;
+  tier?: BotRoleTier;
+  roleTitle?: string;
+  reportsTo?: string;
+  description?: string;
 }
 
 export interface PairEdgeNodeResult {
@@ -656,6 +677,25 @@ export async function apiCreateInternalGitRepo(
     body: JSON.stringify(input),
   });
   return unwrapApiResponse<{ repo: InternalGitRepoInfo }>(res);
+}
+
+// ── HUB-27 Adopt Remote Edge Bot as Center Swarm Employee ──────────────────
+
+export async function apiAdoptRemoteBot(
+  nodeKey: string,
+  remoteBotId: string,
+  input: AdoptRemoteBotInput,
+): Promise<{ bot: ServerBotView }> {
+  const res = await fetch(
+    apiUrl(`/nodes/${encodeURIComponent(nodeKey)}/bots/${encodeURIComponent(remoteBotId)}/adopt`),
+    {
+      method: "POST",
+      credentials: credentialsMode(),
+      headers: authHeaders({ "Content-Type": "application/json" }),
+      body: JSON.stringify(input),
+    },
+  );
+  return unwrapApiResponse<{ bot: ServerBotView }>(res);
 }
 
 // ── Multiplexed Remote Bot Streaming over shared singleton `/ws` ────────────

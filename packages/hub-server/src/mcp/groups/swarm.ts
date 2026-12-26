@@ -121,15 +121,19 @@ const CREATE_TEAM_TASK_ZOD = defineZodMcpTool({
 const RECRUIT_AGENT_ZOD = defineZodMcpTool({
   name: "recruit_agent",
   description:
-    "【仅 L1 领导人 leader 专属】按项目实际需求动态建立新的 L2 负责人（lead）或 L3 专职员工（worker）Agent Bot，设置其岗位头衔、汇报上级与引导文件夹并启动上岗。",
+    "【仅 L1 领导人 leader 专属】按项目实际需求动态建立新的 L2 负责人（lead）或 L3 专职员工（worker）Agent Bot，设置其岗位头衔、汇报上级与引导文件夹并启动上岗；传 nodeKey 可直接在已配对的在线边缘设备上建立边缘员工。",
   schema: z.object({
-    name: requiredTrimmedString("name").describe("新 Agent 名称（如 '前端负责人'、'接口联调员工'）"),
+    name: requiredTrimmedString("name").describe("新 Agent 名称（如 '前端负责人'、'Windows联调员工'）"),
     tier: RecruitTierSchema.describe("组织层级：lead=L2 领域负责人；worker=L3 专职员工"),
     roleTitle: z.string().optional().describe("岗位头衔（如 'Web 交互负责人'、'测试回归工程师'）"),
     description: z.string().optional().describe("职责边界说明"),
     reportsTo: z.string().optional().describe("可选：直属上级 Bot ID 或名称（省略则默认直接向当前领导人汇报）"),
     framework: AgentFrameworkSchema.optional().describe("可选：底层 Agent 框架（省略则继承当前领导人框架）"),
-    guidedDirs: z.array(z.string()).optional().describe("可选：初始引导聚焦的目录路径列表"),
+    guidedDirs: z.array(z.string()).optional().describe("可选：初始引导聚焦的目录路径列表（边缘员工必填远端目录）"),
+    nodeKey: z.string().optional().describe("可选：目标边缘节点 pairingId / nodeId（传入后直接在远端设备建员并纳编）"),
+    command: z.string().optional().describe("可选：远端自定义框架可执行命令"),
+    args: z.array(z.string()).optional().describe("可选：远端自定义框架启动参数"),
+    model: z.string().optional().describe("可选：初始模型 ID"),
   }),
 });
 
@@ -414,6 +418,10 @@ export const HUB_SWARM_MAILBOX_GROUP: BotToolGroup = {
           reportsTo: parsed.data.reportsTo,
           framework: parsed.data.framework,
           guidedDirs: cleanDirList(parsed.data.guidedDirs),
+          nodeKey: parsed.data.nodeKey,
+          command: parsed.data.command,
+          args: parsed.data.args,
+          model: parsed.data.model,
         });
         return {
           content: [

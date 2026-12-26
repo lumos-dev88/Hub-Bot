@@ -8,6 +8,7 @@ import {
 } from "@/lib/auth-api";
 import { BotsWorkbench } from "@/features/bots/BotsWorkbench";
 import type { BotChannelType, BotConfig } from "@/features/bots/catalog";
+import { useNodesStore } from "@/features/nodes/useNodesStore";
 
 const BotModal = lazy(() =>
   import("@/features/bots/BotModal").then((m) => ({ default: m.BotModal })),
@@ -121,6 +122,7 @@ export default function App() {
   const selectedWorkspaceId = useBotsStore((s) => s.selectedWorkspaceId);
   const serverViews = useBotsStore((s) => s.serverViews);
   const selectedBotId = useBotsStore((s) => s.selectedBotId);
+  const edgeNodes = useNodesStore((s) => s.nodes);
   const startPolling = useBotsStore((s) => s.startPolling);
   const connectSelectedBot = useBotsStore((s) => s.connectSelectedBot);
   const saveBot = useBotsStore((s) => s.saveBot);
@@ -256,6 +258,7 @@ export default function App() {
             open={modalOpen}
             initialBot={editingBot}
             allBots={deriveBotsFromViews(workspaceViews, {})}
+            edgeNodes={edgeNodes}
             defaultWorkingDir={activeWorkspace?.rootDir}
             initialStep={modalStep}
             onClose={() => setModalOpen(false)}

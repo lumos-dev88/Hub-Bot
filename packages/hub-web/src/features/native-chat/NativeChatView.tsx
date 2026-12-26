@@ -65,6 +65,7 @@ export interface NativeChatViewProps {
   onClearProjects?: () => void;
   onOpenAddFolder?: () => void;
   onOpenTtsSettings?: () => void;
+  injectedDraft?: { id: number; text: string } | null;
 }
 
 /**
@@ -96,6 +97,7 @@ export function NativeChatView({
   onClearProjects,
   onOpenAddFolder,
   onOpenTtsSettings,
+  injectedDraft = null,
 }: NativeChatViewProps) {
   const scrollContainerRef = useRef<HTMLDivElement>(null);
   const autoFollowRef = useRef(true);
@@ -424,6 +426,7 @@ export function NativeChatView({
             onToggleProject={onToggleProject}
             onClearProjects={onClearProjects}
             onOpenAddFolder={onOpenAddFolder}
+            injectedDraft={injectedDraft}
           />
         </div>
       </div>

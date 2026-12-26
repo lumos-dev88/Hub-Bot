@@ -14,6 +14,7 @@ import {
   resolveRequestId,
 } from "../core/http.js";
 import {
+  BotRoleTierSchema,
   nullishToUndefined,
   parseBodyWithSchema,
   requiredTrimmedString,
@@ -64,6 +65,15 @@ const RemoteBotGitPushBodySchema = z.object({
   branch: nullishToUndefined(z.string({ error: "字段 branch 必须是字符串" })),
   commitMessage: nullishToUndefined(z.string({ error: "字段 commitMessage 必须是字符串" })),
   remoteName: nullishToUndefined(z.string({ error: "字段 remoteName 必须是字符串" })),
+});
+
+const AdoptRemoteBotBodySchema = z.object({
+  workspaceId: nullishToUndefined(z.string({ error: "字段 workspaceId 必须是字符串" })),
+  name: nullishToUndefined(z.string({ error: "字段 name 必须是字符串" })),
+  tier: nullishToUndefined(BotRoleTierSchema),
+  roleTitle: nullishToUndefined(z.string({ error: "字段 roleTitle 必须是字符串" })),
+  reportsTo: nullishToUndefined(z.string({ error: "字段 reportsTo 必须是字符串" })),
+  description: nullishToUndefined(z.string({ error: "字段 description 必须是字符串" })),
 });
 
 const INSPECT_RPC_TIMEOUT_MS = 15_000;
@@ -187,6 +197,34 @@ export async function handleNodeRoutes(
         const data = await manager.edgeNodes.callRpc(nodeKey, "delete_bot", { botId });
         return apiOk(requestId, data);
       }
+    }
+
+    // POST /api/nodes/:nodeKey/bots/:remoteBotId/adopt
+    const adoptBotMatch = /^\/nodes\/([^/]+)\/bots\/([^/]+)\/adopt$/.exec(routePath);
+    if (adoptBotMatch && method === "POST") {
+      assertNotLocked(manager);
+      const nodeKey = decodeURIComponent(adoptBotMatch[1]!);
+      const remoteBotId = decodeURIComponent(adoptBotMatch[2]!);
+      let body: Partial<z.output<typeof AdoptRemoteBotBodySchema>> = {};
+      const rawText = await req.text();
+      if (rawText.trim()) {
+        let parsedJson: unknown;
+        try {
+          parsedJson = JSON.parse(rawText);
+        } catch {
+          throw new AppError(400, "INVALID_JSON", "请求体不是合法的 JSON");
+        }
+        const checked = AdoptRemoteBotBodySchema.safeParse(parsedJson);
+        if (!checked.success) {
+          throw AppError.badRequest(
+            checked.error.issues[0]?.message || "纳编参数不合法",
+            "VALIDATION_ERROR",
+          );
+        }
+        body = checked.data;
+      }
+      const bot = await manager.adoptEdgeBot(nodeKey, remoteBotId, body);
+      return apiOk(requestId, { bot }, { status: 201 });
     }
 
     // /api/nodes/:nodeKey/bots/:botId/git/(sync|push)

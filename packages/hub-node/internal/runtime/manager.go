@@ -763,7 +763,7 @@ func (m *Manager) startSlot(ctx context.Context, slot *botSlot) error {
 		WorkingDir:      rec.WorkingDir,
 		Model:           rec.Model,
 		ResumeSessionID: prevSessionID,
-		MCPServers:      copyMCPServers(rec.MCPServers),
+		MCPServers:      resolveRuntimeMCPServers(rec.MCPServers, m.currentGitAuth(), m.logger, rec.ID),
 		Log: func(level domain.LogLevel, msg string) {
 			m.logger.Log(level, "acp", rec.ID, msg)
 		},
@@ -1482,6 +1482,69 @@ func copyMCPServers(specs []domain.NodeMcpServerSpec) []domain.NodeMcpServerSpec
 			URL:     strings.TrimSpace(s.URL),
 			Headers: headers,
 		}
+	}
+	return out
+}
+
+// resolveRuntimeMCPServers builds an in-memory MCP server list for RunnerStartOptions without
+// mutating persisted Bot records or writing tokens to disk:
+//   - Relative URLs (e.g. "/mcp/bots/bot-xxx") are resolved against hubUplink.hubUrl (sameOrigin=true);
+//     if hubUrl is unset, the relative entry is skipped with a warn log so offline startup is never blocked.
+//   - Absolute http(s) URLs are checked for same-origin and stripped of inline URL credentials.
+//   - Only when sameOrigin==true, auth.NodeToken is non-empty, and no Authorization header is already
+//     configured (case-insensitive) is "Authorization: Bearer <token>" injected in memory.
+func resolveRuntimeMCPServers(
+	specs []domain.NodeMcpServerSpec,
+	auth gitclient.AuthContext,
+	logger *Logger,
+	botID string,
+) []domain.NodeMcpServerSpec {
+	if len(specs) == 0 {
+		return nil
+	}
+	token := strings.TrimSpace(auth.NodeToken)
+	out := make([]domain.NodeMcpServerSpec, 0, len(specs))
+	for _, s := range specs {
+		name := strings.TrimSpace(s.Name)
+		rawURL := strings.TrimSpace(s.URL)
+		if rawURL == "" {
+			continue
+		}
+
+		cleanURL, sameOrigin, err := gitclient.ResolveRepoURL(rawURL, auth.HubURL)
+		if err != nil {
+			if strings.HasPrefix(rawURL, "/") {
+				if logger != nil {
+					logger.Warn("runtime", botID, fmt.Sprintf("skipping relative MCP server %q (%s): hubUplink.hubUrl is not configured", name, rawURL))
+				}
+				continue
+			}
+			// Non-relative custom/unsupported URL: keep original URL without ever injecting nodeToken.
+			cleanURL = rawURL
+			sameOrigin = false
+		}
+
+		headers := make([]domain.NodeMcpHeader, 0, len(s.Headers)+1)
+		hasAuthHeader := false
+		for _, h := range s.Headers {
+			headers = append(headers, h)
+			if strings.EqualFold(strings.TrimSpace(h.Name), "Authorization") {
+				hasAuthHeader = true
+			}
+		}
+
+		if sameOrigin && token != "" && !hasAuthHeader {
+			headers = append(headers, domain.NodeMcpHeader{
+				Name:  "Authorization",
+				Value: "Bearer " + token,
+			})
+		}
+
+		out = append(out, domain.NodeMcpServerSpec{
+			Name:    name,
+			URL:     cleanURL,
+			Headers: headers,
+		})
 	}
 	return out
 }

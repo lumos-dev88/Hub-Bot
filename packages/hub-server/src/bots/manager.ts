@@ -59,6 +59,13 @@ import { QuietHoursStore } from "./quiet-hours.js";
 import { ProjectTableStore } from "./project-tables.js";
 import { InternalGitStore } from "../git/store.js";
 import { EdgeNodeRegistry } from "../nodes/registry.js";
+import type { EdgeNodeAdoptedBinding, NodeBotView } from "../nodes/types.js";
+import {
+  RemoteEdgeAdapter,
+  buildEdgeHubMcpSpec,
+  mergeEdgeHubMcpServers,
+  removeEdgeHubMcpServers,
+} from "./remote-edge-adapter.js";
 import { BotStore, type ActivePairCode } from "./store.js";
 import { ScoutService, ensureSafeScoutReposDir, type ScoutTrippedModelView } from "./scout.js";
 import type { ScoutBatchSnapshot } from "./scout-pool.js";
@@ -84,7 +91,9 @@ import {
   buildWorkspaceOnboardingBlock,
   buildWorkspaceScopeBlock,
   dirsOverlap,
+  formatEdgeLeaseDir,
   isFileWriteToolName,
+  leaseKeysOverlap,
 } from "./prompt-builders.js";
 import {
   appendReasoningBlock,
@@ -117,6 +126,7 @@ import type {
   BotCollabSummary,
   BotContextUsage,
   BotDraftInput,
+  BotEdgeHostRuntimeView,
   BotFrameworkConfig,
   BotHandoffMode,
   BotHandoffRecord,
@@ -240,6 +250,19 @@ export interface RecruitAgentInput {
   framework?: AgentFrameworkId;
   frameworkConfig?: BotFrameworkConfig;
   guidedDirs?: string[];
+  nodeKey?: string;
+  command?: string;
+  args?: string[];
+  model?: string;
+}
+
+export interface AdoptEdgeBotInput {
+  workspaceId?: string;
+  name?: string;
+  tier?: BotRoleTier;
+  roleTitle?: string;
+  reportsTo?: string;
+  description?: string;
 }
 
 export interface AssignTeamRoleInput {
@@ -488,6 +511,13 @@ export function defaultAdapterFactory(bot: BotRecord): BotAgentAdapter | null {
   if (bot.framework === "codex") {
     return new CodexAdapter();
   }
+  if (bot.framework === "opencode") {
+    return new AcpAdapter({
+      framework: "opencode",
+      command: "opencode",
+      args: () => ["acp"],
+    });
+  }
   if (bot.framework === "custom") {
     const rawCmd = bot.frameworkConfig.endpointOrCommand?.trim();
     if (rawCmd && !rawCmd.startsWith("http://") && !rawCmd.startsWith("https://")) {
@@ -587,7 +617,7 @@ export class BotRuntimeManager {
   }) {
     this.store = opts?.store ?? new BotStore();
     this.wechatQr = opts?.wechatQr ?? new WechatQrManager();
-    this.createAdapter = opts?.createAdapter ?? defaultAdapterFactory;
+    this.createAdapter = opts?.createAdapter ?? ((bot) => this.createDefaultAdapter(bot));
     this.runnerFactories = opts?.runnerFactories ?? {};
     this.customBrowserTools = opts?.browserTools ?? null;
     this.sendWechatTextFn = opts?.sendWechatText ?? sendText;
@@ -670,6 +700,7 @@ export class BotRuntimeManager {
     this.edgeNodes = new EdgeNodeRegistry({
       hubDir: this.store.hubDir,
       now: () => this.nowFn(),
+      getAdoptedBindings: (pairingId) => this.getAdoptedBindingsForNode(pairingId),
       onEvent: (ev) => {
         this.emitGlobalEvent({
           type: "edge_node_updated",
@@ -677,6 +708,9 @@ export class BotRuntimeManager {
           nodeId: ev.nodeId,
           reason: ev.reason,
         });
+        if (ev.reason === "connected") {
+          this.wakeEdgeBotsWithUnreadMail(ev.nodeId);
+        }
       },
     });
     this.scout = new ScoutService({
@@ -1398,7 +1432,11 @@ export class BotRuntimeManager {
     return this.getBotView(botId)!;
   }
 
-  async stopBot(botId: string, persistDisabled = true): Promise<BotRuntimeView | null> {
+  async stopBot(
+    botId: string,
+    persistDisabled = true,
+    stopRemoteAdapter = true,
+  ): Promise<BotRuntimeView | null> {
     const bot = this.store.getBot(botId);
     if (bot && persistDisabled && bot.enabled) {
       this.store.updateBot(botId, { enabled: false });
@@ -1435,9 +1473,11 @@ export class BotRuntimeManager {
         slot.feishu = null;
       }
       if (slot.adapter) {
-        await slot.adapter.stop().catch((err) => {
-          this.logErr(`停止 Bot ${botId} Agent 失败: ${String(err)}`, { botId });
-        });
+        if (stopRemoteAdapter || bot?.executionHost?.kind !== "edge") {
+          await slot.adapter.stop().catch((err) => {
+            this.logErr(`停止 Bot ${botId} Agent 失败: ${String(err)}`, { botId });
+          });
+        }
         slot.adapter = null;
       }
       if (bot) {
@@ -1481,6 +1521,7 @@ export class BotRuntimeManager {
   }
 
   private isPersistentAcpBot(bot: BotRecord): boolean {
+    if (bot.executionHost?.kind === "edge") return false;
     return bot.framework === "antigravity" || bot.framework === "custom";
   }
 
@@ -1777,7 +1818,164 @@ export class BotRuntimeManager {
     return bot ? this.buildView(bot) : null;
   }
 
+  private createDefaultAdapter(bot: BotRecord): BotAgentAdapter | null {
+    if (bot.executionHost?.kind === "edge") {
+      return new RemoteEdgeAdapter({
+        botId: bot.id,
+        framework: bot.framework,
+        nodeId: bot.executionHost.nodeId,
+        remoteBotId: bot.executionHost.remoteBotId,
+        edgeNodes: this.edgeNodes,
+      });
+    }
+    return defaultAdapterFactory(bot);
+  }
+
+  getAdoptedBindingsForNode(pairingId: string): EdgeNodeAdoptedBinding[] {
+    return this.store.listEdgeBotsByNode(pairingId).flatMap((b) => {
+      if (b.executionHost?.kind !== "edge") return [];
+      return [
+        {
+          remoteBotId: b.executionHost.remoteBotId,
+          centerBotId: b.id,
+          workspaceId: b.workspaceId,
+          name: b.name,
+          tier: b.tier,
+          ...(b.roleTitle ? { roleTitle: b.roleTitle } : {}),
+        },
+      ];
+    });
+  }
+
+  private wakeEdgeBotsWithUnreadMail(nodeId: string): void {
+    if (this.shuttingDown || this.isHubLockedFn()) return;
+    const bots = this.store.listEdgeBotsByNode(nodeId);
+    for (const bot of bots) {
+      if (!bot.enabled) continue;
+      if (this.store.countUnreadMailbox(bot.id) > 0) {
+        this.scheduleMailboxWakeup(bot.id);
+      }
+    }
+  }
+
   async createBot(input: BotDraftInput): Promise<BotRuntimeView> {
+    const nodeKey = input.nodeKey?.trim();
+    if (nodeKey && input.executionHost?.kind !== "edge") {
+      const nodeView = this.edgeNodes.getNodeView(nodeKey);
+      if (!nodeView) {
+        throw AppError.notFound("NODE_NOT_FOUND", `边缘节点不存在: ${nodeKey}`);
+      }
+      if (!nodeView.online) {
+        throw new AppError(
+          503,
+          "NODE_OFFLINE",
+          `边缘节点「${nodeView.name || nodeView.label}」当前不在线，无法创建边缘员工`,
+        );
+      }
+      const workingDir = input.frameworkConfig?.workingDir?.trim() || "";
+      if (!workingDir) {
+        throw AppError.badRequest(
+          "在边缘设备上创建员工时必须指定远端工作目录 workingDir",
+          "VALIDATION_ERROR",
+          { field: "workingDir" },
+        );
+      }
+      const effectiveModel = input.model?.trim() || input.frameworkConfig?.model?.trim() || undefined;
+      let command = input.command?.trim() || undefined;
+      let args = Array.isArray(input.args)
+        ? input.args.filter((a) => typeof a === "string")
+        : undefined;
+      // Fallback for UI BotModal custom edge creation where command is entered in frameworkConfig.endpointOrCommand
+      if (!command && input.framework === "custom" && input.frameworkConfig?.endpointOrCommand?.trim()) {
+        const rawCmd = input.frameworkConfig.endpointOrCommand.trim();
+        const tokens = rawCmd.match(/"([^"]+)"|'([^']+)'|(\S+)/g)?.map((t) =>
+          (t.startsWith('"') && t.endsWith('"')) || (t.startsWith("'") && t.endsWith("'"))
+            ? t.slice(1, -1)
+            : t,
+        ) ?? [];
+        if (tokens.length > 0) {
+          command = tokens[0];
+          if ((!args || args.length === 0) && tokens.length > 1) {
+            args = tokens.slice(1);
+          }
+        }
+      }
+
+      // Create center BotRecord first to obtain canonical `centerBotId` for `/mcp/bots/:id`
+      const centerRecord = this.store.createBot({
+        ...input,
+        executionHost: undefined,
+        frameworkConfig: {
+          ...(input.frameworkConfig ?? {}),
+          workingDir,
+          ...(effectiveModel ? { model: effectiveModel } : {}),
+        },
+      });
+
+      let remoteBotId = "";
+      try {
+        const remoteView = await this.edgeNodes.callRpc<NodeBotView>(
+          nodeView.pairingId,
+          "create_bot",
+          {
+            name: centerRecord.name,
+            description: centerRecord.description,
+            framework: centerRecord.framework,
+            workingDir,
+            ...(command ? { command } : {}),
+            ...(args && args.length > 0 ? { args } : {}),
+            ...(effectiveModel ? { model: effectiveModel } : {}),
+            enabled: centerRecord.enabled,
+            mcpServers: [buildEdgeHubMcpSpec(centerRecord.id)],
+          },
+        );
+        remoteBotId =
+          remoteView?.bot?.id?.trim() ||
+          (typeof (remoteView as unknown as { id?: unknown })?.id === "string"
+            ? ((remoteView as unknown as { id: string }).id).trim()
+            : "");
+        if (!remoteBotId) {
+          throw new AppError(502, "ADAPTER_ERROR", "边缘节点创建 Bot 未返回有效的远端 Bot ID");
+        }
+      } catch (err) {
+        // Roll back center record on remote failure to guarantee zero orphan records
+        this.store.deleteBot(centerRecord.id);
+        throw err;
+      }
+
+      const boundRecord = this.store.updateBot(centerRecord.id, {
+        executionHost: {
+          kind: "edge",
+          nodeId: nodeView.pairingId,
+          remoteBotId,
+          nodeLabel: nodeView.name || nodeView.label,
+        },
+      });
+
+      this.logInfo(`创建边缘设备员工: ${boundRecord.name} -> ${nodeView.name}/${remoteBotId}`, {
+        botId: boundRecord.id,
+        framework: boundRecord.framework,
+        nodeId: nodeView.pairingId,
+        remoteBotId,
+      });
+
+      this.emitGlobalEvent({
+        type: "edge_node_updated",
+        ts: this.nowFn().toISOString(),
+        nodeId: nodeView.pairingId,
+        reason: "bots_updated",
+      });
+
+      if (boundRecord.enabled) {
+        await this.startBot(boundRecord.id).catch((err) => {
+          this.logErr(`新建边缘员工 ${boundRecord.id} 自动启动失败: ${String(err)}`, {
+            botId: boundRecord.id,
+          });
+        });
+      }
+      return this.getBotView(boundRecord.id)!;
+    }
+
     const record = this.store.createBot(input);
     this.logInfo(`创建 Bot: ${record.name}`, { botId: record.id, framework: record.framework });
     if (record.enabled) {
@@ -1786,6 +1984,161 @@ export class BotRuntimeManager {
       });
     }
     return this.getBotView(record.id)!;
+  }
+
+  async adoptEdgeBot(
+    nodeKey: string,
+    remoteBotIdRaw: string,
+    input: AdoptEdgeBotInput = {},
+  ): Promise<BotRuntimeView> {
+    if (this.isHubLockedFn()) {
+      throw AppError.locked("Hub 当前处于紧急锁定状态，禁止纳编边缘节点 Bot");
+    }
+    const remoteBotId = remoteBotIdRaw.trim();
+    if (!remoteBotId) {
+      throw AppError.badRequest("remoteBotId 不能为空", "VALIDATION_ERROR", {
+        field: "remoteBotId",
+      });
+    }
+
+    let nodeView = this.edgeNodes.getNodeView(nodeKey);
+    if (!nodeView) {
+      throw AppError.notFound("NODE_NOT_FOUND", `边缘节点不存在: ${nodeKey}`);
+    }
+    if (!nodeView.online) {
+      throw new AppError(
+        503,
+        "NODE_OFFLINE",
+        `边缘节点「${nodeView.name || nodeView.label}」当前不在线，无法纳编`,
+      );
+    }
+
+    const existing = this.store.findEdgeBotBinding(nodeView.pairingId, remoteBotId);
+    if (existing) {
+      throw new AppError(
+        409,
+        "CONFLICT",
+        `远端 Bot「${remoteBotId}」已入编为中心员工「${existing.name}」`,
+        { existingBotId: existing.id },
+      );
+    }
+
+    let remote = nodeView.bots.find((b) => b.bot?.id === remoteBotId) ?? null;
+    if (!remote) {
+      await this.edgeNodes.callRpc<{ bots?: NodeBotView[] }>(nodeView.pairingId, "list_bots", {});
+      nodeView = this.edgeNodes.getNodeView(nodeView.pairingId)!;
+      remote = nodeView.bots.find((b) => b.bot?.id === remoteBotId) ?? null;
+    }
+    if (!remote) {
+      throw AppError.notFound(
+        "BOT_NOT_FOUND",
+        `边缘节点「${nodeView.name || nodeView.label}」上未找到远端 Bot: ${remoteBotId}`,
+      );
+    }
+
+    const targetWorkspace = this.store.resolveWorkspaceOrThrow(input.workspaceId);
+    const tier: BotRoleTier = input.tier ?? "worker";
+    let resolvedReportsTo: string | undefined;
+    if (tier !== "leader") {
+      if (input.reportsTo?.trim()) {
+        const hit = this.store.findBotByIdOrName(input.reportsTo.trim(), targetWorkspace.id);
+        if (!hit) {
+          throw AppError.badRequest(
+            `当前项目内未找到指定的汇报上级: ${input.reportsTo.trim()}`,
+            "VALIDATION_ERROR",
+            { field: "reportsTo" },
+          );
+        }
+        resolvedReportsTo = hit.id;
+      } else {
+        const wsLeader = this.store
+          .listBots(targetWorkspace.id)
+          .find((b) => b.tier === "leader");
+        if (wsLeader) resolvedReportsTo = wsLeader.id;
+      }
+    }
+
+    const rawFw = remote.bot.framework;
+    const framework: AgentFrameworkId =
+      rawFw === "antigravity" ||
+      rawFw === "claude-code" ||
+      rawFw === "codex" ||
+      rawFw === "opencode" ||
+      rawFw === "custom"
+        ? rawFw
+        : "custom";
+
+    const centerRecord = this.store.createBot({
+      workspaceId: targetWorkspace.id,
+      name: input.name?.trim() || remote.bot.name || remoteBotId,
+      description:
+        input.description !== undefined ? input.description.trim() : remote.bot.description || "",
+      tier,
+      roleTitle: input.roleTitle?.trim() || undefined,
+      reportsTo: resolvedReportsTo,
+      framework,
+      frameworkConfig: {
+        ...(remote.bot.workingDir ? { workingDir: remote.bot.workingDir } : {}),
+        ...(remote.bot.model ? { model: remote.bot.model } : {}),
+      },
+      executionHost: {
+        kind: "edge",
+        nodeId: nodeView.pairingId,
+        remoteBotId,
+        nodeLabel: nodeView.name || nodeView.label,
+      },
+      enabled: remote.bot.enabled !== false,
+    });
+
+    const { next: mergedMcp } = mergeEdgeHubMcpServers(remote.bot.mcpServers, centerRecord.id);
+    try {
+      await this.edgeNodes.callRpc(nodeView.pairingId, "update_bot", {
+        botId: remoteBotId,
+        mcpServers: mergedMcp,
+      });
+    } catch (err) {
+      // Roll back center record on remote update failure
+      this.store.deleteBot(centerRecord.id);
+      throw err;
+    }
+
+    if (remote.runtime?.status === "running") {
+      try {
+        await this.edgeNodes.callRpc(nodeView.pairingId, "restart_bot", {
+          botId: remoteBotId,
+        });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        const slot = this.getOrCreateSlot(centerRecord.id);
+        slot.lastError = `已纳编但自动重启远端 Bot 失败: ${msg}`;
+        this.logErr(`纳编后自动重启远端 Bot ${remoteBotId} 失败: ${msg}`, {
+          botId: centerRecord.id,
+          nodeId: nodeView.pairingId,
+          remoteBotId,
+        });
+      }
+    }
+
+    // Attach adapter instance on local slot without issuing duplicate start_bot
+    const slot = this.getOrCreateSlot(centerRecord.id);
+    if (!slot.adapter) {
+      slot.adapter = this.createAdapter(centerRecord);
+    }
+
+    this.logInfo(`已将远端 Bot ${remoteBotId} 一键纳编为中心员工: ${centerRecord.name}`, {
+      botId: centerRecord.id,
+      nodeId: nodeView.pairingId,
+      remoteBotId,
+    });
+
+    this.emitGlobalEvent({
+      type: "edge_node_updated",
+      ts: this.nowFn().toISOString(),
+      nodeId: nodeView.pairingId,
+      reason: "bots_updated",
+    });
+
+    return this.getBotView(centerRecord.id)!;
   }
 
   async updateBot(botId: string, patch: Partial<BotDraftInput>): Promise<BotRuntimeView> {
@@ -1826,10 +2179,74 @@ export class BotRuntimeManager {
     return this.getBotView(botId)!;
   }
 
-  async deleteBot(botId: string): Promise<boolean> {
-    await this.stopBot(botId, false);
+  async deleteBot(botId: string, opts?: { deleteRemote?: boolean }): Promise<boolean> {
+    const bot = this.store.getBot(botId);
+    if (!bot) return false;
+
+    const edgeHost = bot.executionHost?.kind === "edge" ? bot.executionHost : null;
+    if (edgeHost) {
+      // Stop local channel runners & clean up timers/queues WITHOUT stopping remote Bot on detach
+      await this.stopBot(botId, false, false);
+      const { nodeId, remoteBotId } = edgeHost;
+
+      if (opts?.deleteRemote === true) {
+        try {
+          await this.edgeNodes.callRpc(nodeId, "delete_bot", { botId: remoteBotId });
+        } catch (err) {
+          this.logErr(`级联删除远端 Bot ${remoteBotId} 失败（已继续清理中心记录）: ${String(err)}`, {
+            botId,
+            nodeId,
+            remoteBotId,
+          });
+        }
+      } else {
+        // Default safe detach: preserve remote Bot and best-effort strip hub-bot MCP entry
+        try {
+          const nodeView = this.edgeNodes.getNodeView(nodeId);
+          if (nodeView?.online) {
+            let remote = nodeView.bots.find((b) => b.bot?.id === remoteBotId) ?? null;
+            if (!remote) {
+              await this.edgeNodes
+                .callRpc<{ bots?: NodeBotView[] }>(nodeId, "list_bots", {})
+                .catch(() => {});
+              remote =
+                this.edgeNodes
+                  .getNodeView(nodeId)
+                  ?.bots.find((b) => b.bot?.id === remoteBotId) ?? null;
+            }
+            if (remote) {
+              const { next, changed } = removeEdgeHubMcpServers(remote.bot.mcpServers, botId);
+              if (changed) {
+                await this.edgeNodes.callRpc(nodeId, "update_bot", {
+                  botId: remoteBotId,
+                  mcpServers: next,
+                });
+              }
+            }
+          }
+        } catch (err) {
+          this.logErr(`摘编移除远端 Bot ${remoteBotId} 的 hub-bot MCP 失败（已忽略）: ${String(err)}`, {
+            botId,
+            nodeId,
+            remoteBotId,
+          });
+        }
+      }
+    } else {
+      await this.stopBot(botId, false);
+    }
+
     this.slots.delete(botId);
-    return this.store.deleteBot(botId);
+    const deleted = this.store.deleteBot(botId);
+    if (deleted && edgeHost) {
+      this.emitGlobalEvent({
+        type: "edge_node_updated",
+        ts: this.nowFn().toISOString(),
+        nodeId: edgeHost.nodeId,
+        reason: "bots_updated",
+      });
+    }
+    return deleted;
   }
 
   // ── Per-Bot Multi-Folder Workspace Scope (Zero Session Reset) ─────────────
@@ -1891,7 +2308,15 @@ export class BotRuntimeManager {
     rawDirs: string[],
     callChain: string[],
   ): Promise<() => void> {
-    const normalizedDirs = [...new Set(rawDirs.map((d) => resolveWorkingDir(d)).filter(Boolean))].sort();
+    const bot = this.store.getBot(botId);
+    const edgeNodeId = bot?.executionHost?.kind === "edge" ? bot.executionHost.nodeId : null;
+    const normalizedDirs = [
+      ...new Set(
+        rawDirs
+          .map((d) => (edgeNodeId ? formatEdgeLeaseDir(edgeNodeId, d) : resolveWorkingDir(d)))
+          .filter(Boolean),
+      ),
+    ].sort();
     if (normalizedDirs.length === 0) {
       return () => {};
     }
@@ -1903,7 +2328,7 @@ export class BotRuntimeManager {
           if (existing.holderBotId === botId || inheritedHolders.has(existing.holderBotId)) {
             continue;
           }
-          if (dirsOverlap(wanted, existing.dir)) {
+          if (leaseKeysOverlap(wanted, existing.dir)) {
             return true;
           }
         }
@@ -2314,15 +2739,22 @@ export class BotRuntimeManager {
 
     const framework: AgentFrameworkId = input.framework ?? leaderBot?.framework ?? "antigravity";
     const guidedDirs = (input.guidedDirs ?? []).map((d) => d.trim()).filter(Boolean);
-    const inheritedConfig: BotFrameworkConfig = {
-      ...(leaderBot?.frameworkConfig ?? {}),
-      ...(input.frameworkConfig ?? {}),
-      ...(guidedDirs[0]
-        ? { workingDir: guidedDirs[0] }
-        : targetWorkspace.rootDir && !leaderBot?.frameworkConfig?.workingDir
-          ? { workingDir: targetWorkspace.rootDir }
-          : {}),
-    };
+    const isEdgeRecruit = Boolean(input.nodeKey?.trim());
+    const inheritedConfig: BotFrameworkConfig = isEdgeRecruit
+      ? {
+          ...(input.frameworkConfig ?? {}),
+          ...(guidedDirs[0] ? { workingDir: guidedDirs[0] } : {}),
+          ...(input.model?.trim() ? { model: input.model.trim() } : {}),
+        }
+      : {
+          ...(leaderBot?.frameworkConfig ?? {}),
+          ...(input.frameworkConfig ?? {}),
+          ...(guidedDirs[0]
+            ? { workingDir: guidedDirs[0] }
+            : targetWorkspace.rootDir && !leaderBot?.frameworkConfig?.workingDir
+              ? { workingDir: targetWorkspace.rootDir }
+              : {}),
+        };
 
     const created = await this.createBot({
       workspaceId: targetWorkspace.id,
@@ -2334,6 +2766,10 @@ export class BotRuntimeManager {
       reportsTo: resolvedReportsTo,
       framework,
       frameworkConfig: inheritedConfig,
+      ...(isEdgeRecruit ? { nodeKey: input.nodeKey!.trim() } : {}),
+      ...(input.command?.trim() ? { command: input.command.trim() } : {}),
+      ...(input.args?.length ? { args: input.args } : {}),
+      ...(input.model?.trim() ? { model: input.model.trim() } : {}),
       enabled: true,
     });
 
@@ -2764,6 +3200,19 @@ export class BotRuntimeManager {
         const bot = this.store.getBot(botId);
         if (!bot || !bot.enabled) return;
 
+        // If this employee runs on an offline edge device, keep unread mails intact
+        // so they auto-wake cleanly once the edge node reconnects.
+        if (bot.executionHost?.kind === "edge") {
+          const edgeView = this.edgeNodes.getNodeView(bot.executionHost.nodeId);
+          if (!edgeView?.online) {
+            this.logInfo(
+              `边缘设备「${edgeView?.name || bot.executionHost.nodeLabel || bot.executionHost.nodeId}」当前离线，暂存未读邮件待重连后自动唤醒`,
+              { botId, nodeId: bot.executionHost.nodeId },
+            );
+            return;
+          }
+        }
+
         // Only wake if there is at least one non-passive unread mail
         if (this.store.countUnreadWakeupMailbox(botId) === 0) return;
 
@@ -2895,7 +3344,10 @@ export class BotRuntimeManager {
         // Only schedule follow-up wakeup for non-passive unread mails (passive mails piggyback on normal turns)
         if (!this.shuttingDown && !this.isHubLockedFn() && this.store.countUnreadWakeupMailbox(botId) > 0) {
           const bot = this.store.getBot(botId);
-          if (bot?.enabled) {
+          const edgeOffline =
+            bot?.executionHost?.kind === "edge" &&
+            !this.edgeNodes.getNodeView(bot.executionHost.nodeId)?.online;
+          if (bot?.enabled && !edgeOffline) {
             this.scheduleMailboxWakeup(botId);
           }
         }
@@ -4144,7 +4596,10 @@ export class BotRuntimeManager {
         options?.scopedDirsOverride !== undefined
           ? options.scopedDirsOverride
           : this.store.getSelectedDirs(botId);
-      const editableDirs = [...new Set(rawSelectedDirs.map((d) => resolveWorkingDir(d)).filter(Boolean))];
+      const editableDirs =
+        bot.executionHost?.kind === "edge"
+          ? [...new Set(rawSelectedDirs.map((d) => d.trim()).filter(Boolean))]
+          : [...new Set(rawSelectedDirs.map((d) => resolveWorkingDir(d)).filter(Boolean))];
       // Empty folder selection = full global access (NOT read-only); only explicit `options.readOnlyScope` (e.g. `consult`) restricts writes
       const readOnlyScope = Boolean(options?.readOnlyScope);
       const scoutHint =
@@ -5555,15 +6010,57 @@ export class BotRuntimeManager {
     const adapterHealth = slot?.adapter?.health();
     const parkedMeta = slot?.parkedAt ? slot.parkedMeta : undefined;
 
+    let edgeHost: BotEdgeHostRuntimeView | undefined;
+    let edgeFallbackStatus: BotRuntimeView["runtime"]["status"] | undefined;
+    let edgeFallbackError: string | undefined;
+    let edgeFallbackSessionId: string | undefined;
+    let edgeFallbackModelId: string | undefined;
+    let edgeFallbackAvailableModels: BotModelOption[] | undefined;
+
+    if (bot.executionHost?.kind === "edge") {
+      const edgeNodeId = bot.executionHost.nodeId;
+      const edgeRemoteBotId = bot.executionHost.remoteBotId;
+      const nodeView = this.edgeNodes.getNodeView(edgeNodeId);
+      const matchedRemote = nodeView?.bots.find((b) => b.bot?.id === edgeRemoteBotId);
+      const online = Boolean(nodeView?.online);
+      edgeHost = {
+        nodeId: edgeNodeId,
+        nodeName: nodeView?.name || bot.executionHost.nodeLabel || edgeNodeId,
+        remoteBotId: edgeRemoteBotId,
+        online,
+        ...(nodeView?.os ? { os: nodeView.os } : {}),
+        ...(nodeView?.arch ? { arch: nodeView.arch } : {}),
+        ...(nodeView?.gitEngine ? { gitEngine: nodeView.gitEngine } : {}),
+      };
+      if (!online) {
+        edgeFallbackStatus = "stopped";
+        edgeFallbackError = "边缘设备离线";
+      } else if (matchedRemote) {
+        const rs = matchedRemote.runtime?.status;
+        edgeFallbackStatus =
+          rs === "running" || rs === "starting" || rs === "stopped" || rs === "error"
+            ? rs
+            : "stopped";
+        edgeFallbackError = matchedRemote.runtime?.lastError;
+        edgeFallbackSessionId = matchedRemote.runtime?.sessionId;
+        edgeFallbackModelId = matchedRemote.runtime?.currentModelId;
+        if (Array.isArray(matchedRemote.runtime?.availableModels) && matchedRemote.runtime.availableModels.length > 0) {
+          edgeFallbackAvailableModels = matchedRemote.runtime.availableModels;
+        }
+      }
+    }
+
     const runtimeStatus: BotRuntimeView["runtime"]["status"] = !bot.enabled
       ? "stopped"
       : adapterHealth
         ? adapterHealth.status
-        : slot?.parkedAt
-          ? "running"
-          : slot?.lastError
-            ? "error"
-            : "stopped";
+        : edgeFallbackStatus !== undefined
+          ? edgeFallbackStatus
+          : slot?.parkedAt
+            ? "running"
+            : slot?.lastError
+              ? "error"
+              : "stopped";
 
     const channels: BotChannelSummary[] = [];
 
@@ -5623,10 +6120,13 @@ export class BotRuntimeManager {
     const selectedDirs = this.store.getSelectedDirs(bot.id);
     const lockedWriteDirs = this.getLockedWriteDirs(bot.id).map((l) => l.dir);
     const unreadMailCount = this.store.countUnreadMailbox(bot.id);
-    const effectiveCurrentModelId = adapterHealth?.currentModelId ?? parkedMeta?.currentModelId;
+    const effectiveCurrentModelId =
+      adapterHealth?.currentModelId ?? edgeFallbackModelId ?? parkedMeta?.currentModelId;
     const effectiveAvailableModels = adapterHealth?.availableModels?.length
       ? adapterHealth.availableModels
-      : parkedMeta?.availableModels;
+      : edgeFallbackAvailableModels?.length
+        ? edgeFallbackAvailableModels
+        : parkedMeta?.availableModels;
     const effectivePromptCapabilities = adapterHealth?.promptCapabilities ?? parkedMeta?.promptCapabilities;
     const effectiveSupportsCompact =
       adapterHealth?.supportsCompact !== undefined
@@ -5637,8 +6137,12 @@ export class BotRuntimeManager {
       bot,
       runtime: {
         status: runtimeStatus,
-        sessionId: adapterHealth?.sessionId ?? parkedMeta?.sessionId ?? this.store.getSavedSessionId(bot.id),
-        lastError: adapterHealth?.lastError ?? slot?.lastError,
+        sessionId:
+          adapterHealth?.sessionId ??
+          edgeFallbackSessionId ??
+          parkedMeta?.sessionId ??
+          this.store.getSavedSessionId(bot.id),
+        lastError: adapterHealth?.lastError ?? edgeFallbackError ?? slot?.lastError,
         activeTurns: slot?.activeTurns ?? 0,
         ...(effectiveCurrentModelId ? { currentModelId: effectiveCurrentModelId } : {}),
         ...(effectiveAvailableModels?.length ? { availableModels: effectiveAvailableModels } : {}),
@@ -5650,6 +6154,7 @@ export class BotRuntimeManager {
         ...(lockedWriteDirs.length > 0 ? { lockedWriteDirs } : {}),
         unreadMailCount,
         ...(slot && slot.queuedMessages.length > 0 ? { queuedCount: slot.queuedMessages.length } : {}),
+        ...(edgeHost ? { edgeHost } : {}),
       },
       projects: projectsState.projects,
       selectedProjectIds: projectsState.selectedProjectIds,

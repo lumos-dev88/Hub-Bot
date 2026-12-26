@@ -122,10 +122,18 @@ export const HUB_CORE_GROUP: BotToolGroup = {
   // Mount `send_channel_reply` automatically whenever any communication channel is bound
   // (regardless of Bot tier); keep callable & lock-guarded for backward compatibility.
   hiddenCompatToolNames: ["send_channel_reply"],
-  listTools: (ctx) =>
-    hasAnyBoundChannelForBot(ctx.manager, ctx.botId)
-      ? [SEND_CHANNEL_REPLY_TOOL, RESTART_HUB_TOOL, GET_CHAT_HISTORY_TOOL]
-      : [RESTART_HUB_TOOL, GET_CHAT_HISTORY_TOOL],
+  listTools: (ctx) => {
+    const isEdgeBot = ctx.manager.store.getBot(ctx.botId)?.executionHost?.kind === "edge";
+    const tools: BotMcpToolDefinition[] = [];
+    if (hasAnyBoundChannelForBot(ctx.manager, ctx.botId)) {
+      tools.push(SEND_CHANNEL_REPLY_TOOL);
+    }
+    if (!isEdgeBot) {
+      tools.push(RESTART_HUB_TOOL);
+    }
+    tools.push(GET_CHAT_HISTORY_TOOL);
+    return tools;
+  },
   async callTool(ctx, name, args) {
     const lockedCheck = ctx.isHubLocked ?? isLocked;
 
@@ -150,6 +158,12 @@ export const HUB_CORE_GROUP: BotToolGroup = {
     }
 
     if (name === "restart_hub") {
+      if (ctx.manager.store.getBot(ctx.botId)?.executionHost?.kind === "edge") {
+        return {
+          isError: true,
+          content: [{ type: "text", text: "重启被拒绝: [403 FORBIDDEN] 边缘设备员工禁止重启中心 Hub" }],
+        };
+      }
       if (lockedCheck()) {
         return {
           isError: true,

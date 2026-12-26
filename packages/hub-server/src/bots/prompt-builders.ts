@@ -26,6 +26,62 @@ export function dirsOverlap(dirA: string, dirB: string): boolean {
   return a === b || a.startsWith(`${b}${path.sep}`) || b.startsWith(`${a}${path.sep}`);
 }
 
+const EDGE_LEASE_PREFIX = "edge:";
+
+export function isWindowsStylePath(raw: string): boolean {
+  const trimmed = raw.trim();
+  return /^[a-zA-Z]:[\\/]/.test(trimmed) || trimmed.startsWith("\\\\");
+}
+
+export function formatEdgeLeaseDir(nodeId: string, rawDir: string): string {
+  const trimmed = rawDir.trim();
+  if (!trimmed) return "";
+  const stripped = trimmed.replace(/[\\/]+$/, "");
+  const cleanDir = stripped || trimmed;
+  return `${EDGE_LEASE_PREFIX}${nodeId.trim()}:${cleanDir}`;
+}
+
+function parseEdgeLeaseKey(key: string): { nodeId: string; innerPath: string } | null {
+  if (!key.startsWith(EDGE_LEASE_PREFIX)) return null;
+  const rest = key.slice(EDGE_LEASE_PREFIX.length);
+  const colonIdx = rest.indexOf(":");
+  if (colonIdx <= 0) return null;
+  const nodeId = rest.slice(0, colonIdx);
+  const rawInner = rest.slice(colonIdx + 1);
+  if (!rawInner) return null;
+  // Normalize slashes and Windows drive letter casing for overlap checks
+  let normalized = rawInner.replace(/\\/g, "/").replace(/\/+$/, "");
+  if (!normalized) normalized = "/";
+  if (/^[a-zA-Z]:/.test(normalized)) {
+    normalized = normalized.toLowerCase();
+  }
+  return { nodeId, innerPath: normalized };
+}
+
+/**
+ * Overlap check supporting both local filesystem paths and namespaced
+ * edge-node paths (`edge:<nodeId>:<dir>`). Local and edge namespaces
+ * never collide; different edge nodes never collide.
+ */
+export function leaseKeysOverlap(keyA: string, keyB: string): boolean {
+  const edgeA = parseEdgeLeaseKey(keyA);
+  const edgeB = parseEdgeLeaseKey(keyB);
+  if (!edgeA && !edgeB) {
+    return dirsOverlap(keyA, keyB);
+  }
+  if (!edgeA || !edgeB) {
+    return false;
+  }
+  if (edgeA.nodeId !== edgeB.nodeId) {
+    return false;
+  }
+  const a = edgeA.innerPath;
+  const b = edgeB.innerPath;
+  if (a === b) return true;
+  if (a === "/" || b === "/") return true;
+  return a.startsWith(`${b}/`) || b.startsWith(`${a}/`);
+}
+
 export function buildWorkspaceScopeBlock(
   editableDirs: string[],
   readOnlyScope: boolean,
@@ -43,7 +99,9 @@ export function buildWorkspaceScopeBlock(
     if (!hintLine) return "";
     return `<workspace_scope mode="global">${hintLine}\n</workspace_scope>`;
   }
-  const lines = editableDirs.map((d) => `- ${resolveWorkingDir(d)}`).join("\n");
+  const lines = editableDirs
+    .map((d) => `- ${isWindowsStylePath(d) ? d.trim() : resolveWorkingDir(d)}`)
+    .join("\n");
   return (
     `<workspace_scope mode="guided_dirs" count="${editableDirs.length}">\n` +
     `【当前引导工作目录】用户当前勾选了以下文件夹作为本轮开发与修正的聚焦范围（增减目录不会重置你的会话记忆）：\n` +

@@ -4,6 +4,8 @@
  * Strictly self-contained module with ZERO imports of `bots/manager.ts`.
  */
 
+import type { BotRoleTier } from "../bots/types.js";
+
 export interface GitEngineInfo {
   mode: "system" | "builtin";
   systemAvailable: boolean;
@@ -133,6 +135,15 @@ export interface EdgeNodePairingRecord {
   lastSeenAt?: string;
 }
 
+export interface EdgeNodeAdoptedBinding {
+  remoteBotId: string;
+  centerBotId: string;
+  workspaceId: string;
+  name: string;
+  tier: BotRoleTier;
+  roleTitle?: string;
+}
+
 export interface EdgeNodeView {
   id: string;
   pairingId: string;
@@ -148,6 +159,7 @@ export interface EdgeNodeView {
   bots: NodeBotView[];
   detectedFrameworks: DetectedFramework[];
   gitEngine?: GitEngineInfo;
+  adoptedBindings?: EdgeNodeAdoptedBinding[];
   createdAt: string;
   connectedAt?: string;
   lastSeenAt?: string;

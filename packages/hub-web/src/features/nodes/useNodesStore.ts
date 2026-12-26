@@ -9,7 +9,10 @@
  */
 
 import { create } from "zustand";
+import type { ServerBotView } from "@/features/bots/api";
+import { useBotsStore } from "@/features/bots/useBotsStore";
 import {
+  apiAdoptRemoteBot,
   apiCreateInternalGitRepo,
   apiCreateRemoteBot,
   apiDeleteRemoteBot,
@@ -28,6 +31,7 @@ import {
   apiSyncRemoteBotGit,
   apiUpdateRemoteBot,
   connectRemoteNodeBotWs,
+  type AdoptRemoteBotInput,
   type CreateInternalGitRepoInput,
   type CreateRemoteBotInput,
   type EdgeNodeView,
@@ -119,6 +123,11 @@ export interface NodesStore extends NodesStoreState {
   startRemoteBot: (nodeKey: string, botId: string) => Promise<NodeBotView>;
   stopRemoteBot: (nodeKey: string, botId: string) => Promise<NodeBotView>;
   restartRemoteBot: (nodeKey: string, botId: string) => Promise<NodeBotView>;
+  adoptRemoteBot: (
+    nodeKey: string,
+    remoteBotId: string,
+    input: AdoptRemoteBotInput,
+  ) => Promise<ServerBotView>;
 
   fetchNodeLogs: (nodeKey: string, params?: FetchRemoteLogsParams) => Promise<NodeLogEntry[]>;
 
@@ -491,6 +500,16 @@ export const useNodesStore = create<NodesStore>((set, get) => ({
       lastError: null,
     }));
     return updated;
+  },
+
+  adoptRemoteBot: async (nodeKey, remoteBotId, input) => {
+    const { bot } = await apiAdoptRemoteBot(nodeKey, remoteBotId, input);
+    useBotsStore.getState().upsertServerView(bot);
+    await Promise.all([
+      get().refreshNodes(),
+      useBotsStore.getState().refreshBots(),
+    ]);
+    return bot;
   },
 
   fetchNodeLogs: async (nodeKey, params) => {

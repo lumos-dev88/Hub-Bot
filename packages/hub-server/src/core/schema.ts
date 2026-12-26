@@ -35,7 +35,7 @@ export { z };
 // ── Shared Domain Enum & Config Schemas ─────────────────────────────────────
 
 export const AgentFrameworkSchema = z.enum(
-  ["antigravity", "claude-code", "codex", "custom"] as const satisfies readonly AgentFrameworkId[],
+  ["antigravity", "claude-code", "codex", "opencode", "custom"] as const satisfies readonly AgentFrameworkId[],
   { error: "不支持的 Agent 框架" },
 );
 

@@ -2,6 +2,7 @@
  * Hub-Bot — HTTP + WebSocket Server Dispatcher
  */
 
+import crypto from "node:crypto";
 import type { Server } from "bun";
 import type { HubServerConfig, WsBotSocketData } from "./bots/types.js";
 import { isLocked, readAuthToken, setLocked, setUnlocked } from "./core/config.js";
@@ -40,6 +41,13 @@ const httpLogger = createLogger({ module: "http" });
 
 const WRITE_HTTP_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
 const NON_IDEMPOTENT_METHODS = new Set(["GET", "HEAD", "OPTIONS"]);
+const BOT_MCP_ROUTE_RE = /^\/mcp\/bots\/([a-zA-Z0-9_-]+)$/;
+
+function safeEqualSecret(a: string, b: string): boolean {
+  const digestA = crypto.createHash("sha256").update(a, "utf-8").digest();
+  const digestB = crypto.createHash("sha256").update(b, "utf-8").digest();
+  return crypto.timingSafeEqual(digestA, digestB);
+}
 
 function isLockBypassPath(routePath: string): boolean {
   return (
@@ -145,12 +153,59 @@ export function startHttpServer(
       const isWsUpgrade = req.method === "GET" && routePath === "/ws";
       const isEdgeNodeWsUpgrade = req.method === "GET" && routePath === "/ws/node";
       const isGitSmartHttpReq = url.pathname.startsWith("/git/");
+      const botMcpMatch = BOT_MCP_ROUTE_RE.exec(routePath);
+      const isBotMcpReq = Boolean(botMcpMatch);
       const isPublicHealthCheck = req.method === "GET" && routePath === "/health";
       const isDashboardAuthReq = req.method === "POST" && routePath === "/dashboard-auth";
       const isDashboardLogoutReq = req.method === "POST" && routePath === "/dashboard-logout";
       const hasDashboardCookie = hasDashboardSession(req, apiToken);
 
-      if (
+      if (isBotMcpReq) {
+        // Scoped dual auth for `/mcp/bots/:botId`:
+        // 1. Edge node token (`Bearer hn_*`) -> strictly bound to `bot.executionHost.nodeId === pairingId`
+        //    (invalid/revoked -> 401; cross-node / local / nonexistent bot -> 403 FORBIDDEN).
+        // 2. Hub admin (`timingSafeEqual` master apiToken, valid Dashboard session cookie,
+        //    or local dev mode with no apiToken and no bogus Authorization header) -> all bots allowed.
+        const mcpBotId = botMcpMatch![1]!;
+        const authHeader = (req.headers.get("Authorization") ?? "").trim();
+        const bearerToken = /^Bearer\s+/i.test(authHeader)
+          ? authHeader.replace(/^Bearer\s+/i, "").trim()
+          : "";
+
+        if (bearerToken.startsWith("hn_")) {
+          const pairing = manager.edgeNodes.authenticateNodeToken(bearerToken);
+          if (!pairing) {
+            return finish(
+              apiError(requestId, 401, "UNAUTHORIZED", "无效或已吊销的边缘节点配对令牌"),
+            );
+          }
+          const targetBot = manager.store.getBot(mcpBotId);
+          const isBoundToNode =
+            targetBot?.executionHost?.kind === "edge" &&
+            targetBot.executionHost.nodeId === pairing.pairingId;
+          if (!isBoundToNode) {
+            return finish(
+              apiError(requestId, 403, "FORBIDDEN", "边缘节点无权访问该 Bot 的 MCP 端点"),
+            );
+          }
+        } else if (apiToken) {
+          const hasAdminBearer = Boolean(bearerToken && safeEqualSecret(bearerToken, apiToken));
+          if (!hasAdminBearer && !hasDashboardCookie) {
+            return finish(
+              apiError(
+                requestId,
+                401,
+                "UNAUTHORIZED",
+                "未授权访问，请先登录控制台或提供有效的 API Token",
+              ),
+            );
+          }
+        } else if (authHeader) {
+          return finish(
+            apiError(requestId, 401, "UNAUTHORIZED", "无效的认证令牌"),
+          );
+        }
+      } else if (
         apiToken &&
         !isEdgeNodeWsUpgrade &&
         !isGitSmartHttpReq &&
@@ -166,7 +221,7 @@ export function startHttpServer(
           const authHeader = req.headers.get("Authorization") ?? "";
           providedToken = authHeader.startsWith("Bearer ") ? authHeader.slice(7) : "";
         }
-        const hasBearerToken = providedToken === apiToken;
+        const hasBearerToken = Boolean(providedToken && safeEqualSecret(providedToken, apiToken));
         if (!hasBearerToken && !hasDashboardCookie) {
           return finish(apiError(requestId, 401, "UNAUTHORIZED", "未授权访问，请先登录控制台或提供有效的 API Token"));
         }

@@ -80,6 +80,7 @@ export interface NativeComposerProps {
   onToggleProject?: (projectId: string) => void;
   onClearProjects?: () => void;
   onOpenAddFolder?: () => void;
+  injectedDraft?: { id: number; text: string } | null;
 }
 
 interface DraftImageItem {
@@ -138,13 +139,27 @@ export function NativeComposer({
   onToggleProject,
   onClearProjects,
   onOpenAddFolder,
+  injectedDraft = null,
 }: NativeComposerProps) {
-  const [draft, setDraft] = useState("");
+  const botScopeKey = botId ?? botName;
+  const injectKey = injectedDraft ? `${botScopeKey}::${injectedDraft.id}` : "";
+  const [draftState, setDraftState] = useState<{
+    injectKey: string;
+    value: string;
+  }>({ injectKey: "", value: "" });
+  const draft =
+    draftState.injectKey === injectKey
+      ? draftState.value
+      : injectedDraft
+        ? injectedDraft.text
+        : draftState.value;
+  function setDraft(next: string) {
+    setDraftState({ injectKey, value: next });
+  }
   const [cursorPos, setCursorPos] = useState(0);
   const [menuIdx, setMenuIdx] = useState(0);
   const [isDraggingFiles, setIsDraggingFiles] = useState(false);
 
-  const botScopeKey = botId ?? botName;
   const policyScopeKey = `${botScopeKey}::${superiorName ?? ""}`;
   const [policyState, setPolicyState] = useState<{
     scopeKey: string;
@@ -490,6 +505,16 @@ export function NativeComposer({
       void addImageFiles(files);
     }
   }
+
+  // Focus textarea when a follow-up draft is injected (e.g. from RemoteChangesModal)
+  useEffect(() => {
+    if (!injectedDraft) return;
+    const el = textareaRef.current;
+    if (!el) return;
+    el.focus();
+    const len = el.value.length;
+    el.setSelectionRange(len, len);
+  }, [injectedDraft]);
 
   // Auto-resize textarea cleanly up to 200px
   useEffect(() => {

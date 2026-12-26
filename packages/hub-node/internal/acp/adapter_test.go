@@ -81,6 +81,11 @@ func runMockACPServer() {
 			})
 
 		case "session/new", "session/load", "session/resume":
+			if dumpPath := os.Getenv("MOCK_ACP_MCP_DUMP_FILE"); dumpPath != "" {
+				if rawMCP, err := json.Marshal(req.Params["mcpServers"]); err == nil {
+					_ = os.WriteFile(dumpPath, rawMCP, 0o600)
+				}
+			}
 			send(map[string]any{
 				"jsonrpc": "2.0",
 				"id":      req.ID,
@@ -430,4 +435,53 @@ func TestDetectFrameworksAndResolveSpec(t *testing.T) {
 		t.Fatal("expected error for custom framework without command")
 	}
 	_ = fmt.Sprintf("verified %d presets", len(detected))
+}
+
+func TestAdapterForwardsMCPServersWithAuthHeaders(t *testing.T) {
+	dumpPath := filepath.Join(t.TempDir(), "mcp_servers.json")
+	adapter := newMockAdapter(t, map[string]string{
+		"MOCK_ACP_MCP_DUMP_FILE": dumpPath,
+	})
+	ctx := context.Background()
+	err := adapter.Start(ctx, domain.RunnerStartOptions{
+		BotID:      "nbot-mcp",
+		Framework:  domain.FrameworkCustom,
+		WorkingDir: t.TempDir(),
+		MCPServers: []domain.NodeMcpServerSpec{
+			{
+				Name: "hub-bot",
+				URL:  "http://127.0.0.1:9900/mcp/bots/bot-123",
+				Headers: []domain.NodeMcpHeader{
+					{Name: "Authorization", Value: "Bearer hn_test_auth_hdr"},
+				},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+	defer func() { _ = adapter.Stop(ctx) }()
+
+	raw, err := os.ReadFile(dumpPath)
+	if err != nil {
+		t.Fatalf("read dumped mcpServers: %v", err)
+	}
+	var forwarded []struct {
+		Type    string `json:"type"`
+		Name    string `json:"name"`
+		URL     string `json:"url"`
+		Headers []struct {
+			Name  string `json:"name"`
+			Value string `json:"value"`
+		} `json:"headers"`
+	}
+	if err := json.Unmarshal(raw, &forwarded); err != nil {
+		t.Fatalf("unmarshal forwarded mcpServers: %v (%s)", err, string(raw))
+	}
+	if len(forwarded) != 1 || forwarded[0].URL != "http://127.0.0.1:9900/mcp/bots/bot-123" {
+		t.Fatalf("unexpected forwarded mcpServers: %+v", forwarded)
+	}
+	if len(forwarded[0].Headers) != 1 || forwarded[0].Headers[0].Name != "Authorization" || forwarded[0].Headers[0].Value != "Bearer hn_test_auth_hdr" {
+		t.Fatalf("expected Authorization header forwarded to ACP session/new, got %+v", forwarded[0].Headers)
+	}
 }

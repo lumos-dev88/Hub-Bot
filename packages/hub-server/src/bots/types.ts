@@ -6,7 +6,33 @@
  *   N dedicated per-Bot channel instances (WeChat / DingTalk / Feishu / DevTailor).
  */
 
-export type AgentFrameworkId = "antigravity" | "claude-code" | "codex" | "custom";
+import type { GitEngineInfo } from "../nodes/types.js";
+
+export type AgentFrameworkId = "antigravity" | "claude-code" | "codex" | "opencode" | "custom";
+
+export type BotExecutionHost =
+  | { kind: "local" }
+  | {
+      kind: "edge";
+      /** 中心 Hub 规范化配对 ID (`pairingId`)，设备重连不漂移 */
+      nodeId: string;
+      /** 边缘 hub-node 上的远端 Bot ID (`nbot-...`) */
+      remoteBotId: string;
+      /** 离线展示兜底名称 */
+      nodeLabel?: string;
+    };
+
+export interface BotEdgeHostRuntimeView {
+  nodeId: string;
+  nodeName: string;
+  remoteBotId: string;
+  online: boolean;
+  os?: string;
+  arch?: string;
+  gitEngine?: GitEngineInfo;
+  gitBranch?: string;
+  gitDirtyCount?: number;
+}
 
 export type BotChannelType = "wechat" | "dingtalk" | "feishu" | "devtailor";
 
@@ -505,6 +531,7 @@ export interface BotRecord {
   reportsTo?: string;
   framework: AgentFrameworkId;
   frameworkConfig: BotFrameworkConfig;
+  executionHost?: BotExecutionHost;
   enabled: boolean;
   avatarSeed: number;
   avatarShape: string;
@@ -545,6 +572,7 @@ export interface BotRuntimeView {
     lockedWriteDirs?: string[];
     unreadMailCount?: number;
     queuedCount?: number;
+    edgeHost?: BotEdgeHostRuntimeView;
   };
   projects: BotProjectRecord[];
   selectedProjectIds: string[];
@@ -562,6 +590,11 @@ export interface BotDraftInput {
   reportsTo?: string;
   framework: AgentFrameworkId;
   frameworkConfig?: BotFrameworkConfig;
+  executionHost?: BotExecutionHost;
+  nodeKey?: string;
+  command?: string;
+  args?: string[];
+  model?: string;
   avatarSeed?: number;
   avatarShape?: string;
   enabled?: boolean;

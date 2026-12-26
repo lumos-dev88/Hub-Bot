@@ -16,6 +16,7 @@ import { createLogger } from "../core/logger.js";
 import { EdgeNodeStore } from "./store.js";
 import type {
   DetectedFramework,
+  EdgeNodeAdoptedBinding,
   EdgeNodeEventReason,
   EdgeNodePairingRecord,
   EdgeNodeRpcMethod,
@@ -64,6 +65,7 @@ export interface EdgeNodeRegistryOptions {
   defaultRpcTimeoutMs?: number;
   startRpcTimeoutMs?: number;
   gitRpcTimeoutMs?: number;
+  getAdoptedBindings?: (pairingId: string) => EdgeNodeAdoptedBinding[];
   onEvent?: (ev: { nodeId: string; reason: EdgeNodeEventReason }) => void;
 }
 
@@ -160,6 +162,7 @@ export class EdgeNodeRegistry {
   private readonly defaultRpcTimeoutMs: number;
   private readonly startRpcTimeoutMs: number;
   private readonly gitRpcTimeoutMs: number;
+  private readonly getAdoptedBindings?: (pairingId: string) => EdgeNodeAdoptedBinding[];
   private readonly onEvent?: (ev: { nodeId: string; reason: EdgeNodeEventReason }) => void;
 
   /** Live edge node WS sessions keyed by `pairingId`. */
@@ -173,6 +176,7 @@ export class EdgeNodeRegistry {
     this.defaultRpcTimeoutMs = Math.max(50, opts.defaultRpcTimeoutMs ?? DEFAULT_RPC_TIMEOUT_MS);
     this.startRpcTimeoutMs = Math.max(50, opts.startRpcTimeoutMs ?? START_RPC_TIMEOUT_MS);
     this.gitRpcTimeoutMs = Math.max(50, opts.gitRpcTimeoutMs ?? GIT_RPC_TIMEOUT_MS);
+    this.getAdoptedBindings = opts.getAdoptedBindings;
     this.onEvent = opts.onEvent;
     this.store = new EdgeNodeStore({
       hubDir: opts.hubDir,
@@ -213,6 +217,32 @@ export class EdgeNodeRegistry {
     session.pendingRpcs.clear();
   }
 
+  private broadcastNodeOfflineToSubscribers(
+    pairingId: string,
+    message = "边缘设备已断开连接",
+  ): void {
+    const prefix = `${pairingId}::`;
+    const ts = this.nowFn().toISOString();
+    for (const [key, listeners] of [...this.botSubscribers.entries()]) {
+      if (!key.startsWith(prefix) || listeners.size === 0) continue;
+      const botId = key.slice(prefix.length);
+      const offlineEv: NodeBotStreamEvent = {
+        type: "error",
+        botId,
+        code: "NODE_OFFLINE",
+        message,
+        ts,
+      };
+      for (const listener of [...listeners]) {
+        try {
+          listener(offlineEv);
+        } catch {
+          // isolate broken subscriber
+        }
+      }
+    }
+  }
+
   private buildView(record: EdgeNodePairingRecord, session?: LiveEdgeNodeSession): EdgeNodeView {
     const online = Boolean(session);
     const nodeId = session?.nodeId ?? record.nodeId;
@@ -227,6 +257,7 @@ export class EdgeNodeRegistry {
       : record.detectedFrameworks ?? [];
     const gitEngine = session?.gitEngine ?? record.gitEngine;
     const lastSeenAt = session?.lastSeenAt ?? record.lastSeenAt;
+    const adoptedBindings = this.getAdoptedBindings ? this.getAdoptedBindings(record.pairingId) : undefined;
 
     return {
       id: record.pairingId,
@@ -243,6 +274,7 @@ export class EdgeNodeRegistry {
       bots,
       detectedFrameworks,
       ...(gitEngine ? { gitEngine } : {}),
+      ...(adoptedBindings !== undefined ? { adoptedBindings } : {}),
       createdAt: record.createdAt,
       ...(session ? { connectedAt: session.connectedAt } : {}),
       ...(lastSeenAt ? { lastSeenAt } : {}),
@@ -313,6 +345,9 @@ export class EdgeNodeRegistry {
         // already closed
       }
     }
+
+    // Broadcast NODE_OFFLINE before clearing subscribers so active RemoteEdgeAdapter turns reject immediately
+    this.broadcastNodeOfflineToSubscribers(pairingId, "边缘设备已断开连接");
 
     // Clear all browser bot subscribers belonging to this revoked pairing
     const prefix = `${pairingId}::`;
@@ -583,6 +618,7 @@ export class EdgeNodeRegistry {
 
     this.sessions.delete(pairingId);
     this.rejectAllPendingRpcs(session, "边缘节点已断开连接");
+    this.broadcastNodeOfflineToSubscribers(pairingId, "边缘设备已断开连接");
     this.store.updateMetadata(pairingId, { lastSeenAt: this.nowFn().toISOString() });
     nodesLogger.info("边缘节点已断开联邦连接", { pairingId, nodeId: session.nodeId });
     this.emitNodeEvent(pairingId, "disconnected");
@@ -782,6 +818,7 @@ export class EdgeNodeRegistry {
     this.sessions.clear();
     for (const session of snapshot) {
       this.rejectAllPendingRpcs(session, "中心 Hub 正在关闭");
+      this.broadcastNodeOfflineToSubscribers(session.pairingId, "边缘设备已断开连接");
       try {
         session.ws.close(1001, "server_shutdown");
       } catch {

@@ -324,6 +324,8 @@ export function deriveBotsFromViews(
     ...(v.bot.reportsTo ? { reportsTo: v.bot.reportsTo } : {}),
     framework: v.bot.framework,
     frameworkConfig: v.bot.frameworkConfig,
+    ...(v.bot.executionHost ? { executionHost: v.bot.executionHost } : {}),
+    ...(v.runtime.edgeHost ? { edgeHost: v.runtime.edgeHost } : {}),
     channels: v.channels
       .filter((c) => c.configured && isBotChannelType(c.type))
       .map((c) => c.type),

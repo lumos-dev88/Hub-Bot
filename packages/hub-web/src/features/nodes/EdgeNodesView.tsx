@@ -8,7 +8,7 @@
  *   - ZERO native `<select>` (Radix Select everywhere); pure linear `×` modal close buttons
  */
 
-import { Suspense, lazy, useEffect, useMemo, useState } from "react";
+import { Suspense, lazy, useEffect, useMemo, useState, type FormEvent } from "react";
 import { Dialog as DialogPrimitive } from "radix-ui";
 import {
   Cpu,
@@ -26,18 +26,30 @@ import {
   Square,
   Trash2,
   Unlink,
+  UserCheck,
+  UserPlus,
   X,
 } from "lucide-react";
 import {
   Select,
   SelectContent,
   SelectItem,
+  SelectSeparator,
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
+import {
+  DEFAULT_WORKSPACE_ID,
+  type BotRoleTier,
+  type WorkspaceSummary,
+} from "@/features/bots/catalog";
+import type { ServerBotView } from "@/features/bots/api";
+import { useBotsStore } from "@/features/bots/useBotsStore";
 import { useDesktopStore } from "@/features/desktop/useDesktopStore";
 import type {
+  AdoptRemoteBotInput,
   CreateRemoteBotInput,
+  EdgeNodeAdoptedBinding,
   EdgeNodeView,
   NodeBotView,
   NodeLogLevel,
@@ -54,10 +66,247 @@ const RemoteChangesModal = lazy(() =>
 
 export interface EdgeNodesViewProps {
   hubLocked?: boolean;
+  onOpenEmployeeChat?: (centerBotId: string, workspaceId: string) => void;
 }
 
 const LOG_LEVEL_ALL = "__all__";
 const LOG_BOT_ALL = "__all__";
+const ADOPT_NO_SUPERIOR = "__none__";
+
+function formatTierShortLabel(tier: BotRoleTier): string {
+  if (tier === "leader") return "L1 领导人";
+  if (tier === "lead") return "L2 负责人";
+  return "L3 员工";
+}
+
+function AdoptRemoteBotModal({
+  node,
+  botView,
+  defaultWorkspaceId,
+  workspaces,
+  serverViews,
+  onClose,
+  onAdopt,
+}: {
+  node: EdgeNodeView;
+  botView: NodeBotView;
+  defaultWorkspaceId: string;
+  workspaces: WorkspaceSummary[];
+  serverViews: ServerBotView[];
+  onClose: () => void;
+  onAdopt: (input: AdoptRemoteBotInput) => Promise<void>;
+}) {
+  const initialWs =
+    workspaces.find((w) => w.workspace.id === defaultWorkspaceId)?.workspace.id ??
+    workspaces[0]?.workspace.id ??
+    DEFAULT_WORKSPACE_ID;
+
+  const [workspaceId, setWorkspaceId] = useState(initialWs);
+  const [name, setName] = useState(botView.bot.name);
+  const [tier, setTier] = useState<BotRoleTier>("worker");
+  const [roleTitle, setRoleTitle] = useState("");
+  const [reportsTo, setReportsTo] = useState<string>(() => {
+    const firstLeader = serverViews.find(
+      (v) =>
+        (v.bot.workspaceId || DEFAULT_WORKSPACE_ID) === initialWs &&
+        v.bot.tier === "leader",
+    );
+    return firstLeader?.bot.id ?? "";
+  });
+  const [submitting, setSubmitting] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const candidates = useMemo(
+    () =>
+      serverViews.filter(
+        (v) => (v.bot.workspaceId || DEFAULT_WORKSPACE_ID) === workspaceId,
+      ),
+    [serverViews, workspaceId],
+  );
+
+  const effectiveReportsTo =
+    reportsTo && candidates.some((c) => c.bot.id === reportsTo) ? reportsTo : "";
+
+  function handleWorkspaceChange(nextWs: string) {
+    setWorkspaceId(nextWs);
+    const nextLeader = serverViews.find(
+      (v) =>
+        (v.bot.workspaceId || DEFAULT_WORKSPACE_ID) === nextWs &&
+        v.bot.tier === "leader",
+    );
+    setReportsTo(nextLeader?.bot.id ?? "");
+  }
+
+  async function handleSubmit(e: FormEvent) {
+    e.preventDefault();
+    if (submitting) return;
+    setSubmitting(true);
+    setError(null);
+    try {
+      await onAdopt({
+        workspaceId,
+        name: name.trim() || botView.bot.name,
+        tier,
+        roleTitle: roleTitle.trim() || undefined,
+        reportsTo: effectiveReportsTo || undefined,
+      });
+      onClose();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
+  return (
+    <DialogPrimitive.Root
+      open
+      onOpenChange={(nextOpen) => {
+        if (!nextOpen) onClose();
+      }}
+    >
+      <DialogPrimitive.Portal>
+        <DialogPrimitive.Overlay className="fixed inset-0 z-50 bg-black/25 backdrop-blur-sm data-[state=open]:animate-in data-[state=closed]:animate-out data-[state=closed]:fade-out-0 data-[state=open]:fade-in-0" />
+        <DialogPrimitive.Content className="fixed left-1/2 top-1/2 z-50 w-[min(480px,92vw)] -translate-x-1/2 -translate-y-1/2 overflow-hidden rounded-[22px] border border-[#E8E8ED] bg-[#FFFFFF] text-[#1D1D1F] tracking-normal shadow-[var(--sh-modal)] outline-none">
+          <div className="flex items-start justify-between gap-4 border-b border-[#EBEBF0] px-6 py-5">
+            <div>
+              <DialogPrimitive.Title className="text-[17px] font-semibold text-[#1D1D1F]">
+                纳编为项目员工 · {botView.bot.name}
+              </DialogPrimitive.Title>
+              <DialogPrimitive.Description className="mt-1 text-xs text-[#6E6E73]">
+                将「{node.name}」上的远端 Bot 纳入项目编织，自动挂载中心邮箱、任务看板与同步群。
+              </DialogPrimitive.Description>
+            </div>
+            <button
+              type="button"
+              aria-label="关闭纳编弹窗"
+              onClick={onClose}
+              className="p-1 text-[#86868B] transition-colors hover:text-[#1D1D1F]"
+            >
+              <X className="size-4" />
+            </button>
+          </div>
+
+          <form onSubmit={handleSubmit} className="space-y-4 px-6 py-5">
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <div className="space-y-1.5">
+                <label className="block text-xs font-medium text-[#1D1D1F]">目标项目</label>
+                <Select value={workspaceId} onValueChange={handleWorkspaceChange}>
+                  <SelectTrigger aria-label="选择目标项目" className="h-9 w-full rounded-[10px]">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {workspaces.length > 0 ? (
+                      workspaces.map((ws) => (
+                        <SelectItem key={ws.workspace.id} value={ws.workspace.id}>
+                          {ws.workspace.name}
+                        </SelectItem>
+                      ))
+                    ) : (
+                      <SelectItem value={DEFAULT_WORKSPACE_ID}>默认项目</SelectItem>
+                    )}
+                  </SelectContent>
+                </Select>
+              </div>
+
+              <div className="space-y-1.5">
+                <label className="block text-xs font-medium text-[#1D1D1F]">组织层级</label>
+                <Select value={tier} onValueChange={(v) => setTier(v as BotRoleTier)}>
+                  <SelectTrigger aria-label="选择组织层级" className="h-9 w-full rounded-[10px]">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="worker">L3 · 专职员工</SelectItem>
+                    <SelectItem value="lead">L2 · 部门负责人</SelectItem>
+                  </SelectContent>
+                </Select>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <div className="space-y-1.5">
+                <label
+                  htmlFor="adopt-bot-name"
+                  className="block text-xs font-medium text-[#1D1D1F]"
+                >
+                  员工名称
+                </label>
+                <input
+                  id="adopt-bot-name"
+                  value={name}
+                  onChange={(e) => setName(e.target.value)}
+                  placeholder={botView.bot.name}
+                  className="h-9 w-full rounded-[10px] border border-transparent bg-[#F5F5F7] px-3 text-[13px] text-[#1D1D1F] placeholder:text-[#86868B] outline-none focus:border-[#0071E3] focus:bg-white focus:shadow-[0_0_0_1px_#0071E3]"
+                />
+              </div>
+
+              <div className="space-y-1.5">
+                <label
+                  htmlFor="adopt-role-title"
+                  className="block text-xs font-medium text-[#1D1D1F]"
+                >
+                  岗位头衔（可选）
+                </label>
+                <input
+                  id="adopt-role-title"
+                  value={roleTitle}
+                  onChange={(e) => setRoleTitle(e.target.value)}
+                  placeholder="例如：Windows 构建研发"
+                  className="h-9 w-full rounded-[10px] border border-transparent bg-[#F5F5F7] px-3 text-[13px] text-[#1D1D1F] placeholder:text-[#86868B] outline-none focus:border-[#0071E3] focus:bg-white focus:shadow-[0_0_0_1px_#0071E3]"
+                />
+              </div>
+            </div>
+
+            <div className="space-y-1.5">
+              <label className="block text-xs font-medium text-[#1D1D1F]">直属汇报上级</label>
+              <Select
+                value={effectiveReportsTo || ADOPT_NO_SUPERIOR}
+                onValueChange={(val) => setReportsTo(val === ADOPT_NO_SUPERIOR ? "" : val)}
+              >
+                <SelectTrigger aria-label="选择汇报上级" className="h-9 w-full rounded-[10px]">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value={ADOPT_NO_SUPERIOR}>默认汇报项目领导人</SelectItem>
+                  {candidates.length > 0 && <SelectSeparator />}
+                  {candidates.map((v) => (
+                    <SelectItem key={v.bot.id} value={v.bot.id}>
+                      {v.bot.name} ({formatTierShortLabel(v.bot.tier ?? "worker")})
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </div>
+
+            {error && (
+              <div className="rounded-[12px] bg-[#FFF1F0] px-3.5 py-2.5 text-xs text-[#D70015]">
+                {error}
+              </div>
+            )}
+
+            <div className="flex items-center justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={onClose}
+                className="h-9 rounded-full bg-[#E8E8ED] px-4 text-xs font-medium text-[#1D1D1F] hover:bg-[#DCDCE2]"
+              >
+                取消
+              </button>
+              <button
+                type="submit"
+                disabled={submitting}
+                className="inline-flex h-9 items-center gap-1.5 rounded-full bg-[#0071E3] px-5 text-xs font-medium text-white hover:bg-[#0077ED] disabled:opacity-50"
+              >
+                <UserPlus className="size-3.5" />
+                <span>{submitting ? "纳编中…" : "确认纳编"}</span>
+              </button>
+            </div>
+          </form>
+        </DialogPrimitive.Content>
+      </DialogPrimitive.Portal>
+    </DialogPrimitive.Root>
+  );
+}
 
 function formatShortTime(iso?: string): string {
   if (!iso) return "从未连接";
@@ -87,13 +336,19 @@ function formatBotStatusLabel(status: NodeBotView["runtime"]["status"]): {
   }
 }
 
-export function EdgeNodesView({ hubLocked = false }: EdgeNodesViewProps) {
+export function EdgeNodesView({
+  hubLocked = false,
+  onOpenEmployeeChat,
+}: EdgeNodesViewProps) {
   const nodes = useNodesStore((s) => s.nodes);
   const loadingNodes = useNodesStore((s) => s.loadingNodes);
   const activeRemoteBot = useNodesStore((s) => s.activeRemoteBot);
   const logsByNode = useNodesStore((s) => s.logsByNode);
   const loadingLogsByNode = useNodesStore((s) => s.loadingLogsByNode);
   const lastError = useNodesStore((s) => s.lastError);
+
+  const workspaces = useBotsStore((s) => s.workspaces);
+  const serverViews = useBotsStore((s) => s.serverViews);
 
   const refreshNodes = useNodesStore((s) => s.refreshNodes);
   const pairNode = useNodesStore((s) => s.pairNode);
@@ -104,6 +359,7 @@ export function EdgeNodesView({ hubLocked = false }: EdgeNodesViewProps) {
   const startRemoteBot = useNodesStore((s) => s.startRemoteBot);
   const stopRemoteBot = useNodesStore((s) => s.stopRemoteBot);
   const restartRemoteBot = useNodesStore((s) => s.restartRemoteBot);
+  const adoptRemoteBot = useNodesStore((s) => s.adoptRemoteBot);
   const fetchNodeLogs = useNodesStore((s) => s.fetchNodeLogs);
   const openRemoteBotChat = useNodesStore((s) => s.openRemoteBotChat);
   const openRemoteBotChatWithDraft = useNodesStore((s) => s.openRemoteBotChatWithDraft);
@@ -115,6 +371,10 @@ export function EdgeNodesView({ hubLocked = false }: EdgeNodesViewProps) {
   const [botModalState, setBotModalState] = useState<{
     node: EdgeNodeView;
     editingBot: NodeBotView | null;
+  } | null>(null);
+  const [adoptTarget, setAdoptTarget] = useState<{
+    node: EdgeNodeView;
+    botView: NodeBotView;
   } | null>(null);
   const [changesModalTarget, setChangesModalTarget] = useState<{
     nodeId: string;
@@ -448,8 +708,12 @@ export function EdgeNodesView({ hubLocked = false }: EdgeNodesViewProps) {
                       ) : (
                         node.bots.map((botView) => {
                           const { bot, runtime } = botView;
+                          const adopted: EdgeNodeAdoptedBinding | undefined = (
+                            node.adoptedBindings ?? []
+                          ).find((b) => b.remoteBotId === bot.id);
                           const statusMeta = formatBotStatusLabel(runtime.status);
                           const isSelectedChat =
+                            !adopted &&
                             activeChatContext?.node.id === node.id &&
                             activeChatContext?.botView.bot.id === bot.id;
                           const isBusy = busyBotKey === `${node.id}::${bot.id}`;
@@ -465,8 +729,16 @@ export function EdgeNodesView({ hubLocked = false }: EdgeNodesViewProps) {
                               <div className="min-w-0 flex-1">
                                 <div className="flex flex-wrap items-center gap-2">
                                   <span className="truncate text-[13px] font-semibold text-[#1D1D1F]">
-                                    {bot.name}
+                                    {adopted ? adopted.name : bot.name}
                                   </span>
+                                  {adopted && (
+                                    <span className="inline-flex items-center gap-1 rounded-full bg-[#EEF5FE] px-2 py-0.5 text-[10.5px] font-medium text-[#0066CC]">
+                                      <UserCheck className="size-2.5" />
+                                      <span>
+                                        已入编 · {adopted.roleTitle || formatTierShortLabel(adopted.tier)}
+                                      </span>
+                                    </span>
+                                  )}
                                   <span
                                     className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10.5px] font-medium ${statusMeta.className}`}
                                   >
@@ -521,18 +793,52 @@ export function EdgeNodesView({ hubLocked = false }: EdgeNodesViewProps) {
 
                               {/* Bot Row Controls */}
                               <div className="flex shrink-0 items-center gap-1">
-                                <button
-                                  type="button"
-                                  onClick={() => openRemoteBotChat(node.id, bot.id)}
-                                  className={`inline-flex h-7 items-center gap-1 rounded-full px-2.5 text-[11.5px] font-medium transition-colors ${
-                                    isSelectedChat
-                                      ? "bg-[#0071E3] text-white"
-                                      : "bg-[#EEF5FE] text-[#0066CC] hover:bg-[#DCEBFC]"
-                                  }`}
-                                >
-                                  <MessageSquare className="size-3" />
-                                  <span>对话</span>
-                                </button>
+                                {adopted ? (
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      closeRemoteBotChat();
+                                      onOpenEmployeeChat?.(
+                                        adopted.centerBotId,
+                                        adopted.workspaceId,
+                                      );
+                                    }}
+                                    className="inline-flex h-7 items-center gap-1 rounded-full bg-[#0071E3] px-3 text-[11.5px] font-medium text-white transition-colors hover:bg-[#0077ED]"
+                                  >
+                                    <MessageSquare className="size-3" />
+                                    <span>打开员工对话</span>
+                                  </button>
+                                ) : (
+                                  <>
+                                    <button
+                                      type="button"
+                                      disabled={hubLocked || !node.online}
+                                      title={
+                                        !node.online
+                                          ? "设备离线，无法纳编"
+                                          : "一键纳编为项目正式员工，融入主工作台与蜂群协作"
+                                      }
+                                      onClick={() => setAdoptTarget({ node, botView })}
+                                      className="inline-flex h-7 items-center gap-1 rounded-full bg-[#0071E3] px-3 text-[11.5px] font-medium text-white transition-colors hover:bg-[#0077ED] disabled:opacity-45"
+                                    >
+                                      <UserPlus className="size-3" />
+                                      <span>纳编为员工</span>
+                                    </button>
+                                    <button
+                                      type="button"
+                                      title="临时原始调试对话（未入编）"
+                                      onClick={() => openRemoteBotChat(node.id, bot.id)}
+                                      className={`inline-flex h-7 items-center gap-1 rounded-full px-2.5 text-[11.5px] font-medium transition-colors ${
+                                        isSelectedChat
+                                          ? "bg-[#1D1D1F] text-white"
+                                          : "bg-[#F5F5F7] text-[#424245] hover:bg-[#E8E8ED]"
+                                      }`}
+                                    >
+                                      <MessageSquare className="size-3" />
+                                      <span>调试</span>
+                                    </button>
+                                  </>
+                                )}
 
                                 {node.online && (
                                   <button
@@ -671,6 +977,13 @@ export function EdgeNodesView({ hubLocked = false }: EdgeNodesViewProps) {
             hubLocked={hubLocked}
             onClose={() => setChangesModalTarget(null)}
             onFollowUpInChat={(nodeId, botId, filePath) => {
+              const adopted = (activeChangesContext.node.adoptedBindings ?? []).find(
+                (b) => b.remoteBotId === botId,
+              );
+              if (adopted && onOpenEmployeeChat) {
+                onOpenEmployeeChat(adopted.centerBotId, adopted.workspaceId);
+                return;
+              }
               openRemoteBotChatWithDraft(
                 nodeId,
                 botId,
@@ -679,6 +992,26 @@ export function EdgeNodesView({ hubLocked = false }: EdgeNodesViewProps) {
             }}
           />
         </Suspense>
+      )}
+
+      {/* One-Click Adopt Orphan Remote Bot as Project Employee Modal (HUB-27) */}
+      {adoptTarget && (
+        <AdoptRemoteBotModal
+          key={`${adoptTarget.node.id}-${adoptTarget.botView.bot.id}`}
+          node={adoptTarget.node}
+          botView={adoptTarget.botView}
+          defaultWorkspaceId={activeWorkspaceId}
+          workspaces={workspaces}
+          serverViews={serverViews}
+          onClose={() => setAdoptTarget(null)}
+          onAdopt={async (input) => {
+            await adoptRemoteBot(
+              adoptTarget.node.id,
+              adoptTarget.botView.bot.id,
+              input,
+            );
+          }}
+        />
       )}
 
       {/* Remote Node Logs Modal */}

@@ -122,6 +122,13 @@ export function BotSidebar({
     const queuedCount = bot.queuedCount ?? 0;
     const isError = bot.status === "error";
     const isPaused = bot.status === "paused";
+    const isEdgeBot = Boolean(bot.edgeHost || bot.executionHost?.kind === "edge");
+    const edgeNodeName =
+      bot.edgeHost?.nodeName ||
+      (bot.executionHost?.kind === "edge"
+        ? bot.executionHost.nodeLabel || "边缘设备"
+        : "");
+    const isEdgeOffline = Boolean(isEdgeBot && bot.edgeHost && !bot.edgeHost.online);
     const managerName = bot.reportsTo ? botNameById.get(bot.reportsTo) : undefined;
     const defaultRole =
       bot.tier === "leader" ? "全局统筹" : bot.tier === "lead" ? "部门负责人" : "专职员工";
@@ -247,6 +254,24 @@ export function BotSidebar({
 
             {isPaused && !isRunningTurn && (
               <span className="shrink-0 text-[10px] text-[#86868B]">暂停</span>
+            )}
+
+            {isEdgeBot && (
+              <span
+                title={
+                  isEdgeOffline
+                    ? `边缘设备「${edgeNodeName}」当前离线，消息与派单将排队等待重连`
+                    : `运行于边缘设备「${edgeNodeName}」`
+                }
+                className={`inline-flex max-w-[82px] shrink-0 items-center gap-0.5 rounded-full px-1.5 py-0.5 text-[10px] font-medium ${
+                  isEdgeOffline
+                    ? "bg-[#E8E8ED] text-[#6E6E73]"
+                    : "bg-black/[.05] text-[#6E6E73]"
+                }`}
+              >
+                <Server className="size-2.5 shrink-0" />
+                <span className="truncate">{isEdgeOffline ? "离线" : edgeNodeName}</span>
+              </span>
             )}
           </div>
 

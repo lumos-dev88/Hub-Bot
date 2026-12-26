@@ -11,6 +11,11 @@ import {
 } from "@/components/ui/select";
 import { Avatar, IconCheck } from "@/icons";
 import {
+  DEFAULT_NODE_FRAMEWORKS,
+  type DetectedFramework,
+  type EdgeNodeView,
+} from "@/features/nodes/api";
+import {
   AGENT_FRAMEWORKS,
   AVATAR_SHAPES,
   BOT_ROLE_TIERS,
@@ -27,6 +32,7 @@ interface BotModalProps {
   open: boolean;
   initialBot?: BotConfig | null;
   allBots?: BotConfig[];
+  edgeNodes?: EdgeNodeView[];
   defaultWorkingDir?: string;
   initialStep?: 1 | 2;
   onClose: () => void;
@@ -34,6 +40,8 @@ interface BotModalProps {
 }
 
 const EMPTY_SELECT_SENTINEL = "__empty__";
+const LOCAL_HOST_SENTINEL = "__local__";
+const EMPTY_EDGE_NODES: EdgeNodeView[] = [];
 
 const PRESET_SEEDS = [162, 42, 215, 285, 340, 125];
 
@@ -49,9 +57,23 @@ export function BotModal(props: BotModalProps) {
   return <BotModalContent key={formKey} {...props} initialStep={clampedStep} />;
 }
 
+function resolveEdgeFrameworks(node: EdgeNodeView): DetectedFramework[] {
+  const detected = node.detectedFrameworks ?? [];
+  if (detected.length === 0) return DEFAULT_NODE_FRAMEWORKS;
+  const map = new Map<DetectedFramework["id"], DetectedFramework>();
+  for (const fw of detected) {
+    map.set(fw.id, fw);
+  }
+  if (!map.has("custom")) {
+    map.set("custom", DEFAULT_NODE_FRAMEWORKS[2]!);
+  }
+  return Array.from(map.values());
+}
+
 function BotModalContent({
   initialBot,
   allBots = [],
+  edgeNodes = EMPTY_EDGE_NODES,
   defaultWorkingDir,
   initialStep = 1,
   onClose,
@@ -63,6 +85,11 @@ function BotModalContent({
   const [tier, setTier] = useState<BotRoleTier>(() => initialBot?.tier ?? "worker");
   const [roleTitle, setRoleTitle] = useState(() => initialBot?.roleTitle ?? "");
   const [reportsTo, setReportsTo] = useState(() => initialBot?.reportsTo ?? "");
+  const [targetNodeKey, setTargetNodeKey] = useState<string>(() =>
+    initialBot?.executionHost?.kind === "edge"
+      ? initialBot.executionHost.nodeId
+      : LOCAL_HOST_SENTINEL,
+  );
   const [framework, setFramework] = useState<AgentFrameworkId>(
     () => initialBot?.framework ?? "antigravity",
   );
@@ -93,8 +120,44 @@ function BotModalContent({
   });
   const [error, setError] = useState("");
 
+  const isEditingEdgeBot = initialBot?.executionHost?.kind === "edge";
+  const selectedEdgeNode =
+    !initialBot && targetNodeKey !== LOCAL_HOST_SENTINEL
+      ? edgeNodes.find((n) => n.id === targetNodeKey) ?? null
+      : null;
+  const edgeFrameworks = selectedEdgeNode ? resolveEdgeFrameworks(selectedEdgeNode) : [];
+
+  function handleHostChange(nextHost: string) {
+    setTargetNodeKey(nextHost);
+    setError("");
+    if (nextHost === LOCAL_HOST_SENTINEL) {
+      const nextFw: AgentFrameworkId = framework === "opencode" ? "antigravity" : framework;
+      setFramework(nextFw);
+      const base = defaultFrameworkConfig(nextFw);
+      setFrameworkConfig(defaultWorkingDir ? { ...base, workingDir: defaultWorkingDir } : base);
+      return;
+    }
+    const target = edgeNodes.find((n) => n.id === nextHost);
+    if (!target) return;
+    const fws = resolveEdgeFrameworks(target);
+    const preferred = fws.find((f) => f.available && f.id !== "custom") ?? fws[0];
+    const nextFw: AgentFrameworkId = preferred?.id ?? "antigravity";
+    setFramework(nextFw);
+    setFrameworkConfig({ workingDir: "", model: frameworkConfig.model });
+    setCustomModelMode(false);
+  }
+
   function handleFrameworkSelect(next: AgentFrameworkId) {
     setFramework(next);
+    if (selectedEdgeNode) {
+      setFrameworkConfig((prev) => ({
+        workingDir: prev.workingDir ?? "",
+        model: prev.model,
+        ...(next === "custom" ? { endpointOrCommand: prev.endpointOrCommand ?? "" } : {}),
+      }));
+      setCustomModelMode(false);
+      return;
+    }
     const base = defaultFrameworkConfig(next);
     setFrameworkConfig(
       !initialBot && defaultWorkingDir && next !== "custom"
@@ -185,6 +248,23 @@ function BotModalContent({
       setStep(1);
       return;
     }
+    if (selectedEdgeNode) {
+      if (!selectedEdgeNode.online) {
+        setError(`边缘设备「${selectedEdgeNode.name}」当前离线，无法直接创建员工`);
+        setStep(2);
+        return;
+      }
+      if (!frameworkConfig.workingDir?.trim()) {
+        setError(`请填写目标设备「${selectedEdgeNode.name}」上的工作目录绝对路径`);
+        setStep(2);
+        return;
+      }
+      if (framework === "custom" && !frameworkConfig.endpointOrCommand?.trim()) {
+        setError("自定义 ACP 框架必须填写可执行命令");
+        setStep(2);
+        return;
+      }
+    }
     onSave({
       name: name.trim(),
       description: description.trim(),
@@ -192,7 +272,16 @@ function BotModalContent({
       roleTitle: roleTitle.trim() || undefined,
       reportsTo: tier === "leader" ? "" : reportsTo.trim(),
       framework,
-      frameworkConfig,
+      frameworkConfig: selectedEdgeNode
+        ? {
+            workingDir: frameworkConfig.workingDir?.trim(),
+            ...(frameworkConfig.model?.trim() ? { model: frameworkConfig.model.trim() } : {}),
+            ...(framework === "custom" && frameworkConfig.endpointOrCommand?.trim()
+              ? { endpointOrCommand: frameworkConfig.endpointOrCommand.trim() }
+              : {}),
+          }
+        : frameworkConfig,
+      ...(selectedEdgeNode ? { nodeKey: selectedEdgeNode.id } : {}),
       avatarSeed,
       avatarShape,
     });
@@ -466,178 +555,369 @@ function BotModalContent({
 
           {step === 2 && (
             <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
-              <div style={{ display: "grid", gridTemplateColumns: "repeat(2, 1fr)", gap: 10 }}>
-                {AGENT_FRAMEWORKS.map((fw) => {
-                  const selected = framework === fw.id;
-                  return (
-                    <button
-                      key={fw.id}
-                      type="button"
-                      onClick={() => handleFrameworkSelect(fw.id)}
-                      style={{
-                        padding: "13px 14px",
-                        borderRadius: 12,
-                        textAlign: "left",
-                        background: selected ? "var(--info-bg)" : "var(--bg-2)",
-                        border: selected ? "1px solid var(--indigo-border)" : "1px solid var(--border-soft)",
-                        display: "flex",
-                        flexDirection: "column",
-                        gap: 6,
-                      }}
+              {/* Execution Host Selector (only shown when paired edge nodes exist) */}
+              {!initialBot && edgeNodes.length > 0 && (
+                <div>
+                  <label style={labelStyle}>运行设备</label>
+                  <Select value={targetNodeKey} onValueChange={handleHostChange}>
+                    <SelectTrigger
+                      aria-label="运行设备"
+                      className="h-[38px] w-full rounded-[9px] border border-[#D2D2D7] bg-white px-3 text-[13px] hover:bg-white"
                     >
-                      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
-                        <span style={{ fontSize: 13.5, fontWeight: 600, color: "var(--text-0)" }}>
-                          {fw.name}
-                        </span>
-                        <span
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value={LOCAL_HOST_SENTINEL}>本机 Hub（当前设备）</SelectItem>
+                      <SelectSeparator />
+                      {edgeNodes.map((node) => (
+                        <SelectItem
+                          key={node.id}
+                          value={node.id}
+                          disabled={!node.online}
+                        >
+                          {node.name}
+                          {node.os ? ` (${node.os})` : ""}
+                          {node.online ? "" : " · 离线"}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                  <div style={{ marginTop: 5, fontSize: 11, color: "var(--text-3)" }}>
+                    {selectedEdgeNode
+                      ? `将在边缘设备「${selectedEdgeNode.name}」自动拉起远程 Bot 并纳入本项目编织（统一邮箱/任务/同步群）。`
+                      : "默认运行在本机 Hub；也可选择任意在线边缘设备直接入编。"}
+                  </div>
+                </div>
+              )}
+
+              {isEditingEdgeBot && (
+                <div
+                  style={{
+                    padding: "9px 12px",
+                    borderRadius: 10,
+                    background: "var(--bg-2)",
+                    border: "1px solid var(--border-soft)",
+                    fontSize: 12,
+                    color: "var(--text-2)",
+                  }}
+                >
+                  运行设备：
+                  <strong style={{ color: "var(--text-0)", fontWeight: 600 }}>
+                    {initialBot?.edgeHost?.nodeName ||
+                      (initialBot?.executionHost?.kind === "edge"
+                        ? initialBot.executionHost.nodeLabel || initialBot.executionHost.nodeId
+                        : "边缘设备")}
+                  </strong>
+                  {initialBot?.edgeHost && !initialBot.edgeHost.online ? "（当前离线）" : ""}
+                </div>
+              )}
+
+              {selectedEdgeNode ? (
+                <>
+                  <div style={{ display: "grid", gridTemplateColumns: "repeat(2, 1fr)", gap: 10 }}>
+                    {edgeFrameworks.map((fw) => {
+                      const selected = framework === fw.id;
+                      return (
+                        <button
+                          key={fw.id}
+                          type="button"
+                          onClick={() => handleFrameworkSelect(fw.id)}
                           style={{
-                            fontSize: 10,
-                            fontFamily: "var(--mono)",
-                            padding: "2px 6px",
-                            borderRadius: 5,
-                            color: fw.accent,
-                            background: "var(--bg)",
-                            border: "1px solid var(--border-soft)",
+                            padding: "13px 14px",
+                            borderRadius: 12,
+                            textAlign: "left",
+                            background: selected ? "var(--info-bg)" : "var(--bg-2)",
+                            border: selected
+                              ? "1px solid var(--indigo-border)"
+                              : "1px solid var(--border-soft)",
+                            display: "flex",
+                            flexDirection: "column",
+                            gap: 6,
                           }}
                         >
-                          {fw.badge}
-                        </span>
+                          <div
+                            style={{
+                              display: "flex",
+                              alignItems: "center",
+                              justifyContent: "space-between",
+                              gap: 8,
+                            }}
+                          >
+                            <span style={{ fontSize: 13.5, fontWeight: 600, color: "var(--text-0)" }}>
+                              {fw.label}
+                            </span>
+                            {fw.id !== "custom" && (
+                              <span
+                                style={{
+                                  fontSize: 10,
+                                  padding: "2px 6px",
+                                  borderRadius: 980,
+                                  color: fw.available ? "#0066CC" : "var(--text-3)",
+                                  background: fw.available ? "#EEF5FE" : "var(--bg)",
+                                }}
+                              >
+                                {fw.available ? "已就绪" : "未探测到"}
+                              </span>
+                            )}
+                          </div>
+                          <span
+                            style={{
+                              fontSize: 11,
+                              fontFamily: "var(--mono)",
+                              color: "var(--text-3)",
+                              lineHeight: 1.4,
+                              wordBreak: "break-all",
+                            }}
+                          >
+                            {fw.resolvedPath ||
+                              (fw.command
+                                ? `${fw.command} ${fw.args.join(" ")}`.trim()
+                                : "自定义 ACP 启动命令")}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  <div
+                    style={{
+                      padding: 14,
+                      borderRadius: 12,
+                      background: "var(--bg-2)",
+                      border: "1px solid var(--border-soft)",
+                      display: "flex",
+                      flexDirection: "column",
+                      gap: 12,
+                    }}
+                  >
+                    <div style={{ fontSize: 12, fontWeight: 600, color: "var(--text-1)" }}>
+                      远端设备参数（{selectedEdgeNode.name}）
+                    </div>
+                    <div>
+                      <label style={labelStyle}>目标设备工作目录（绝对路径）*</label>
+                      <input
+                        value={frameworkConfig.workingDir ?? ""}
+                        onChange={(e) => {
+                          setFrameworkConfig((prev) => ({ ...prev, workingDir: e.target.value }));
+                          if (error) setError("");
+                        }}
+                        placeholder={
+                          selectedEdgeNode.os === "windows"
+                            ? "例如：C:\\Users\\dev\\workspace\\app"
+                            : "例如：/Users/dev/workspace/app"
+                        }
+                        style={{ ...inputStyle, fontFamily: "var(--mono)" }}
+                      />
+                    </div>
+                    {framework === "custom" && (
+                      <div>
+                        <label style={labelStyle}>自定义 ACP 可执行命令 *</label>
+                        <input
+                          value={frameworkConfig.endpointOrCommand ?? ""}
+                          onChange={(e) =>
+                            setFrameworkConfig((prev) => ({
+                              ...prev,
+                              endpointOrCommand: e.target.value,
+                            }))
+                          }
+                          placeholder="/usr/local/bin/my-acp-agent"
+                          style={{ ...inputStyle, fontFamily: "var(--mono)" }}
+                        />
                       </div>
-                      <span style={{ fontSize: 11.5, color: "var(--text-3)", lineHeight: 1.5 }}>
-                        {fw.tagline}
-                      </span>
-                    </button>
-                  );
-                })}
-              </div>
-
-              <div
-                style={{
-                  padding: 14,
-                  borderRadius: 12,
-                  background: "var(--bg-2)",
-                  border: "1px solid var(--border-soft)",
-                  display: "flex",
-                  flexDirection: "column",
-                  gap: 12,
-                }}
-              >
-                <div style={{ fontSize: 12, fontWeight: 600, color: "var(--text-1)" }}>框架参数配置</div>
-
-                {(framework === "antigravity" || framework === "claude-code") && (
-                  <>
-                    {renderModelField()}
+                    )}
                     <div>
-                      <label style={labelStyle}>
-                        项目工作目录{framework === "antigravity" ? "（传给 `agy acp`）" : ""}
-                      </label>
+                      <label style={labelStyle}>模型 ID（可选）</label>
                       <input
-                        value={frameworkConfig.workingDir ?? ""}
+                        value={frameworkConfig.model ?? ""}
                         onChange={(e) =>
-                          setFrameworkConfig((prev) => ({ ...prev, workingDir: e.target.value }))
+                          setFrameworkConfig((prev) => ({ ...prev, model: e.target.value }))
                         }
-                        placeholder="~/代码（留空默认主目录）"
+                        placeholder="留空跟随目标设备默认模型"
                         style={{ ...inputStyle, fontFamily: "var(--mono)" }}
                       />
                     </div>
-                    <label
-                      style={{
-                        display: "flex",
-                        alignItems: "center",
-                        gap: 10,
-                        padding: "9px 11px",
-                        borderRadius: 9,
-                        background: "var(--bg-1)",
-                        border: "1px solid var(--border)",
-                        cursor: "pointer",
-                        fontSize: 12.5,
-                        color: "var(--text-1)",
-                      }}
-                    >
-                      <input
-                        type="checkbox"
-                        checked={Boolean(frameworkConfig.skipPermissions)}
-                        onChange={(e) =>
-                          setFrameworkConfig((prev) => ({ ...prev, skipPermissions: e.target.checked }))
-                        }
-                      />
-                      <span>
-                        自动允许工具调用（启动参数加 <code>--dangerously-skip-permissions</code>）
-                      </span>
-                    </label>
-                  </>
-                )}
-
-                {framework === "codex" && (
-                  <>
-                    {renderModelField()}
-                    <div>
-                      <label style={labelStyle}>项目工作目录</label>
-                      <input
-                        value={frameworkConfig.workingDir ?? ""}
-                        onChange={(e) =>
-                          setFrameworkConfig((prev) => ({ ...prev, workingDir: e.target.value }))
-                        }
-                        placeholder="~/代码/project"
-                        style={{ ...inputStyle, fontFamily: "var(--mono)" }}
-                      />
-                    </div>
-                    <div>
-                      <label style={labelStyle}>审批策略</label>
-                      <Select
-                        value={frameworkConfig.approvalMode ?? "ask"}
-                        onValueChange={(val) =>
-                          setFrameworkConfig((prev) => ({
-                            ...prev,
-                            approvalMode: val as BotFrameworkConfig["approvalMode"],
-                          }))
-                        }
-                      >
-                        <SelectTrigger
-                          aria-label="审批策略"
-                          className="h-[38px] w-full rounded-[9px] border border-[#D2D2D7] bg-white px-3 text-[13px] hover:bg-white"
+                  </div>
+                </>
+              ) : (
+                <>
+                  <div style={{ display: "grid", gridTemplateColumns: "repeat(2, 1fr)", gap: 10 }}>
+                    {AGENT_FRAMEWORKS.filter((fw) => fw.id !== "opencode" || framework === "opencode").map((fw) => {
+                      const selected = framework === fw.id;
+                      return (
+                        <button
+                          key={fw.id}
+                          type="button"
+                          onClick={() => handleFrameworkSelect(fw.id)}
+                          style={{
+                            padding: "13px 14px",
+                            borderRadius: 12,
+                            textAlign: "left",
+                            background: selected ? "var(--info-bg)" : "var(--bg-2)",
+                            border: selected
+                              ? "1px solid var(--indigo-border)"
+                              : "1px solid var(--border-soft)",
+                            display: "flex",
+                            flexDirection: "column",
+                            gap: 6,
+                          }}
                         >
-                          <SelectValue />
-                        </SelectTrigger>
-                        <SelectContent>
-                          <SelectItem value="ask">高风险操作需确认</SelectItem>
-                          <SelectItem value="auto">沙箱内自动执行</SelectItem>
-                        </SelectContent>
-                      </Select>
-                    </div>
-                  </>
-                )}
+                          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
+                            <span style={{ fontSize: 13.5, fontWeight: 600, color: "var(--text-0)" }}>
+                              {fw.name}
+                            </span>
+                            <span
+                              style={{
+                                fontSize: 10,
+                                fontFamily: "var(--mono)",
+                                padding: "2px 6px",
+                                borderRadius: 5,
+                                color: fw.accent,
+                                background: "var(--bg)",
+                                border: "1px solid var(--border-soft)",
+                              }}
+                            >
+                              {fw.badge}
+                            </span>
+                          </div>
+                          <span style={{ fontSize: 11.5, color: "var(--text-3)", lineHeight: 1.5 }}>
+                            {fw.tagline}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
 
-                {framework === "custom" && (
-                  <>
-                    <div>
-                      <label style={labelStyle}>ACP 启动命令或 Webhook 地址</label>
-                      <input
-                        value={frameworkConfig.endpointOrCommand ?? ""}
-                        onChange={(e) =>
-                          setFrameworkConfig((prev) => ({
-                            ...prev,
-                            endpointOrCommand: e.target.value,
-                          }))
-                        }
-                        placeholder="http://127.0.0.1:8080/hook 或 bun run my-agent.ts"
-                        style={{ ...inputStyle, fontFamily: "var(--mono)" }}
-                      />
-                    </div>
-                    <div>
-                      <label style={labelStyle}>工作目录（可选）</label>
-                      <input
-                        value={frameworkConfig.workingDir ?? ""}
-                        onChange={(e) =>
-                          setFrameworkConfig((prev) => ({ ...prev, workingDir: e.target.value }))
-                        }
-                        placeholder="~/代码"
-                        style={{ ...inputStyle, fontFamily: "var(--mono)" }}
-                      />
-                    </div>
-                  </>
-                )}
-              </div>
+                  <div
+                    style={{
+                      padding: 14,
+                      borderRadius: 12,
+                      background: "var(--bg-2)",
+                      border: "1px solid var(--border-soft)",
+                      display: "flex",
+                      flexDirection: "column",
+                      gap: 12,
+                    }}
+                  >
+                    <div style={{ fontSize: 12, fontWeight: 600, color: "var(--text-1)" }}>框架参数配置</div>
+
+                    {(framework === "antigravity" || framework === "claude-code" || framework === "opencode") && (
+                      <>
+                        {renderModelField()}
+                        <div>
+                          <label style={labelStyle}>
+                            项目工作目录{framework === "antigravity" ? "（传给 `agy acp`）" : ""}
+                          </label>
+                          <input
+                            value={frameworkConfig.workingDir ?? ""}
+                            onChange={(e) =>
+                              setFrameworkConfig((prev) => ({ ...prev, workingDir: e.target.value }))
+                            }
+                            placeholder="~/代码（留空默认主目录）"
+                            style={{ ...inputStyle, fontFamily: "var(--mono)" }}
+                          />
+                        </div>
+                        {framework !== "opencode" && (
+                          <label
+                            style={{
+                              display: "flex",
+                              alignItems: "center",
+                              gap: 10,
+                              padding: "9px 11px",
+                              borderRadius: 9,
+                              background: "var(--bg-1)",
+                              border: "1px solid var(--border)",
+                              cursor: "pointer",
+                              fontSize: 12.5,
+                              color: "var(--text-1)",
+                            }}
+                          >
+                            <input
+                              type="checkbox"
+                              checked={Boolean(frameworkConfig.skipPermissions)}
+                              onChange={(e) =>
+                                setFrameworkConfig((prev) => ({ ...prev, skipPermissions: e.target.checked }))
+                              }
+                            />
+                            <span>
+                              自动允许工具调用（启动参数加 <code>--dangerously-skip-permissions</code>）
+                            </span>
+                          </label>
+                        )}
+                      </>
+                    )}
+
+                    {framework === "codex" && (
+                      <>
+                        {renderModelField()}
+                        <div>
+                          <label style={labelStyle}>项目工作目录</label>
+                          <input
+                            value={frameworkConfig.workingDir ?? ""}
+                            onChange={(e) =>
+                              setFrameworkConfig((prev) => ({ ...prev, workingDir: e.target.value }))
+                            }
+                            placeholder="~/代码/project"
+                            style={{ ...inputStyle, fontFamily: "var(--mono)" }}
+                          />
+                        </div>
+                        <div>
+                          <label style={labelStyle}>审批策略</label>
+                          <Select
+                            value={frameworkConfig.approvalMode ?? "ask"}
+                            onValueChange={(val) =>
+                              setFrameworkConfig((prev) => ({
+                                ...prev,
+                                approvalMode: val as BotFrameworkConfig["approvalMode"],
+                              }))
+                            }
+                          >
+                            <SelectTrigger
+                              aria-label="审批策略"
+                              className="h-[38px] w-full rounded-[9px] border border-[#D2D2D7] bg-white px-3 text-[13px] hover:bg-white"
+                            >
+                              <SelectValue />
+                            </SelectTrigger>
+                            <SelectContent>
+                              <SelectItem value="ask">高风险操作需确认</SelectItem>
+                              <SelectItem value="auto">沙箱内自动执行</SelectItem>
+                            </SelectContent>
+                          </Select>
+                        </div>
+                      </>
+                    )}
+
+                    {framework === "custom" && (
+                      <>
+                        <div>
+                          <label style={labelStyle}>ACP 启动命令或 Webhook 地址</label>
+                          <input
+                            value={frameworkConfig.endpointOrCommand ?? ""}
+                            onChange={(e) =>
+                              setFrameworkConfig((prev) => ({
+                                ...prev,
+                                endpointOrCommand: e.target.value,
+                              }))
+                            }
+                            placeholder="http://127.0.0.1:8080/hook 或 bun run my-agent.ts"
+                            style={{ ...inputStyle, fontFamily: "var(--mono)" }}
+                          />
+                        </div>
+                        <div>
+                          <label style={labelStyle}>工作目录（可选）</label>
+                          <input
+                            value={frameworkConfig.workingDir ?? ""}
+                            onChange={(e) =>
+                              setFrameworkConfig((prev) => ({ ...prev, workingDir: e.target.value }))
+                            }
+                            placeholder="~/代码"
+                            style={{ ...inputStyle, fontFamily: "var(--mono)" }}
+                          />
+                        </div>
+                      </>
+                    )}
+                  </div>
+                </>
+              )}
             </div>
           )}
         </div>

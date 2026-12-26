@@ -1,4 +1,32 @@
-export type AgentFrameworkId = "antigravity" | "claude-code" | "codex" | "custom";
+import type { GitEngineInfo } from "@/features/nodes/api";
+
+export type AgentFrameworkId =
+  | "antigravity"
+  | "claude-code"
+  | "codex"
+  | "opencode"
+  | "custom";
+
+export type BotExecutionHost =
+  | { kind: "local" }
+  | {
+      kind: "edge";
+      nodeId: string;
+      remoteBotId: string;
+      nodeLabel?: string;
+    };
+
+export interface BotEdgeHostRuntimeView {
+  nodeId: string;
+  nodeName: string;
+  remoteBotId: string;
+  online: boolean;
+  os?: string;
+  arch?: string;
+  gitEngine?: GitEngineInfo;
+  gitBranch?: string;
+  gitDirtyCount?: number;
+}
 
 export type BotChannelType = "wechat" | "dingtalk" | "feishu" | "devtailor";
 
@@ -220,6 +248,13 @@ export const AGENT_FRAMEWORKS: FrameworkMeta[] = [
     accent: "#34d399",
   },
   {
+    id: "opencode",
+    name: "OpenCode",
+    tagline: "通过 opencode acp 接入 OpenCode Agent 会话",
+    badge: "OC",
+    accent: "#06b6d4",
+  },
+  {
     id: "custom",
     name: "自定义 Agent",
     tagline: "通过本地 ACP 命令或 Webhook 接入任意自建 Agent 框架",
@@ -282,6 +317,7 @@ export const FRAMEWORK_MODEL_PRESETS: Record<AgentFrameworkId, BotModelOption[]>
     { modelId: "gpt-5.3-codex", name: "GPT-5.3 Codex" },
     { modelId: "o3", name: "o3" },
   ],
+  opencode: [],
   custom: [],
 };
 
@@ -550,6 +586,8 @@ export interface BotConfig {
   reportsTo?: string;
   framework: AgentFrameworkId;
   frameworkConfig: BotFrameworkConfig;
+  executionHost?: BotExecutionHost;
+  edgeHost?: BotEdgeHostRuntimeView;
   channels: BotChannelType[];
   status: "running" | "paused" | "error";
   enabled?: boolean;
@@ -581,6 +619,8 @@ export interface BotDraft {
   reportsTo?: string;
   framework: AgentFrameworkId;
   frameworkConfig: BotFrameworkConfig;
+  executionHost?: BotExecutionHost;
+  nodeKey?: string;
   avatarSeed: number;
   avatarShape: string;
 }
@@ -603,6 +643,8 @@ export function defaultFrameworkConfig(framework: AgentFrameworkId): BotFramewor
       return { workingDir: "~/代码", skipPermissions: false };
     case "codex":
       return { workingDir: "~/代码", approvalMode: "ask" };
+    case "opencode":
+      return { workingDir: "~/代码" };
     case "custom":
       return { endpointOrCommand: "http://127.0.0.1:8080/hook" };
   }
@@ -654,6 +696,12 @@ export function summarizeFrameworkConfig(bot: BotConfig): string[] {
         `工作目录：${cfg.workingDir || "~/"}`,
         `模型：${modelLabel}`,
         `审批策略：${cfg.approvalMode === "auto" ? "自动放行" : "每次确认"}`,
+      ];
+    case "opencode":
+      return [
+        "协议：ACP (opencode acp)",
+        `模型：${modelLabel}`,
+        `工作目录：${cfg.workingDir || "~/"}`,
       ];
     case "custom":
       return [

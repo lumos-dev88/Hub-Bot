@@ -18,6 +18,8 @@ import {
   type BotChannelType,
   type BotCollabSummary,
   type BotContextUsage,
+  type BotEdgeHostRuntimeView,
+  type BotExecutionHost,
   type BotFrameworkConfig,
   type BotHandoffMode,
   type BotHandoffRecord,
@@ -77,6 +79,7 @@ export interface ServerBotRecord {
   reportsTo?: string;
   framework: AgentFrameworkId;
   frameworkConfig: BotFrameworkConfig;
+  executionHost?: BotExecutionHost;
   enabled: boolean;
   avatarSeed: number;
   avatarShape: string;
@@ -101,6 +104,7 @@ export interface ServerBotView {
     queuedCount?: number;
     contextUsage?: BotContextUsage;
     supportsCompact?: boolean;
+    edgeHost?: BotEdgeHostRuntimeView;
   };
   projects?: ServerBotProject[];
   selectedProjectIds?: string[];
@@ -163,6 +167,8 @@ export interface BotApiDraft {
   reportsTo?: string;
   framework: AgentFrameworkId;
   frameworkConfig: BotFrameworkConfig;
+  executionHost?: BotExecutionHost;
+  nodeKey?: string;
   avatarSeed: number;
   avatarShape: string;
 }
