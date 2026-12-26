@@ -45,7 +45,18 @@ import {
   isBotInLeaderScopeOrUnassigned,
   resolveDepartmentLeaderId,
 } from "./org-hierarchy.js";
+import {
+  EdgeBotCoordinator,
+  type AdoptEdgeBotInput,
+} from "./edge-bot-coordinator.js";
 import { GroupChatCoordinator } from "./group-chat-coordinator.js";
+import {
+  MailboxCoordinator,
+  type SendMailboxInput,
+  type SendMailboxResult,
+  type WaitMailboxInput,
+  type WaitMailboxResult,
+} from "./mailbox-coordinator.js";
 import { MemoryHandoffCoordinator } from "./memory-handoff-coordinator.js";
 import {
   SwarmTaskCoordinator,
@@ -82,18 +93,8 @@ import {
 } from "../mcp/gateway.js";
 import { handleBotMcpRequest } from "../mcp/mcp-endpoint.js";
 import { EdgeNodeRegistry } from "../nodes/registry.js";
-import type {
-  EdgeNodeAdoptedBinding,
-  EdgeNodeMcpTunnelRequest,
-  EdgeNodeMcpTunnelResponse,
-  NodeBotView,
-} from "../nodes/types.js";
-import {
-  RemoteEdgeAdapter,
-  buildEdgeHubMcpSpec,
-  mergeEdgeHubMcpServers,
-  removeEdgeHubMcpServers,
-} from "./remote-edge-adapter.js";
+import type { EdgeNodeAdoptedBinding } from "../nodes/types.js";
+import { RemoteEdgeAdapter } from "./remote-edge-adapter.js";
 import { BotStore, type ActivePairCode } from "./store.js";
 import { ScoutService, ensureSafeScoutReposDir, type ScoutTrippedModelView } from "./scout.js";
 import type { ScoutBatchSnapshot } from "./scout-pool.js";
@@ -201,48 +202,6 @@ import type {
   WorkspaceSummary,
 } from "./types.js";
 
-export interface SendMailboxInput {
-  fromBotId: string;
-  to: string;
-  kind?: MailboxMessageKind;
-  deliveryMode?: MailboxDeliveryMode;
-  subject?: string;
-  body: string;
-  taskId?: string;
-  guidedDirs?: string[];
-  autoWake?: boolean;
-}
-
-export interface WaitMailboxInput {
-  taskIds?: string[];
-  fromBots?: string[];
-  timeoutMs?: number;
-}
-
-export interface WaitMailboxResult {
-  timedOut: boolean;
-  interrupted?: boolean;
-  waitedMs: number;
-  messages: Array<{
-    id: string;
-    ts: string;
-    fromBotId: string;
-    fromBotName: string;
-    fromTier: string;
-    kind: MailboxMessageKind;
-    subject: string;
-    body: string;
-    taskId?: string;
-    guidedDirs?: string[];
-  }>;
-}
-
-export interface SendMailboxResult {
-  message: BotMailboxMessage;
-  autoWakeScheduled: boolean;
-  wakeSkippedReason?: string;
-}
-
 export interface EscalateToSuperiorInput {
   messageId?: string;
   subject?: string;
@@ -276,15 +235,6 @@ export interface RecruitAgentInput {
   model?: string;
 }
 
-export interface AdoptEdgeBotInput {
-  workspaceId?: string;
-  name?: string;
-  tier?: BotRoleTier;
-  roleTitle?: string;
-  reportsTo?: string;
-  description?: string;
-}
-
 export interface AssignTeamRoleInput {
   targetBotId: string;
   tier?: BotRoleTier;
@@ -296,9 +246,14 @@ export interface AssignTeamRoleInput {
 }
 
 export type {
+  AdoptEdgeBotInput,
   CreateTeamTaskInput,
   PublishWorkspaceAnnouncementInput,
   PublishWorkspaceAnnouncementResult,
+  SendMailboxInput,
+  SendMailboxResult,
+  WaitMailboxInput,
+  WaitMailboxResult,
 };
 
 const DEFAULT_MAX_AUTO_WAKE_HOPS = 8;
@@ -385,16 +340,6 @@ interface ActiveChannelTurn {
   blocks: BotMessageBlock[];
   activeScopeDirs?: string[];
   readOnlyScope?: boolean;
-}
-
-interface ActiveMailboxWaiter {
-  id: string;
-  botId: string;
-  taskIdSet: Set<string> | null;
-  fromBotIdSet: Set<string> | null;
-  resolve: (result: { timedOut: boolean; interrupted?: boolean; messages: BotMailboxMessage[] }) => void;
-  timer: ReturnType<typeof setTimeout>;
-  keepaliveTimer: ReturnType<typeof setInterval>;
 }
 
 interface TurnSettlementSummary {
@@ -588,6 +533,8 @@ export class BotRuntimeManager {
   private readonly workspaceOpsCoordinator: WorkspaceOpsCoordinator;
   private readonly groupChatCoordinator: GroupChatCoordinator;
   private readonly swarmTaskCoordinator: SwarmTaskCoordinator;
+  private readonly mailboxCoordinator: MailboxCoordinator;
+  private readonly edgeBotCoordinator: EdgeBotCoordinator;
   private readonly eventListeners = new Map<string, Set<(ev: BotStreamEvent) => void>>();
   private readonly globalEventListeners = new Set<(ev: HubGlobalEvent) => void>();
   private readonly nowFn: () => Date;
@@ -595,16 +542,9 @@ export class BotRuntimeManager {
   private readonly postRestartHandledBots = new Set<string>();
   private readonly idleAdapterParkMs: number;
   private readonly crashRecoveryDelayMs: number;
-  private readonly edgeReconnectGraceMs: number;
-  private readonly startedAtMs: number;
-  private readonly seenConnectedEdgeNodes = new Set<string>();
-  private edgeReconnectGraceTimer: ReturnType<typeof setTimeout> | null = null;
   private crashRecoveryTimer: ReturnType<typeof setTimeout> | null = null;
-  private readonly pendingMailboxWakes = new Set<string>();
-  private readonly mailboxWaiters = new Map<string, Set<ActiveMailboxWaiter>>();
   private readonly maxConcurrentGroupWakes: number;
   private readonly discussionGraceTimeoutMs: number;
-  private readonly mailboxWakePromises = new Set<Promise<void>>();
   private readonly streamCoalescer: BotStreamCoalescer;
   private readonly maxAutoWakeHops: number;
   private readonly maxStaffBots: number;
@@ -680,8 +620,8 @@ export class BotRuntimeManager {
     this.customLog = opts?.log;
     this.customLogError = opts?.logError;
     this.nowFn = opts?.timerOptions?.now ?? (() => new Date());
-    this.startedAtMs = this.nowFn().getTime();
-    this.edgeReconnectGraceMs = Math.max(
+    const startedAtMs = this.nowFn().getTime();
+    const edgeReconnectGraceMs = Math.max(
       0,
       opts?.edgeReconnectGraceMs !== undefined ? opts.edgeReconnectGraceMs : 30_000,
     );
@@ -766,9 +706,9 @@ export class BotRuntimeManager {
           reason: ev.reason,
         });
         if (ev.reason === "connected") {
-          this.seenConnectedEdgeNodes.add(ev.nodeId);
-          void this.promotePendingEdgeBotsForNode(ev.nodeId).finally(() => {
-            this.wakeEdgeBotsWithUnreadMail(ev.nodeId);
+          this.edgeBotCoordinator.markNodeConnected(ev.nodeId);
+          void this.edgeBotCoordinator.promotePendingEdgeBotsForNode(ev.nodeId).finally(() => {
+            this.edgeBotCoordinator.wakeEdgeBotsWithUnreadMail(ev.nodeId);
           });
         }
       },
@@ -885,11 +825,100 @@ export class BotRuntimeManager {
       },
     });
 
+    this.mailboxCoordinator = new MailboxCoordinator({
+      store: this.store,
+      edgeNodes: this.edgeNodes,
+      maxAutoWakeHops: this.maxAutoWakeHops,
+      now: () => this.nowFn(),
+      isHubLocked: () => this.isHubLockedFn(),
+      isShuttingDown: () => this.shuttingDown,
+      getActiveTurnMailHopCount: (botId) =>
+        this.slots.get(botId)?.activeTurn?.mailHopCount ?? 0,
+      recordSentMail: (senderBotId, recipientBotId, recipientName, kind, subject, taskId) => {
+        const senderTurn = this.slots.get(senderBotId)?.activeTurn;
+        if (!senderTurn) return;
+        senderTurn.sentMailRecipients.add(recipientBotId);
+        if (taskId?.trim()) {
+          senderTurn.sentMailTaskIds.add(taskId.trim());
+        }
+        const shortSummary = `✉ → ${recipientName} [${kind}] ${subject}`;
+        for (const pending of senderTurn.pendingTools.values()) {
+          if (/send_message/i.test(pending.name) && !pending.summary) {
+            pending.summary = shortSummary;
+            upsertToolBlock(
+              senderTurn.blocks,
+              { toolId: pending.toolId, name: pending.name, status: "running", summary: shortSummary },
+              this.nowFn().getTime(),
+            );
+            this.emitBotEvent(senderBotId, {
+              type: "tool_update",
+              botId: senderBotId,
+              toolId: pending.toolId,
+              name: pending.name,
+              summary: shortSummary,
+            });
+            break;
+          }
+        }
+      },
+      touchActiveTurnActivity: (botId) => {
+        const curTurn = this.slots.get(botId)?.activeTurn;
+        if (curTurn) curTurn.lastActivityAt = this.nowFn().getTime();
+      },
+      getOrCreateSlotQueue: (botId) => this.getOrCreateSlot(botId).queue,
+      resolveBotInWorkspaceOrThrow: (idOrName, workspaceId, roleLabel) =>
+        this.resolveBotInWorkspaceOrThrow(idOrName, workspaceId, roleLabel),
+      emitBotEvent: (botId, ev) => this.emitBotEvent(botId, ev),
+      dispatchMailboxPrompt: (botId, promptText, senderName, promptOpts) =>
+        this.dispatchPrompt(botId, promptText, "mailbox", senderName, undefined, undefined, promptOpts),
+      handleMailboxTurnClosedLoop: (botId, unread, trackedTaskIds, outcome) =>
+        this.handleMailboxTurnClosedLoop(botId, unread, trackedTaskIds, outcome),
+      logInfo: (msg, ctx) => this.logInfo(msg, ctx),
+      logErr: (msg, ctx) => this.logErr(msg, ctx),
+    });
+
+    this.edgeBotCoordinator = new EdgeBotCoordinator({
+      store: this.store,
+      edgeNodes: this.edgeNodes,
+      edgeReconnectGraceMs,
+      startedAtMs,
+      now: () => this.nowFn(),
+      isHubLocked: () => this.isHubLockedFn(),
+      isShuttingDown: () => this.shuttingDown,
+      listAwaitingEdgeReconnectBotIds: () => {
+        const out: string[] = [];
+        for (const [botId, slot] of this.slots.entries()) {
+          if (slot.awaitingEdgeReconnect) out.push(botId);
+        }
+        return out;
+      },
+      isAwaitingEdgeReconnect: (botId) => Boolean(this.slots.get(botId)?.awaitingEdgeReconnect),
+      clearAwaitingEdgeReconnect: (botId, clearLastError = false) => {
+        const slot = this.slots.get(botId);
+        if (!slot) return;
+        slot.awaitingEdgeReconnect = false;
+        if (clearLastError) slot.lastError = undefined;
+      },
+      setSlotLastError: (botId, message) => {
+        this.getOrCreateSlot(botId).lastError = message;
+      },
+      ensureSlotAdapterAttached: (bot) => {
+        const slot = this.getOrCreateSlot(bot.id);
+        if (!slot.adapter) {
+          slot.adapter = this.createAdapter(bot);
+        }
+      },
+      getBotView: (botId) => this.getBotView(botId),
+      startBot: (botId) => this.startBot(botId),
+      scheduleMailboxWakeup: (botId) => this.mailboxCoordinator.scheduleMailboxWakeup(botId),
+      emitGlobalEvent: (ev) => this.emitGlobalEvent(ev),
+      dispatchMcpRequest: (req, routePath) => handleBotMcpRequest(req, routePath, this),
+      logInfo: (msg, ctx) => this.logInfo(msg, ctx),
+      logErr: (msg, ctx) => this.logErr(msg, ctx),
+    });
+
     const trackWakePromise = (promise: Promise<void>) => {
-      this.mailboxWakePromises.add(promise);
-      void promise.finally(() => {
-        this.mailboxWakePromises.delete(promise);
-      });
+      this.mailboxCoordinator.trackWakePromise(promise);
     };
 
     this.memoryHandoffCoordinator = new MemoryHandoffCoordinator({
@@ -1016,9 +1045,9 @@ export class BotRuntimeManager {
         recordDelegatedParentTask: (botId, parentTaskId) => {
           this.slots.get(botId)?.activeTurn?.delegatedParentTaskIds.add(parentTaskId);
         },
-        hasPendingMailboxWake: (botId) => this.pendingMailboxWakes.has(botId),
-        hasActiveMailboxWaiter: (botId) => (this.mailboxWaiters.get(botId)?.size ?? 0) > 0,
-        scheduleMailboxWakeup: (botId) => this.scheduleMailboxWakeup(botId),
+        hasPendingMailboxWake: (botId) => this.mailboxCoordinator.hasPendingWake(botId),
+        hasActiveMailboxWaiter: (botId) => this.mailboxCoordinator.hasActiveWaiter(botId),
+        scheduleMailboxWakeup: (botId) => this.mailboxCoordinator.scheduleMailboxWakeup(botId),
         resolveBotInWorkspaceOrThrow: (idOrName, workspaceId, roleLabel) =>
           this.resolveBotInWorkspaceOrThrow(idOrName, workspaceId, roleLabel),
         resolveWorkspaceGitSource: (workspaceId, gitOpts) =>
@@ -1289,61 +1318,6 @@ export class BotRuntimeManager {
 
   // ── Lifecycle ─────────────────────────────────────────────────────────────
 
-  private isWithinEdgeReconnectGraceWindow(): boolean {
-    return (
-      this.edgeReconnectGraceMs > 0 &&
-      this.nowFn().getTime() - this.startedAtMs < this.edgeReconnectGraceMs
-    );
-  }
-
-  private scheduleEdgeReconnectGraceExpiry(): void {
-    if (this.shuttingDown || this.edgeReconnectGraceTimer || this.edgeReconnectGraceMs <= 0) return;
-    const remainingMs = Math.max(
-      5,
-      this.edgeReconnectGraceMs - (this.nowFn().getTime() - this.startedAtMs),
-    );
-    this.edgeReconnectGraceTimer = setTimeout(() => {
-      this.edgeReconnectGraceTimer = null;
-      if (this.shuttingDown) return;
-      for (const [botId, slot] of this.slots.entries()) {
-        if (!slot.awaitingEdgeReconnect) continue;
-        const bot = this.store.getBot(botId);
-        const nodeId = bot?.executionHost?.kind === "edge" ? bot.executionHost.nodeId : undefined;
-        const online = nodeId ? Boolean(this.edgeNodes.getNodeView(nodeId)?.online) : false;
-        if (!online) {
-          slot.awaitingEdgeReconnect = false;
-          this.logInfo(`边缘节点冷启动重连宽限期已过，Bot ${botId} 当前保持离线等待上线`, {
-            botId,
-            ...(nodeId ? { nodeId } : {}),
-          });
-        }
-      }
-    }, remainingMs);
-    this.edgeReconnectGraceTimer.unref?.();
-  }
-
-  private async promotePendingEdgeBotsForNode(nodeId: string): Promise<void> {
-    if (this.shuttingDown) return;
-    const bots = this.store.listEdgeBotsByNode(nodeId);
-    for (const bot of bots) {
-      if (!bot.enabled) continue;
-      const slot = this.slots.get(bot.id);
-      if (!slot?.awaitingEdgeReconnect) continue;
-      slot.awaitingEdgeReconnect = false;
-      slot.lastError = undefined;
-      this.logInfo(`边缘节点已重连上线，正在自动恢复边缘员工 Bot ${bot.id} (${bot.name})`, {
-        botId: bot.id,
-        nodeId,
-      });
-      await this.startBot(bot.id).catch((err) => {
-        this.logErr(`边缘节点重连后恢复 Bot ${bot.id} (${bot.name}) 失败: ${String(err)}`, {
-          botId: bot.id,
-          nodeId,
-        });
-      });
-    }
-  }
-
   async startEnabledBots(): Promise<void> {
     for (const bot of this.store.listBots()) {
       if (bot.enabled) {
@@ -1580,12 +1554,12 @@ export class BotRuntimeManager {
       const nodeView = this.edgeNodes.getNodeView(edgeNodeId);
       const shouldDeferReconnect =
         !nodeView?.online &&
-        this.isWithinEdgeReconnectGraceWindow() &&
-        (opts?.coldStart === true || !this.seenConnectedEdgeNodes.has(edgeNodeId));
+        this.edgeBotCoordinator.isWithinEdgeReconnectGraceWindow() &&
+        (opts?.coldStart === true || !this.edgeBotCoordinator.hasSeenNodeConnected(edgeNodeId));
       if (shouldDeferReconnect) {
         slot.awaitingEdgeReconnect = true;
         slot.lastError = undefined;
-        this.scheduleEdgeReconnectGraceExpiry();
+        this.edgeBotCoordinator.scheduleEdgeReconnectGraceExpiry();
         this.logInfo(
           `Bot ${bot.id} (${bot.name}) 等待边缘节点「${nodeView?.name || bot.executionHost.nodeLabel || edgeNodeId}」重连（冷启动宽限期内）`,
           { botId: bot.id, nodeId: edgeNodeId, framework: bot.framework },
@@ -1755,18 +1729,13 @@ export class BotRuntimeManager {
 
   async stopAll(): Promise<void> {
     this.shuttingDown = true;
-    if (this.edgeReconnectGraceTimer) {
-      clearTimeout(this.edgeReconnectGraceTimer);
-      this.edgeReconnectGraceTimer = null;
-    }
+    this.edgeBotCoordinator.clearGraceTimer();
     if (this.crashRecoveryTimer) {
       clearTimeout(this.crashRecoveryTimer);
       this.crashRecoveryTimer = null;
     }
     this.turnRecovery.clearAllInflightTurns();
-    for (const botId of [...this.mailboxWaiters.keys()]) {
-      this.abortMailboxWaitersForBot(botId);
-    }
+    this.mailboxCoordinator.abortAllWaiters();
     this.clearAllPendingTaskRetries();
     this.groupChatCoordinator.clearAllDiscussionTimers();
     this.groupChatCoordinator.releaseAllGroupWakeWaiters();
@@ -1822,10 +1791,10 @@ export class BotRuntimeManager {
         continue;
       }
       if (
-        this.pendingMailboxWakes.has(botId) ||
+        this.mailboxCoordinator.hasPendingWake(botId) ||
         this.workspaceOpsCoordinator.hasPendingAnnouncementWake(botId) ||
         this.groupChatCoordinator.hasPendingGroupMentionWake(botId) ||
-        (this.mailboxWaiters.get(botId)?.size ?? 0) > 0
+        this.mailboxCoordinator.hasActiveWaiter(botId)
       ) {
         continue;
       }
@@ -1859,10 +1828,10 @@ export class BotRuntimeManager {
             slot.contextOpInFlight ||
             slot.drainingQueue ||
             slot.queuedMessages.length > 0 ||
-            this.pendingMailboxWakes.has(botId) ||
+            this.mailboxCoordinator.hasPendingWake(botId) ||
             this.workspaceOpsCoordinator.hasPendingAnnouncementWake(botId) ||
             this.groupChatCoordinator.hasPendingGroupMentionWake(botId) ||
-            (this.mailboxWaiters.get(botId)?.size ?? 0) > 0
+            this.mailboxCoordinator.hasActiveWaiter(botId)
           ) {
             return false;
           }
@@ -2018,74 +1987,10 @@ export class BotRuntimeManager {
     };
   }
 
-  private async handleEdgeMcpTunnelRequest(
-    req: EdgeNodeMcpTunnelRequest,
-  ): Promise<EdgeNodeMcpTunnelResponse> {
-    const reqBodyId =
-      req.body && typeof req.body === "object" && !Array.isArray(req.body)
-        ? ((req.body as { id?: unknown }).id ?? null)
-        : null;
-
-    const bot = this.store.getBot(req.botId);
-    const isBound =
-      bot?.executionHost?.kind === "edge" && bot.executionHost.nodeId === req.pairingId;
-    if (!isBound) {
-      return {
-        status: 403,
-        body: {
-          jsonrpc: "2.0",
-          id: reqBodyId,
-          error: {
-            code: -32003,
-            message: "FORBIDDEN: 边缘节点无权访问该 Bot 的 MCP 端点",
-          },
-        },
-      };
-    }
-
-    const routePath = `/mcp/bots/${encodeURIComponent(bot.id)}`;
-    const syntheticReq = new Request(`http://127.0.0.1${routePath}`, {
-      method: req.method,
-      headers: { "Content-Type": "application/json" },
-      ...(req.method === "POST"
-        ? {
-            body: typeof req.body === "string" ? req.body : JSON.stringify(req.body ?? {}),
-          }
-        : {}),
-    });
-
-    const res = await handleBotMcpRequest(syntheticReq, routePath, this);
-    if (!res) {
-      return {
-        status: 404,
-        body: {
-          jsonrpc: "2.0",
-          id: reqBodyId,
-          error: { code: -32004, message: "bot_not_found" },
-        },
-      };
-    }
-
-    if (res.status === 202 || res.status === 204) {
-      return { status: res.status };
-    }
-
-    const text = await res.text();
-    if (!text.trim()) {
-      return { status: res.status };
-    }
-    try {
-      return { status: res.status, body: JSON.parse(text) };
-    } catch {
-      return {
-        status: res.status,
-        body: {
-          jsonrpc: "2.0",
-          id: reqBodyId,
-          error: { code: -32603, message: text.slice(0, 300) },
-        },
-      };
-    }
+  private handleEdgeMcpTunnelRequest(
+    ...args: Parameters<EdgeBotCoordinator["handleEdgeMcpTunnelRequest"]>
+  ): ReturnType<EdgeBotCoordinator["handleEdgeMcpTunnelRequest"]> {
+    return this.edgeBotCoordinator.handleEdgeMcpTunnelRequest(...args);
   }
 
   async deleteMcpServer(serverId: string): Promise<{ deleted: true; id: string }> {
@@ -2435,151 +2340,13 @@ export class BotRuntimeManager {
   }
 
   getAdoptedBindingsForNode(pairingId: string): EdgeNodeAdoptedBinding[] {
-    return this.store.listEdgeBotsByNode(pairingId).flatMap((b) => {
-      if (b.executionHost?.kind !== "edge") return [];
-      return [
-        {
-          remoteBotId: b.executionHost.remoteBotId,
-          centerBotId: b.id,
-          workspaceId: b.workspaceId,
-          name: b.name,
-          tier: b.tier,
-          ...(b.roleTitle ? { roleTitle: b.roleTitle } : {}),
-        },
-      ];
-    });
-  }
-
-  private wakeEdgeBotsWithUnreadMail(nodeId: string): void {
-    if (this.shuttingDown || this.isHubLockedFn()) return;
-    const bots = this.store.listEdgeBotsByNode(nodeId);
-    for (const bot of bots) {
-      if (!bot.enabled) continue;
-      if (this.store.countUnreadMailbox(bot.id) > 0) {
-        this.scheduleMailboxWakeup(bot.id);
-      }
-    }
+    return this.edgeBotCoordinator.getAdoptedBindingsForNode(pairingId);
   }
 
   async createBot(input: BotDraftInput): Promise<BotRuntimeView> {
     const nodeKey = input.nodeKey?.trim();
     if (nodeKey && input.executionHost?.kind !== "edge") {
-      const nodeView = this.edgeNodes.getNodeView(nodeKey);
-      if (!nodeView) {
-        throw AppError.notFound("NODE_NOT_FOUND", `边缘节点不存在: ${nodeKey}`);
-      }
-      if (!nodeView.online) {
-        throw new AppError(
-          503,
-          "NODE_OFFLINE",
-          `边缘节点「${nodeView.name || nodeView.label}」当前不在线，无法创建边缘员工`,
-        );
-      }
-      const workingDir = input.frameworkConfig?.workingDir?.trim() || "";
-      if (!workingDir) {
-        throw AppError.badRequest(
-          "在边缘设备上创建员工时必须指定远端工作目录 workingDir",
-          "VALIDATION_ERROR",
-          { field: "workingDir" },
-        );
-      }
-      const effectiveModel = input.model?.trim() || input.frameworkConfig?.model?.trim() || undefined;
-      let command = input.command?.trim() || undefined;
-      let args = Array.isArray(input.args)
-        ? input.args.filter((a) => typeof a === "string")
-        : undefined;
-      // Fallback for UI BotModal custom edge creation where command is entered in frameworkConfig.endpointOrCommand
-      if (!command && input.framework === "custom" && input.frameworkConfig?.endpointOrCommand?.trim()) {
-        const rawCmd = input.frameworkConfig.endpointOrCommand.trim();
-        const tokens = rawCmd.match(/"([^"]+)"|'([^']+)'|(\S+)/g)?.map((t) =>
-          (t.startsWith('"') && t.endsWith('"')) || (t.startsWith("'") && t.endsWith("'"))
-            ? t.slice(1, -1)
-            : t,
-        ) ?? [];
-        if (tokens.length > 0) {
-          command = tokens[0];
-          if ((!args || args.length === 0) && tokens.length > 1) {
-            args = tokens.slice(1);
-          }
-        }
-      }
-
-      const effectiveSkipPermissions = input.frameworkConfig?.skipPermissions ?? true;
-      // Create center BotRecord first to obtain canonical `centerBotId` for `/mcp/bots/:id`
-      const centerRecord = this.store.createBot({
-        ...input,
-        executionHost: undefined,
-        frameworkConfig: {
-          ...(input.frameworkConfig ?? {}),
-          workingDir,
-          skipPermissions: effectiveSkipPermissions,
-          ...(effectiveModel ? { model: effectiveModel } : {}),
-        },
-      });
-
-      let remoteBotId = "";
-      try {
-        const remoteView = await this.edgeNodes.callRpc<NodeBotView>(
-          nodeView.pairingId,
-          "create_bot",
-          {
-            name: centerRecord.name,
-            description: centerRecord.description,
-            framework: centerRecord.framework,
-            workingDir,
-            ...(command ? { command } : {}),
-            ...(args && args.length > 0 ? { args } : {}),
-            ...(effectiveModel ? { model: effectiveModel } : {}),
-            skipPermissions: effectiveSkipPermissions,
-            enabled: centerRecord.enabled,
-            mcpServers: [buildEdgeHubMcpSpec(centerRecord.id)],
-          },
-        );
-        remoteBotId =
-          remoteView?.bot?.id?.trim() ||
-          (typeof (remoteView as unknown as { id?: unknown })?.id === "string"
-            ? ((remoteView as unknown as { id: string }).id).trim()
-            : "");
-        if (!remoteBotId) {
-          throw new AppError(502, "ADAPTER_ERROR", "边缘节点创建 Bot 未返回有效的远端 Bot ID");
-        }
-      } catch (err) {
-        // Roll back center record on remote failure to guarantee zero orphan records
-        this.store.deleteBot(centerRecord.id);
-        throw err;
-      }
-
-      const boundRecord = this.store.updateBot(centerRecord.id, {
-        executionHost: {
-          kind: "edge",
-          nodeId: nodeView.pairingId,
-          remoteBotId,
-          nodeLabel: nodeView.name || nodeView.label,
-        },
-      });
-
-      this.logInfo(`创建边缘设备员工: ${boundRecord.name} -> ${nodeView.name}/${remoteBotId}`, {
-        botId: boundRecord.id,
-        framework: boundRecord.framework,
-        nodeId: nodeView.pairingId,
-        remoteBotId,
-      });
-
-      this.emitGlobalEvent({
-        type: "edge_node_updated",
-        ts: this.nowFn().toISOString(),
-        nodeId: nodeView.pairingId,
-        reason: "bots_updated",
-      });
-
-      if (boundRecord.enabled) {
-        await this.startBot(boundRecord.id).catch((err) => {
-          this.logErr(`新建边缘员工 ${boundRecord.id} 自动启动失败: ${String(err)}`, {
-            botId: boundRecord.id,
-          });
-        });
-      }
-      return this.getBotView(boundRecord.id)!;
+      return this.edgeBotCoordinator.createEdgeBot(nodeKey, input);
     }
 
     const record = this.store.createBot(input);
@@ -2592,161 +2359,10 @@ export class BotRuntimeManager {
     return this.getBotView(record.id)!;
   }
 
-  async adoptEdgeBot(
-    nodeKey: string,
-    remoteBotIdRaw: string,
-    input: AdoptEdgeBotInput = {},
-  ): Promise<BotRuntimeView> {
-    if (this.isHubLockedFn()) {
-      throw AppError.locked("Hub 当前处于紧急锁定状态，禁止纳编边缘节点 Bot");
-    }
-    const remoteBotId = remoteBotIdRaw.trim();
-    if (!remoteBotId) {
-      throw AppError.badRequest("remoteBotId 不能为空", "VALIDATION_ERROR", {
-        field: "remoteBotId",
-      });
-    }
-
-    let nodeView = this.edgeNodes.getNodeView(nodeKey);
-    if (!nodeView) {
-      throw AppError.notFound("NODE_NOT_FOUND", `边缘节点不存在: ${nodeKey}`);
-    }
-    if (!nodeView.online) {
-      throw new AppError(
-        503,
-        "NODE_OFFLINE",
-        `边缘节点「${nodeView.name || nodeView.label}」当前不在线，无法纳编`,
-      );
-    }
-
-    const existing = this.store.findEdgeBotBinding(nodeView.pairingId, remoteBotId);
-    if (existing) {
-      throw new AppError(
-        409,
-        "CONFLICT",
-        `远端 Bot「${remoteBotId}」已入编为中心员工「${existing.name}」`,
-        { existingBotId: existing.id },
-      );
-    }
-
-    let remote = nodeView.bots.find((b) => b.bot?.id === remoteBotId) ?? null;
-    if (!remote) {
-      await this.edgeNodes.callRpc<{ bots?: NodeBotView[] }>(nodeView.pairingId, "list_bots", {});
-      nodeView = this.edgeNodes.getNodeView(nodeView.pairingId)!;
-      remote = nodeView.bots.find((b) => b.bot?.id === remoteBotId) ?? null;
-    }
-    if (!remote) {
-      throw AppError.notFound(
-        "BOT_NOT_FOUND",
-        `边缘节点「${nodeView.name || nodeView.label}」上未找到远端 Bot: ${remoteBotId}`,
-      );
-    }
-
-    const targetWorkspace = this.store.resolveWorkspaceOrThrow(input.workspaceId);
-    const tier: BotRoleTier = input.tier ?? "worker";
-    let resolvedReportsTo: string | undefined;
-    if (tier !== "leader") {
-      if (input.reportsTo?.trim()) {
-        const hit = this.store.findBotByIdOrName(input.reportsTo.trim(), targetWorkspace.id);
-        if (!hit) {
-          throw AppError.badRequest(
-            `当前项目内未找到指定的汇报上级: ${input.reportsTo.trim()}`,
-            "VALIDATION_ERROR",
-            { field: "reportsTo" },
-          );
-        }
-        resolvedReportsTo = hit.id;
-      } else {
-        const wsLeader = this.store
-          .listBots(targetWorkspace.id)
-          .find((b) => b.tier === "leader");
-        if (wsLeader) resolvedReportsTo = wsLeader.id;
-      }
-    }
-
-    const rawFw = remote.bot.framework;
-    const framework: AgentFrameworkId =
-      rawFw === "antigravity" ||
-      rawFw === "claude-code" ||
-      rawFw === "codex" ||
-      rawFw === "opencode" ||
-      rawFw === "custom"
-        ? rawFw
-        : "custom";
-
-    const centerRecord = this.store.createBot({
-      workspaceId: targetWorkspace.id,
-      name: input.name?.trim() || remote.bot.name || remoteBotId,
-      description:
-        input.description !== undefined ? input.description.trim() : remote.bot.description || "",
-      tier,
-      roleTitle: input.roleTitle?.trim() || undefined,
-      reportsTo: resolvedReportsTo,
-      framework,
-      frameworkConfig: {
-        ...(remote.bot.workingDir ? { workingDir: remote.bot.workingDir } : {}),
-        ...(remote.bot.model ? { model: remote.bot.model } : {}),
-        skipPermissions:
-          typeof remote.bot.skipPermissions === "boolean" ? remote.bot.skipPermissions : true,
-      },
-      executionHost: {
-        kind: "edge",
-        nodeId: nodeView.pairingId,
-        remoteBotId,
-        nodeLabel: nodeView.name || nodeView.label,
-      },
-      enabled: remote.bot.enabled !== false,
-    });
-
-    const { next: mergedMcp } = mergeEdgeHubMcpServers(remote.bot.mcpServers, centerRecord.id);
-    try {
-      await this.edgeNodes.callRpc(nodeView.pairingId, "update_bot", {
-        botId: remoteBotId,
-        mcpServers: mergedMcp,
-      });
-    } catch (err) {
-      // Roll back center record on remote update failure
-      this.store.deleteBot(centerRecord.id);
-      throw err;
-    }
-
-    if (remote.runtime?.status === "running") {
-      try {
-        await this.edgeNodes.callRpc(nodeView.pairingId, "restart_bot", {
-          botId: remoteBotId,
-        });
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        const slot = this.getOrCreateSlot(centerRecord.id);
-        slot.lastError = `已纳编但自动重启远端 Bot 失败: ${msg}`;
-        this.logErr(`纳编后自动重启远端 Bot ${remoteBotId} 失败: ${msg}`, {
-          botId: centerRecord.id,
-          nodeId: nodeView.pairingId,
-          remoteBotId,
-        });
-      }
-    }
-
-    // Attach adapter instance on local slot without issuing duplicate start_bot
-    const slot = this.getOrCreateSlot(centerRecord.id);
-    if (!slot.adapter) {
-      slot.adapter = this.createAdapter(centerRecord);
-    }
-
-    this.logInfo(`已将远端 Bot ${remoteBotId} 一键纳编为中心员工: ${centerRecord.name}`, {
-      botId: centerRecord.id,
-      nodeId: nodeView.pairingId,
-      remoteBotId,
-    });
-
-    this.emitGlobalEvent({
-      type: "edge_node_updated",
-      ts: this.nowFn().toISOString(),
-      nodeId: nodeView.pairingId,
-      reason: "bots_updated",
-    });
-
-    return this.getBotView(centerRecord.id)!;
+  adoptEdgeBot(
+    ...args: Parameters<EdgeBotCoordinator["adoptEdgeBot"]>
+  ): ReturnType<EdgeBotCoordinator["adoptEdgeBot"]> {
+    return this.edgeBotCoordinator.adoptEdgeBot(...args);
   }
 
   async updateBot(botId: string, patch: Partial<BotDraftInput>): Promise<BotRuntimeView> {
@@ -2776,50 +2392,7 @@ export class BotRuntimeManager {
       Boolean(this.slots.get(botId)?.adapter?.health().ok) &&
       Boolean(this.slots.get(botId)?.adapter?.setModel);
     if (edgeHost && !willHotSwapModel) {
-      const rpcPatch: Record<string, unknown> = { botId: edgeHost.remoteBotId };
-      let hasRemotePatch = false;
-      if (patch.name !== undefined && before.name !== updated.name) {
-        rpcPatch.name = updated.name;
-        hasRemotePatch = true;
-      }
-      if (patch.description !== undefined && before.description !== updated.description) {
-        rpcPatch.description = updated.description;
-        hasRemotePatch = true;
-      }
-      if (before.framework !== updated.framework) {
-        rpcPatch.framework = updated.framework;
-        hasRemotePatch = true;
-      }
-      if (
-        updated.frameworkConfig.workingDir !== before.frameworkConfig.workingDir &&
-        updated.frameworkConfig.workingDir?.trim()
-      ) {
-        rpcPatch.workingDir = updated.frameworkConfig.workingDir.trim();
-        hasRemotePatch = true;
-      }
-      if (updated.frameworkConfig.model !== before.frameworkConfig.model) {
-        rpcPatch.model = updated.frameworkConfig.model?.trim() ?? "";
-        hasRemotePatch = true;
-      }
-      if (updated.frameworkConfig.skipPermissions !== before.frameworkConfig.skipPermissions) {
-        rpcPatch.skipPermissions = Boolean(updated.frameworkConfig.skipPermissions);
-        hasRemotePatch = true;
-      }
-      if (patch.enabled !== undefined && before.enabled !== updated.enabled) {
-        rpcPatch.enabled = updated.enabled;
-        hasRemotePatch = true;
-      }
-      if (hasRemotePatch && this.edgeNodes.getNodeView(edgeHost.nodeId)?.online) {
-        try {
-          await this.edgeNodes.callRpc(edgeHost.nodeId, "update_bot", rpcPatch);
-        } catch (err) {
-          this.logErr(`同步边缘员工 ${botId} 配置至远端失败: ${String(err)}`, {
-            botId,
-            nodeId: edgeHost.nodeId,
-            remoteBotId: edgeHost.remoteBotId,
-          });
-        }
-      }
+      await this.edgeBotCoordinator.syncEdgeBotUpdate(botId, before, updated, patch);
     }
 
     if ((frameworkChanged || mcpChanged) && this.slots.has(botId)) {
@@ -2842,20 +2415,7 @@ export class BotRuntimeManager {
         });
       }
     } else if (mcpChanged && edgeHost && updated.enabled) {
-      const nodeView = this.edgeNodes.getNodeView(edgeHost.nodeId);
-      const remoteRunning = nodeView?.bots.some(
-        (b) => b.bot?.id === edgeHost.remoteBotId && b.runtime?.status === "running",
-      );
-      if (nodeView?.online && remoteRunning) {
-        await this.edgeNodes
-          .callRpc(edgeHost.nodeId, "restart_bot", { botId: edgeHost.remoteBotId })
-          .catch((err) => {
-            this.logErr(`更新外部 MCP 绑定后重启远端 Bot ${edgeHost.remoteBotId} 失败: ${String(err)}`, {
-              botId,
-              nodeId: edgeHost.nodeId,
-            });
-          });
-      }
+      await this.edgeBotCoordinator.restartEdgeBotIfRunningForMcpChange(botId, updated);
     }
     return this.getBotView(botId)!;
   }
@@ -2868,51 +2428,7 @@ export class BotRuntimeManager {
     if (edgeHost) {
       // Stop local channel runners & clean up timers/queues WITHOUT stopping remote Bot on detach
       await this.stopBot(botId, false, false);
-      const { nodeId, remoteBotId } = edgeHost;
-
-      if (opts?.deleteRemote === true) {
-        try {
-          await this.edgeNodes.callRpc(nodeId, "delete_bot", { botId: remoteBotId });
-        } catch (err) {
-          this.logErr(`级联删除远端 Bot ${remoteBotId} 失败（已继续清理中心记录）: ${String(err)}`, {
-            botId,
-            nodeId,
-            remoteBotId,
-          });
-        }
-      } else {
-        // Default safe detach: preserve remote Bot and best-effort strip hub-bot MCP entry
-        try {
-          const nodeView = this.edgeNodes.getNodeView(nodeId);
-          if (nodeView?.online) {
-            let remote = nodeView.bots.find((b) => b.bot?.id === remoteBotId) ?? null;
-            if (!remote) {
-              await this.edgeNodes
-                .callRpc<{ bots?: NodeBotView[] }>(nodeId, "list_bots", {})
-                .catch(() => {});
-              remote =
-                this.edgeNodes
-                  .getNodeView(nodeId)
-                  ?.bots.find((b) => b.bot?.id === remoteBotId) ?? null;
-            }
-            if (remote) {
-              const { next, changed } = removeEdgeHubMcpServers(remote.bot.mcpServers, botId);
-              if (changed) {
-                await this.edgeNodes.callRpc(nodeId, "update_bot", {
-                  botId: remoteBotId,
-                  mcpServers: next,
-                });
-              }
-            }
-          }
-        } catch (err) {
-          this.logErr(`摘编移除远端 Bot ${remoteBotId} 的 hub-bot MCP 失败（已忽略）: ${String(err)}`, {
-            botId,
-            nodeId,
-            remoteBotId,
-          });
-        }
-      }
+      await this.edgeBotCoordinator.cleanupEdgeBotOnDelete(botId, edgeHost, opts?.deleteRemote === true);
     } else {
       await this.stopBot(botId, false);
     }
@@ -3623,533 +3139,28 @@ export class BotRuntimeManager {
     return view;
   }
 
+  // ── Mailbox & Wait-Mailbox (delegated to MailboxCoordinator) ─────────────
+
   sendMailboxMessage(input: SendMailboxInput): SendMailboxResult {
-    if (this.isHubLockedFn()) {
-      throw AppError.locked("Hub 当前处于紧急锁定状态，禁止投递跨 Bot 邮件");
-    }
-
-    let fromBotName = "管理员";
-    let fromTier: BotRoleTier | "human" = "human";
-    let currentTurnHop = 0;
-    let senderWorkspaceId: string | undefined;
-
-    const isSystemSender =
-      input.fromBotId === "human" ||
-      input.fromBotId === "system:watchdog" ||
-      input.fromBotId === "system:restart-coordinator";
-
-    if (input.fromBotId === "system:watchdog") {
-      fromBotName = "系统看门狗";
-      fromTier = "human";
-    } else if (input.fromBotId === "system:restart-coordinator") {
-      fromBotName = "系统重启协调器";
-      fromTier = "human";
-    } else if (input.fromBotId !== "human") {
-      const sender = this.store.getBot(input.fromBotId);
-      if (!sender) {
-        throw AppError.notFound("BOT_NOT_FOUND", `发件方 Bot 不存在: ${input.fromBotId}`);
-      }
-      senderWorkspaceId = sender.workspaceId;
-      fromBotName = sender.name;
-      fromTier = sender.tier;
-      currentTurnHop = this.slots.get(sender.id)?.activeTurn?.mailHopCount ?? 0;
-    }
-
-    const recipient = senderWorkspaceId
-      ? this.resolveBotInWorkspaceOrThrow(input.to, senderWorkspaceId, "收件方 Agent Bot")
-      : this.store.findBotByIdOrName(input.to);
-    if (!recipient) {
-      throw AppError.notFound("BOT_NOT_FOUND", `未找到收件方 Agent Bot: ${input.to}`);
-    }
-    if (!isSystemSender && input.fromBotId === recipient.id) {
-      throw AppError.badRequest("Bot 不能向自己的邮箱投递消息", "VALIDATION_ERROR", { field: "to" });
-    }
-
-    const nextHopCount = currentTurnHop + 1;
-    let taskHops = 0;
-    if (input.taskId?.trim()) {
-      taskHops = this.store.incrementTaskWakeHops(input.taskId.trim());
-    }
-
-    const effectiveDeliveryMode: MailboxDeliveryMode =
-      input.deliveryMode ?? (input.autoWake === false ? "passive" : "wakeup");
-
-    const message = this.store.appendMailboxMessage({
-      fromBotId: input.fromBotId,
-      fromBotName,
-      fromTier,
-      toBotId: recipient.id,
-      toBotName: recipient.name,
-      kind: input.kind ?? "notice",
-      deliveryMode: effectiveDeliveryMode,
-      subject: input.subject,
-      body: input.body,
-      taskId: input.taskId,
-      guidedDirs: input.guidedDirs,
-      hopCount: nextHopCount,
-    });
-
-    // Attach concise tool card summary on sender's active turn if running
-    if (!isSystemSender) {
-      const senderTurn = this.slots.get(input.fromBotId)?.activeTurn;
-      if (senderTurn) {
-        senderTurn.sentMailRecipients.add(recipient.id);
-        if (input.taskId?.trim()) {
-          senderTurn.sentMailTaskIds.add(input.taskId.trim());
-        }
-        const shortSummary = `✉ → ${recipient.name} [${message.kind}] ${message.subject}`;
-        for (const pending of senderTurn.pendingTools.values()) {
-          if (/send_message/i.test(pending.name) && !pending.summary) {
-            pending.summary = shortSummary;
-            upsertToolBlock(
-              senderTurn.blocks,
-              { toolId: pending.toolId, name: pending.name, status: "running", summary: shortSummary },
-              this.nowFn().getTime(),
-            );
-            this.emitBotEvent(input.fromBotId, {
-              type: "tool_update",
-              botId: input.fromBotId,
-              toolId: pending.toolId,
-              name: pending.name,
-              summary: shortSummary,
-            });
-            break;
-          }
-        }
-      }
-    }
-
-    // Invariant B: if recipient has an active matching `wait_mailbox` waiter, mark read & deliver directly
-    // without scheduling any duplicate `scheduleMailboxWakeup`.
-    const deliveredToWaiter = this.tryDeliverToActiveMailboxWaiter(recipient.id, message);
-    if (deliveredToWaiter) {
-      return {
-        message: deliveredToWaiter,
-        autoWakeScheduled: false,
-        wakeSkippedReason: "delivered_to_active_waiter",
-      };
-    }
-
-    const unreadMailCount = this.store.countUnreadMailbox(recipient.id);
-    this.emitBotEvent(recipient.id, {
-      type: "mailbox_updated",
-      botId: recipient.id,
-      unreadMailCount,
-    });
-
-    if (effectiveDeliveryMode === "passive" || input.autoWake === false) {
-      return {
-        message,
-        autoWakeScheduled: false,
-        wakeSkippedReason: effectiveDeliveryMode === "passive" ? "passive_delivery" : "auto_wake_disabled",
-      };
-    }
-    if (!recipient.enabled) {
-      return { message, autoWakeScheduled: false, wakeSkippedReason: "recipient_paused" };
-    }
-    if (this.shuttingDown || this.isHubLockedFn()) {
-      return { message, autoWakeScheduled: false, wakeSkippedReason: "hub_shutting_down_or_locked" };
-    }
-    if (nextHopCount > this.maxAutoWakeHops || (taskHops > 0 && taskHops > this.maxAutoWakeHops * 2)) {
-      this.logInfo(
-        `邮箱投递触达防乒乓跳数预算 (hop=${nextHopCount}/${this.maxAutoWakeHops})，信件已入箱但暂停自动唤醒`,
-        { botId: recipient.id },
-      );
-      return { message, autoWakeScheduled: false, wakeSkippedReason: "hop_budget_exceeded" };
-    }
-
-    this.scheduleMailboxWakeup(recipient.id);
-    return { message, autoWakeScheduled: true };
-  }
-
-  private matchesMailboxWaiter(waiter: ActiveMailboxWaiter, msg: BotMailboxMessage): boolean {
-    if (waiter.taskIdSet && (!msg.taskId || !waiter.taskIdSet.has(msg.taskId))) {
-      return false;
-    }
-    if (waiter.fromBotIdSet && !waiter.fromBotIdSet.has(msg.fromBotId)) {
-      return false;
-    }
-    return true;
-  }
-
-  private tryDeliverToActiveMailboxWaiter(recipientBotId: string, msg: BotMailboxMessage): BotMailboxMessage | null {
-    const set = this.mailboxWaiters.get(recipientBotId);
-    if (!set || set.size === 0) return null;
-    for (const waiter of set) {
-      if (!this.matchesMailboxWaiter(waiter, msg)) continue;
-      set.delete(waiter);
-      if (set.size === 0) this.mailboxWaiters.delete(recipientBotId);
-      clearTimeout(waiter.timer);
-      clearInterval(waiter.keepaliveTimer);
-      const consumed = this.store.consumeUnreadMailbox(recipientBotId, [msg.id]);
-      const delivered = consumed[0] ?? { ...msg, status: "read" as const, readAt: this.nowFn().toISOString() };
-      this.emitBotEvent(recipientBotId, {
-        type: "mailbox_updated",
-        botId: recipientBotId,
-        unreadMailCount: this.store.countUnreadMailbox(recipientBotId),
-      });
-      waiter.resolve({ timedOut: false, messages: [delivered] });
-      return delivered;
-    }
-    return null;
+    return this.mailboxCoordinator.sendMailboxMessage(input);
   }
 
   private abortMailboxWaitersForBot(botId: string): void {
-    const set = this.mailboxWaiters.get(botId);
-    if (!set || set.size === 0) return;
-    this.mailboxWaiters.delete(botId);
-    for (const waiter of set) {
-      clearTimeout(waiter.timer);
-      clearInterval(waiter.keepaliveTimer);
-      waiter.resolve({ timedOut: false, interrupted: true, messages: [] });
-    }
+    this.mailboxCoordinator.abortMailboxWaitersForBot(botId);
   }
 
-  async waitForMailboxMessages(
-    botId: string,
-    input: WaitMailboxInput = {},
-    opts?: { allowShortTimeoutForTest?: boolean; keepaliveIntervalMs?: number },
-  ): Promise<WaitMailboxResult> {
-    const bot = this.store.getBot(botId);
-    if (!bot) throw AppError.notFound("BOT_NOT_FOUND", `Bot 不存在: ${botId}`);
-    if (bot.tier === "worker") {
-      throw AppError.forbidden("专职员工（worker）不允许调用 wait_mailbox，请通过 send_message 异步汇报后结束本轮");
-    }
-
-    const timeoutMs = input.timeoutMs ?? 30_000;
-    const minTimeout = opts?.allowShortTimeoutForTest ? 10 : 5_000;
-    if (!Number.isInteger(timeoutMs) || timeoutMs < minTimeout || timeoutMs > 120_000) {
-      throw AppError.badRequest(
-        `timeoutMs 必须是 ${minTimeout}..120000 之间的整数（当前 ${String(input.timeoutMs)}）`,
-        "VALIDATION_ERROR",
-        { field: "timeoutMs" },
-      );
-    }
-
-    const cleanedTaskIds = [...new Set((input.taskIds ?? []).map((id) => id.trim()).filter(Boolean))];
-    const taskIdSet = cleanedTaskIds.length > 0 ? new Set(cleanedTaskIds) : null;
-
-    let fromBotIdSet: Set<string> | null = null;
-    const rawFromBots = (input.fromBots ?? []).map((s) => s.trim()).filter(Boolean);
-    if (rawFromBots.length > 0) {
-      const resolvedIds: string[] = [];
-      for (const target of rawFromBots) {
-        const sameWs = this.store.findBotByIdOrName(target, bot.workspaceId);
-        if (!sameWs) {
-          const globalHit = this.store.findBotByIdOrName(target);
-          if (globalHit && globalHit.workspaceId !== bot.workspaceId) {
-            throw AppError.forbidden(`禁止跨项目等待其他隔离项目的 Bot 来信: ${target}`);
-          }
-          throw AppError.notFound("BOT_NOT_FOUND", `当前项目内未找到目标 Bot: ${target}`);
-        }
-        if (sameWs.id === bot.id) {
-          throw AppError.badRequest("wait_mailbox 禁止等待自身来信", "VALIDATION_ERROR", {
-            field: "fromBots",
-          });
-        }
-        resolvedIds.push(sameWs.id);
-      }
-      if (resolvedIds.length > 0) {
-        fromBotIdSet = new Set(resolvedIds);
-      }
-    }
-
-    const formatMessages = (list: BotMailboxMessage[]): WaitMailboxResult["messages"] =>
-      list.map((m) => ({
-        id: m.id,
-        ts: m.ts,
-        fromBotId: m.fromBotId,
-        fromBotName: m.fromBotName,
-        fromTier: m.fromTier,
-        kind: m.kind,
-        subject: m.subject,
-        body: m.body,
-        ...(m.taskId ? { taskId: m.taskId } : {}),
-        ...(m.guidedDirs && m.guidedDirs.length > 0 ? { guidedDirs: m.guidedDirs } : {}),
-      }));
-
-    // Invariant B: sync check existing unread matching messages -> immediate consume & return
-    const existingUnread = this.store.listMailboxMessages(botId, { status: "unread", limit: 200 });
-    const matchedExisting = existingUnread.filter((m) => {
-      if (taskIdSet && (!m.taskId || !taskIdSet.has(m.taskId))) return false;
-      if (fromBotIdSet && !fromBotIdSet.has(m.fromBotId)) return false;
-      return true;
-    });
-    if (matchedExisting.length > 0) {
-      const consumed = this.store.consumeUnreadMailbox(
-        botId,
-        matchedExisting.map((m) => m.id),
-      );
-      this.emitBotEvent(botId, {
-        type: "mailbox_updated",
-        botId,
-        unreadMailCount: this.store.countUnreadMailbox(botId),
-      });
-      const turn = this.slots.get(botId)?.activeTurn;
-      if (turn) turn.lastActivityAt = this.nowFn().getTime();
-      return {
-        timedOut: false,
-        waitedMs: 0,
-        messages: formatMessages(consumed),
-      };
-    }
-
-    if (this.shuttingDown) {
-      return { timedOut: false, interrupted: true, waitedMs: 0, messages: [] };
-    }
-
-    const startedAt = Date.now();
-
-    let settled: { timedOut: boolean; interrupted?: boolean; messages: BotMailboxMessage[] } = {
-      timedOut: true,
-      messages: [],
-    };
-    try {
-      settled = await new Promise<{ timedOut: boolean; interrupted?: boolean; messages: BotMailboxMessage[] }>(
-        (resolve) => {
-          const waiterId = `wait-${Date.now().toString(36)}-${crypto.randomBytes(3).toString("hex")}`;
-          const keepaliveMs = Math.max(20, opts?.keepaliveIntervalMs ?? 15_000);
-          let done = false;
-
-          const finish = (res: { timedOut: boolean; interrupted?: boolean; messages: BotMailboxMessage[] }) => {
-            if (done) return;
-            done = true;
-            clearTimeout(timer);
-            clearInterval(keepaliveTimer);
-            const set = this.mailboxWaiters.get(botId);
-            if (set) {
-              set.delete(waiter);
-              if (set.size === 0) this.mailboxWaiters.delete(botId);
-            }
-            resolve(res);
-          };
-
-          const keepaliveTimer = setInterval(() => {
-            const curTurn = this.slots.get(botId)?.activeTurn;
-            if (curTurn) curTurn.lastActivityAt = this.nowFn().getTime();
-          }, keepaliveMs);
-          keepaliveTimer.unref?.();
-
-          const timer = setTimeout(() => {
-            finish({ timedOut: true, messages: [] });
-          }, timeoutMs);
-          timer.unref?.();
-
-          const waiter: ActiveMailboxWaiter = {
-            id: waiterId,
-            botId,
-            taskIdSet,
-            fromBotIdSet,
-            resolve: finish,
-            timer,
-            keepaliveTimer,
-          };
-
-          let set = this.mailboxWaiters.get(botId);
-          if (!set) {
-            set = new Set();
-            this.mailboxWaiters.set(botId, set);
-          }
-          set.add(waiter);
-        },
-      );
-    } finally {
-      const curTurn = this.slots.get(botId)?.activeTurn;
-      if (curTurn) curTurn.lastActivityAt = this.nowFn().getTime();
-    }
-
-    return {
-      timedOut: settled.timedOut,
-      ...(settled.interrupted ? { interrupted: true } : {}),
-      waitedMs: Math.max(0, Date.now() - startedAt),
-      messages: formatMessages(settled.messages),
-    };
+  waitForMailboxMessages(
+    ...args: Parameters<MailboxCoordinator["waitForMailboxMessages"]>
+  ): ReturnType<MailboxCoordinator["waitForMailboxMessages"]> {
+    return this.mailboxCoordinator.waitForMailboxMessages(...args);
   }
 
   private scheduleMailboxWakeup(botId: string): void {
-    if (this.shuttingDown || this.pendingMailboxWakes.has(botId)) return;
-    this.pendingMailboxWakes.add(botId);
-
-    let pendingCleared = false;
-    const task = (async () => {
-      try {
-        // Yield a microtask + wait for any currently running turn on `botId` to finish so incoming
-        // mails coalesce cleanly into a single wakeup batch without deadlocking.
-        await Promise.resolve();
-        const slot = this.getOrCreateSlot(botId);
-        await slot.queue.catch(() => {});
-        this.pendingMailboxWakes.delete(botId);
-        pendingCleared = true;
-
-        if (this.shuttingDown || this.isHubLockedFn()) return;
-        const bot = this.store.getBot(botId);
-        if (!bot || !bot.enabled) return;
-
-        // If this employee runs on an offline edge device, keep unread mails intact
-        // so they auto-wake cleanly once the edge node reconnects.
-        if (bot.executionHost?.kind === "edge") {
-          const edgeView = this.edgeNodes.getNodeView(bot.executionHost.nodeId);
-          if (!edgeView?.online) {
-            this.logInfo(
-              `边缘设备「${edgeView?.name || bot.executionHost.nodeLabel || bot.executionHost.nodeId}」当前离线，暂存未读邮件待重连后自动唤醒`,
-              { botId, nodeId: bot.executionHost.nodeId },
-            );
-            return;
-          }
-        }
-
-        // Only wake if there is at least one non-passive unread mail
-        if (this.store.countUnreadWakeupMailbox(botId) === 0) return;
-
-        const unread = this.store.consumeUnreadMailbox(botId);
-        if (unread.length === 0) return;
-
-        this.emitBotEvent(botId, {
-          type: "mailbox_updated",
-          botId,
-          unreadMailCount: this.store.countUnreadMailbox(botId),
-        });
-
-        const maxHop = unread.reduce((acc, m) => Math.max(acc, m.hopCount || 1), 1);
-        const latest = unread[unread.length - 1]!;
-        const guidedFromMails = [
-          ...new Set(unread.flatMap((m) => m.guidedDirs ?? []).map((d) => d.trim()).filter(Boolean)),
-        ];
-
-        const mailBlocks = unread
-          .map((m) => {
-            const attrs = [
-              `id=${JSON.stringify(m.id)}`,
-              `from=${JSON.stringify(m.fromBotName)}`,
-              `from_id=${JSON.stringify(m.fromBotId)}`,
-              `tier=${JSON.stringify(m.fromTier)}`,
-              ...(m.subject ? [`summary=${JSON.stringify(m.subject)}`] : []),
-              ...(m.taskId ? [`task_id=${JSON.stringify(m.taskId)}`] : []),
-              ...(m.guidedDirs && m.guidedDirs.length > 0
-                ? [`guided_dirs=${JSON.stringify(m.guidedDirs.join(", "))}`]
-                : []),
-            ].join(" ");
-            return `<teammate_message ${attrs}>\n${m.body}\n</teammate_message>`;
-          })
-          .join("\n\n");
-
-        let staleReviewHintLine = "";
-        if (bot.tier === "leader" || bot.tier === "lead") {
-          const incomingTaskIds = new Set(
-            unread.map((m) => m.taskId?.trim()).filter((id): id is string => Boolean(id)),
-          );
-          const staleReviewTasks = this.store
-            .listSwarmTasks({ workspaceId: bot.workspaceId })
-            .filter(
-              (t) =>
-                t.status === "review" &&
-                t.creatorBotId === bot.id &&
-                !incomingTaskIds.has(t.id),
-            );
-          if (staleReviewTasks.length > 0) {
-            const preview = staleReviewTasks
-              .slice(0, 5)
-              .map((t) => `${t.id} ${t.title.slice(0, 32)}`)
-              .join("、");
-            const moreSuffix = staleReviewTasks.length > 5 ? "…" : "";
-            staleReviewHintLine = `[待结单提醒] 你派发的任务单中另有 ${staleReviewTasks.length} 条处于 review 待验收（${preview}${moreSuffix}），验收完成后请及时 update_task_status 结单。`;
-          }
-        }
-
-        const wakeupPrompt = [
-          `<mailbox_inbox recipient=${JSON.stringify(bot.name)} tier=${JSON.stringify(bot.tier)} count="${unread.length}">`,
-          mailBlocks,
-          ...(staleReviewHintLine ? [staleReviewHintLine] : []),
-          `</mailbox_inbox>`,
-          `（系统提示：你在本回合的普通文本输出对其他 Agent 不可见；需要与某位 Agent 沟通时请调用 send_message，无需回复时直接结束回合。）`,
-        ].join("\n");
-
-        const summaryText = latest.subject || latest.body.slice(0, 48).replace(/\s+/g, " ");
-        const displaySummary =
-          unread.length === 1
-            ? `✉ [来自 ${latest.fromBotName}] ${summaryText}`
-            : `✉ [收件箱 · ${unread.length} 条新消息] 最新来自 ${latest.fromBotName}: ${summaryText}`;
-
-        const trackedTaskIds = [
-          ...new Set(
-            unread
-              .filter((m) => Boolean(m.taskId?.trim()) && (m.kind === "assign" || m.kind === "ask"))
-              .map((m) => m.taskId!.trim()),
-          ),
-        ];
-
-        const primaryTaskId = unread.find((m) => Boolean(m.taskId?.trim()))?.taskId?.trim();
-
-        let settled: TurnSettlementSummary | null = null;
-        try {
-          await this.dispatchPrompt(botId, wakeupPrompt, "mailbox", latest.fromBotName, undefined, undefined, {
-            displayText: displaySummary,
-            statusLabel: `正在处理来自「${latest.fromBotName}」的邮箱信件…`,
-            eventKind: "relay",
-            wakeSource: "mailbox",
-            ...(primaryTaskId ? { threadTaskId: primaryTaskId } : {}),
-            sourceMeta: {
-              fromBotId: latest.fromBotId,
-              fromBotName: latest.fromBotName,
-              subject: latest.subject,
-              count: unread.length,
-            },
-            mailHopCount: maxHop,
-            trackedTaskIds,
-            onTurnSettled: (summary) => {
-              settled = summary;
-            },
-            ...(guidedFromMails.length > 0 ? { scopedDirsOverride: guidedFromMails } : {}),
-          });
-        } catch (err) {
-          this.logErr(`Bot ${botId} 异步邮箱自动唤醒执行失败: ${String(err)}`, { botId });
-          if (!settled) {
-            settled = {
-              outcome: "error",
-              finalText: "",
-              errorMessage: err instanceof Error ? err.message : String(err),
-              durationMs: 0,
-              toolCount: 0,
-              sentMailRecipients: new Set(),
-              sentMailTaskIds: new Set(),
-              delegatedParentTaskIds: new Set(),
-            };
-          }
-        }
-
-        if (settled) {
-          this.handleMailboxTurnClosedLoop(botId, unread, trackedTaskIds, settled);
-        }
-      } catch (err) {
-        this.logErr(`Bot ${botId} 异步邮箱自动唤醒执行失败: ${String(err)}`, { botId });
-      } finally {
-        if (!pendingCleared) {
-          this.pendingMailboxWakes.delete(botId);
-        }
-        // Only schedule follow-up wakeup for non-passive unread mails (passive mails piggyback on normal turns)
-        if (!this.shuttingDown && !this.isHubLockedFn() && this.store.countUnreadWakeupMailbox(botId) > 0) {
-          const bot = this.store.getBot(botId);
-          const edgeOffline =
-            bot?.executionHost?.kind === "edge" &&
-            !this.edgeNodes.getNodeView(bot.executionHost.nodeId)?.online;
-          if (bot?.enabled && !edgeOffline) {
-            this.scheduleMailboxWakeup(botId);
-          }
-        }
-      }
-    })();
-
-    this.mailboxWakePromises.add(task);
-    void task.finally(() => {
-      this.mailboxWakePromises.delete(task);
-    });
+    this.mailboxCoordinator.scheduleMailboxWakeup(botId);
   }
 
-  async waitForIdleMailboxWakes(timeoutMs = 5_000): Promise<void> {
-    const deadline = Date.now() + timeoutMs;
-    while (this.mailboxWakePromises.size > 0 && Date.now() < deadline) {
-      await Promise.allSettled([...this.mailboxWakePromises]);
-    }
+  waitForIdleMailboxWakes(timeoutMs = 5_000): Promise<void> {
+    return this.mailboxCoordinator.waitForIdleMailboxWakes(timeoutMs);
   }
 
   // ── Swarm Tasks, Watchdog & Git Worktrees (delegated to SwarmTaskCoordinator) ──
@@ -6534,10 +5545,7 @@ export class BotRuntimeManager {
       }
     })();
 
-    this.mailboxWakePromises.add(task);
-    void task.finally(() => {
-      this.mailboxWakePromises.delete(task);
-    });
+    this.mailboxCoordinator.trackWakePromise(task);
   }
 
   findWorkspaceWechatBot(workspaceId: string, preferredBotId?: string): BotRecord | null {
@@ -6713,7 +5721,7 @@ export class BotRuntimeManager {
       const matchedRemote = nodeView?.bots.find((b) => b.bot?.id === edgeRemoteBotId);
       const online = Boolean(nodeView?.online);
       const awaitingReconnect = Boolean(
-        !online && slot?.awaitingEdgeReconnect && this.isWithinEdgeReconnectGraceWindow(),
+        !online && slot?.awaitingEdgeReconnect && this.edgeBotCoordinator.isWithinEdgeReconnectGraceWindow(),
       );
       edgeHost = {
         nodeId: edgeNodeId,
