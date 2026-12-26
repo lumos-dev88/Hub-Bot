@@ -31,18 +31,19 @@ import {
 import { BotDingTalkRunner } from "../channels/dingtalk/index.js";
 import { BotFeishuRunner } from "../channels/feishu/index.js";
 import { consumePendingPostRestartHook, type ActiveBusyBotWarning } from "./hub-restart.js";
-import { ActionQueueStore, type ActionReplyWakeResult } from "./action-queue.js";
+import { ActionQueueStore } from "./action-queue.js";
 import { WorkspaceAnnouncementStore } from "./announcements.js";
 import {
   DEFAULT_DISCUSSION_GRACE_TIMEOUT_MS,
-  MAX_DISCUSSION_ROUNDS,
   WorkspaceGroupChatStore,
-  resolveGroupMentions,
-  type GroupBotCursorStatus,
-  type GroupDiscussionTopic,
-  type GroupMessageKind,
-  type GroupMessageRecord,
 } from "./group-chat.js";
+import { GroupChatCoordinator } from "./group-chat-coordinator.js";
+import { MemoryHandoffCoordinator } from "./memory-handoff-coordinator.js";
+import {
+  WorkspaceOpsCoordinator,
+  type PublishWorkspaceAnnouncementInput,
+  type PublishWorkspaceAnnouncementResult,
+} from "./workspace-ops-coordinator.js";
 import {
   MAX_IMAGES_PER_MESSAGE,
   buildBotMediaUrl,
@@ -52,21 +53,10 @@ import {
   type ResolvedBotMediaFile,
   type SaveBotUploadedImageInput,
 } from "./bot-media.js";
-import {
-  BotMemoryStore,
-  formatMemoryLocalDate,
-  type BotMemorySearchResult,
-} from "./bot-memory.js";
-import { runBotMemorySleepConsolidation } from "./bot-memory-sleep.js";
+import { BotMemoryStore } from "./bot-memory.js";
 import { BotHandoffStore } from "./bot-handoff.js";
-import { QuietHoursStore, isInQuietHours } from "./quiet-hours.js";
-import {
-  ProjectTableStore,
-  type DefineTableSchemaInput,
-  type ProjectTableGroup,
-  type QueryTableRowsOptions,
-  type UpsertTableRowInput,
-} from "./project-tables.js";
+import { QuietHoursStore } from "./quiet-hours.js";
+import { ProjectTableStore } from "./project-tables.js";
 import { BotStore, type ActivePairCode } from "./store.js";
 import { ScoutService, ensureSafeScoutReposDir, type ScoutTrippedModelView } from "./scout.js";
 import type { ScoutBatchSnapshot } from "./scout-pool.js";
@@ -270,23 +260,10 @@ export interface CreateTeamTaskInput {
   notifyAssignee?: boolean;
 }
 
-export interface PublishWorkspaceAnnouncementInput {
-  workspaceId: string;
-  key: string;
-  title: string;
-  body: string;
-  pinnedForNewBots?: boolean;
-  blackboardRefs?: string[];
-  expiresAt?: string | null;
-  autoWake?: boolean;
-  callerBotId?: string;
-  callerName?: string;
-}
-
-export interface PublishWorkspaceAnnouncementResult {
-  announcement: WorkspaceAnnouncementRecord;
-  wakeScheduledCount: number;
-}
+export type {
+  PublishWorkspaceAnnouncementInput,
+  PublishWorkspaceAnnouncementResult,
+};
 
 const DEFAULT_MAX_AUTO_WAKE_HOPS = 8;
 const DEFAULT_MAX_STAFF_BOTS = 12;
@@ -541,7 +518,9 @@ export class BotRuntimeManager {
   readonly tts: TtsService;
   readonly turnRecovery: TurnRecoveryStore;
   private readonly slots = new Map<string, BotSlot>();
-  private readonly activeSleepBots = new Set<string>();
+  private readonly memoryHandoffCoordinator: MemoryHandoffCoordinator;
+  private readonly workspaceOpsCoordinator: WorkspaceOpsCoordinator;
+  private readonly groupChatCoordinator: GroupChatCoordinator;
   private readonly eventListeners = new Map<string, Set<(ev: BotStreamEvent) => void>>();
   private readonly globalEventListeners = new Set<(ev: HubGlobalEvent) => void>();
   private readonly nowFn: () => Date;
@@ -554,19 +533,6 @@ export class BotRuntimeManager {
   private readonly dirLeaseWaiters: Array<() => void> = [];
   private readonly pendingMailboxWakes = new Set<string>();
   private readonly mailboxWaiters = new Map<string, Set<ActiveMailboxWaiter>>();
-  private readonly pendingAnnouncementWakes = new Set<string>();
-  private readonly pendingGroupMentionWakes = new Map<
-    string,
-    { workspaceId: string; triggers: GroupMessageRecord[] }
-  >();
-  private readonly groupWakeGates = new Map<
-    string,
-    { active: number; waiters: Array<() => void> }
-  >();
-  private readonly discussionTimers = new Map<
-    string,
-    { workspaceId: string; timer: ReturnType<typeof setTimeout> }
-  >();
   private readonly maxConcurrentGroupWakes: number;
   private readonly discussionGraceTimeoutMs: number;
   private readonly mailboxWakePromises = new Set<Promise<void>>();
@@ -757,7 +723,7 @@ export class BotRuntimeManager {
       hasWorkspace: (workspaceId) => Boolean(this.store.getWorkspace(workspaceId)),
       listWorkspaceIds: () => this.store.listWorkspaces().map((w) => w.id),
       getDefaultWorkspaceId: () => this.store.defaultWorkspaceId(),
-      onReplyWakeBot: (item, reply) => this.scheduleActionReplyWake(item, reply),
+      onReplyWakeBot: (item, reply) => this.workspaceOpsCoordinator.scheduleActionReplyWake(item, reply),
       onEvent: (ev) => {
         this.emitGlobalEvent({
           type: "action_updated",
@@ -804,6 +770,92 @@ export class BotRuntimeManager {
           reason: ev.reason,
         });
       },
+    });
+
+    const trackWakePromise = (promise: Promise<void>) => {
+      this.mailboxWakePromises.add(promise);
+      void promise.finally(() => {
+        this.mailboxWakePromises.delete(promise);
+      });
+    };
+
+    this.memoryHandoffCoordinator = new MemoryHandoffCoordinator({
+      store: this.store,
+      memory: this.memory,
+      handoffs: this.handoffs,
+      quietHours: this.quietHours,
+      scout: this.scout,
+      now: () => this.nowFn(),
+      isHubLocked: () => this.isHubLockedFn(),
+      isShuttingDown: () => this.shuttingDown,
+      getSlot: (botId) => this.slots.get(botId),
+      getOrCreateSlot: (botId) => this.getOrCreateSlot(botId),
+      createAdapter: (bot) => this.createAdapter(bot),
+      startBot: (botId) => this.startBot(botId),
+      getBotView: (botId) => this.getBotView(botId),
+      emitBotEvent: (botId, ev) => this.emitBotEvent(botId, ev),
+      scheduleQueueDrain: (botId) => this.scheduleQueueDrain(botId),
+      logInfo: (msg, ctx) => this.logInfo(msg, ctx),
+      logErr: (msg, ctx) => this.logErr(msg, ctx),
+    });
+
+    this.workspaceOpsCoordinator = new WorkspaceOpsCoordinator({
+      store: this.store,
+      tables: this.tables,
+      actions: this.actions,
+      announcements: this.announcements,
+      isHubLocked: () => this.isHubLockedFn(),
+      isShuttingDown: () => this.shuttingDown,
+      getOrCreateSlotQueue: (botId) => this.getOrCreateSlot(botId).queue,
+      trackWakePromise,
+      sendMailboxMessage: (input) => this.sendMailboxMessage(input),
+      dispatchAnnouncementPrompt: (botId, promptText, headline) =>
+        this.dispatchPrompt(
+          botId,
+          promptText,
+          "announcement",
+          "system:announcement",
+          undefined,
+          undefined,
+          {
+            displayText: `[项目全局公告 · ${headline}]`,
+            statusLabel: `收到项目全局公告「${headline}」…`,
+            eventKind: "notice",
+            wakeSource: "announcement",
+            sourceMeta: { subject: headline },
+            readOnlyScope: true,
+          },
+        ),
+      dispatchActionReplyPrompt: (botId, promptText, opts) =>
+        this.dispatchPrompt(botId, promptText, "action-reply", "human", undefined, undefined, opts),
+      logErr: (msg, ctx) => this.logErr(msg, ctx),
+    });
+
+    this.groupChatCoordinator = new GroupChatCoordinator({
+      store: this.store,
+      groupChat: this.groupChat,
+      maxConcurrentGroupWakes: this.maxConcurrentGroupWakes,
+      discussionGraceTimeoutMs: this.discussionGraceTimeoutMs,
+      maxAutoWakeHops: this.maxAutoWakeHops,
+      now: () => this.nowFn(),
+      isHubLocked: () => this.isHubLockedFn(),
+      isShuttingDown: () => this.shuttingDown,
+      getActiveTurnMeta: (botId) => {
+        const turn = this.slots.get(botId)?.activeTurn;
+        if (!turn) return null;
+        return {
+          mailHopCount: turn.mailHopCount,
+          discussionTopicId: turn.discussionTopicId,
+          discussionRound: turn.discussionRound,
+        };
+      },
+      getOrCreateSlotQueue: (botId) => this.getOrCreateSlot(botId).queue,
+      trackWakePromise,
+      emitGlobalEvent: (ev) => this.emitGlobalEvent(ev),
+      dispatchGroupPrompt: (botId, promptText, sender, opts) =>
+        this.dispatchPrompt(botId, promptText, "group", sender, undefined, undefined, opts),
+      logInfo: (msg, ctx) => this.logInfo(msg, ctx),
+      logErr: (msg, ctx) => this.logErr(msg, ctx),
     });
   }
 
@@ -1388,8 +1440,8 @@ export class BotRuntimeManager {
       this.abortMailboxWaitersForBot(botId);
     }
     this.clearAllPendingTaskRetries();
-    this.clearAllDiscussionTimers();
-    this.releaseAllGroupWakeWaiters();
+    this.groupChatCoordinator.clearAllDiscussionTimers();
+    this.groupChatCoordinator.releaseAllGroupWakeWaiters();
     this.streamCoalescer.flushAll();
     this.streamCoalescer.disposeAll();
     this.timers.stop();
@@ -1437,8 +1489,8 @@ export class BotRuntimeManager {
       }
       if (
         this.pendingMailboxWakes.has(botId) ||
-        this.pendingAnnouncementWakes.has(botId) ||
-        this.pendingGroupMentionWakes.has(botId) ||
+        this.workspaceOpsCoordinator.hasPendingAnnouncementWake(botId) ||
+        this.groupChatCoordinator.hasPendingGroupMentionWake(botId) ||
         (this.mailboxWaiters.get(botId)?.size ?? 0) > 0
       ) {
         continue;
@@ -1473,8 +1525,8 @@ export class BotRuntimeManager {
             slot.drainingQueue ||
             slot.queuedMessages.length > 0 ||
             this.pendingMailboxWakes.has(botId) ||
-            this.pendingAnnouncementWakes.has(botId) ||
-            this.pendingGroupMentionWakes.has(botId) ||
+            this.workspaceOpsCoordinator.hasPendingAnnouncementWake(botId) ||
+            this.groupChatCoordinator.hasPendingGroupMentionWake(botId) ||
             (this.mailboxWaiters.get(botId)?.size ?? 0) > 0
           ) {
             return false;
@@ -1595,16 +1647,6 @@ export class BotRuntimeManager {
       };
     });
 
-    let openCount = 0;
-    let summarizingCount = 0;
-    for (const ws of this.store.listWorkspaces()) {
-      const topics = this.groupChat.listActiveAndRecentTopics(ws.id, 0);
-      for (const topic of topics) {
-        if (topic.status === "open") openCount++;
-        else if (topic.status === "summarizing") summarizingCount++;
-      }
-    }
-
     return {
       ts: this.nowFn().toISOString(),
       uptimeSeconds: Math.round(process.uptime()),
@@ -1615,10 +1657,7 @@ export class BotRuntimeManager {
         ready: this.tts.isReady(),
         cache: this.tts.getCacheStats(),
       },
-      groupDiscussions: {
-        openCount,
-        summarizingCount,
-      },
+      groupDiscussions: this.groupChatCoordinator.getDiscussionDiagnostics(),
     };
   }
 
@@ -1686,7 +1725,7 @@ export class BotRuntimeManager {
     this.timers.purgeWorkspace(workspaceId);
     this.announcements.purgeWorkspace(workspaceId);
     this.groupChat.purgeWorkspace(workspaceId);
-    this.clearDiscussionTimersForWorkspace(workspaceId);
+    this.groupChatCoordinator.clearDiscussionTimersForWorkspace(workspaceId);
     this.tables.purgeWorkspace(workspaceId);
     this.cancelPendingTaskRetriesForWorkspace(workspaceId);
     this.scout.onWorkspaceDeleted(workspaceId);
@@ -3687,484 +3726,55 @@ export class BotRuntimeManager {
     });
   }
 
-  // ── Bionic Layered Bot Memory & Sleep Consolidation (HUB-11) ──────────────
+  // ── Bionic Layered Bot Memory & Session Handoff / Compaction (delegated) ──
 
-  private requireBotForMemory(botId: string): BotRecord {
-    const bot = this.store.getBot(botId);
-    if (!bot) throw AppError.notFound("BOT_NOT_FOUND", `Bot 不存在: ${botId}`);
-    return bot;
+  getBotMemorySnapshot(...args: Parameters<MemoryHandoffCoordinator["getBotMemorySnapshot"]>) {
+    return this.memoryHandoffCoordinator.getBotMemorySnapshot(...args);
   }
-
-  getBotMemorySnapshot(botId: string): BotMemorySnapshot {
-    const bot = this.requireBotForMemory(botId);
-    const qh = this.quietHours.getConfig();
-    const now = this.nowFn();
-    return this.memory.getSnapshot(botId, {
-      quietHoursEnabled: qh.enabled,
-      inQuietHours: isInQuietHours(qh, now),
-      llmAvailable: Boolean(this.scout.resolveTargetForWorkspace(bot.workspaceId)),
-    });
+  updateBotMemorySoul(...args: Parameters<MemoryHandoffCoordinator["updateBotMemorySoul"]>) {
+    return this.memoryHandoffCoordinator.updateBotMemorySoul(...args);
   }
-
-  updateBotMemorySoul(botId: string, soul: string, actor: BotMemoryActor = "user"): BotMemorySnapshot {
-    this.requireBotForMemory(botId);
-    if (this.isHubLockedFn()) {
-      throw AppError.locked("Hub 当前处于紧急锁定状态，禁止修改 Bot 记忆");
-    }
-    this.memory.updateSoul(botId, soul, actor);
-    return this.getBotMemorySnapshot(botId);
+  rememberBotMemoryFact(...args: Parameters<MemoryHandoffCoordinator["rememberBotMemoryFact"]>) {
+    return this.memoryHandoffCoordinator.rememberBotMemoryFact(...args);
   }
-
-  rememberBotMemoryFact(
-    botId: string,
-    input: { text: string; pinned?: boolean; actor: "user" | "bot" },
-  ): {
-    fact: BotMemoryFactView;
-    deduplicated: boolean;
-    similarFacts?: Array<{ id: string; text: string }>;
-    snapshot: BotMemorySnapshot;
-  } {
-    this.requireBotForMemory(botId);
-    if (this.isHubLockedFn()) {
-      throw AppError.locked("Hub 当前处于紧急锁定状态，禁止写入 Bot 记忆");
-    }
-    const res = this.memory.rememberFact(botId, input);
-    return {
-      ...res,
-      snapshot: this.getBotMemorySnapshot(botId),
-    };
+  updateBotMemoryFact(...args: Parameters<MemoryHandoffCoordinator["updateBotMemoryFact"]>) {
+    return this.memoryHandoffCoordinator.updateBotMemoryFact(...args);
   }
-
-  updateBotMemoryFact(
-    botId: string,
-    factId: string,
-    patch: { text?: string; pinned?: boolean },
-  ): { fact: BotMemoryFactView; snapshot: BotMemorySnapshot } {
-    this.requireBotForMemory(botId);
-    if (this.isHubLockedFn()) {
-      throw AppError.locked("Hub 当前处于紧急锁定状态，禁止修改 Bot 记忆");
-    }
-    const fact = this.memory.updateFact(botId, factId, patch, "user");
-    return { fact, snapshot: this.getBotMemorySnapshot(botId) };
+  deleteBotMemoryFact(...args: Parameters<MemoryHandoffCoordinator["deleteBotMemoryFact"]>) {
+    return this.memoryHandoffCoordinator.deleteBotMemoryFact(...args);
   }
-
-  deleteBotMemoryFact(
-    botId: string,
-    factId: string,
-    opts: { permanent?: boolean; actor: "user" | "bot" },
-  ): BotMemorySnapshot {
-    this.requireBotForMemory(botId);
-    if (this.isHubLockedFn()) {
-      throw AppError.locked("Hub 当前处于紧急锁定状态，禁止修改 Bot 记忆");
-    }
-    this.memory.deleteOrArchiveFact(botId, factId, opts);
-    return this.getBotMemorySnapshot(botId);
+  reviveBotMemoryFact(...args: Parameters<MemoryHandoffCoordinator["reviveBotMemoryFact"]>) {
+    return this.memoryHandoffCoordinator.reviveBotMemoryFact(...args);
   }
-
-  reviveBotMemoryFact(
-    botId: string,
-    factId: string,
-    actor: "user" | "bot" = "user",
-  ): { fact: BotMemoryFactView; snapshot: BotMemorySnapshot } {
-    this.requireBotForMemory(botId);
-    if (this.isHubLockedFn()) {
-      throw AppError.locked("Hub 当前处于紧急锁定状态，禁止修改 Bot 记忆");
-    }
-    const fact = this.memory.reviveFact(botId, factId, actor);
-    return { fact, snapshot: this.getBotMemorySnapshot(botId) };
+  appendBotMemoryJournal(...args: Parameters<MemoryHandoffCoordinator["appendBotMemoryJournal"]>) {
+    return this.memoryHandoffCoordinator.appendBotMemoryJournal(...args);
   }
-
-  appendBotMemoryJournal(
-    botId: string,
-    entry: string,
-    actor: "user" | "bot",
-  ): { date: string; entry: string; snapshot: BotMemorySnapshot } {
-    this.requireBotForMemory(botId);
-    if (this.isHubLockedFn()) {
-      throw AppError.locked("Hub 当前处于紧急锁定状态，禁止写入 Bot 工作日记");
-    }
-    const appended = this.memory.appendJournal(botId, entry, actor);
-    return { ...appended, snapshot: this.getBotMemorySnapshot(botId) };
+  searchBotMemory(...args: Parameters<MemoryHandoffCoordinator["searchBotMemory"]>) {
+    return this.memoryHandoffCoordinator.searchBotMemory(...args);
   }
-
-  searchBotMemory(
-    botId: string,
-    opts: {
-      query: string;
-      includeArchive?: boolean;
-      includeJournal?: boolean;
-      reviveOnHit?: boolean;
-      limit?: number;
-    },
-  ): BotMemorySearchResult {
-    this.requireBotForMemory(botId);
-    return this.memory.searchMemory(botId, opts);
+  forgetBotMemoryForBot(...args: Parameters<MemoryHandoffCoordinator["forgetBotMemoryForBot"]>) {
+    return this.memoryHandoffCoordinator.forgetBotMemoryForBot(...args);
   }
-
-  forgetBotMemoryForBot(
-    botId: string,
-    input: { factId?: string; query?: string },
-  ): { archivedCount: number; archivedIds: string[] } {
-    this.requireBotForMemory(botId);
-    if (this.isHubLockedFn()) {
-      throw AppError.locked("Hub 当前处于紧急锁定状态，禁止遗忘 Bot 记忆");
-    }
-    return this.memory.forgetForBot(botId, input);
+  undoBotMemoryHistory(...args: Parameters<MemoryHandoffCoordinator["undoBotMemoryHistory"]>) {
+    return this.memoryHandoffCoordinator.undoBotMemoryHistory(...args);
   }
-
-  undoBotMemoryHistory(
-    botId: string,
-    historyId: string,
-  ): { undoneId: string; snapshot: BotMemorySnapshot } {
-    this.requireBotForMemory(botId);
-    if (this.isHubLockedFn()) {
-      throw AppError.locked("Hub 当前处于紧急锁定状态，禁止撤销 Bot 记忆变更");
-    }
-    const res = this.memory.undoHistory(botId, historyId);
-    return { ...res, snapshot: this.getBotMemorySnapshot(botId) };
+  runBotMemorySleep(...args: Parameters<MemoryHandoffCoordinator["runBotMemorySleep"]>) {
+    return this.memoryHandoffCoordinator.runBotMemorySleep(...args);
   }
-
-  async runBotMemorySleep(
-    botId: string,
-    opts?: { force?: boolean },
-  ): Promise<BotMemorySleepReport> {
-    const bot = this.requireBotForMemory(botId);
-    const now = this.nowFn();
-    if (this.activeSleepBots.has(botId)) {
-      return {
-        botId,
-        ranAt: now.toISOString(),
-        mode: "skipped",
-        skippedReason: "busy",
-        promotedCount: 0,
-        mergedCount: 0,
-        supersededCount: 0,
-        decayedCount: 0,
-        evictedCount: 0,
-        lossCapTriggered: false,
-        summary: "该 Bot 正在执行睡眠整理，已跳过重入",
-      };
-    }
-    this.activeSleepBots.add(botId);
-    try {
-      return await runBotMemorySleepConsolidation({
-        botId,
-        workspaceId: bot.workspaceId,
-        force: opts?.force === true,
-        memoryStore: this.memory,
-        scout: this.scout,
-        quietHoursConfig: this.quietHours.getConfig(),
-        now,
-        isLocked: () => this.isHubLockedFn(),
-        isBusy: () => {
-          const s = this.slots.get(botId);
-          return Boolean(s && (s.activeTurns > 0 || s.contextOpInFlight));
-        },
-      });
-    } finally {
-      this.activeSleepBots.delete(botId);
-    }
+  triggerQuietHoursMemorySleepSweep() {
+    return this.memoryHandoffCoordinator.triggerQuietHoursMemorySleepSweep();
   }
-
-  /**
-   * Staggered nighttime sweep invoked by `timers.onTickMaintenance`:
-   * during quiet hours, consolidates at most 1 eligible idle enabled Bot per tick.
-   */
-  async triggerQuietHoursMemorySleepSweep(): Promise<BotMemorySleepReport | null> {
-    if (this.shuttingDown || this.isHubLockedFn()) return null;
-    const qh = this.quietHours.getConfig();
-    const now = this.nowFn();
-    if (!isInQuietHours(qh, now)) return null;
-
-    const todayLocalDate = formatMemoryLocalDate(now, qh.timezoneOffsetMinutes);
-    for (const bot of this.store.listBots()) {
-      if (!bot.enabled) continue;
-      const candidateSlot = this.slots.get(bot.id);
-      if (candidateSlot && (candidateSlot.activeTurns > 0 || candidateSlot.contextOpInFlight)) continue;
-      if (this.activeSleepBots.has(bot.id)) continue;
-      const state = this.memory.readState(bot.id);
-      if (state.lastSleepDate === todayLocalDate) continue;
-
-      const report = await this.runBotMemorySleep(bot.id, { force: false });
-      if (report.mode !== "skipped") {
-        return report;
-      }
-    }
-    return null;
+  listBotHandoffs(...args: Parameters<MemoryHandoffCoordinator["listBotHandoffs"]>) {
+    return this.memoryHandoffCoordinator.listBotHandoffs(...args);
   }
-
-  // ── Session Handoff, Context Reset & Compaction (HUB-12) ──────────────────
-
-  listBotHandoffs(
-    botId: string,
-    limit = 20,
-  ): { botId: string; pendingHandoffId?: string; handoffs: BotHandoffSummary[] } {
-    this.requireBotForMemory(botId);
-    return this.handoffs.listHandoffs(botId, limit);
+  getBotHandoff(...args: Parameters<MemoryHandoffCoordinator["getBotHandoff"]>) {
+    return this.memoryHandoffCoordinator.getBotHandoff(...args);
   }
-
-  getBotHandoff(botId: string, handoffId: string): BotHandoffRecord {
-    this.requireBotForMemory(botId);
-    const rec = this.handoffs.getHandoff(botId, handoffId);
-    if (!rec) {
-      throw AppError.notFound("HANDOFF_NOT_FOUND", `交接文档不存在: ${handoffId}`);
-    }
-    return rec;
+  resetBotContext(...args: Parameters<MemoryHandoffCoordinator["resetBotContext"]>) {
+    return this.memoryHandoffCoordinator.resetBotContext(...args);
   }
-
-  async resetBotContext(
-    botId: string,
-    opts?: { mode?: BotHandoffMode; note?: string; fromSlashCommand?: boolean },
-  ): Promise<{ handoff?: BotHandoffRecord; message: BotMessageRecord; bot: BotRuntimeView }> {
-    const bot = this.requireBotForMemory(botId);
-    if (this.isHubLockedFn()) {
-      throw AppError.locked("Hub 当前处于紧急锁定状态，禁止重置会话上下文");
-    }
-
-    const slot = this.getOrCreateSlot(botId);
-    if (slot.contextOpInFlight) {
-      throw AppError.conflict("CONFLICT", "当前 Bot 正在执行上下文重置或压缩，请等待完成后重试");
-    }
-    if (!opts?.fromSlashCommand && (slot.activeTurns > 0 || slot.drainingQueue)) {
-      throw AppError.conflict("CONFLICT", "当前 Bot 正在执行回合，请先等待当前回合完成或停止后再新开上下文");
-    }
-
-    slot.contextOpInFlight = true;
-    const executeReset = async (): Promise<{
-      handoff?: BotHandoffRecord;
-      message: BotMessageRecord;
-      bot: BotRuntimeView;
-    }> => {
-      try {
-        const mode: BotHandoffMode = opts?.mode === "clean" ? "clean" : "handoff";
-        const allMessages = this.store.listMessages(botId, 1000);
-        const openTasks = this.store
-          .listSwarmTasks({ workspaceId: bot.workspaceId })
-          .filter((t) => t.status !== "completed" && (t.assigneeBotId === botId || t.creatorBotId === botId));
-        const focusedDirs = this.store.getSelectedDirs(botId);
-
-        const handoff = await this.handoffs.createHandoff({
-          botId,
-          workspaceId: bot.workspaceId,
-          mode,
-          note: opts?.note,
-          focusedDirs,
-          allMessages,
-          openTasks,
-          scout: this.scout,
-        });
-
-        // Link with HUB-11 bionic memory journal (never block reset on journal error)
-        if (mode === "handoff") {
-          try {
-            this.memory.appendJournal(botId, `[会话交接 ${handoff.id}] ${handoff.summary}`, "bot");
-          } catch (err) {
-            this.logInfo(`会话交接联动写入记忆日记失败（已忽略）: ${String(err)}`, {
-              module: "bot-handoff",
-              botId,
-            });
-          }
-        }
-
-        // Clear persisted session handle & reset active adapter session
-        this.store.clearSessionId(botId);
-        if (slot.parkedMeta) {
-          slot.parkedMeta = { ...slot.parkedMeta, sessionId: undefined };
-        }
-        if (slot.adapter?.resetSession) {
-          try {
-            await slot.adapter.resetSession();
-            const freshSid = slot.adapter.health().sessionId;
-            if (freshSid) {
-              const baseCwd =
-                focusedDirs[0] ||
-                bot.frameworkConfig.workingDir ||
-                this.store.getActiveProject(bot.id).workingDir ||
-                "";
-              this.store.saveSessionId(bot.id, freshSid, baseCwd);
-            }
-          } catch (err) {
-            this.logErr(`重置 Bot ${botId} 底层会话失败: ${String(err)}`, { botId });
-          }
-        }
-
-        // Always wipe memory fingerprint & context usage so next turn re-injects full <bot_memory>
-        slot.lastMemoryFingerprint = undefined;
-        slot.lastMemorySessionId = undefined;
-        slot.contextUsage = undefined;
-
-        const { markdown: _md, ...handoffSummary } = handoff;
-        const message = this.store.appendMessage(botId, {
-          role: "bot",
-          channel: "dashboard",
-          sender: bot.name,
-          text: handoff.markdown,
-          eventKind: "notice",
-          wakeSource: "handoff",
-          meta: mode === "clean" ? "handoff:clean" : "handoff",
-          sourceMeta: {
-            subject: handoff.summary,
-            handoffId: handoff.id,
-            handoffMode: handoff.mode,
-            generatorMode: handoff.generatorMode,
-          },
-        });
-
-        this.emitBotEvent(botId, { type: "context_usage", botId, usage: null });
-        this.emitBotEvent(botId, {
-          type: "context_reset",
-          botId,
-          message,
-          ...(mode === "handoff" ? { handoff: handoffSummary } : {}),
-        });
-
-        return {
-          ...(mode === "handoff" ? { handoff } : {}),
-          message,
-          bot: this.getBotView(botId)!,
-        };
-      } finally {
-        slot.lastActivityAt = this.nowFn().getTime();
-        slot.contextOpInFlight = false;
-        if (
-          slot.activeTurns === 0 &&
-          !slot.drainingQueue &&
-          slot.queuedMessages.length > 0 &&
-          !slot.queuePausedReason &&
-          !this.shuttingDown
-        ) {
-          this.scheduleQueueDrain(botId);
-        }
-      }
-    };
-
-    if (opts?.fromSlashCommand) {
-      return await executeReset();
-    }
-
-    const next = slot.queue.then(executeReset, executeReset);
-    slot.queue = next.then(
-      () => undefined,
-      () => undefined,
-    );
-    return await next;
-  }
-
-  async compactBotContext(
-    botId: string,
-    opts?: { instructions?: string; fromSlashCommand?: boolean },
-  ): Promise<{ compacted: boolean; reply: string; unsupportedReason?: string; bot: BotRuntimeView }> {
-    const bot = this.requireBotForMemory(botId);
-    if (this.isHubLockedFn()) {
-      throw AppError.locked("Hub 当前处于紧急锁定状态，禁止执行上下文压缩");
-    }
-    if (!bot.enabled) {
-      throw AppError.conflict("BOT_PAUSED", `Bot「${bot.name}」当前已暂停，请先启动`);
-    }
-
-    const slot = this.getOrCreateSlot(botId);
-    if (slot.contextOpInFlight) {
-      throw AppError.conflict("CONFLICT", "当前 Bot 正在执行上下文重置或压缩，请等待完成后重试");
-    }
-    if (!opts?.fromSlashCommand && (slot.activeTurns > 0 || slot.drainingQueue)) {
-      throw AppError.conflict("CONFLICT", "当前 Bot 正在执行回合，请等待完成后再执行上下文压缩");
-    }
-
-    slot.contextOpInFlight = true;
-    const executeCompact = async (): Promise<{
-      compacted: boolean;
-      reply: string;
-      unsupportedReason?: string;
-      bot: BotRuntimeView;
-    }> => {
-      try {
-        if (!slot.adapter) {
-          slot.adapter = this.createAdapter(bot);
-        }
-        if (!slot.adapter || !slot.adapter.compactSession) {
-          return {
-            compacted: false,
-            reply: "当前底层框架暂不支持原地 /compact，请直接使用 /new 生成规范交接文档并新开上下文。",
-            unsupportedReason: "unsupported_framework",
-            bot: this.getBotView(botId)!,
-          };
-        }
-
-        if (!slot.adapter.health().ok) {
-          await this.startBot(botId);
-        }
-        if (!slot.adapter.health().ok) {
-          throw new AppError(502, "ADAPTER_ERROR", `Bot「${bot.name}」底层适配器未就绪，无法执行压缩`);
-        }
-
-        const res = await slot.adapter.compactSession(opts?.instructions, (ev) => {
-          if (ev.type === "context_compacted") {
-            slot.lastMemoryFingerprint = undefined;
-            slot.lastMemorySessionId = undefined;
-            slot.contextUsage = undefined;
-            this.emitBotEvent(botId, { type: "context_usage", botId, usage: null });
-          }
-        });
-
-        if (!res.ok) {
-          return {
-            compacted: false,
-            reply:
-              res.unsupportedReason ||
-              res.reply ||
-              "当前底层框架未暴露 /compact 能力，请使用 /new 生成规范交接文档并新开上下文。",
-            unsupportedReason: res.unsupportedReason || "unsupported_command",
-            bot: this.getBotView(botId)!,
-          };
-        }
-
-        slot.lastMemoryFingerprint = undefined;
-        slot.lastMemorySessionId = undefined;
-        slot.contextUsage = undefined;
-        this.emitBotEvent(botId, { type: "context_usage", botId, usage: null });
-
-        const reply = res.reply || "底层会话已完成上下文压缩，下一轮将自动重新注入长期记忆。";
-        const compactNotice = this.store.appendMessage(botId, {
-          role: "bot",
-          channel: "dashboard",
-          sender: bot.name,
-          text: reply,
-          eventKind: "notice",
-          meta: "compact",
-          sourceMeta: { subject: "底层会话上下文已压缩" },
-        });
-        this.emitBotEvent(botId, { type: "turn_end", botId, botMessage: compactNotice });
-
-        return {
-          compacted: true,
-          reply,
-          bot: this.getBotView(botId)!,
-        };
-      } finally {
-        slot.lastActivityAt = this.nowFn().getTime();
-        slot.contextOpInFlight = false;
-        if (
-          slot.activeTurns === 0 &&
-          !slot.drainingQueue &&
-          slot.queuedMessages.length > 0 &&
-          !slot.queuePausedReason &&
-          !this.shuttingDown
-        ) {
-          this.scheduleQueueDrain(botId);
-        }
-      }
-    };
-
-    if (opts?.fromSlashCommand) {
-      return await executeCompact();
-    }
-
-    const next = slot.queue.then(executeCompact, executeCompact);
-    slot.queue = next.then(
-      () => undefined,
-      () => undefined,
-    );
-    return await next;
+  compactBotContext(...args: Parameters<MemoryHandoffCoordinator["compactBotContext"]>) {
+    return this.memoryHandoffCoordinator.compactBotContext(...args);
   }
 
   // ── Per-Bot Chat Image Media (Save / Resolve / Cross-Bot Isolation) ──────
@@ -5641,1473 +5251,61 @@ export class BotRuntimeManager {
     return out;
   }
 
-  // ── Workspace Built-In AI-Definable Multi-Dimensional Tables ─────────────
+  // ── Workspace Tables, Global Announcements & Project Sync Group (delegated) ─
 
-  enrichTableRow(
-    workspaceId: string,
-    table: ProjectTableSchema,
-    row: ProjectTableRow,
-    preloadedTasks?: SwarmTaskRecord[],
-  ): ProjectTableRowView {
-    const statusOpt = table.statusOptions.find((o) => o.id === row.statusId);
-    const tasks = preloadedTasks ?? this.store.listSwarmTasks({ workspaceId });
-    const summary: LinkedTasksRollup = {
-      total: 0,
-      pending: 0,
-      inProgress: 0,
-      review: 0,
-      completed: 0,
-      blocked: 0,
-    };
-    for (const t of tasks) {
-      if (t.tableRef?.tableId !== table.id || t.tableRef?.rowId !== row.id) continue;
-      summary.total++;
-      if (t.status === "pending") summary.pending++;
-      else if (t.status === "in_progress") summary.inProgress++;
-      else if (t.status === "review") summary.review++;
-      else if (t.status === "completed") summary.completed++;
-      else if (t.status === "blocked") summary.blocked++;
-    }
-    return {
-      ...row,
-      statusSemantic: statusOpt?.semantic ?? "todo",
-      statusLabel: statusOpt?.label ?? row.statusId,
-      linkedTasksSummary: summary,
-    };
+  listProjectTables(...args: Parameters<WorkspaceOpsCoordinator["listProjectTables"]>) {
+    return this.workspaceOpsCoordinator.listProjectTables(...args);
   }
-
-  queryProjectTableRows(
-    workspaceId: string,
-    tableId: string,
-    opts?: QueryTableRowsOptions,
-  ): {
-    table: ProjectTableSchema;
-    rows: ProjectTableRowView[];
-    groups?: ProjectTableGroup<ProjectTableRowView>[];
-  } {
-    const raw = this.tables.queryRows(workspaceId, tableId, opts);
-    const tasks = this.store.listSwarmTasks({ workspaceId });
-    const enrichedById = new Map<string, ProjectTableRowView>();
-    const rows = raw.rows.map((r) => {
-      const view = this.enrichTableRow(workspaceId, raw.table, r, tasks);
-      enrichedById.set(r.id, view);
-      return view;
-    });
-    const groups = raw.groups?.map((g) => ({
-      ...g,
-      rows: g.rows.map((r) => enrichedById.get(r.id) ?? this.enrichTableRow(workspaceId, raw.table, r, tasks)),
-    }));
-    return {
-      table: raw.table,
-      rows,
-      ...(groups ? { groups } : {}),
-    };
+  getProjectTableSchema(...args: Parameters<WorkspaceOpsCoordinator["getProjectTableSchema"]>) {
+    return this.workspaceOpsCoordinator.getProjectTableSchema(...args);
   }
-
-  getProjectTableRowDetail(
-    workspaceId: string,
-    tableId: string,
-    rowId: string,
-  ): {
-    table: ProjectTableSchema;
-    row: ProjectTableRowView;
-    linkedTasks: Array<{
-      id: string;
-      title: string;
-      status: SwarmTaskStatus;
-      assigneeBotId: string;
-      assigneeBotName: string;
-      updatedAt: string;
-    }>;
-  } {
-    const { table, row } = this.tables.getRow(workspaceId, tableId, rowId);
-    const allTasks = this.store.listSwarmTasks({ workspaceId });
-    const matchedTasks = allTasks.filter(
-      (t) => t.tableRef?.tableId === table.id && t.tableRef?.rowId === row.id,
-    );
-    return {
-      table,
-      row: this.enrichTableRow(workspaceId, table, row, matchedTasks),
-      linkedTasks: matchedTasks.map((t) => ({
-        id: t.id,
-        title: t.title,
-        status: t.status,
-        assigneeBotId: t.assigneeBotId,
-        assigneeBotName: t.assigneeBotName,
-        updatedAt: t.updatedAt,
-      })),
-    };
+  enrichTableRow(...args: Parameters<WorkspaceOpsCoordinator["enrichTableRow"]>) {
+    return this.workspaceOpsCoordinator.enrichTableRow(...args);
   }
-
-  private assertTableWriteAccess(
-    workspaceId: string,
-    callerBotId = "human",
-    allowLeaderBot = true,
-  ): { botId: string; name: string } {
-    if (this.isHubLockedFn()) {
-      throw AppError.locked("Hub 当前处于紧急锁定状态，禁止修改项目多维表格");
-    }
-    const cleanCaller = callerBotId?.trim() || "human";
-    if (cleanCaller === "human" || cleanCaller === "system") {
-      return { botId: cleanCaller, name: cleanCaller === "human" ? "Human" : "System" };
-    }
-    const caller = this.store.getBot(cleanCaller);
-    if (!caller) {
-      throw AppError.notFound("BOT_NOT_FOUND", `发起方 Bot 不存在: ${cleanCaller}`);
-    }
-    if (!allowLeaderBot) {
-      throw AppError.forbidden("物理删除表格或行仅限 L0 人类管理员通过控制台操作，Bot 不可物理删除");
-    }
-    if (caller.tier !== "leader") {
-      throw AppError.forbidden("仅 L1 领导人（leader）可修改项目多维表格结构、行数据或发表评论");
-    }
-    if (caller.workspaceId !== workspaceId) {
-      throw AppError.forbidden("禁止跨项目操作其他隔离项目的多维表格");
-    }
-    return { botId: caller.id, name: caller.name };
+  queryProjectTableRows(...args: Parameters<WorkspaceOpsCoordinator["queryProjectTableRows"]>) {
+    return this.workspaceOpsCoordinator.queryProjectTableRows(...args);
   }
-
-  defineProjectTableSchema(
-    workspaceId: string,
-    input: DefineTableSchemaInput,
-    callerBotId = "human",
-  ): ProjectTableSchema {
-    const caller = this.assertTableWriteAccess(workspaceId, callerBotId, true);
-    return this.tables.defineTableSchema(workspaceId, input, caller);
+  getProjectTableRowDetail(...args: Parameters<WorkspaceOpsCoordinator["getProjectTableRowDetail"]>) {
+    return this.workspaceOpsCoordinator.getProjectTableRowDetail(...args);
   }
-
-  deleteProjectTable(
-    workspaceId: string,
-    tableId: string,
-    callerBotId = "human",
-  ): { deleted: true; workspaceId: string; tableId: string } {
-    this.assertTableWriteAccess(workspaceId, callerBotId, false);
-    this.tables.deleteTable(workspaceId, tableId);
-    return { deleted: true, workspaceId, tableId };
+  defineProjectTableSchema(...args: Parameters<WorkspaceOpsCoordinator["defineProjectTableSchema"]>) {
+    return this.workspaceOpsCoordinator.defineProjectTableSchema(...args);
   }
-
-  upsertProjectTableRow(
-    workspaceId: string,
-    tableId: string,
-    input: UpsertTableRowInput & { notifyReview?: boolean; reviewComment?: string },
-    callerBotId = "human",
-  ): {
-    table: ProjectTableSchema;
-    row: ProjectTableRowView;
-    created: boolean;
-    actionItem?: ActionItemRecord;
-    comment?: ProjectRowComment;
-    archivedActionIds?: string[];
-    reviewWake?: {
-      dispatched: boolean;
-      targetBotId?: string;
-      targetBotName?: string;
-      skippedReason?: string;
-    };
-  } {
-    const caller = this.assertTableWriteAccess(workspaceId, callerBotId, true);
-
-    let prevSemantic: ProjectStatusSemantic | undefined;
-    if (input.rowId?.trim()) {
-      try {
-        const existing = this.tables.getRow(workspaceId, tableId, input.rowId.trim());
-        prevSemantic = existing.table.statusOptions.find((o) => o.id === existing.row.statusId)?.semantic;
-      } catch {
-        // let tables.upsertRow report TABLE_NOT_FOUND / TABLE_ROW_NOT_FOUND cleanly
-      }
-    }
-
-    let ownerName = input.ownerName;
-    if (input.ownerBotId && input.ownerName === undefined) {
-      const ownerBot = this.store.getBot(input.ownerBotId.trim());
-      if (ownerBot && ownerBot.workspaceId === workspaceId) {
-        ownerName = ownerBot.name;
-      }
-    }
-
-    const res = this.tables.upsertRow(
-      workspaceId,
-      tableId,
-      {
-        ...input,
-        ...(ownerName !== undefined ? { ownerName } : {}),
-      },
-      caller,
-    );
-
-    const trimmedReviewComment = input.reviewComment?.trim();
-    let commentRecord: ProjectRowComment | undefined;
-    let finalTable = res.table;
-    let finalRow = res.row;
-    if (trimmedReviewComment) {
-      const commentRes = this.tables.addComment(
-        workspaceId,
-        res.table.id,
-        res.row.id,
-        trimmedReviewComment,
-        caller,
-      );
-      finalTable = commentRes.table;
-      finalRow = commentRes.row;
-      commentRecord = commentRes.comment;
-    }
-
-    const rowView = this.enrichTableRow(workspaceId, finalTable, finalRow);
-
-    let actionItem: ActionItemRecord | undefined;
-    if (input.notifyReview === true && rowView.statusSemantic === "review") {
-      const callerBot =
-        caller.botId !== "human" && caller.botId !== "system"
-          ? this.store.getBot(caller.botId)
-          : null;
-      actionItem = this.actions.pushAction({
-        workspaceId,
-        category: "review",
-        fromBotId: caller.botId,
-        fromBotName: caller.name,
-        fromTier: callerBot ? callerBot.tier : "human",
-        subject: `[待验收 ${finalRow.code}] ${finalRow.title}`,
-        body:
-          finalRow.description?.trim() ||
-          `项目多维表格「${finalTable.name}」行 ${finalRow.code}（${finalRow.title}）已进入「${rowView.statusLabel}」，请审阅验收。`,
-        tableRef: {
-          tableId: finalTable.id,
-          rowId: finalRow.id,
-          code: finalRow.code,
-        },
-        quickReplies: ["通过验收", "退回修改"],
-      });
-    }
-
-    // Closed-loop review transitions initiated by L0 human (never triggered on Bot MCP calls to prevent echo loops)
-    let archivedActionIds: string[] | undefined;
-    let reviewWake:
-      | {
-          dispatched: boolean;
-          targetBotId?: string;
-          targetBotName?: string;
-          skippedReason?: string;
-        }
-      | undefined;
-
-    if (!res.created && callerBotId === "human" && prevSemantic && prevSemantic !== rowView.statusSemantic) {
-      const isHumanAccept = prevSemantic === "review" && rowView.statusSemantic === "done";
-      const isHumanReject =
-        (prevSemantic === "review" && rowView.statusSemantic === "active") ||
-        (prevSemantic === "done" && rowView.statusSemantic === "active" && Boolean(trimmedReviewComment));
-
-      if (isHumanAccept) {
-        const archived = this.actions.archiveActionsByTableRef(
-          workspaceId,
-          finalTable.id,
-          finalRow.id,
-          {
-            categories: ["review"],
-            note: trimmedReviewComment
-              ? `已在项目规划表通过验收（${finalRow.code}）：${trimmedReviewComment}`
-              : `已在项目规划表通过验收（${finalRow.code}）`,
-          },
-        );
-        if (archived.length > 0) archivedActionIds = archived;
-      } else if (isHumanReject) {
-        const archived = this.actions.archiveActionsByTableRef(
-          workspaceId,
-          finalTable.id,
-          finalRow.id,
-          {
-            categories: ["review"],
-            note: trimmedReviewComment
-              ? `已在项目规划表退回修改（${finalRow.code}）：${trimmedReviewComment}`
-              : `已在项目规划表退回修改（${finalRow.code}）`,
-          },
-        );
-        if (archived.length > 0) archivedActionIds = archived;
-
-        reviewWake = this.wakeBotForTableRowRejection(
-          workspaceId,
-          finalTable,
-          rowView,
-          trimmedReviewComment,
-        );
-      }
-    }
-
-    return {
-      table: finalTable,
-      row: rowView,
-      created: res.created,
-      ...(actionItem ? { actionItem } : {}),
-      ...(commentRecord ? { comment: commentRecord } : {}),
-      ...(archivedActionIds ? { archivedActionIds } : {}),
-      ...(reviewWake ? { reviewWake } : {}),
-    };
+  deleteProjectTable(...args: Parameters<WorkspaceOpsCoordinator["deleteProjectTable"]>) {
+    return this.workspaceOpsCoordinator.deleteProjectTable(...args);
   }
-
-  private wakeBotForTableRowRejection(
-    workspaceId: string,
-    table: ProjectTableSchema,
-    row: ProjectTableRowView,
-    reviewComment?: string,
-  ): {
-    dispatched: boolean;
-    targetBotId?: string;
-    targetBotName?: string;
-    skippedReason?: string;
-  } {
-    if (this.shuttingDown || this.isHubLockedFn()) {
-      return { dispatched: false, skippedReason: "hub_shutting_down_or_locked" };
-    }
-
-    let targetBot: BotRecord | null = null;
-    if (row.ownerBotId?.trim()) {
-      const candidate = this.store.getBot(row.ownerBotId.trim());
-      if (candidate && candidate.workspaceId === workspaceId && candidate.enabled) {
-        targetBot = candidate;
-      }
-    }
-    if (!targetBot) {
-      targetBot =
-        this.store
-          .listBots(workspaceId)
-          .find((b) => b.enabled && b.tier === "leader") ?? null;
-    }
-    if (!targetBot) {
-      return { dispatched: false, skippedReason: "no_active_owner_or_leader" };
-    }
-
-    const bodyLines = [
-      `老板已在项目多维表格「${table.name}」（tableId=${table.id}）将 **${row.code} · ${row.title}** 退回修改（当前状态：${row.statusLabel}）。`,
-      ...(reviewComment ? [`**退回意见**：\n${reviewComment}`] : []),
-      ...(row.linkedTasksSummary.total > 0
-        ? [
-            `当前关联子单汇总：${row.linkedTasksSummary.completed}/${row.linkedTasksSummary.total} 已完成` +
-              (row.linkedTasksSummary.inProgress > 0 ? `，${row.linkedTasksSummary.inProgress} 进行中` : "") +
-              (row.linkedTasksSummary.blocked > 0 ? `，${row.linkedTasksSummary.blocked} 阻塞` : ""),
-          ]
-        : []),
-      `请调用 get_row(tableId="${table.id}", rowId="${row.id}") 查看完整详情与评论，统筹修订并重新提审。`,
-    ];
-
-    try {
-      const mailRes = this.sendMailboxMessage({
-        fromBotId: "human",
-        to: targetBot.id,
-        kind: "assign",
-        subject: `[退回修改 ${row.code}] ${row.title}`,
-        body: bodyLines.join("\n\n"),
-      });
-      return {
-        dispatched: mailRes.autoWakeScheduled,
-        targetBotId: targetBot.id,
-        targetBotName: targetBot.name,
-        ...(mailRes.autoWakeScheduled ? {} : { skippedReason: "mailbox_wake_not_scheduled" }),
-      };
-    } catch (err) {
-      this.logErr(`退回修改唤醒 Bot ${targetBot.id} 失败: ${String(err)}`, {
-        module: "tables",
-        workspaceId,
-        tableId: table.id,
-        rowId: row.id,
-      });
-      return {
-        dispatched: false,
-        targetBotId: targetBot.id,
-        targetBotName: targetBot.name,
-        skippedReason: err instanceof Error ? err.message : "mailbox_send_failed",
-      };
-    }
+  upsertProjectTableRow(...args: Parameters<WorkspaceOpsCoordinator["upsertProjectTableRow"]>) {
+    return this.workspaceOpsCoordinator.upsertProjectTableRow(...args);
   }
-
-  commentProjectTableRow(
-    workspaceId: string,
-    tableId: string,
-    rowId: string,
-    text: string,
-    callerBotId = "human",
-  ): { table: ProjectTableSchema; row: ProjectTableRowView; comment: ProjectRowComment } {
-    const caller = this.assertTableWriteAccess(workspaceId, callerBotId, true);
-    const res = this.tables.addComment(workspaceId, tableId, rowId, text, caller);
-    return {
-      table: res.table,
-      row: this.enrichTableRow(workspaceId, res.table, res.row),
-      comment: res.comment,
-    };
+  commentProjectTableRow(...args: Parameters<WorkspaceOpsCoordinator["commentProjectTableRow"]>) {
+    return this.workspaceOpsCoordinator.commentProjectTableRow(...args);
   }
-
-  deleteProjectTableRow(
-    workspaceId: string,
-    tableId: string,
-    rowId: string,
-    callerBotId = "human",
-  ): { deleted: true; workspaceId: string; tableId: string; rowId: string } {
-    this.assertTableWriteAccess(workspaceId, callerBotId, false);
-    this.tables.deleteRow(workspaceId, tableId, rowId);
-    return { deleted: true, workspaceId, tableId, rowId };
+  deleteProjectTableRow(...args: Parameters<WorkspaceOpsCoordinator["deleteProjectTableRow"]>) {
+    return this.workspaceOpsCoordinator.deleteProjectTableRow(...args);
   }
-
-  // ── Workspace Global Announcements & Urgent Broadcast Wakeup ─────────────
-
-  publishWorkspaceAnnouncement(
-    input: PublishWorkspaceAnnouncementInput,
-  ): PublishWorkspaceAnnouncementResult {
-    if (this.isHubLockedFn()) {
-      throw AppError.locked("Hub 当前处于紧急锁定状态，禁止发布项目全局公告");
-    }
-
-    const callerBotId = input.callerBotId?.trim() || "human";
-    let callerName = input.callerName?.trim() || "Human";
-    if (callerBotId !== "human" && callerBotId !== "system") {
-      const caller = this.store.getBot(callerBotId);
-      if (!caller) {
-        throw AppError.notFound("BOT_NOT_FOUND", `发起方 Bot 不存在: ${callerBotId}`);
-      }
-      if (caller.tier !== "leader") {
-        throw AppError.forbidden("仅 L1 领导人（leader）可发布或更新项目全局公告");
-      }
-      if (caller.workspaceId !== input.workspaceId) {
-        throw AppError.forbidden("禁止跨项目发布全局公告");
-      }
-      callerName = caller.name;
-    }
-
-    const announcement = this.announcements.upsertAnnouncement(
-      input.workspaceId,
-      {
-        key: input.key,
-        title: input.title,
-        body: input.body,
-        pinnedForNewBots: input.pinnedForNewBots,
-        blackboardRefs: input.blackboardRefs,
-        expiresAt: input.expiresAt,
-      },
-      { botId: callerBotId, name: callerName },
-    );
-
-    let wakeScheduledCount = 0;
-    if (input.autoWake === true && !this.shuttingDown) {
-      const targets = this.store
-        .listBots(announcement.workspaceId)
-        .filter((b) => b.enabled && b.id !== callerBotId);
-      for (const target of targets) {
-        this.scheduleAnnouncementWakeup(announcement.workspaceId, target.id, announcement.title);
-        wakeScheduledCount++;
-      }
-    }
-
-    return { announcement, wakeScheduledCount };
+  publishWorkspaceAnnouncement(...args: Parameters<WorkspaceOpsCoordinator["publishWorkspaceAnnouncement"]>) {
+    return this.workspaceOpsCoordinator.publishWorkspaceAnnouncement(...args);
   }
-
-  deleteWorkspaceAnnouncement(input: {
-    workspaceId: string;
-    key: string;
-    callerBotId?: string;
-  }): { deleted: true; workspaceId: string; key: string } {
-    if (this.isHubLockedFn()) {
-      throw AppError.locked("Hub 当前处于紧急锁定状态，禁止下架项目全局公告");
-    }
-
-    const callerBotId = input.callerBotId?.trim() || "human";
-    if (callerBotId !== "human" && callerBotId !== "system") {
-      const caller = this.store.getBot(callerBotId);
-      if (!caller) {
-        throw AppError.notFound("BOT_NOT_FOUND", `发起方 Bot 不存在: ${callerBotId}`);
-      }
-      if (caller.tier !== "leader") {
-        throw AppError.forbidden("仅 L1 领导人（leader）可下架项目全局公告");
-      }
-      if (caller.workspaceId !== input.workspaceId) {
-        throw AppError.forbidden("禁止跨项目下架全局公告");
-      }
-    }
-
-    this.announcements.deleteAnnouncement(input.workspaceId, input.key);
-    return { deleted: true, workspaceId: input.workspaceId, key: input.key };
+  deleteWorkspaceAnnouncement(...args: Parameters<WorkspaceOpsCoordinator["deleteWorkspaceAnnouncement"]>) {
+    return this.workspaceOpsCoordinator.deleteWorkspaceAnnouncement(...args);
   }
-
-  // ── HUB-18 & HUB-20 Workspace Project Sync Group (Speaker/Listener, @All & Roundtable) ─
-
-  private async withWorkspaceGroupWakeSlot<T>(
-    workspaceId: string,
-    fn: () => Promise<T>,
-  ): Promise<T | undefined> {
-    let gate = this.groupWakeGates.get(workspaceId);
-    if (!gate) {
-      gate = { active: 0, waiters: [] };
-      this.groupWakeGates.set(workspaceId, gate);
-    }
-
-    while (gate.active >= this.maxConcurrentGroupWakes && !this.shuttingDown) {
-      await new Promise<void>((resolve) => {
-        gate!.waiters.push(resolve);
-      });
-    }
-
-    if (this.shuttingDown) {
-      return undefined;
-    }
-
-    gate.active += 1;
-    try {
-      return await fn();
-    } finally {
-      gate.active = Math.max(0, gate.active - 1);
-      const next = gate.waiters.shift();
-      if (next) {
-        next();
-      } else if (gate.active === 0 && gate.waiters.length === 0) {
-        this.groupWakeGates.delete(workspaceId);
-      }
-    }
+  restoreOpenDiscussionTimers() {
+    return this.groupChatCoordinator.restoreOpenDiscussionTimers();
   }
-
-  private releaseAllGroupWakeWaiters(): void {
-    for (const gate of this.groupWakeGates.values()) {
-      const waiters = gate.waiters.splice(0, gate.waiters.length);
-      for (const resolve of waiters) {
-        resolve();
-      }
-    }
-    this.groupWakeGates.clear();
+  listWorkspaceGroupMessages(...args: Parameters<GroupChatCoordinator["listWorkspaceGroupMessages"]>) {
+    return this.groupChatCoordinator.listWorkspaceGroupMessages(...args);
   }
-
-  private clearDiscussionTimer(topicId: string): void {
-    const entry = this.discussionTimers.get(topicId);
-    if (!entry) return;
-    clearTimeout(entry.timer);
-    this.discussionTimers.delete(topicId);
+  readBotGroupMessages(...args: Parameters<GroupChatCoordinator["readBotGroupMessages"]>) {
+    return this.groupChatCoordinator.readBotGroupMessages(...args);
   }
-
-  private clearDiscussionTimersForWorkspace(workspaceId: string): void {
-    const cleanWsId = workspaceId.trim();
-    for (const [topicId, entry] of [...this.discussionTimers.entries()]) {
-      if (entry.workspaceId === cleanWsId) {
-        clearTimeout(entry.timer);
-        this.discussionTimers.delete(topicId);
-      }
-    }
+  summarizeWorkspaceGroupTopic(...args: Parameters<GroupChatCoordinator["summarizeWorkspaceGroupTopic"]>) {
+    return this.groupChatCoordinator.summarizeWorkspaceGroupTopic(...args);
   }
-
-  private clearAllDiscussionTimers(): void {
-    for (const entry of this.discussionTimers.values()) {
-      clearTimeout(entry.timer);
-    }
-    this.discussionTimers.clear();
+  closeWorkspaceGroupTopic(...args: Parameters<GroupChatCoordinator["closeWorkspaceGroupTopic"]>) {
+    return this.groupChatCoordinator.closeWorkspaceGroupTopic(...args);
   }
-
-  private emitGroupTopicUpdated(topic: GroupDiscussionTopic): void {
-    this.emitGlobalEvent({
-      type: "group_topic_updated",
-      ts: this.nowFn().toISOString(),
-      workspaceId: topic.workspaceId,
-      topicId: topic.id,
-      status: topic.status,
-      round: topic.round,
-    });
-  }
-
-  private findWorkspaceModerator(workspaceId: string): BotRecord | null {
-    const bots = this.store.listBots(workspaceId);
-    return bots.find((b) => b.tier === "leader" && b.enabled) ?? null;
-  }
-
-  restoreOpenDiscussionTimers(): { restored: number; expiredTriggered: number } {
-    if (this.shuttingDown || this.isHubLockedFn()) {
-      return { restored: 0, expiredTriggered: 0 };
-    }
-    const nowMs = this.nowFn().getTime();
-    let restored = 0;
-    let expiredTriggered = 0;
-
-    for (const ws of this.store.listWorkspaces()) {
-      const topics = this.groupChat.listActiveAndRecentTopics(ws.id, 0);
-      for (const topic of topics) {
-        if (topic.status !== "open") continue;
-        const deadlineMs = Date.parse(topic.deadlineAt);
-        if (Number.isFinite(deadlineMs) && deadlineMs > nowMs) {
-          this.scheduleDiscussionDeadlineTimer(ws.id, topic);
-          restored++;
-        } else {
-          this.clearDiscussionTimer(topic.id);
-          const timer = setTimeout(() => {
-            this.discussionTimers.delete(topic.id);
-            this.handleDiscussionDeadlineTimeout(ws.id, topic.id);
-          }, 200);
-          if (typeof timer.unref === "function") {
-            timer.unref();
-          }
-          this.discussionTimers.set(topic.id, { workspaceId: ws.id, timer });
-          expiredTriggered++;
-        }
-      }
-    }
-
-    if (restored > 0 || expiredTriggered > 0) {
-      this.logInfo("已恢复重启前未闭环圆桌讨论定时器", {
-        module: "group-chat",
-        restored,
-        expiredTriggered,
-      });
-    }
-    return { restored, expiredTriggered };
-  }
-
-  private scheduleDiscussionDeadlineTimer(workspaceId: string, topic: GroupDiscussionTopic): void {
-    this.clearDiscussionTimer(topic.id);
-    if (this.shuttingDown || topic.status !== "open") return;
-
-    const deadlineMs = Date.parse(topic.deadlineAt);
-    const delayMs = Number.isFinite(deadlineMs)
-      ? Math.max(10, deadlineMs - this.nowFn().getTime())
-      : this.discussionGraceTimeoutMs;
-
-    const timer = setTimeout(() => {
-      this.discussionTimers.delete(topic.id);
-      this.handleDiscussionDeadlineTimeout(workspaceId, topic.id);
-    }, delayMs);
-    if (typeof timer.unref === "function") {
-      timer.unref();
-    }
-    this.discussionTimers.set(topic.id, { workspaceId, timer });
-  }
-
-  private handleDiscussionDeadlineTimeout(workspaceId: string, topicId: string): void {
-    if (this.shuttingDown || this.isHubLockedFn()) return;
-
-    const existing = this.groupChat.getTopic(workspaceId, topicId);
-    if (!existing || existing.status !== "open") return;
-
-    const moderator =
-      (existing.moderatorBotId ? this.store.getBot(existing.moderatorBotId) : null) ??
-      this.findWorkspaceModerator(workspaceId);
-    const activeModerator = moderator && moderator.enabled && moderator.workspaceId === workspaceId ? moderator : null;
-
-    if (!activeModerator) {
-      return;
-    }
-
-    const flipped = this.groupChat.transitionTopicToSummarizing(workspaceId, topicId, {
-      botId: activeModerator.id,
-      botName: activeModerator.name,
-    });
-    if (!flipped || !flipped.transitioned) return;
-
-    this.emitGroupTopicUpdated(flipped.topic);
-    this.scheduleDiscussionSummaryWakeup(workspaceId, flipped.topic, "timeout");
-  }
-
-  listWorkspaceGroupMessages(
-    workspaceId: string,
-    opts?: { sinceSeq?: number; limit?: number },
-  ): {
-    workspaceId: string;
-    latestSeq: number;
-    messages: GroupMessageRecord[];
-    members: GroupBotCursorStatus[];
-    activeTopics: GroupDiscussionTopic[];
-  } {
-    const cleanWsId = workspaceId.trim();
-    if (!this.store.getWorkspace(cleanWsId)) {
-      throw AppError.notFound("WORKSPACE_NOT_FOUND", `顶层项目不存在: ${cleanWsId}`);
-    }
-    const listed = this.groupChat.listMessages(cleanWsId, opts);
-    const members = this.groupChat.listCursorStatuses(cleanWsId, this.store.listBots(cleanWsId));
-    const activeTopics = this.groupChat.listActiveAndRecentTopics(cleanWsId, 5);
-    return {
-      workspaceId: listed.workspaceId,
-      latestSeq: listed.latestSeq,
-      messages: listed.messages,
-      members,
-      activeTopics,
-    };
-  }
-
-  readBotGroupMessages(
-    botId: string,
-    opts?: { sinceSeq?: number; limit?: number; unreadOnly?: boolean },
-  ): {
-    workspaceId: string;
-    latestSeq: number;
-    myLastReadSeq: number;
-    unreadCount: number;
-    messages: GroupMessageRecord[];
-  } {
-    const bot = this.store.getBot(botId);
-    if (!bot) {
-      throw AppError.notFound("BOT_NOT_FOUND", `Bot 不存在: ${botId}`);
-    }
-    const workspaceId = bot.workspaceId;
-    const myLastReadSeq = this.groupChat.getBotCursor(workspaceId, bot.id);
-    const unreadInfo = this.groupChat.peekUnreadForBot(workspaceId, bot.id, {
-      botCreatedAt: bot.createdAt,
-      maxMessages: Math.min(200, Math.max(1, opts?.limit ?? 30)),
-    });
-
-    if (opts?.unreadOnly) {
-      return {
-        workspaceId,
-        latestSeq: unreadInfo.latestSeq,
-        myLastReadSeq,
-        unreadCount: unreadInfo.totalUnread,
-        messages: unreadInfo.messages,
-      };
-    }
-
-    const listed = this.groupChat.listMessages(workspaceId, {
-      sinceSeq: opts?.sinceSeq,
-      limit: Math.min(100, Math.max(1, opts?.limit ?? 30)),
-    });
-    return {
-      workspaceId,
-      latestSeq: listed.latestSeq,
-      myLastReadSeq,
-      unreadCount: unreadInfo.totalUnread,
-      messages: listed.messages,
-    };
-  }
-
-  summarizeWorkspaceGroupTopic(
-    workspaceId: string,
-    topicId: string,
-  ): { topic: GroupDiscussionTopic; triggered: boolean } {
-    if (this.isHubLockedFn()) {
-      throw AppError.locked("Hub 当前处于紧急锁定状态，禁止触发圆桌总结");
-    }
-    const cleanWsId = workspaceId.trim();
-    if (!this.store.getWorkspace(cleanWsId)) {
-      throw AppError.notFound("WORKSPACE_NOT_FOUND", `顶层项目不存在: ${cleanWsId}`);
-    }
-    const cleanTopicId = topicId.trim();
-    const existing = this.groupChat.getTopic(cleanWsId, cleanTopicId);
-    if (!existing) {
-      throw AppError.notFound("TOPIC_NOT_FOUND", `讨论议题不存在: ${cleanTopicId}`);
-    }
-    if (existing.status !== "open") {
-      return { topic: existing, triggered: false };
-    }
-
-    const preferredMod = existing.moderatorBotId ? this.store.getBot(existing.moderatorBotId) : null;
-    const moderator =
-      preferredMod && preferredMod.enabled && preferredMod.workspaceId === cleanWsId
-        ? preferredMod
-        : this.findWorkspaceModerator(cleanWsId);
-    if (!moderator) {
-      throw AppError.badRequest(
-        "当前项目无可用的已启用 L1 主持人，无法触发总结",
-        "NO_MODERATOR_AVAILABLE",
-        { workspaceId: cleanWsId, topicId: cleanTopicId },
-      );
-    }
-
-    const flipped = this.groupChat.transitionTopicToSummarizing(cleanWsId, cleanTopicId, {
-      botId: moderator.id,
-      botName: moderator.name,
-    });
-    if (!flipped || !flipped.transitioned) {
-      return { topic: flipped?.topic ?? existing, triggered: false };
-    }
-
-    this.clearDiscussionTimer(cleanTopicId);
-    this.emitGroupTopicUpdated(flipped.topic);
-    this.scheduleDiscussionSummaryWakeup(cleanWsId, flipped.topic, "manual");
-    return { topic: flipped.topic, triggered: true };
-  }
-
-  closeWorkspaceGroupTopic(
-    workspaceId: string,
-    topicId: string,
-  ): { topic: GroupDiscussionTopic } {
-    if (this.isHubLockedFn()) {
-      throw AppError.locked("Hub 当前处于紧急锁定状态，禁止结束圆桌议题");
-    }
-    const cleanWsId = workspaceId.trim();
-    if (!this.store.getWorkspace(cleanWsId)) {
-      throw AppError.notFound("WORKSPACE_NOT_FOUND", `顶层项目不存在: ${cleanWsId}`);
-    }
-    const cleanTopicId = topicId.trim();
-    const existing = this.groupChat.getTopic(cleanWsId, cleanTopicId);
-    if (!existing) {
-      throw AppError.notFound("TOPIC_NOT_FOUND", `讨论议题不存在: ${cleanTopicId}`);
-    }
-
-    this.clearDiscussionTimer(cleanTopicId);
-    const closed = this.groupChat.closeTopic(cleanWsId, cleanTopicId);
-    if (!closed) {
-      throw AppError.notFound("TOPIC_NOT_FOUND", `讨论议题不存在: ${cleanTopicId}`);
-    }
-    if (closed.changed) {
-      this.emitGroupTopicUpdated(closed.topic);
-    }
-    return { topic: closed.topic };
-  }
-
-  postWorkspaceGroupMessage(input: {
-    workspaceId: string;
-    senderType: "human" | "bot" | "system";
-    senderId: string;
-    senderName?: string;
-    kind?: GroupMessageKind;
-    text: string;
-    mentions?: string[];
-    blackboardRefs?: string[];
-    taskId?: string;
-    topicId?: string;
-    followUp?: boolean;
-    maxRounds?: number;
-  }): {
-    message: GroupMessageRecord;
-    latestSeq: number;
-    wokenBotIds: string[];
-    wakeSkipped: Array<{ botId: string; reason: string }>;
-    topic?: GroupDiscussionTopic;
-    mentionAllIgnored?: boolean;
-  } {
-    if (this.isHubLockedFn()) {
-      throw AppError.locked("Hub 当前处于紧急锁定状态，禁止向项目同步群发言");
-    }
-
-    const cleanWsId = input.workspaceId.trim();
-    if (!this.store.getWorkspace(cleanWsId)) {
-      throw AppError.notFound("WORKSPACE_NOT_FOUND", `顶层项目不存在: ${cleanWsId}`);
-    }
-
-    let senderName = input.senderName?.trim() || "老板";
-    let senderTier: BotRoleTier | "human" = "human";
-    let hopCount = 1;
-    let excludeBotId: string | undefined;
-    let activeTurnTopicId: string | undefined;
-    let activeTurnRound: number | undefined;
-
-    if (input.senderType === "bot") {
-      const senderBot = this.store.getBot(input.senderId);
-      if (!senderBot) {
-        throw AppError.notFound("BOT_NOT_FOUND", `发言方 Bot 不存在: ${input.senderId}`);
-      }
-      if (senderBot.workspaceId !== cleanWsId) {
-        throw AppError.forbidden("禁止跨项目向其他项目的同步群发言");
-      }
-      senderName = senderBot.name;
-      senderTier = senderBot.tier;
-      const activeTurn = this.slots.get(senderBot.id)?.activeTurn;
-      const currentTurnHop = activeTurn?.mailHopCount ?? 0;
-      hopCount = currentTurnHop + 1;
-      excludeBotId = senderBot.id;
-      activeTurnTopicId = activeTurn?.discussionTopicId;
-      activeTurnRound = activeTurn?.discussionRound;
-    } else if (input.senderType === "system") {
-      senderName = input.senderName?.trim() || "系统";
-      senderTier = "human";
-    }
-
-    const allowMentionAll =
-      input.senderType === "human" || (input.senderType === "bot" && senderTier === "leader");
-    const canManageDiscussion = allowMentionAll;
-
-    const requestedKind: GroupMessageKind = input.kind ?? "update";
-    const explicitTopicId = input.topicId?.trim() || undefined;
-    const isFollowUp = input.followUp === true;
-
-    if (isFollowUp) {
-      if (!canManageDiscussion) {
-        throw AppError.forbidden("仅老板或 L1 领导人可对圆桌议题发起追问");
-      }
-      if (!explicitTopicId) {
-        throw AppError.badRequest("followUp=true 时必须提供 topicId", "VALIDATION_ERROR", {
-          field: "topicId",
-        });
-      }
-    }
-
-    // Backfill topicId automatically from activeTurn if participant/moderator omitted it
-    const effectiveTopicId = explicitTopicId ?? activeTurnTopicId;
-    const existingTopic = effectiveTopicId
-      ? this.groupChat.getTopic(cleanWsId, effectiveTopicId)
-      : null;
-
-    if (isFollowUp && !existingTopic) {
-      throw AppError.notFound("TOPIC_NOT_FOUND", `讨论议题不存在: ${explicitTopicId}`);
-    }
-    if (isFollowUp && existingTopic && existingTopic.round >= MAX_DISCUSSION_ROUNDS) {
-      throw AppError.badRequest(
-        `讨论议题已达到最大轮次上限（${MAX_DISCUSSION_ROUNDS} 轮），请发起新议题`,
-        "VALIDATION_ERROR",
-        { field: "followUp", topicId: existingTopic.id, round: existingTopic.round },
-      );
-    }
-
-    // A closing summary/decision on an existing topic (without followUp=true) concludes
-    // the roundtable — never trigger fresh @全员/@member wakeups when prose quotes them.
-    const isClosingTopicPost =
-      !isFollowUp &&
-      Boolean(existingTopic) &&
-      ((existingTopic!.status === "summarizing" &&
-        input.senderType === "bot" &&
-        input.senderId === existingTopic!.moderatorBotId) ||
-        (requestedKind === "decision" &&
-          (existingTopic!.status === "summarizing" || existingTopic!.status === "open") &&
-          (input.senderType === "human" ||
-            (input.senderType === "bot" && input.senderId === existingTopic!.moderatorBotId))));
-
-    const workspaceBots = this.store.listBots(cleanWsId);
-    const botMap = new Map(workspaceBots.map((b) => [b.id, b]));
-    const resolved = isClosingTopicPost
-      ? { mentions: [] as string[], mentionNames: [] as string[], mentionAll: false, mentionAllIgnored: false }
-      : resolveGroupMentions({
-          text: input.text,
-          explicitMentions: input.mentions,
-          workspaceBots,
-          workspaceId: cleanWsId,
-          excludeBotId,
-          allowMentionAll,
-        });
-
-    const moderator = this.findWorkspaceModerator(cleanWsId);
-
-    // Pre-determine if this post opens a new roundtable discussion or reopens round 2
-    const enabledMentionTargets = resolved.mentions.filter((id) => {
-      const b = botMap.get(id);
-      return Boolean(b && b.enabled);
-    });
-
-    const opensNewTopic =
-      requestedKind === "discussion" &&
-      !effectiveTopicId &&
-      canManageDiscussion &&
-      enabledMentionTargets.length > 0;
-
-    // Avoid double-waking L1 moderator when non-moderator participants exist in round 1
-    let newTopicParticipants: string[] = [];
-    let shouldCreateTopic = false;
-    if (opensNewTopic) {
-      const nonModTargets = moderator
-        ? enabledMentionTargets.filter((id) => id !== moderator.id)
-        : enabledMentionTargets;
-      if (nonModTargets.length > 0) {
-        newTopicParticipants = nonModTargets;
-        shouldCreateTopic = true;
-      }
-    }
-
-    // For follow-up round 2: determine round-2 participants
-    let followUpParticipants: string[] = [];
-    if (isFollowUp && existingTopic) {
-      const candidateIds =
-        enabledMentionTargets.length > 0
-          ? enabledMentionTargets
-          : existingTopic.participantBotIds.filter((id) => {
-              const b = botMap.get(id);
-              return Boolean(b && b.enabled && id !== excludeBotId);
-            });
-      const nonMod = moderator ? candidateIds.filter((id) => id !== moderator.id) : candidateIds;
-      followUpParticipants = nonMod.length > 0 ? nonMod : candidateIds;
-    }
-
-    const preAllocatedTopicId = shouldCreateTopic
-      ? `topic-${this.nowFn().getTime().toString(36)}-${crypto.randomBytes(3).toString("hex")}`
-      : existingTopic?.id;
-
-    const messageRound = shouldCreateTopic
-      ? 1
-      : isFollowUp && existingTopic
-        ? existingTopic.round + 1
-        : existingTopic
-          ? existingTopic.round
-          : activeTurnRound;
-
-    const effectiveKind: GroupMessageKind = isFollowUp ? "discussion" : requestedKind;
-
-    const message = this.groupChat.appendMessage(cleanWsId, {
-      senderType: input.senderType,
-      senderId: input.senderId,
-      senderName,
-      senderTier,
-      kind: effectiveKind,
-      text: input.text,
-      mentions: resolved.mentions,
-      mentionNames: resolved.mentionNames,
-      ...(resolved.mentionAll ? { mentionAll: true } : {}),
-      ...(preAllocatedTopicId ? { topicId: preAllocatedTopicId } : {}),
-      ...(messageRound !== undefined ? { round: messageRound } : {}),
-      blackboardRefs: input.blackboardRefs,
-      taskId: input.taskId,
-      hopCount,
-    });
-
-    this.emitGlobalEvent({
-      type: "group_message_created",
-      ts: message.ts,
-      workspaceId: message.workspaceId,
-      messageId: message.id,
-      seq: message.seq,
-      senderName: message.senderName,
-      mentions: message.mentions,
-    });
-
-    let activeTopicResult: GroupDiscussionTopic | undefined;
-    let wakeTargetIds: string[] = [...message.mentions];
-    const wakeSkipped: Array<{ botId: string; reason: string }> = [];
-
-    if (shouldCreateTopic && preAllocatedTopicId) {
-      const deadlineAt = new Date(
-        this.nowFn().getTime() + this.discussionGraceTimeoutMs,
-      ).toISOString();
-      const createdTopic = this.groupChat.createTopic(cleanWsId, {
-        id: preAllocatedTopicId,
-        openingText: message.text,
-        openingMessageId: message.id,
-        openingSeq: message.seq,
-        initiatorType: input.senderType === "bot" ? "bot" : "human",
-        initiatorId: input.senderId,
-        initiatorName: senderName,
-        moderatorBotId: moderator?.id ?? null,
-        moderatorBotName: moderator?.name,
-        maxRounds: input.maxRounds ?? 1,
-        participantBotIds: newTopicParticipants,
-        participantNames: newTopicParticipants.map((id) => botMap.get(id)?.name ?? id),
-        deadlineAt,
-      });
-      activeTopicResult = createdTopic;
-      this.scheduleDiscussionDeadlineTimer(cleanWsId, createdTopic);
-      this.emitGroupTopicUpdated(createdTopic);
-
-      // Only wake non-moderator participants in round 1 (moderator wakes at summary time);
-      // still record any paused mentions in wakeSkipped for observability.
-      const participantSet = new Set(newTopicParticipants);
-      for (const mId of message.mentions) {
-        const b = botMap.get(mId);
-        if (!b || !b.enabled) {
-          wakeSkipped.push({ botId: mId, reason: "recipient_paused" });
-        } else if (moderator && mId === moderator.id && !participantSet.has(mId)) {
-          wakeSkipped.push({ botId: mId, reason: "deferred_as_moderator" });
-        }
-      }
-      wakeTargetIds = newTopicParticipants;
-    } else if (isFollowUp && existingTopic) {
-      const deadlineAt = new Date(
-        this.nowFn().getTime() + this.discussionGraceTimeoutMs,
-      ).toISOString();
-      const reopened = this.groupChat.reopenTopicForFollowUp(cleanWsId, existingTopic.id, {
-        participantBotIds: followUpParticipants,
-        participantNames: followUpParticipants.map((id) => botMap.get(id)?.name ?? id),
-        moderatorBotId: moderator?.id ?? existingTopic.moderatorBotId,
-        moderatorBotName: moderator?.name ?? existingTopic.moderatorBotName,
-        deadlineAt,
-      });
-      activeTopicResult = reopened;
-      this.scheduleDiscussionDeadlineTimer(cleanWsId, reopened);
-      this.emitGroupTopicUpdated(reopened);
-
-      const participantSet = new Set(followUpParticipants);
-      for (const mId of message.mentions) {
-        const b = botMap.get(mId);
-        if (!b || !b.enabled) {
-          wakeSkipped.push({ botId: mId, reason: "recipient_paused" });
-        } else if (moderator && mId === moderator.id && !participantSet.has(mId)) {
-          wakeSkipped.push({ botId: mId, reason: "deferred_as_moderator" });
-        }
-      }
-      wakeTargetIds = followUpParticipants;
-    } else if (existingTopic) {
-      if (isClosingTopicPost) {
-        this.clearDiscussionTimer(existingTopic.id);
-        const closed = this.groupChat.closeTopic(cleanWsId, existingTopic.id, {
-          messageId: message.id,
-          seq: message.seq,
-        });
-        if (closed) {
-          activeTopicResult = closed.topic;
-          if (closed.changed) {
-            this.emitGroupTopicUpdated(closed.topic);
-          }
-        }
-        wakeTargetIds = [];
-      } else if (
-        input.senderType === "bot" &&
-        existingTopic.status === "open" &&
-        existingTopic.participantBotIds.includes(input.senderId)
-      ) {
-        const recorded = this.groupChat.recordTopicParticipantResponse(
-          cleanWsId,
-          existingTopic.id,
-          input.senderId,
-        );
-        if (recorded) {
-          activeTopicResult = recorded.topic;
-          if (recorded.recorded || recorded.transitionedToSummarizing) {
-            this.emitGroupTopicUpdated(recorded.topic);
-          }
-          if (recorded.transitionedToSummarizing) {
-            this.clearDiscussionTimer(existingTopic.id);
-            this.scheduleDiscussionSummaryWakeup(cleanWsId, recorded.topic, "all_responded");
-          }
-        }
-      }
-    }
-
-    // Speaker/Listener policy: unmentioned listeners stay muted (zero tokens);
-    // ONLY target Bots within hop budget are woken to speak.
-    const wokenBotIds: string[] = [];
-    const alreadySkippedIds = new Set(wakeSkipped.map((s) => s.botId));
-
-    for (const targetBotId of wakeTargetIds) {
-      const targetBot = this.store.getBot(targetBotId);
-      if (!targetBot || !targetBot.enabled) {
-        if (!alreadySkippedIds.has(targetBotId)) {
-          wakeSkipped.push({ botId: targetBotId, reason: "recipient_paused" });
-        }
-        continue;
-      }
-      if (this.shuttingDown || this.isHubLockedFn()) {
-        wakeSkipped.push({ botId: targetBotId, reason: "hub_shutting_down_or_locked" });
-        continue;
-      }
-      if (hopCount > this.maxAutoWakeHops) {
-        this.logInfo(
-          `项目同步群 @点名 触达防乒乓跳数预算 (hop=${hopCount}/${this.maxAutoWakeHops})，消息已入群但暂停自动开麦唤醒`,
-          { module: "group-chat", workspaceId: cleanWsId, botId: targetBotId, seq: message.seq },
-        );
-        wakeSkipped.push({ botId: targetBotId, reason: "hop_budget_exceeded" });
-        continue;
-      }
-
-      this.scheduleGroupMentionWakeup(cleanWsId, targetBotId, message);
-      wokenBotIds.push(targetBotId);
-    }
-
-    return {
-      message,
-      latestSeq: message.seq,
-      wokenBotIds,
-      wakeSkipped,
-      ...(activeTopicResult ? { topic: activeTopicResult } : {}),
-      ...(resolved.mentionAllIgnored ? { mentionAllIgnored: true } : {}),
-    };
-  }
-
-  private scheduleGroupMentionWakeup(
-    workspaceId: string,
-    botId: string,
-    trigger: GroupMessageRecord,
-  ): void {
-    if (this.shuttingDown || this.isHubLockedFn()) return;
-
-    const existing = this.pendingGroupMentionWakes.get(botId);
-    if (existing) {
-      existing.triggers.push(trigger);
-      return;
-    }
-
-    this.pendingGroupMentionWakes.set(botId, { workspaceId, triggers: [trigger] });
-
-    const task = (async () => {
-      let cleared = false;
-      try {
-        await Promise.resolve();
-        const slot = this.getOrCreateSlot(botId);
-        await slot.queue.catch(() => {});
-
-        const entry = this.pendingGroupMentionWakes.get(botId);
-        this.pendingGroupMentionWakes.delete(botId);
-        cleared = true;
-        if (!entry || entry.triggers.length === 0) return;
-
-        if (this.shuttingDown || this.isHubLockedFn()) return;
-        const latestBot = this.store.getBot(botId);
-        if (!latestBot || !latestBot.enabled || latestBot.workspaceId !== entry.workspaceId) return;
-
-        await this.withWorkspaceGroupWakeSlot(entry.workspaceId, async () => {
-          if (this.shuttingDown || this.isHubLockedFn()) return;
-          const refreshedBot = this.store.getBot(botId);
-          if (!refreshedBot || !refreshedBot.enabled || refreshedBot.workspaceId !== entry.workspaceId) {
-            return;
-          }
-
-          const triggers = entry.triggers;
-          const latestTrigger = triggers[triggers.length - 1]!;
-          const maxHop = triggers.reduce((acc, m) => Math.max(acc, m.hopCount || 1), 1);
-          const workspace = this.store.getWorkspace(entry.workspaceId);
-          const workspaceName = workspace?.name || entry.workspaceId;
-
-          const unread = this.groupChat.peekUnreadForBot(entry.workspaceId, botId, {
-            botCreatedAt: refreshedBot.createdAt,
-          });
-          const syncContextBlock =
-            unread.messages.length > 0
-              ? this.groupChat.buildSyncPromptBlock(workspaceName, unread)
-              : "";
-
-          const triggerLines = triggers.map((m) => {
-            const refs =
-              m.blackboardRefs && m.blackboardRefs.length > 0
-                ? ` [黑板: ${m.blackboardRefs.join(", ")}]`
-                : "";
-            return `- [#${m.seq} | ${m.senderName} · ${m.kind}] ${m.text}${refs}`;
-          });
-
-          const hasMentionAll = triggers.some((m) => m.mentionAll === true);
-          const discussionTrigger = [...triggers]
-            .reverse()
-            .find((m) => m.kind === "discussion" && m.topicId);
-
-          const disciplineLines: string[] = [];
-          if (hasMentionAll) {
-            disciplineLines.push(
-              `本次为 @全员 并发征集，请仅从你的职责视角简短表态（≤200 字），严禁再次 @全员 或随意连环 @他人。`,
-            );
-          }
-          if (discussionTrigger?.topicId) {
-            const roundNum = discussionTrigger.round ?? 1;
-            disciplineLines.push(
-              `本次为圆桌讨论（topicId=${discussionTrigger.topicId}，第 ${roundNum} 轮），请调用 post_group_message(kind="discussion", topicId=${JSON.stringify(discussionTrigger.topicId)}, text="...") 从你的领域简短发表观点，严禁连环 @ 其他人；全员发言完毕后系统将自动唤醒主持人总结。`,
-            );
-          }
-
-          const mentionAttrs = [
-            `workspace=${JSON.stringify(workspaceName)}`,
-            `trigger_seq=${JSON.stringify(String(latestTrigger.seq))}`,
-            `from=${JSON.stringify(latestTrigger.senderName)}`,
-            ...(hasMentionAll ? [`mention_all="true"`] : []),
-            ...(discussionTrigger?.topicId
-              ? [
-                  `topic_id=${JSON.stringify(discussionTrigger.topicId)}`,
-                  `round=${JSON.stringify(String(discussionTrigger.round ?? 1))}`,
-                ]
-              : []),
-          ].join(" ");
-
-          const wakePrompt = [
-            syncContextBlock,
-            `<project_group_mention ${mentionAttrs}>`,
-            `你在项目同步群中被 @ 点名开麦：`,
-            ...triggerLines,
-            ...disciplineLines,
-            `（系统提示：你在本回合的普通文本输出不会自动发送到项目同步群；如需向群里公开回复同步进展或点名下一位成员，请调用 post_group_message，无需公开回复时直接结束回合。）`,
-            `</project_group_mention>`,
-          ]
-            .filter(Boolean)
-            .join("\n\n");
-
-          const summaryText = latestTrigger.text.replace(/\s+/g, " ").trim().slice(0, 60);
-          const displaySummary =
-            triggers.length === 1
-              ? `@ [项目同步群 · ${latestTrigger.senderName}] ${summaryText}`
-              : `@ [项目同步群 · ${triggers.length} 次点名] 最新来自 ${latestTrigger.senderName}: ${summaryText}`;
-
-          await this.dispatchPrompt(
-            botId,
-            wakePrompt,
-            "group",
-            latestTrigger.senderName,
-            undefined,
-            undefined,
-            {
-              displayText: displaySummary,
-              statusLabel: discussionTrigger?.topicId
-                ? `项目同步群圆桌讨论「${latestTrigger.senderName}」邀请你表态…`
-                : `项目同步群「${latestTrigger.senderName}」点名你开麦…`,
-              eventKind: "relay",
-              wakeSource: "group-mention",
-              ...(latestTrigger.taskId ? { threadTaskId: latestTrigger.taskId } : {}),
-              ...(discussionTrigger?.topicId
-                ? {
-                    discussionTopicId: discussionTrigger.topicId,
-                    discussionRound: discussionTrigger.round ?? 1,
-                  }
-                : {}),
-              sourceMeta: {
-                fromBotId: latestTrigger.senderId,
-                fromBotName: latestTrigger.senderName,
-                subject: summaryText,
-                count: triggers.length,
-              },
-              mailHopCount: maxHop,
-            },
-          );
-
-          const advanceToSeq = Math.max(unread.latestSeq, latestTrigger.seq);
-          this.groupChat.advanceBotCursor(entry.workspaceId, botId, advanceToSeq);
-        });
-      } catch (err) {
-        this.logErr(`Bot ${botId} 项目同步群 @点名 唤醒执行失败: ${String(err)}`, {
-          module: "group-chat",
-          botId,
-        });
-      } finally {
-        if (!cleared) {
-          this.pendingGroupMentionWakes.delete(botId);
-        }
-      }
-    })();
-
-    this.mailboxWakePromises.add(task);
-    void task.finally(() => {
-      this.mailboxWakePromises.delete(task);
-    });
-  }
-
-  private scheduleDiscussionSummaryWakeup(
-    workspaceId: string,
-    topic: GroupDiscussionTopic,
-    reason: "all_responded" | "timeout" | "manual",
-  ): void {
-    const moderatorBotId = topic.moderatorBotId;
-    if (!moderatorBotId || this.shuttingDown || this.isHubLockedFn()) return;
-
-    const task = (async () => {
-      try {
-        await Promise.resolve();
-        const slot = this.getOrCreateSlot(moderatorBotId);
-        await slot.queue.catch(() => {});
-
-        if (this.shuttingDown || this.isHubLockedFn()) return;
-        const modBot = this.store.getBot(moderatorBotId);
-        if (!modBot || !modBot.enabled || modBot.workspaceId !== workspaceId) return;
-
-        await this.withWorkspaceGroupWakeSlot(workspaceId, async () => {
-          if (this.shuttingDown || this.isHubLockedFn()) return;
-          const latestTopic = this.groupChat.getTopic(workspaceId, topic.id);
-          if (!latestTopic || latestTopic.status !== "summarizing") return;
-
-          const workspace = this.store.getWorkspace(workspaceId);
-          const workspaceName = workspace?.name || workspaceId;
-          const topicMsgs = this.groupChat.listMessagesByTopic(workspaceId, latestTopic.id);
-          const respondedSet = new Set(latestTopic.respondedBotIds);
-          const missingNames = latestTopic.participantBotIds
-            .map((id, idx) => ({ id, name: latestTopic.participantNames[idx] ?? id }))
-            .filter((p) => !respondedSet.has(p.id))
-            .map((p) => p.name);
-
-          const opinionLines = topicMsgs.map((m) => {
-            const compact = m.text.replace(/\s+/g, " ").trim().slice(0, 400);
-            return `- [#${m.seq} | ${m.senderName} · ${m.kind}${m.round ? ` R${m.round}` : ""}] ${compact}`;
-          });
-
-          const reasonLabel =
-            reason === "all_responded"
-              ? "全员已表态集齐"
-              : reason === "timeout"
-                ? "等待超时自动兜底"
-                : "老板手动触发总结";
-
-          const wakePrompt = [
-            `<project_group_discussion_summary workspace=${JSON.stringify(workspaceName)} topic_id=${JSON.stringify(latestTopic.id)} round=${JSON.stringify(String(latestTopic.round))} reason=${JSON.stringify(reason)}>`,
-            `你是本项目同步群圆桌讨论的 L1 主持人（触发原因：${reasonLabel}）。`,
-            `议题：${latestTopic.title}（第 ${latestTopic.round}/${latestTopic.maxRounds} 轮）`,
-            `已发言进度：${latestTopic.respondedBotIds.length}/${latestTopic.participantBotIds.length}`,
-            ...(missingNames.length > 0 ? [`超时未发言成员：${missingNames.join("、")}`] : []),
-            `本议题全部发言记录：`,
-            ...(opinionLines.length > 0 ? opinionLines : ["（暂无发言记录）"]),
-            `请综合各方观点，调用 post_group_message(kind="decision", topicId=${JSON.stringify(latestTopic.id)}, text="...") 发布清晰结论以自动闭环本议题；如确需第 2 轮补充讨论（仅当 round < 2），可带 followUp=true 追问。`,
-            `</project_group_discussion_summary>`,
-          ].join("\n");
-
-          await this.dispatchPrompt(
-            moderatorBotId,
-            wakePrompt,
-            "group",
-            "system:discussion",
-            undefined,
-            undefined,
-            {
-              displayText: `[圆桌总结 · ${latestTopic.title}] ${reasonLabel}（已发言 ${latestTopic.respondedBotIds.length}/${latestTopic.participantBotIds.length}）`,
-              statusLabel: `圆桌讨论「${latestTopic.title}」待你作为主持人总结…`,
-              eventKind: "relay",
-              wakeSource: "group-mention",
-              discussionTopicId: latestTopic.id,
-              discussionRound: latestTopic.round,
-              sourceMeta: {
-                fromBotId: latestTopic.initiatorId,
-                fromBotName: latestTopic.initiatorName,
-                subject: latestTopic.title,
-              },
-              mailHopCount: 1,
-            },
-          );
-
-          const latestSeq = this.groupChat.getLatestSeq(workspaceId);
-          if (latestSeq > 0) {
-            this.groupChat.advanceBotCursor(workspaceId, moderatorBotId, latestSeq);
-          }
-        });
-      } catch (err) {
-        this.logErr(`Bot ${moderatorBotId} 圆桌主持人总结唤醒失败: ${String(err)}`, {
-          module: "group-chat",
-          botId: moderatorBotId,
-          topicId: topic.id,
-        });
-      }
-    })();
-
-    this.mailboxWakePromises.add(task);
-    void task.finally(() => {
-      this.mailboxWakePromises.delete(task);
-    });
-  }
-
-  private scheduleAnnouncementWakeup(workspaceId: string, botId: string, headline: string): void {
-    if (this.shuttingDown || this.isHubLockedFn() || this.pendingAnnouncementWakes.has(botId)) return;
-    this.pendingAnnouncementWakes.add(botId);
-
-    const task = (async () => {
-      try {
-        await Promise.resolve();
-        const slot = this.getOrCreateSlot(botId);
-        await slot.queue.catch(() => {});
-        this.pendingAnnouncementWakes.delete(botId);
-        if (this.shuttingDown || this.isHubLockedFn()) return;
-        const latestBot = this.store.getBot(botId);
-        if (!latestBot || !latestBot.enabled || latestBot.workspaceId !== workspaceId) return;
-
-        const unread = this.announcements.peekUnreadForBot(
-          workspaceId,
-          botId,
-          latestBot.createdAt,
-        );
-        if (unread.length === 0) return;
-
-        const workspace = this.store.getWorkspace(workspaceId);
-        const wakePrompt = buildWorkspaceAnnouncementsBlock(
-          workspace?.name || workspaceId,
-          workspaceId,
-          unread,
-        );
-        await this.dispatchPrompt(
-          botId,
-          wakePrompt,
-          "announcement",
-          "system:announcement",
-          undefined,
-          undefined,
-          {
-            displayText: `[项目全局公告 · ${headline}]`,
-            statusLabel: `收到项目全局公告「${headline}」…`,
-            eventKind: "notice",
-            wakeSource: "announcement",
-            sourceMeta: {
-              subject: headline,
-            },
-            readOnlyScope: true,
-          },
-        );
-        this.announcements.markReadForBot(
-          workspaceId,
-          botId,
-          unread.map((a) => ({ key: a.key, version: a.version })),
-        );
-      } catch (err) {
-        this.logErr(`项目全局公告紧急唤醒 Bot ${botId} 失败: ${String(err)}`, {
-          module: "announcements",
-          workspaceId,
-          botId,
-        });
-      } finally {
-        this.pendingAnnouncementWakes.delete(botId);
-      }
-    })();
-
-    this.mailboxWakePromises.add(task);
-    void task.finally(() => {
-      this.mailboxWakePromises.delete(task);
-    });
+  postWorkspaceGroupMessage(...args: Parameters<GroupChatCoordinator["postWorkspaceGroupMessage"]>) {
+    return this.groupChatCoordinator.postWorkspaceGroupMessage(...args);
   }
 
   private scheduleScoutWakeup(botId: string, batches: ScoutBatchSnapshot[]): void {
@@ -7180,135 +5378,6 @@ export class BotRuntimeManager {
     void task.finally(() => {
       this.mailboxWakePromises.delete(task);
     });
-  }
-
-  private syncTableRowFromActionReply(item: ActionItemRecord, reply: ActionItemReply): void {
-    if (reply.from !== "human" || item.category !== "review" || !item.tableRef) return;
-    const text = reply.text.trim();
-    const isExactAccept = text === "通过验收";
-    const isExactReject =
-      text === "退回修改" || text.startsWith("退回修改：") || text.startsWith("退回修改:");
-    if (!isExactAccept && !isExactReject) return;
-
-    try {
-      const { table, row } = this.tables.getRow(
-        item.workspaceId,
-        item.tableRef.tableId,
-        item.tableRef.rowId,
-      );
-      const currentSemantic = table.statusOptions.find((o) => o.id === row.statusId)?.semantic;
-      if (currentSemantic !== "review") return;
-
-      const targetSemantic: ProjectStatusSemantic = isExactAccept ? "done" : "active";
-      const targetOpt = table.statusOptions.find((o) => o.semantic === targetSemantic);
-      if (!targetOpt) return;
-
-      const humanCaller = { botId: "human", name: "Human" };
-      this.tables.upsertRow(
-        item.workspaceId,
-        table.id,
-        { rowId: row.id, statusId: targetOpt.id },
-        humanCaller,
-      );
-      const commentPrefix = isExactAccept ? "【待我处理 · 通过验收】" : "【待我处理 · 退回修改】";
-      this.tables.addComment(
-        item.workspaceId,
-        table.id,
-        row.id,
-        `${commentPrefix}${text}`,
-        humanCaller,
-      );
-
-      // Also archive any duplicate active review cards referencing the same row
-      this.actions.archiveActionsByTableRef(item.workspaceId, table.id, row.id, {
-        categories: ["review"],
-        excludeActionId: item.id,
-        note: `已在待我处理同步处理（${row.code}）：${text}`,
-      });
-    } catch (err) {
-      this.logErr(`同步 Action 回复至项目多维表失败: ${String(err)}`, {
-        module: "tables",
-        workspaceId: item.workspaceId,
-        actionId: item.id,
-      });
-    }
-  }
-
-  private scheduleActionReplyWake(item: ActionItemRecord, reply: ActionItemReply): ActionReplyWakeResult {
-    if (reply.from !== "human") {
-      return { wakeDispatched: false, wakeSkippedReason: "reply_not_from_human" };
-    }
-    this.syncTableRowFromActionReply(item, reply);
-
-    if (this.shuttingDown || this.isHubLockedFn()) {
-      return { wakeDispatched: false, wakeSkippedReason: "hub_shutting_down_or_locked" };
-    }
-    const targetBotId = item.fromBotId?.trim();
-    if (!targetBotId || targetBotId === "human") {
-      return { wakeDispatched: false, wakeSkippedReason: "sender_is_not_bot" };
-    }
-    const targetBot = this.store.getBot(targetBotId);
-    if (!targetBot) {
-      return { wakeDispatched: false, wakeSkippedReason: "sender_bot_not_found" };
-    }
-    if (targetBot.workspaceId !== item.workspaceId) {
-      return { wakeDispatched: false, wakeSkippedReason: "cross_workspace_blocked" };
-    }
-    if (!targetBot.enabled) {
-      return { wakeDispatched: false, wakeSkippedReason: "sender_bot_paused" };
-    }
-
-    const attrs = [
-      `action_id=${JSON.stringify(item.id)}`,
-      `category=${JSON.stringify(item.category)}`,
-      `subject=${JSON.stringify(item.subject)}`,
-      ...(item.taskId ? [`task_id=${JSON.stringify(item.taskId)}`] : []),
-      ...(item.tableRef
-        ? [
-            `table_id=${JSON.stringify(item.tableRef.tableId)}`,
-            `row_id=${JSON.stringify(item.tableRef.rowId)}`,
-            `row_code=${JSON.stringify(item.tableRef.code)}`,
-          ]
-        : []),
-      `reply_id=${JSON.stringify(reply.id)}`,
-      `channel=${JSON.stringify(reply.channel)}`,
-    ].join(" ");
-
-    const wakePrompt = [
-      `<human_action_reply ${attrs}>`,
-      reply.text,
-      `</human_action_reply>`,
-    ].join("\n");
-
-    const task = (async () => {
-      try {
-        await Promise.resolve();
-        if (this.shuttingDown || this.isHubLockedFn()) return;
-        await this.dispatchPrompt(targetBot.id, wakePrompt, "action-reply", "human", undefined, undefined, {
-          displayText: `[待我处理回复 · ${item.subject}] ${reply.text}`,
-          statusLabel: `收到用户对「${item.subject}」的回复…`,
-          eventKind: "relay",
-          wakeSource: "action-reply",
-          ...(item.taskId ? { threadTaskId: item.taskId } : {}),
-          sourceMeta: {
-            actionId: item.id,
-            subject: item.subject,
-          },
-        });
-      } catch (err) {
-        this.logErr(`Action Queue 回复唤醒 Bot ${targetBot.id} 失败: ${String(err)}`, {
-          botId: targetBot.id,
-          actionId: item.id,
-        });
-      }
-    })();
-
-    this.mailboxWakePromises.add(task);
-    void task.finally(() => {
-      this.mailboxWakePromises.delete(task);
-    });
-
-    return { wakeDispatched: true };
   }
 
   findWorkspaceWechatBot(workspaceId: string, preferredBotId?: string): BotRecord | null {

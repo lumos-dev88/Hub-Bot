@@ -30,6 +30,7 @@ import {
 } from "../core/atomic-store.js";
 import { resolveBotsRootDir, resolveHubDir } from "../core/env.js";
 import { AppError } from "../core/http.js";
+import { StatValidatedJsonlCache } from "../core/jsonl-cache.js";
 import { createLogger } from "../core/logger.js";
 import {
   DEFAULT_WORKSPACE_ID,
@@ -116,6 +117,8 @@ export class BotStore {
   readonly botsRoot: string;
   private readonly pairCodes = new Map<string, ActivePairCode>();
   private readonly unifiedMessageBots = new Set<string>();
+  private readonly messagesCache = new StatValidatedJsonlCache<BotMessageRecord>();
+  private readonly mailboxCache = new StatValidatedJsonlCache<BotMailboxMessage>();
 
   constructor(hubDir?: string) {
     this.hubDir = resolveHubDir(hubDir);
@@ -524,6 +527,8 @@ export class BotStore {
     for (const [code, entry] of this.pairCodes.entries()) {
       if (entry.botId === botId) this.pairCodes.delete(code);
     }
+    this.messagesCache.invalidate(this.messagesFile(botId));
+    this.mailboxCache.invalidate(this.mailboxFile(botId));
     try {
       fs.rmSync(this.botDir(botId), { recursive: true, force: true });
     } catch {
@@ -848,18 +853,19 @@ export class BotStore {
   }
 
   private parseJsonlMessages(filePath: string): BotMessageRecord[] {
-    if (!fs.existsSync(filePath)) return [];
     try {
-      const lines = fs.readFileSync(filePath, "utf-8").split("\n").filter((l) => l.trim().length > 0);
-      const out: BotMessageRecord[] = [];
-      for (const line of lines) {
-        try {
-          out.push(JSON.parse(line) as BotMessageRecord);
-        } catch {
-          // skip corrupted partial line
+      return this.messagesCache.get(filePath, (raw) => {
+        const lines = raw.split("\n").filter((l) => l.trim().length > 0);
+        const out: BotMessageRecord[] = [];
+        for (const line of lines) {
+          try {
+            out.push(JSON.parse(line) as BotMessageRecord);
+          } catch {
+            // skip corrupted partial line
+          }
         }
-      }
-      return out;
+        return out;
+      });
     } catch {
       return [];
     }
@@ -920,8 +926,10 @@ export class BotStore {
 
     const body = sorted.length > 0 ? `${sorted.map((r) => JSON.stringify(r)).join("\n")}\n` : "";
     writeTextAtomicSafe(mainFile, body, { fileMode: 0o600, logger: storeLogger });
+    this.messagesCache.invalidate(mainFile);
 
     for (const file of legacyFiles) {
+      this.messagesCache.invalidate(file);
       try {
         fs.renameSync(file, `${file}.migrated`);
       } catch {
@@ -960,6 +968,7 @@ export class BotStore {
     const file = this.messagesFile(botId);
     ensureDir(path.dirname(file), 0o700);
     fs.appendFileSync(file, `${JSON.stringify(record)}\n`, { encoding: "utf-8", mode: 0o600 });
+    this.messagesCache.invalidate(file);
     return record;
   }
 
@@ -1064,18 +1073,19 @@ export class BotStore {
   }
 
   private parseMailboxLines(filePath: string): BotMailboxMessage[] {
-    if (!fs.existsSync(filePath)) return [];
     try {
-      const lines = fs.readFileSync(filePath, "utf-8").split("\n").filter((l) => l.trim().length > 0);
-      const out: BotMailboxMessage[] = [];
-      for (const line of lines) {
-        try {
-          out.push(JSON.parse(line) as BotMailboxMessage);
-        } catch {
-          // ignore malformed line
+      return this.mailboxCache.get(filePath, (raw) => {
+        const lines = raw.split("\n").filter((l) => l.trim().length > 0);
+        const out: BotMailboxMessage[] = [];
+        for (const line of lines) {
+          try {
+            out.push(JSON.parse(line) as BotMailboxMessage);
+          } catch {
+            // ignore malformed line
+          }
         }
-      }
-      return out;
+        return out;
+      });
     } catch {
       return [];
     }
@@ -1085,6 +1095,7 @@ export class BotStore {
     const file = this.mailboxFile(botId);
     const body = messages.length > 0 ? `${messages.map((m) => JSON.stringify(m)).join("\n")}\n` : "";
     writeTextAtomicSafe(file, body, { fileMode: 0o600, logger: storeLogger });
+    this.mailboxCache.invalidate(file);
   }
 
   appendMailboxMessage(input: {
@@ -1130,6 +1141,7 @@ export class BotStore {
     const file = this.mailboxFile(input.toBotId);
     ensureDir(path.dirname(file), 0o700);
     fs.appendFileSync(file, `${JSON.stringify(record)}\n`, { encoding: "utf-8", mode: 0o600 });
+    this.mailboxCache.invalidate(file);
     return record;
   }
 

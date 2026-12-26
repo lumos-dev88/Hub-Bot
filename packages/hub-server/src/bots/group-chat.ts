@@ -24,6 +24,7 @@ import {
   writeTextAtomicSafe,
 } from "../core/atomic-store.js";
 import { AppError } from "../core/http.js";
+import { StatValidatedJsonlCache } from "../core/jsonl-cache.js";
 import { createLogger } from "../core/logger.js";
 import type { BotRoleTier } from "./types.js";
 
@@ -646,6 +647,7 @@ export class WorkspaceGroupChatStore {
   private readonly hubDir: string;
   private readonly nowFn: () => Date;
   private readonly hasWorkspaceFn?: (workspaceId: string) => boolean;
+  private readonly messagesCache = new StatValidatedJsonlCache<GroupMessageRecord>();
 
   constructor(opts: WorkspaceGroupChatStoreOptions) {
     this.hubDir = opts.hubDir;
@@ -697,36 +699,32 @@ export class WorkspaceGroupChatStore {
    */
   private readMessagesFromDisk(workspaceId: string): GroupMessageRecord[] {
     const filePath = this.messagesFilePath(workspaceId);
-    let raw: string;
     try {
-      raw = fs.readFileSync(filePath, "utf-8");
+      return this.messagesCache.get(filePath, (raw) => {
+        const out: GroupMessageRecord[] = [];
+        const lines = raw.split(/\r?\n/);
+        for (let i = 0; i < lines.length; i++) {
+          const line = lines[i]?.trim();
+          if (!line) continue;
+          try {
+            const parsed: unknown = JSON.parse(line);
+            const rec = normalizeMessageRecord(parsed, workspaceId);
+            if (rec) out.push(rec);
+          } catch (err) {
+            groupChatLogger.warn("跳过损坏的群聊 JSONL 行", {
+              workspaceId,
+              lineNumber: i + 1,
+              err,
+            });
+          }
+        }
+        out.sort((a, b) => a.seq - b.seq);
+        return out;
+      });
     } catch (err) {
-      const code = (err as NodeJS.ErrnoException)?.code;
-      if (code === "ENOENT") return [];
       groupChatLogger.error("读取项目同步群消息流水失败", { workspaceId, filePath, err });
       return [];
     }
-
-    const out: GroupMessageRecord[] = [];
-    const lines = raw.split(/\r?\n/);
-    for (let i = 0; i < lines.length; i++) {
-      const line = lines[i]?.trim();
-      if (!line) continue;
-      try {
-        const parsed: unknown = JSON.parse(line);
-        const rec = normalizeMessageRecord(parsed, workspaceId);
-        if (rec) out.push(rec);
-      } catch (err) {
-        groupChatLogger.warn("跳过损坏的群聊 JSONL 行", {
-          workspaceId,
-          lineNumber: i + 1,
-          err,
-        });
-      }
-    }
-
-    out.sort((a, b) => a.seq - b.seq);
-    return out;
   }
 
   /**
@@ -924,6 +922,7 @@ export class WorkspaceGroupChatStore {
         // best-effort
       }
     }
+    this.messagesCache.invalidate(msgPath);
 
     const nextCursors: Record<string, number> = { ...(existingState?.cursors ?? {}) };
     if (senderType === "bot") {
@@ -1537,6 +1536,7 @@ export class WorkspaceGroupChatStore {
     const wsDir = this.workspaceDirPath(cleanWorkspaceId);
     const msgPath = this.messagesFilePath(cleanWorkspaceId);
     const statePath = this.stateFilePath(cleanWorkspaceId);
+    this.messagesCache.invalidate(msgPath);
 
     for (const filePath of [msgPath, statePath]) {
       try {
