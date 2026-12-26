@@ -528,6 +528,11 @@ export class WorkspaceOpsCoordinator {
   ): { deleted: true; workspaceId: string; tableId: string } {
     this.assertTablePhysicalDeleteAccess(workspaceId, callerBotId);
     this.host.tables.deleteTable(workspaceId, tableId);
+    this.host.store.clearSwarmTasksTableRef(workspaceId, tableId);
+    this.host.actions.archiveActionsByTableRef(workspaceId, tableId, undefined, {
+      categories: "all",
+      note: "关联项目规划表已删除，自动归档",
+    });
     return { deleted: true, workspaceId, tableId };
   }
 
@@ -607,7 +612,7 @@ export class WorkspaceOpsCoordinator {
         caller.botId !== "human" && caller.botId !== "system"
           ? this.host.store.getBot(caller.botId)
           : null;
-      actionItem = this.host.actions.pushAction({
+      actionItem = this.host.actions.upsertReviewActionByTableRef({
         workspaceId,
         category: "review",
         fromBotId: caller.botId,
@@ -676,6 +681,20 @@ export class WorkspaceOpsCoordinator {
           rowView,
           trimmedReviewComment,
         );
+      } else if (prevSemantic === "review") {
+        // Any other transition out of review (e.g. review -> todo) also archives pending review cards
+        const archived = this.host.actions.archiveActionsByTableRef(
+          workspaceId,
+          finalTable.id,
+          finalRow.id,
+          {
+            categories: ["review"],
+            note: trimmedReviewComment
+              ? `已在项目规划表退回待排期（${finalRow.code}）：${trimmedReviewComment}`
+              : `已在项目规划表退回待排期（${finalRow.code}）`,
+          },
+        );
+        if (archived.length > 0) archivedActionIds = archived;
       }
     }
 
@@ -799,16 +818,21 @@ export class WorkspaceOpsCoordinator {
   ): { deleted: true; workspaceId: string; tableId: string; rowId: string } {
     this.assertTablePhysicalDeleteAccess(workspaceId, callerBotId);
     this.host.tables.deleteRow(workspaceId, tableId, rowId);
+    this.host.store.clearSwarmTasksTableRef(workspaceId, tableId, rowId);
+    this.host.actions.archiveActionsByTableRef(workspaceId, tableId, rowId, {
+      categories: "all",
+      note: "关联项目规划行已删除，自动归档",
+    });
     return { deleted: true, workspaceId, tableId, rowId };
   }
 
   syncTableRowFromActionReply(item: ActionItemRecord, reply: ActionItemReply): void {
     if (reply.from !== "human" || item.category !== "review" || !item.tableRef) return;
     const text = reply.text.trim();
+    if (!text) return;
     const isExactAccept = text === "通过验收";
     const isExactReject =
       text === "退回修改" || text.startsWith("退回修改：") || text.startsWith("退回修改:");
-    if (!isExactAccept && !isExactReject) return;
 
     try {
       const { table, row } = this.host.tables.getRow(
@@ -816,6 +840,19 @@ export class WorkspaceOpsCoordinator {
         item.tableRef.tableId,
         item.tableRef.rowId,
       );
+      const humanCaller = { botId: "human", name: "Human" };
+
+      if (!isExactAccept && !isExactReject) {
+        this.host.tables.addComment(
+          item.workspaceId,
+          table.id,
+          row.id,
+          `【待我处理 · 批复】${text}`,
+          humanCaller,
+        );
+        return;
+      }
+
       const currentSemantic = table.statusOptions.find((o) => o.id === row.statusId)?.semantic;
       if (currentSemantic !== "review") return;
 
@@ -823,7 +860,6 @@ export class WorkspaceOpsCoordinator {
       const targetOpt = table.statusOptions.find((o) => o.semantic === targetSemantic);
       if (!targetOpt) return;
 
-      const humanCaller = { botId: "human", name: "Human" };
       this.host.tables.upsertRow(
         item.workspaceId,
         table.id,

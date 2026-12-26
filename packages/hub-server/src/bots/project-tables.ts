@@ -726,6 +726,22 @@ export class ProjectTableStore {
           ? existing.schema.statusOptions.map((o) => ({ ...o }))
           : DEFAULT_STATUS_OPTIONS.map((o) => ({ ...o }));
 
+    // L5: Refuse removing any existing statusOption that is still referenced by at least one row
+    if (existing && input.statusOptions !== undefined) {
+      const nextStatusIds = new Set(statusOptions.map((o) => o.id));
+      for (const oldOpt of existing.schema.statusOptions) {
+        if (nextStatusIds.has(oldOpt.id)) continue;
+        const inUseCount = existing.rows.filter((r) => r.statusId === oldOpt.id).length;
+        if (inUseCount > 0) {
+          throw AppError.badRequest(
+            `状态「${oldOpt.label}」(${oldOpt.id}) 仍有 ${inUseCount} 条记录使用，请先迁移这些记录的状态后再删除该状态选项`,
+            "VALIDATION_ERROR",
+            { field: "statusOptions", statusId: oldOpt.id, inUseCount },
+          );
+        }
+      }
+    }
+
     const columns =
       input.columns !== undefined
         ? this.validateColumns(input.columns)

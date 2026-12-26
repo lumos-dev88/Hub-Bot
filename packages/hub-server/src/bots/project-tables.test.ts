@@ -1301,4 +1301,275 @@ describe("BotRuntimeManager, MCP hub-tables, Action Queue & swarm-tasks integrat
       await manager.stopAll();
     }
   });
+
+  it("HUB-49 (L1~L5) — task table_updated broadcast, delete cascade cleanup, idempotent notifyReview, L0 review->todo archive + custom reply comment, and statusOption in-use guard", async () => {
+    const hubDir = makeTempDir("hub49-linkage-");
+    const store = new BotStore(hubDir);
+    const ws = store.createWorkspace({ name: "HUB-49 关联联动项目" });
+    const leader = store.createBot({
+      workspaceId: ws.id,
+      name: "项目架构师",
+      tier: "leader",
+      framework: "custom",
+      frameworkConfig: {},
+    });
+    const worker = store.createBot({
+      workspaceId: ws.id,
+      name: "后端研发",
+      tier: "worker",
+      reportsTo: leader.id,
+      framework: "custom",
+      frameworkConfig: {},
+    });
+
+    const globalEvents: HubGlobalEvent[] = [];
+    const manager = new BotRuntimeManager({
+      store,
+      log: () => {},
+      logError: () => {},
+    });
+    manager.subscribeGlobalEvents((ev) => globalEvents.push(ev));
+    (manager as unknown as { dispatchPrompt: (...args: unknown[]) => Promise<{ finalText: string }> }).dispatchPrompt =
+      async () => ({ finalText: "ack" });
+
+    try {
+      manager.defineProjectTableSchema(
+        ws.id,
+        {
+          id: "roadmap",
+          name: "研发路线图",
+          codePrefix: "HUB",
+          statusOptions: [
+            { id: "todo", label: "待排期", semantic: "todo" },
+            { id: "active", label: "进行中", semantic: "active" },
+            { id: "review", label: "待验收", semantic: "review" },
+            { id: "done", label: "已完成", semantic: "done" },
+            { id: "unused", label: "废弃草稿", semantic: "todo" },
+          ],
+        },
+        leader.id,
+      );
+
+      // ── L1: tableRef-linked task create / update / DAG unlock / watchdog broadcast table_updated ──
+      const rowA = manager.upsertProjectTableRow(
+        ws.id,
+        "roadmap",
+        { title: "需求A", statusId: "active", ownerBotId: leader.id },
+        leader.id,
+      ).row;
+      const rowB = manager.upsertProjectTableRow(
+        ws.id,
+        "roadmap",
+        { title: "需求B", statusId: "todo", ownerBotId: leader.id },
+        leader.id,
+      ).row;
+
+      globalEvents.length = 0;
+      const task1 = manager.createTeamTask(leader.id, {
+        title: "前置任务1",
+        assignee: worker.id,
+        tableRef: { tableId: "roadmap", rowId: rowA.id, code: rowA.code },
+        notifyAssignee: false,
+      }).task;
+      expect(
+        globalEvents.some(
+          (e) =>
+            e.type === "table_updated" &&
+            e.workspaceId === ws.id &&
+            e.tableId === "roadmap" &&
+            e.rowId === rowA.id &&
+            e.reason === "row_updated",
+        ),
+      ).toBe(true);
+
+      const task2 = manager.createTeamTask(leader.id, {
+        title: "下游依赖任务2",
+        assignee: worker.id,
+        blockedBy: [task1.id],
+        tableRef: { tableId: "roadmap", rowId: rowB.id, code: rowB.code },
+        notifyAssignee: false,
+      }).task;
+      expect(task2.status).toBe("blocked");
+
+      // Updating task1 to completed broadcasts for rowA AND DAG-unlocked task2 broadcasts for rowB!
+      globalEvents.length = 0;
+      manager.updateTeamTask(task1.id, { status: "completed" }, ws.id, leader.id);
+      const updatedRowIds = globalEvents
+        .filter((e): e is Extract<HubGlobalEvent, { type: "table_updated" }> => e.type === "table_updated")
+        .map((e) => e.rowId);
+      expect(updatedRowIds).toContain(rowA.id);
+      expect(updatedRowIds).toContain(rowB.id);
+
+      // Watchdog failure update on task2 also broadcasts table_updated for rowB
+      globalEvents.length = 0;
+      (
+        manager as unknown as {
+          escalateTaskInterruption: (
+            t: ReturnType<typeof store.getSwarmTask>,
+            reason: string,
+            detail: string,
+          ) => boolean;
+        }
+      ).escalateTaskInterruption(store.getSwarmTask(task2.id), "turn_error", "模拟超时中断");
+      expect(
+        globalEvents.some(
+          (e) =>
+            e.type === "table_updated" &&
+            e.tableId === "roadmap" &&
+            e.rowId === rowB.id &&
+            e.reason === "row_updated",
+        ),
+      ).toBe(true);
+
+      // ── L3: notifyReview=true idempotent in-place update (zero duplicate review cards) ──
+      const firstPush = manager.upsertProjectTableRow(
+        ws.id,
+        "roadmap",
+        {
+          rowId: rowA.id,
+          title: "需求A-首次提审",
+          description: "首次验收说明",
+          statusId: "review",
+          notifyReview: true,
+        },
+        leader.id,
+      );
+      expect(firstPush.actionItem).toBeDefined();
+      const firstCardId = firstPush.actionItem!.id;
+
+      const secondPush = manager.upsertProjectTableRow(
+        ws.id,
+        "roadmap",
+        {
+          rowId: rowA.id,
+          title: "需求A-补充说明再提审",
+          description: "补充后的验收说明",
+          statusId: "review",
+          notifyReview: true,
+        },
+        leader.id,
+      );
+      expect(secondPush.actionItem?.id).toBe(firstCardId);
+      expect(secondPush.actionItem?.subject).toContain("需求A-补充说明再提审");
+      expect(secondPush.actionItem?.body).toBe("补充后的验收说明");
+      const activeReviewCards = manager.actions
+        .listActions({ workspaceId: ws.id, status: "all" })
+        .items.filter(
+          (i) =>
+            i.status !== "archived" &&
+            i.category === "review" &&
+            i.tableRef?.tableId === "roadmap" &&
+            i.tableRef?.rowId === rowA.id,
+        );
+      expect(activeReviewCards).toHaveLength(1);
+
+      // ── L4: custom action reply appends 【待我处理 · 批复】 comment; L0 review -> todo archives card ──
+      manager.actions.replyToAction(
+        firstCardId,
+        { text: "先看下指标，晚点再定", archive: false, channel: "desktop" },
+        { workspaceId: ws.id, strictWorkspace: true },
+      );
+      const rowAAfterCustomReply = manager.getProjectTableRowDetail(ws.id, "roadmap", rowA.id);
+      expect(rowAAfterCustomReply.row.statusSemantic).toBe("review");
+      expect(rowAAfterCustomReply.row.comments.at(-1)?.text).toBe("【待我处理 · 批复】先看下指标，晚点再定");
+
+      const movedToTodo = manager.upsertProjectTableRow(
+        ws.id,
+        "roadmap",
+        { rowId: rowA.id, statusId: "todo", reviewComment: "下周再排期" },
+        "human",
+      );
+      expect(movedToTodo.row.statusSemantic).toBe("todo");
+      expect(movedToTodo.archivedActionIds).toEqual([firstCardId]);
+      const archivedCardA = manager.actions.getAction(firstCardId, ws.id, true);
+      expect(archivedCardA.status).toBe("archived");
+      expect(archivedCardA.replies.at(-1)?.text).toContain("退回待排期");
+
+      // ── L5: defineTableSchema refuses removing statusOption still referenced by rows, allows removing unused ──
+      try {
+        manager.defineProjectTableSchema(
+          ws.id,
+          {
+            id: "roadmap",
+            name: "研发路线图",
+            statusOptions: [
+              { id: "backlog", label: "新待排期", semantic: "todo" },
+              { id: "active", label: "进行中", semantic: "active" },
+              { id: "review", label: "待验收", semantic: "review" },
+              { id: "done", label: "已完成", semantic: "done" },
+            ],
+          },
+          leader.id,
+        );
+        expect.unreachable("should reject deleting in-use statusOption 'todo'");
+      } catch (err) {
+        expect(err).toBeInstanceOf(AppError);
+        expect((err as AppError).status).toBe(400);
+        expect((err as AppError).code).toBe("VALIDATION_ERROR");
+        expect((err as AppError).message).toContain("待排期");
+        expect((err as AppError).message).toContain("(todo)");
+        expect((err as AppError).message).toContain("2 条记录");
+      }
+
+      // Removing unreferenced 'unused' statusOption succeeds
+      const updatedSchema = manager.defineProjectTableSchema(
+        ws.id,
+        {
+          id: "roadmap",
+          name: "研发路线图",
+          statusOptions: [
+            { id: "todo", label: "待排期", semantic: "todo" },
+            { id: "active", label: "进行中", semantic: "active" },
+            { id: "review", label: "待验收", semantic: "review" },
+            { id: "done", label: "已完成", semantic: "done" },
+          ],
+        },
+        leader.id,
+      );
+      expect(updatedSchema.statusOptions.map((o) => o.id)).not.toContain("unused");
+
+      // ── L2: deleteProjectTableRow & deleteProjectTable cascade archive ALL action categories & clear task tableRef ──
+      const decisionForA = manager.actions.pushAction({
+        workspaceId: ws.id,
+        category: "decision",
+        fromBotId: leader.id,
+        fromBotName: leader.name,
+        fromTier: "leader",
+        subject: "需求A拍板卡",
+        body: "请拍板",
+        tableRef: { tableId: "roadmap", rowId: rowA.id, code: rowA.code },
+      });
+      const noticeForB = manager.actions.pushAction({
+        workspaceId: ws.id,
+        category: "notice",
+        fromBotId: leader.id,
+        fromBotName: leader.name,
+        fromTier: "leader",
+        subject: "需求B通知卡",
+        body: "通知",
+        tableRef: { tableId: "roadmap", rowId: rowB.id, code: rowB.code },
+      });
+
+      // Delete rowA -> archives decisionForA (leaves noticeForB active), clears task1.tableRef (keeps task1 + task2.tableRef)
+      manager.deleteProjectTableRow(ws.id, "roadmap", rowA.id, "human");
+      expect(manager.actions.getAction(decisionForA.id, ws.id, true).status).toBe("archived");
+      expect(manager.actions.getAction(noticeForB.id, ws.id, true).status).toBe("unread");
+      const task1AfterRowDel = store.getSwarmTask(task1.id);
+      expect(task1AfterRowDel).not.toBeNull();
+      expect(task1AfterRowDel?.tableRef).toBeUndefined();
+      expect(store.getSwarmTask(task2.id)?.tableRef?.rowId).toBe(rowB.id);
+
+      // Delete entire table -> archives noticeForB and clears task2.tableRef (task2 itself preserved)
+      manager.deleteProjectTable(ws.id, "roadmap", "human");
+      expect(manager.actions.getAction(noticeForB.id, ws.id, true).status).toBe("archived");
+      expect(manager.actions.getAction(noticeForB.id, ws.id, true).replies.at(-1)?.text).toContain(
+        "关联项目规划表已删除",
+      );
+      const task2AfterTableDel = store.getSwarmTask(task2.id);
+      expect(task2AfterTableDel).not.toBeNull();
+      expect(task2AfterTableDel?.tableRef).toBeUndefined();
+    } finally {
+      await manager.stopAll();
+    }
+  });
 });

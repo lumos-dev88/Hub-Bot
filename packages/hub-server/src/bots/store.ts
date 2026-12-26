@@ -1693,6 +1693,38 @@ export class BotStore {
     return nextHops;
   }
 
+  /**
+   * Clears dangling `tableRef` pointers on swarm tasks linked to a deleted project table
+   * (`rowId` omitted) or deleted project table row without deleting the tasks themselves.
+   */
+  clearSwarmTasksTableRef(workspaceId: string, tableId: string, rowId?: string): number {
+    const cleanWs = workspaceId.trim();
+    const cleanTableId = tableId.trim();
+    const cleanRowId = rowId?.trim() || "";
+    if (!cleanWs || !cleanTableId) return 0;
+
+    const all = this.listSwarmTasks();
+    const nowIso = new Date().toISOString();
+    let cleared = 0;
+
+    for (let i = 0; i < all.length; i++) {
+      const cur = all[i]!;
+      if (cur.workspaceId !== cleanWs) continue;
+      if (cur.tableRef?.tableId !== cleanTableId) continue;
+      if (cleanRowId && cur.tableRef?.rowId !== cleanRowId) continue;
+
+      const next: SwarmTaskRecord = { ...cur, updatedAt: nowIso };
+      delete next.tableRef;
+      all[i] = next;
+      cleared++;
+    }
+
+    if (cleared > 0) {
+      writeJsonAtomic(this.swarmTasksFile(), all, 0o600);
+    }
+    return cleared;
+  }
+
   // ── Unified Per-Bot Channel Allowlists ────────────────────────────────────
 
   getChannelAllowlist(botId: string, channel: Exclude<BotChannelType, "devtailor">): string[] {
