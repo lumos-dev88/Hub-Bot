@@ -113,31 +113,43 @@ describe("autoscroll, duration formatting, turn status priority & block folding"
     expect(slow30.tone).toBe("warn");
     expect(slow30.showStopButton).toBe(true);
 
-    const leaseWait0 = deriveActiveTurnLine(
+    const statusEarly = deriveActiveTurnLine(
       {
         ...EMPTY_STREAM,
         isStreaming: true,
-        statusLabel: "等待目录写锁（当前由「测试负责人」占用）…",
+        statusLabel: "正在同步分支…",
       },
       2,
     );
-    expect(leaseWait0.label).toBe("等待目录写锁（当前由「测试负责人」占用）…");
-    expect(leaseWait0.tone).toBe("blue");
-    expect(leaseWait0.showStopButton).toBe(true);
+    expect(statusEarly.label).toBe("正在同步分支…");
+    expect(statusEarly.tone).toBe("blue");
+    expect(statusEarly.showStopButton).toBe(false);
 
-    const leaseWait35 = deriveActiveTurnLine(
+    const statusWait18 = deriveActiveTurnLine(
       {
         ...EMPTY_STREAM,
         isStreaming: true,
-        statusLabel: "等待目录写锁（当前由「测试负责人」占用）…",
+        statusLabel: "正在同步分支…",
+      },
+      18,
+    );
+    expect(statusWait18.label).toBe("正在同步分支…（已等待 18s）");
+    expect(statusWait18.tone).toBe("blue");
+    expect(statusWait18.showStopButton).toBe(false);
+
+    const statusWait35 = deriveActiveTurnLine(
+      {
+        ...EMPTY_STREAM,
+        isStreaming: true,
+        statusLabel: "正在同步分支…",
       },
       35,
     );
-    expect(leaseWait35.label).toContain("等待目录写锁（当前由「测试负责人」占用）…");
-    expect(leaseWait35.label).toContain("已等待 35s");
-    expect(leaseWait35.label).not.toContain("上游模型响应较慢");
-    expect(leaseWait35.tone).toBe("warn");
-    expect(leaseWait35.showStopButton).toBe(true);
+    expect(statusWait35.label).toContain("正在同步分支…");
+    expect(statusWait35.label).toContain("已等待 35s");
+    expect(statusWait35.label).not.toContain("上游模型响应较慢");
+    expect(statusWait35.tone).toBe("warn");
+    expect(statusWait35.showStopButton).toBe(true);
   });
 
   it("folds interleaved reasoning, tool calls, and pre-final notes into workSteps while preserving final prose", () => {

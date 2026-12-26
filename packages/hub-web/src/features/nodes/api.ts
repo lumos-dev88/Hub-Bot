@@ -478,6 +478,16 @@ export function extractHeadMismatchDetails(err: unknown): HeadMismatchDetails | 
 }
 
 /**
+ * Counts truly live active worktrees, excluding ghost entries whose directory
+ * has already been removed (`exists === false`) (HUB-48 BUG-15).
+ */
+export function countActiveLiveWorktrees(
+  worktrees: readonly Pick<GitWorktreeView, "status" | "exists">[],
+): number {
+  return worktrees.filter((w) => w.status === "active" && w.exists !== false).length;
+}
+
+/**
  * Formats an isolated task worktree status into a concise Chinese label and
  * Apple light-first visual tone (zero green dots).
  */

@@ -146,10 +146,10 @@ describe("useBotsStore", () => {
     store.applyWsEvent("b1", {
       type: "turn_status",
       botId: "b1",
-      statusLabel: "等待目录写锁（当前由「测试负责人」占用）…",
+      statusLabel: "正在同步分支…",
     });
     expect(useBotsStore.getState().streamStateByBot.b1.statusLabel).toBe(
-      "等待目录写锁（当前由「测试负责人」占用）…",
+      "正在同步分支…",
     );
 
     store.applyWsEvent("b1", {

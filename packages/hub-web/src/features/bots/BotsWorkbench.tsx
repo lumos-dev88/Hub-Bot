@@ -12,7 +12,11 @@ import {
 import { Avatar } from "@/icons";
 import { useDesktopStore } from "@/features/desktop/useDesktopStore";
 import { useMcpStore } from "@/features/mcp/useMcpStore";
-import type { EdgeNodeView, NodeBotView } from "@/features/nodes/api";
+import {
+  countActiveLiveWorktrees,
+  type EdgeNodeView,
+  type NodeBotView,
+} from "@/features/nodes/api";
 import {
   EMPTY_GIT_WORKTREES,
   EMPTY_INTERNAL_GIT_REPOS,
@@ -250,7 +254,7 @@ export function BotsWorkbench({
     (s) => s.worktreesByWorkspace[effectiveWorkspaceId] ?? EMPTY_GIT_WORKTREES,
   );
   const activeWorktreeCount = useMemo(
-    () => workspaceWorktrees.filter((w) => w.status === "active").length,
+    () => countActiveLiveWorktrees(workspaceWorktrees),
     [workspaceWorktrees],
   );
   const workspaceBotBranchCount = useMemo(
