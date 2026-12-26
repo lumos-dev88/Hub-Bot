@@ -949,6 +949,20 @@ export interface ScoutRunTaskInput {
   signal?: AbortSignal;
 }
 
+export class ScoutUpstreamHttpError extends Error {
+  readonly status: number;
+  readonly providerName: string;
+  readonly modelId: string;
+
+  constructor(status: number, providerName: string, modelId: string, message: string) {
+    super(message);
+    this.name = "ScoutUpstreamHttpError";
+    this.status = status;
+    this.providerName = providerName;
+    this.modelId = modelId;
+  }
+}
+
 export interface ScoutRunTaskResult {
   summary: string;
   messages: ScoutChatMessage[];
@@ -956,7 +970,7 @@ export interface ScoutRunTaskResult {
   promptTokens: number;
   completionTokens: number;
   cachedTokens: number;
-  stoppedReason: "finish" | "text" | "max_steps" | "max_repeat";
+  stoppedReason: "finish" | "text" | "max_steps" | "max_steps_synthesized" | "max_repeat";
   durationMs: number;
 }
 
@@ -1011,6 +1025,7 @@ export class ScoutRunner {
     messages: ScoutChatMessage[],
     timeoutMs: number,
     parentSignal?: AbortSignal,
+    opts?: { disableTools?: boolean },
   ): Promise<{
     message: {
       role?: string;
@@ -1032,17 +1047,22 @@ export class ScoutRunner {
       headers[provider.laneHeader.trim()] = laneId;
     }
 
+    const disableTools = Boolean(opts?.disableTools);
     const cachedPayload = buildPromptCachedPayload(
       messages,
-      SCOUT_OPENAI_TOOLS,
+      disableTools ? [] : SCOUT_OPENAI_TOOLS,
       provider.promptCache ?? "none",
     );
     const bodyObj: Record<string, unknown> = {
       ...(provider.extraBody ?? {}),
       model: modelId,
       messages: cachedPayload.messages,
-      tools: cachedPayload.tools,
-      tool_choice: "auto",
+      ...(disableTools
+        ? {}
+        : {
+            tools: cachedPayload.tools,
+            tool_choice: "auto",
+          }),
       user: laneId,
     };
     const bodyJson = JSON.stringify(bodyObj);
@@ -1081,16 +1101,22 @@ export class ScoutRunner {
             return "";
           });
           const safeMsg = redactSensitiveText(`HTTP ${res.status}: ${errText.slice(0, 300)}`, 320);
+          const upstreamErr = new ScoutUpstreamHttpError(
+            res.status,
+            provider.name,
+            modelId,
+            `快筛上游调用失败 (${provider.name}): ${safeMsg}`,
+          );
           if (RETRYABLE_HTTP_STATUSES.has(res.status) && attempt < MAX_HTTP_RETRIES) {
-            lastErr = new Error(safeMsg);
+            lastErr = upstreamErr;
             const backoffMs = this.retryBaseDelayMs * 2 ** attempt;
             if (deadline - Date.now() > backoffMs) {
               retryDelayMs = backoffMs;
             } else {
-              throw new AppError(502, "ADAPTER_ERROR", `快筛上游调用失败 (${provider.name}): ${safeMsg}`);
+              throw upstreamErr;
             }
           } else {
-            throw new AppError(502, "ADAPTER_ERROR", `快筛上游调用失败 (${provider.name}): ${safeMsg}`);
+            throw upstreamErr;
           }
         } else {
           const data = (await raceResponseReadWithAbort(res, () => res.json(), signal)) as {
@@ -1117,7 +1143,7 @@ export class ScoutRunner {
         if (parentSignal?.aborted) {
           throw new Error("快筛请求已取消");
         }
-        if (err instanceof AppError) {
+        if (err instanceof AppError || err instanceof ScoutUpstreamHttpError) {
           throw err;
         }
         if (isTimeoutError(err, isTimedOut())) {
@@ -1143,6 +1169,10 @@ export class ScoutRunner {
           throw new Error("快筛请求已取消");
         }
       }
+    }
+
+    if (lastErr instanceof ScoutUpstreamHttpError) {
+      throw lastErr;
     }
 
     throw new AppError(
@@ -1361,6 +1391,18 @@ export class ScoutRunner {
           ? `\n\n[系统提醒] 你已连续 ${consecutiveRepeats} 次执行完全相同的工具调用，请调整检索策略或调用 finish(summary) 汇总当前发现。`
           : "";
 
+      const softStep = maxSteps >= 6 ? maxSteps - 3 : Math.max(1, maxSteps - 1);
+      const hasFinishInStep = outcomes.some((o) => o.finishSummary !== undefined);
+      let budgetReminder = "";
+      if (!hasFinishInStep) {
+        if (steps === softStep) {
+          budgetReminder = `\n\n[系统预算提醒] 已执行 ${steps}/${maxSteps} 轮只读检索，请立即收束范围并在接下来 1~2 轮内调用 finish(summary) 输出已核实结论与精确行号，避免耗尽步数空手返回。`;
+        } else if (maxSteps >= 3 && steps === maxSteps - 1) {
+          budgetReminder = `\n\n[系统最终轮提醒] 仅剩最后 1 轮（${steps}/${maxSteps}），下一轮请直接调用 finish(summary) 汇总迄今所有已核实发现，严禁再发散读取新文件。`;
+        }
+      }
+      const combinedReminder = `${repeatReminder}${budgetReminder}`;
+
       let finishSummary: string | undefined;
       for (let i = 0; i < toolCalls.length; i++) {
         const call = toolCalls[i]!;
@@ -1372,7 +1414,7 @@ export class ScoutRunner {
           role: "tool",
           tool_call_id: call.id,
           name: call.function.name,
-          content: i === toolCalls.length - 1 && repeatReminder ? `${outcome.output}${repeatReminder}` : outcome.output,
+          content: i === toolCalls.length - 1 && combinedReminder ? `${outcome.output}${combinedReminder}` : outcome.output,
         });
       }
 
@@ -1387,6 +1429,61 @@ export class ScoutRunner {
           stoppedReason: "finish",
           durationMs: Math.max(0, Date.now() - startedAt),
         };
+      }
+    }
+
+    if (!input.signal?.aborted) {
+      messages.push({
+        role: "user",
+        content:
+          "你已达到最大检索轮次上限，严禁继续调用工具。请立即用纯文本精炼总结迄今为止所有已核实的文件路径、行号与结论；未读完部分如实标注即可。",
+      });
+      try {
+        const synthResp = await this.postChatCompletion(
+          input.provider,
+          input.modelId,
+          input.laneId,
+          messages,
+          timeoutMs,
+          input.signal,
+          { disableTools: true },
+        );
+        if (synthResp.usage.promptTokens > 0) {
+          lastPromptTokens = synthResp.usage.promptTokens;
+        }
+        totalCompletionTokens += synthResp.usage.completionTokens;
+        if (synthResp.usage.cachedTokens > 0) {
+          lastCachedTokens = synthResp.usage.cachedTokens;
+        }
+        const synthText = (synthResp.message.content ?? "").trim();
+        if (synthText) {
+          messages.push({
+            role: "assistant",
+            content: synthResp.message.content ?? synthText,
+            ...(typeof synthResp.message.reasoning_content === "string"
+              ? { reasoning_content: synthResp.message.reasoning_content }
+              : {}),
+          });
+          return {
+            summary: truncateText(synthText, MAX_FINAL_SUMMARY_CHARS),
+            messages,
+            steps,
+            promptTokens: lastPromptTokens,
+            completionTokens: totalCompletionTokens,
+            cachedTokens: lastCachedTokens,
+            stoppedReason: "max_steps_synthesized",
+            durationMs: Math.max(0, Date.now() - startedAt),
+          };
+        }
+        messages.pop();
+      } catch (err) {
+        messages.pop();
+        scoutLogger.warn("快筛达到步数上限后的无工具兜底总结失败，回退步数上限提示", {
+          provider: input.provider.name,
+          model: input.modelId,
+          laneId: input.laneId,
+          error: redactSensitiveText(err instanceof Error ? err.message : String(err), 200),
+        });
       }
     }
 

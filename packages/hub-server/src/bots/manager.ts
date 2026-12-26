@@ -14,7 +14,7 @@ import { resolveHubPort } from "../core/env.js";
 import { AppError } from "../core/http.js";
 import { createLogger, type LogContext, type Logger } from "../core/logger.js";
 import { resolveAsr } from "../services/asr.js";
-import { TtsService, type ChannelVoiceTranscoder, type TtsFetchLike } from "../services/tts.js";
+import { TtsService, type ChannelVoiceTranscoder, type TtsCacheStats, type TtsFetchLike } from "../services/tts.js";
 import { AcpAdapter, antigravityAcpSpec, resolveWorkingDir } from "../adapters/acp-adapter.js";
 import { ClaudeAdapter } from "../adapters/claude-adapter.js";
 import { CodexAdapter } from "../adapters/codex-adapter.js";
@@ -30,7 +30,7 @@ import {
 } from "../channels/wechat/runner.js";
 import { BotDingTalkRunner } from "../channels/dingtalk/index.js";
 import { BotFeishuRunner } from "../channels/feishu/index.js";
-import { consumePendingPostRestartHook } from "./hub-restart.js";
+import { consumePendingPostRestartHook, type ActiveBusyBotWarning } from "./hub-restart.js";
 import { ActionQueueStore, type ActionReplyWakeResult } from "./action-queue.js";
 import { WorkspaceAnnouncementStore } from "./announcements.js";
 import {
@@ -68,7 +68,7 @@ import {
   type UpsertTableRowInput,
 } from "./project-tables.js";
 import { BotStore, type ActivePairCode } from "./store.js";
-import { ScoutService, ensureSafeScoutReposDir } from "./scout.js";
+import { ScoutService, ensureSafeScoutReposDir, type ScoutTrippedModelView } from "./scout.js";
 import type { ScoutBatchSnapshot } from "./scout-pool.js";
 import type { ScoutFetchLike } from "./scout-runner.js";
 import { BotStreamCoalescer } from "./stream-coalescer.js";
@@ -425,6 +425,40 @@ interface ParkedAdapterMeta {
 
 const DEFAULT_IDLE_ADAPTER_PARK_MS = 15 * 60 * 1000;
 
+export interface HubDiagnosticsSnapshot {
+  ts: string;
+  uptimeSeconds: number;
+  locked: boolean;
+  bots: Array<{
+    botId: string;
+    botName: string;
+    workspaceId: string;
+    tier: BotRoleTier;
+    status: string;
+    activeTurns: number;
+    queueDepth: number;
+    parked: boolean;
+    parkCount: number;
+    restartCount: number;
+  }>;
+  scout: {
+    enabled: boolean;
+    running: number;
+    free: number;
+    queued: number;
+    maxConcurrency: number;
+    trippedModels: ScoutTrippedModelView[];
+  };
+  tts: {
+    ready: boolean;
+    cache: TtsCacheStats;
+  };
+  groupDiscussions: {
+    openCount: number;
+    summarizingCount: number;
+  };
+}
+
 interface BotSlot {
   adapter: BotAgentAdapter | null;
   wechat: BotWechatRunner | null;
@@ -447,6 +481,9 @@ interface BotSlot {
   parkedAt?: number;
   parkingInFlight?: boolean;
   parkedMeta?: ParkedAdapterMeta;
+  parkCount: number;
+  restartCount: number;
+  hasStartedAdapter: boolean;
 }
 
 function buildBotMcpServers(botId: string, hubDir: string): AcpHttpMcpServer[] {
@@ -827,6 +864,9 @@ export class BotRuntimeManager {
         steerPending: false,
         drainingQueue: false,
         contextOpInFlight: false,
+        parkCount: 0,
+        restartCount: 0,
+        hasStartedAdapter: false,
       };
       this.slots.set(botId, slot);
     }
@@ -1010,6 +1050,7 @@ export class BotRuntimeManager {
       this.logErr(`执行重启后自动续跑钩子失败: ${String(err)}`);
     });
     this.scheduleCrashRecoveryCheck();
+    this.restoreOpenDiscussionTimers();
   }
 
   private scheduleCrashRecoveryCheck(): void {
@@ -1213,6 +1254,7 @@ export class BotRuntimeManager {
     }
 
     const slot = this.getOrCreateSlot(botId);
+    const wasParked = Boolean(slot.parkedAt);
     slot.lastError = undefined;
     slot.parkedAt = undefined;
     slot.parkedMeta = undefined;
@@ -1242,6 +1284,10 @@ export class BotRuntimeManager {
           log: (m) => this.logInfo(m, { module: "adapter", botId: bot.id, framework: bot.framework }),
           logError: (m) => this.logErr(m, { module: "adapter", botId: bot.id, framework: bot.framework }),
         });
+        if (slot.hasStartedAdapter && !wasParked) {
+          slot.restartCount++;
+        }
+        slot.hasStartedAdapter = true;
         const sid = slot.adapter.health().sessionId;
         if (sid) this.store.saveSessionId(bot.id, sid, baseWorkingDir);
         slot.lastActivityAt = this.nowFn().getTime();
@@ -1459,6 +1505,7 @@ export class BotRuntimeManager {
             ...(health.supportsCompact !== undefined ? { supportsCompact: health.supportsCompact } : {}),
           };
           slot.parkedAt = checkNow;
+          slot.parkCount++;
           slot.lastMemorySessionId = undefined;
           slot.lastMemoryFingerprint = undefined;
 
@@ -1500,6 +1547,79 @@ export class BotRuntimeManager {
 
   hasActiveTurn(botId: string): boolean {
     return (this.slots.get(botId)?.activeTurns ?? 0) > 0;
+  }
+
+  listActiveBusyBots(excludeBotId?: string): ActiveBusyBotWarning[] {
+    const excluded = excludeBotId?.trim();
+    const result: ActiveBusyBotWarning[] = [];
+    for (const [botId, slot] of this.slots.entries()) {
+      if (excluded && botId === excluded) continue;
+      if (slot.activeTurns <= 0) continue;
+      const bot = this.store.getBot(botId);
+      const statusLabel = slot.activeTurn?.statusLabel?.trim() || undefined;
+      result.push({
+        botId,
+        botName: bot?.name ?? botId,
+        activeTurns: slot.activeTurns,
+        ...(statusLabel ? { statusLabel } : {}),
+      });
+    }
+    return result;
+  }
+
+  getDiagnosticsSnapshot(): HubDiagnosticsSnapshot {
+    const allBots = this.store.listBots();
+    const bots = allBots.map((bot) => {
+      const slot = this.slots.get(bot.id);
+      const adapterHealth = slot?.adapter?.health();
+      const status = !bot.enabled
+        ? "stopped"
+        : adapterHealth
+          ? adapterHealth.status
+          : slot?.parkedAt
+            ? "running"
+            : slot?.lastError
+              ? "error"
+              : "stopped";
+      return {
+        botId: bot.id,
+        botName: bot.name,
+        workspaceId: bot.workspaceId,
+        tier: bot.tier,
+        status,
+        activeTurns: slot?.activeTurns ?? 0,
+        queueDepth: slot?.queuedMessages.length ?? 0,
+        parked: Boolean(slot?.parkedAt && !slot.adapter),
+        parkCount: slot?.parkCount ?? 0,
+        restartCount: slot?.restartCount ?? 0,
+      };
+    });
+
+    let openCount = 0;
+    let summarizingCount = 0;
+    for (const ws of this.store.listWorkspaces()) {
+      const topics = this.groupChat.listActiveAndRecentTopics(ws.id, 0);
+      for (const topic of topics) {
+        if (topic.status === "open") openCount++;
+        else if (topic.status === "summarizing") summarizingCount++;
+      }
+    }
+
+    return {
+      ts: this.nowFn().toISOString(),
+      uptimeSeconds: Math.round(process.uptime()),
+      locked: this.isHubLockedFn(),
+      bots,
+      scout: this.scout.getDiagnosticsSummary(),
+      tts: {
+        ready: this.tts.isReady(),
+        cache: this.tts.getCacheStats(),
+      },
+      groupDiscussions: {
+        openCount,
+        summarizingCount,
+      },
+    };
   }
 
   // ── CRUD Wrappers & Top-Level Workspace Isolation ─────────────────────────
@@ -2620,9 +2740,33 @@ export class BotRuntimeManager {
           })
           .join("\n\n");
 
+        let staleReviewHintLine = "";
+        if (bot.tier === "leader" || bot.tier === "lead") {
+          const incomingTaskIds = new Set(
+            unread.map((m) => m.taskId?.trim()).filter((id): id is string => Boolean(id)),
+          );
+          const staleReviewTasks = this.store
+            .listSwarmTasks({ workspaceId: bot.workspaceId })
+            .filter(
+              (t) =>
+                t.status === "review" &&
+                t.creatorBotId === bot.id &&
+                !incomingTaskIds.has(t.id),
+            );
+          if (staleReviewTasks.length > 0) {
+            const preview = staleReviewTasks
+              .slice(0, 5)
+              .map((t) => `${t.id} ${t.title.slice(0, 32)}`)
+              .join("、");
+            const moreSuffix = staleReviewTasks.length > 5 ? "…" : "";
+            staleReviewHintLine = `[待结单提醒] 你派发的任务单中另有 ${staleReviewTasks.length} 条处于 review 待验收（${preview}${moreSuffix}），验收完成后请及时 update_task_status 结单。`;
+          }
+        }
+
         const wakeupPrompt = [
           `<mailbox_inbox recipient=${JSON.stringify(bot.name)} tier=${JSON.stringify(bot.tier)} count="${unread.length}">`,
           mailBlocks,
+          ...(staleReviewHintLine ? [staleReviewHintLine] : []),
           `</mailbox_inbox>`,
           `（系统提示：你在本回合的普通文本输出对其他 Agent 不可见；需要与某位 Agent 沟通时请调用 send_message，无需回复时直接结束回合。）`,
         ].join("\n");
@@ -4776,6 +4920,10 @@ export class BotRuntimeManager {
               log: (m) => this.logInfo(m, { module: "adapter", botId: bot.id, framework: bot.framework }),
               logError: (m) => this.logErr(m, { module: "adapter", botId: bot.id, framework: bot.framework }),
             });
+            if (slot.hasStartedAdapter && !wasParked) {
+              slot.restartCount++;
+            }
+            slot.hasStartedAdapter = true;
             const sid = slot.adapter.health().sessionId;
             if (sid) this.store.saveSessionId(bot.id, sid, primaryWorkingDir);
             slot.lastActivityAt = this.nowFn().getTime();
@@ -6060,6 +6208,47 @@ export class BotRuntimeManager {
   private findWorkspaceModerator(workspaceId: string): BotRecord | null {
     const bots = this.store.listBots(workspaceId);
     return bots.find((b) => b.tier === "leader" && b.enabled) ?? null;
+  }
+
+  restoreOpenDiscussionTimers(): { restored: number; expiredTriggered: number } {
+    if (this.shuttingDown || this.isHubLockedFn()) {
+      return { restored: 0, expiredTriggered: 0 };
+    }
+    const nowMs = this.nowFn().getTime();
+    let restored = 0;
+    let expiredTriggered = 0;
+
+    for (const ws of this.store.listWorkspaces()) {
+      const topics = this.groupChat.listActiveAndRecentTopics(ws.id, 0);
+      for (const topic of topics) {
+        if (topic.status !== "open") continue;
+        const deadlineMs = Date.parse(topic.deadlineAt);
+        if (Number.isFinite(deadlineMs) && deadlineMs > nowMs) {
+          this.scheduleDiscussionDeadlineTimer(ws.id, topic);
+          restored++;
+        } else {
+          this.clearDiscussionTimer(topic.id);
+          const timer = setTimeout(() => {
+            this.discussionTimers.delete(topic.id);
+            this.handleDiscussionDeadlineTimeout(ws.id, topic.id);
+          }, 200);
+          if (typeof timer.unref === "function") {
+            timer.unref();
+          }
+          this.discussionTimers.set(topic.id, { workspaceId: ws.id, timer });
+          expiredTriggered++;
+        }
+      }
+    }
+
+    if (restored > 0 || expiredTriggered > 0) {
+      this.logInfo("已恢复重启前未闭环圆桌讨论定时器", {
+        module: "group-chat",
+        restored,
+        expiredTriggered,
+      });
+    }
+    return { restored, expiredTriggered };
   }
 
   private scheduleDiscussionDeadlineTimer(workspaceId: string, topic: GroupDiscussionTopic): void {

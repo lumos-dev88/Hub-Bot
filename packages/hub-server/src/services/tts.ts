@@ -872,6 +872,16 @@ class TtsUpstreamSemaphore {
   }
 }
 
+export interface TtsCacheStats {
+  entries: number;
+  maxEntries: number;
+  totalBytes: number;
+  maxBytes: number;
+  hits: number;
+  misses: number;
+  hitRate: number;
+}
+
 export interface TtsServiceOptions {
   hubDir?: string;
   fetchImpl?: TtsFetchLike;
@@ -887,6 +897,8 @@ export class TtsService {
   private readonly upstreamSemaphore: TtsUpstreamSemaphore;
   private readonly cache = new Map<string, CacheEntry>();
   private cacheTotalBytes = 0;
+  private cacheHits = 0;
+  private cacheMisses = 0;
 
   constructor(opts?: TtsServiceOptions) {
     this.hubDir = opts?.hubDir ?? getHubDir();
@@ -1055,8 +1067,18 @@ export class TtsService {
     this.cacheTotalBytes = 0;
   }
 
-  getCacheStats(): { entries: number; bytes: number } {
-    return { entries: this.cache.size, bytes: this.cacheTotalBytes };
+  getCacheStats(): TtsCacheStats {
+    const total = this.cacheHits + this.cacheMisses;
+    const hitRate = total === 0 ? 0 : Math.round((this.cacheHits / total) * 1000) / 1000;
+    return {
+      entries: this.cache.size,
+      maxEntries: TTS_LRU_MAX_ENTRIES,
+      totalBytes: this.cacheTotalBytes,
+      maxBytes: TTS_LRU_MAX_BYTES,
+      hits: this.cacheHits,
+      misses: this.cacheMisses,
+      hitRate,
+    };
   }
 
   async synthesize(opts: TtsSynthesizeOptions): Promise<TtsSynthesizeResult> {
@@ -1114,6 +1136,7 @@ export class TtsService {
     if (!opts.skipCache) {
       const hit = this.getFromCache(cacheKey);
       if (hit) {
+        this.cacheHits += 1;
         return {
           audio: hit.audio,
           contentType: hit.contentType,
@@ -1124,6 +1147,7 @@ export class TtsService {
           provider: hit.provider,
         };
       }
+      this.cacheMisses += 1;
     }
 
     let audio: Buffer;

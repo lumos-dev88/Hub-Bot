@@ -17,12 +17,16 @@ import os from "node:os";
 import path from "node:path";
 import { isLocked } from "../core/config.js";
 import { AppError } from "../core/http.js";
-import { createLogger } from "../core/logger.js";
+import { createLogger, redactSensitiveText } from "../core/logger.js";
 import {
+  DEFAULT_SESSION_MAX_TOKENS,
+  DEFAULT_SESSION_WARN_TOKENS,
   ScoutConfigStore,
   type RedactedScoutConfig,
   type ResolvedScoutTarget,
   type ScoutConfig,
+  type ScoutModelSpec,
+  type ScoutProviderConfig,
 } from "./scout-config.js";
 import {
   ScoutBatchTracker,
@@ -36,6 +40,7 @@ import {
 } from "./scout-pool.js";
 import {
   ScoutRunner,
+  ScoutUpstreamHttpError,
   probeProvider,
   resolveScoutPath,
   type ScoutFetchLike,
@@ -43,6 +48,26 @@ import {
 } from "./scout-runner.js";
 
 const scoutLogger = createLogger({ module: "scout" });
+const DEFAULT_CIRCUIT_COOLDOWN_MS = 300_000;
+
+export interface ScoutTrippedModelView {
+  provider: string;
+  model: string;
+  status: number;
+  reason: string;
+  remainingMs: number;
+  failureCount: number;
+}
+
+interface ScoutTrippedModelEntry {
+  provider: string;
+  model: string;
+  status: number;
+  reason: string;
+  trippedAt: number;
+  until: number;
+  failureCount: number;
+}
 
 export interface ScoutTaskInput {
   task: string;
@@ -181,6 +206,7 @@ export interface ScoutStatusView {
   };
   leases: ScoutLeaseSummary[];
   batches: ScoutBatchSnapshot[];
+  trippedModels: ScoutTrippedModelView[];
 }
 
 export interface ScoutServiceOptions {
@@ -193,6 +219,8 @@ export interface ScoutServiceOptions {
   maxBusyMs?: number;
   disableRg?: boolean;
   coalesceWindowMs?: number;
+  circuitCooldownMs?: number;
+  now?: () => number;
   onBatchesReady?: (ownerBotId: string, batches: ScoutBatchSnapshot[]) => void | Promise<void>;
 }
 
@@ -218,6 +246,9 @@ export class ScoutService {
   private readonly isLockedFn: () => boolean;
   private readonly fetchImpl: ScoutFetchLike;
   private readonly requestTimeoutMsOverride?: number;
+  private readonly circuitCooldownMs: number;
+  private readonly nowFn: () => number;
+  private readonly trippedModels = new Map<string, ScoutTrippedModelEntry>();
 
   constructor(opts: ScoutServiceOptions) {
     this.hubDir = opts.hubDir;
@@ -225,6 +256,11 @@ export class ScoutService {
     this.isLockedFn = opts.isLocked ?? isLocked;
     this.fetchImpl = opts.fetchImpl ?? fetch;
     this.requestTimeoutMsOverride = opts.requestTimeoutMs;
+    this.circuitCooldownMs =
+      opts.circuitCooldownMs !== undefined
+        ? Math.max(10, Math.floor(opts.circuitCooldownMs))
+        : DEFAULT_CIRCUIT_COOLDOWN_MS;
+    this.nowFn = opts.now ?? (() => Date.now());
     this.configStore = new ScoutConfigStore(opts.hubDir);
 
     const initialCfg = this.configStore.getConfig();
@@ -268,6 +304,172 @@ export class ScoutService {
     return this.configStore.getRedactedConfig();
   }
 
+  private circuitKey(provider: string, model: string): string {
+    return `${provider}::${model}`;
+  }
+
+  private getActiveCircuit(provider: string, model: string, nowMs = this.nowFn()): ScoutTrippedModelEntry | null {
+    const key = this.circuitKey(provider, model);
+    const entry = this.trippedModels.get(key);
+    if (!entry) return null;
+    if (entry.until <= nowMs) {
+      this.trippedModels.delete(key);
+      return null;
+    }
+    return entry;
+  }
+
+  private recordModelCircuitTrip(provider: string, model: string, status: number, rawReason: string): void {
+    const nowMs = this.nowFn();
+    const key = this.circuitKey(provider, model);
+    const prev = this.trippedModels.get(key);
+    const failureCount = (prev && prev.until > nowMs ? prev.failureCount : 0) + 1;
+    const reason = redactSensitiveText(rawReason, 220);
+    const entry: ScoutTrippedModelEntry = {
+      provider,
+      model,
+      status,
+      reason,
+      trippedAt: nowMs,
+      until: nowMs + this.circuitCooldownMs,
+      failureCount,
+    };
+    this.trippedModels.set(key, entry);
+    scoutLogger.warn("快筛上游模型触发 400/403 熔断冷却", {
+      provider,
+      model,
+      status,
+      cooldownMs: this.circuitCooldownMs,
+      failureCount,
+    });
+  }
+
+  private clearModelCircuit(provider: string, model: string): void {
+    this.trippedModels.delete(this.circuitKey(provider, model));
+  }
+
+  listTrippedModels(): ScoutTrippedModelView[] {
+    const nowMs = this.nowFn();
+    const active: ScoutTrippedModelView[] = [];
+    for (const [key, entry] of this.trippedModels.entries()) {
+      if (entry.until <= nowMs) {
+        this.trippedModels.delete(key);
+        continue;
+      }
+      active.push({
+        provider: entry.provider,
+        model: entry.model,
+        status: entry.status,
+        reason: entry.reason,
+        remainingMs: Math.max(0, entry.until - nowMs),
+        failureCount: entry.failureCount,
+      });
+    }
+    active.sort((a, b) => b.remainingMs - a.remainingMs);
+    return active;
+  }
+
+  private buildResolvedTarget(provider: ScoutProviderConfig, model: ScoutModelSpec): ResolvedScoutTarget {
+    return {
+      provider,
+      model,
+      sessionWarnTokens: model.sessionWarnTokens ?? DEFAULT_SESSION_WARN_TOKENS,
+      sessionMaxTokens: model.sessionMaxTokens ?? DEFAULT_SESSION_MAX_TOKENS,
+    };
+  }
+
+  private buildCircuitOpenError(entry: ScoutTrippedModelEntry, nowMs: number): AppError {
+    const remainingMs = Math.max(0, entry.until - nowMs);
+    const remainSec = Math.max(1, Math.ceil(remainingMs / 1000));
+    return new AppError(
+      503,
+      "SCOUT_MODEL_CIRCUIT_OPEN",
+      `快筛模型 ${entry.provider}/${entry.model} 因上游 HTTP ${entry.status} 处于熔断冷却中（剩余 ${remainSec}s，SCOUT_MODEL_CIRCUIT_OPEN）：${entry.reason}`,
+      {
+        provider: entry.provider,
+        model: entry.model,
+        status: entry.status,
+        remainingMs,
+        remainingSeconds: remainSec,
+      },
+    );
+  }
+
+  resolveTarget(params: {
+    provider?: string;
+    model?: string;
+    workspaceId: string;
+    leaseId?: string;
+  }): ResolvedScoutTarget {
+    const primary = this.configStore.resolveTarget({
+      provider: params.provider,
+      model: params.model,
+      workspaceId: params.workspaceId,
+    });
+    const nowMs = this.nowFn();
+    const primaryTripped = this.getActiveCircuit(primary.provider.name, primary.model.id, nowMs);
+    if (!primaryTripped) {
+      return primary;
+    }
+
+    const reqProvider = params.provider?.trim();
+    const reqModel = params.model?.trim();
+    const isExplicitlyLocked = Boolean(params.leaseId?.trim() || (reqProvider && reqModel) || reqModel);
+
+    if (isExplicitlyLocked) {
+      throw this.buildCircuitOpenError(primaryTripped, nowMs);
+    }
+
+    const cfg = this.configStore.getConfig();
+    const wsId = params.workspaceId.trim();
+    const allowRemote = Boolean(wsId) && cfg.allowRemoteWorkspaceIds.includes(wsId);
+    const allowedProviders = cfg.providers.filter((p) => p.localOnly || allowRemote);
+
+    // 1. Try another healthy model within the same provider first
+    const sameProvider = allowedProviders.find((p) => p.name === primary.provider.name);
+    if (sameProvider) {
+      for (const candidateModel of sameProvider.models) {
+        if (candidateModel.id === primary.model.id) continue;
+        if (!this.getActiveCircuit(sameProvider.name, candidateModel.id, nowMs)) {
+          scoutLogger.info("快筛首选模型处于熔断期，已自动降级到同网关健康模型", {
+            from: `${primary.provider.name}/${primary.model.id}`,
+            to: `${sameProvider.name}/${candidateModel.id}`,
+          });
+          return this.buildResolvedTarget(sameProvider, candidateModel);
+        }
+      }
+    }
+
+    // 2. If caller did NOT lock provider either, try the next healthy workspace-allowed provider
+    if (!reqProvider) {
+      for (const candidateProvider of allowedProviders) {
+        if (candidateProvider.name === primary.provider.name) continue;
+        const defaultSpec =
+          candidateProvider.models.find((m) => m.id === candidateProvider.defaultModel) ??
+          candidateProvider.models[0];
+        if (defaultSpec && !this.getActiveCircuit(candidateProvider.name, defaultSpec.id, nowMs)) {
+          scoutLogger.info("快筛首选网关处于熔断期，已自动降级到下一健康网关默认模型", {
+            from: `${primary.provider.name}/${primary.model.id}`,
+            to: `${candidateProvider.name}/${defaultSpec.id}`,
+          });
+          return this.buildResolvedTarget(candidateProvider, defaultSpec);
+        }
+        for (const candidateModel of candidateProvider.models) {
+          if (candidateModel.id === defaultSpec?.id) continue;
+          if (!this.getActiveCircuit(candidateProvider.name, candidateModel.id, nowMs)) {
+            scoutLogger.info("快筛首选网关处于熔断期，已自动降级到下一健康网关备选模型", {
+              from: `${primary.provider.name}/${primary.model.id}`,
+              to: `${candidateProvider.name}/${candidateModel.id}`,
+            });
+            return this.buildResolvedTarget(candidateProvider, candidateModel);
+          }
+        }
+      }
+    }
+
+    throw this.buildCircuitOpenError(primaryTripped, nowMs);
+  }
+
   /**
    * Read-only helper resolving a workspace-compliant LLM target (honoring `localOnly`
    * and `allowRemoteWorkspaceIds`). Returns `null` if scout is disabled/unconfigured
@@ -283,6 +485,19 @@ export class ScoutService {
     const preferred =
       (cfg.defaultProvider ? allowedProviders.find((p) => p.name === cfg.defaultProvider) : undefined) ??
       allowedProviders[0]!;
+    const nowMs = this.nowFn();
+    const ordered = [preferred, ...allowedProviders.filter((p) => p.name !== preferred.name)];
+    for (const p of ordered) {
+      const defModel = p.models.find((m) => m.id === p.defaultModel) ?? p.models[0];
+      if (defModel && !this.getActiveCircuit(p.name, defModel.id, nowMs)) {
+        return this.buildResolvedTarget(p, defModel);
+      }
+      for (const m of p.models) {
+        if (!this.getActiveCircuit(p.name, m.id, nowMs)) {
+          return this.buildResolvedTarget(p, m);
+        }
+      }
+    }
     try {
       return this.configStore.resolveTarget({
         provider: preferred.name,
@@ -365,6 +580,7 @@ export class ScoutService {
 
   saveConfig(input: Partial<ScoutConfig>): RedactedScoutConfig {
     const saved = this.configStore.saveConfig(input);
+    this.trippedModels.clear();
     this.gates.configure(saved.maxConcurrency, this.extractProviderLimits(saved));
     this.leases.configure({
       maxSessions: saved.maxSessions,
@@ -453,10 +669,11 @@ export class ScoutService {
         seenLeaseIds.add(leaseId);
       }
 
-      const target = this.configStore.resolveTarget({
+      const target = this.resolveTarget({
         provider: providerName,
         model: modelId,
         workspaceId: req.workspaceId,
+        leaseId,
       });
 
       const resolvedDir = resolveScoutPath(req.allowedRoots, dirSpec ?? ".", [this.hubDir]);
@@ -588,6 +805,8 @@ export class ScoutService {
               signal: controller.signal,
             });
 
+            this.clearModelCircuit(item.target.provider.name, item.target.model.id);
+
             if (item.lease) {
               this.leases.markIdle(item.lease.leaseId, {
                 messages: res.messages,
@@ -612,6 +831,14 @@ export class ScoutService {
           controller.signal,
         )
         .catch((err) => {
+          if (err instanceof ScoutUpstreamHttpError && (err.status === 400 || err.status === 403)) {
+            this.recordModelCircuitTrip(
+              item.target.provider.name,
+              item.target.model.id,
+              err.status,
+              err.message,
+            );
+          }
           if (item.lease) {
             try {
               if (item.leaseCreated) {
@@ -690,6 +917,27 @@ export class ScoutService {
         ownerBotId: opts?.callerBotId,
         workspaceId: opts?.workspaceId,
       }),
+      trippedModels: this.listTrippedModels(),
+    };
+  }
+
+  getDiagnosticsSummary(): {
+    enabled: boolean;
+    running: number;
+    free: number;
+    queued: number;
+    maxConcurrency: number;
+    trippedModels: ScoutTrippedModelView[];
+  } {
+    const cfg = this.configStore.getConfig();
+    const globalGate = this.gates.stats().global;
+    return {
+      enabled: cfg.enabled && cfg.providers.length > 0,
+      running: globalGate.running,
+      free: globalGate.free,
+      queued: globalGate.queued,
+      maxConcurrency: globalGate.max,
+      trippedModels: this.listTrippedModels(),
     };
   }
 

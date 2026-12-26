@@ -46,6 +46,10 @@ export function handleStatus(requestId: string, manager: BotRuntimeManager = get
   });
 }
 
+export function handleDiagnostics(requestId: string, manager: BotRuntimeManager = getBotManager()): Response {
+  return apiOk(requestId, manager.getDiagnosticsSnapshot());
+}
+
 export function handleLogs(url: URL, requestId: string): Response {
   const level = parseLogLevelParam(url.searchParams.get("level"));
   const botId = url.searchParams.get("botId")?.trim() || undefined;

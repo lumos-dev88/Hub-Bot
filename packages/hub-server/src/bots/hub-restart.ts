@@ -96,11 +96,19 @@ export interface HubRestartRequest {
   spawnImpl?: typeof spawn;
 }
 
+export interface ActiveBusyBotWarning {
+  botId: string;
+  botName: string;
+  activeTurns: number;
+  statusLabel?: string;
+}
+
 export interface HubRestartResponse {
   accepted: boolean;
   message: string;
   jobId?: string;
   backupDir?: string;
+  activeBotsWarning?: ActiveBusyBotWarning[];
 }
 
 interface WatchdogJobSpec {

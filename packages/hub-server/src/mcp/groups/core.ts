@@ -149,6 +149,7 @@ export const HUB_CORE_GROUP: BotToolGroup = {
           content: [{ type: "text", text: "重启被拒绝: [423 HUB_LOCKED] Hub 当前已锁定，请先解除锁定后再执行重启" }],
         };
       }
+      const activeBotsWarning = ctx.manager.listActiveBusyBots(ctx.botId);
       const result = ctx.restartHandler({
         confirm: args.confirm === true,
         reason: typeof args.reason === "string" ? args.reason : "",
@@ -161,6 +162,11 @@ export const HUB_CORE_GROUP: BotToolGroup = {
         ...(ctx.manager.hasActiveTurn(ctx.botId) ? { delayMs: 3_000 } : {}),
         notifyWechat: ctx.manager.getWechatNotifyTarget(ctx.botId),
       });
+      if (activeBotsWarning.length > 0) {
+        result.activeBotsWarning = activeBotsWarning;
+        const names = activeBotsWarning.map((b) => b.botName).join("、");
+        result.message = `${result.message}\n⚠️ 注意：检测到其他活跃任务 Bot（${names}），重启将中断其当前回合并在恢复后自动续跑`;
+      }
       if (result.accepted) {
         ctx.manager.markRestartRequested(ctx.botId);
       }

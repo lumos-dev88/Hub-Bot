@@ -14,7 +14,7 @@ import {
   validateIdempotencyKey,
 } from "./core/idempotency.js";
 import { createLogger } from "./core/logger.js";
-import { handleHealth, handleLogs, handleStatus } from "./routes/health.js";
+import { handleDiagnostics, handleHealth, handleLogs, handleStatus } from "./routes/health.js";
 import { handleBotRoutes, handleBotWsClose, handleBotWsMessage, handleBotWsOpen } from "./routes/bots.js";
 import { handleWorkspaceRoutes } from "./routes/workspaces.js";
 import { handleProjectTableRoutes } from "./routes/tables.js";
@@ -167,9 +167,10 @@ export function startHttpServer(
           return finish(apiError(requestId, 500, "INTERNAL_ERROR", "WebSocket 升级失败"));
         }
 
-        // Health, Status & Logs
+        // Health, Status, Diagnostics & Logs
         if (req.method === "GET" && routePath === "/health") return finish(handleHealth(requestId));
         if (req.method === "GET" && routePath === "/status") return finish(handleStatus(requestId, manager));
+        if (req.method === "GET" && routePath === "/diagnostics") return finish(handleDiagnostics(requestId, manager));
         if (req.method === "GET" && routePath === "/logs") return finish(handleLogs(url, requestId));
 
         // Dashboard Auth
