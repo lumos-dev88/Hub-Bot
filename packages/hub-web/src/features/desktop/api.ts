@@ -567,10 +567,13 @@ export interface CommentProjectTableRowResult {
 // ── Workspace Project Sync Group (`/api/workspaces/:wsId/group/messages`) ───
 
 export type GroupMessageSenderType = "human" | "bot" | "system";
-export type GroupMessageKind = "update" | "decision" | "question" | "notice";
+export type GroupMessageKind = "update" | "decision" | "question" | "notice" | "discussion";
+export type GroupDiscussionStatus = "open" | "summarizing" | "closed";
 
 export const MAX_GROUP_MESSAGE_LEN = 2000;
 export const MAX_GROUP_MENTIONS = 5;
+export const MAX_GROUP_ALL_MENTIONS = 12;
+export const GROUP_MENTION_ALL_TOKENS = ["全员", "all", "所有人", "everyone"] as const;
 
 export interface GroupMessageRecord {
   id: string;
@@ -584,10 +587,38 @@ export interface GroupMessageRecord {
   text: string;
   mentions: string[];
   mentionNames: string[];
+  mentionAll?: boolean;
+  topicId?: string;
+  round?: number;
   blackboardRefs?: string[];
   taskId?: string;
   hopCount: number;
   ts: string;
+}
+
+export interface GroupDiscussionTopic {
+  id: string;
+  workspaceId: string;
+  title: string;
+  openingMessageId: string;
+  openingSeq: number;
+  initiatorType: "human" | "bot";
+  initiatorId: string;
+  initiatorName: string;
+  moderatorBotId: string | null;
+  moderatorBotName?: string;
+  round: number;
+  maxRounds: number;
+  participantBotIds: string[];
+  participantNames: string[];
+  respondedBotIds: string[];
+  status: GroupDiscussionStatus;
+  summaryMessageId?: string;
+  summarySeq?: number;
+  createdAt: string;
+  updatedAt: string;
+  closedAt?: string;
+  deadlineAt: string;
 }
 
 export interface GroupBotCursorStatus {
@@ -605,6 +636,7 @@ export interface ListGroupMessagesResult {
   latestSeq: number;
   messages: GroupMessageRecord[];
   members: GroupBotCursorStatus[];
+  activeTopics?: GroupDiscussionTopic[];
 }
 
 export interface PostGroupMessageInput {
@@ -614,6 +646,9 @@ export interface PostGroupMessageInput {
   blackboardRefs?: string[];
   taskId?: string;
   senderName?: string;
+  topicId?: string;
+  followUp?: boolean;
+  maxRounds?: number;
 }
 
 export interface PostGroupMessageResult {
@@ -621,6 +656,17 @@ export interface PostGroupMessageResult {
   latestSeq: number;
   wokenBotIds: string[];
   wakeSkipped: Array<{ botId: string; reason: string }>;
+  topic?: GroupDiscussionTopic;
+  mentionAllIgnored?: boolean;
+}
+
+export interface SummarizeGroupTopicResult {
+  topic: GroupDiscussionTopic;
+  triggered: boolean;
+}
+
+export interface CloseGroupTopicResult {
+  topic: GroupDiscussionTopic;
 }
 
 export interface GroupMentionTrigger {
@@ -629,12 +675,32 @@ export interface GroupMentionTrigger {
 }
 
 export interface GroupMessageSegment {
-  type: "text" | "mention";
+  type: "text" | "mention" | "mention_all";
   value: string;
 }
 
 const GROUP_MENTION_TRIGGER_RE = /(?:^|[\s,，。！？!?;；:：([（【])@([^\s@]{0,40})$/;
 const GROUP_MENTION_TOKEN_RE = /(^|[\s,，。！？!?;；:：([（【])@([\u4e00-\u9fa5A-Za-z0-9_-]{1,40})/g;
+const GROUP_MENTION_ALL_SET = new Set<string>(GROUP_MENTION_ALL_TOKENS);
+
+export function isGroupMentionAllQuery(query: string): boolean {
+  const q = query.trim().toLowerCase();
+  if (!q) return true;
+  return GROUP_MENTION_ALL_TOKENS.some((tok) => tok.includes(q));
+}
+
+export function hasGroupMentionAll(text: string): boolean {
+  if (!text.trim()) return false;
+  const re = new RegExp(GROUP_MENTION_TOKEN_RE.source, "g");
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(text)) !== null) {
+    const token = (m[2] ?? "").trim().toLowerCase();
+    if (token && GROUP_MENTION_ALL_SET.has(token)) {
+      return true;
+    }
+  }
+  return false;
+}
 
 export function detectGroupMentionTrigger(
   value: string,
@@ -698,6 +764,7 @@ export function extractGroupMentionNames(
 export function tokenizeGroupMessageText(
   text: string,
   mentionNames?: readonly string[],
+  mentionAll?: boolean,
 ): GroupMessageSegment[] {
   if (!text) return [];
   const knownLower = new Set(
@@ -711,9 +778,21 @@ export function tokenizeGroupMessageText(
   while ((m = re.exec(text)) !== null) {
     const leading = m[1] ?? "";
     const token = m[2] ?? "";
+    const lowerToken = token.toLowerCase();
     const atIndex = m.index + leading.length;
+    const isAllToken = GROUP_MENTION_ALL_SET.has(lowerToken);
+
+    if (isAllToken && mentionAll) {
+      if (atIndex > lastIndex) {
+        segments.push({ type: "text", value: text.slice(lastIndex, atIndex) });
+      }
+      segments.push({ type: "mention_all", value: `@${token}` });
+      lastIndex = atIndex + 1 + token.length;
+      continue;
+    }
+
     const shouldHighlight =
-      knownLower.size === 0 || knownLower.has(token.toLowerCase());
+      knownLower.size === 0 ? !isAllToken : knownLower.has(lowerToken);
     if (!shouldHighlight) continue;
 
     if (atIndex > lastIndex) {
@@ -784,6 +863,14 @@ export type HubGlobalEvent =
       seq: number;
       senderName: string;
       mentions: string[];
+    }
+  | {
+      type: "group_topic_updated";
+      ts: string;
+      workspaceId: string;
+      topicId: string;
+      status: GroupDiscussionStatus;
+      round: number;
     };
 
 export type GlobalEventsConnectionState =
@@ -1328,6 +1415,40 @@ export async function apiPostGroupMessage(
     },
   );
   return unwrapApiResponse<PostGroupMessageResult>(res);
+}
+
+export async function apiSummarizeGroupTopic(
+  workspaceId: string,
+  topicId: string,
+): Promise<SummarizeGroupTopicResult> {
+  const res = await fetch(
+    apiUrl(
+      `/workspaces/${encodeURIComponent(workspaceId)}/group/topics/${encodeURIComponent(topicId)}/summarize`,
+    ),
+    {
+      method: "POST",
+      credentials: credentialsMode(),
+      headers: authHeaders(),
+    },
+  );
+  return unwrapApiResponse<SummarizeGroupTopicResult>(res);
+}
+
+export async function apiCloseGroupTopic(
+  workspaceId: string,
+  topicId: string,
+): Promise<CloseGroupTopicResult> {
+  const res = await fetch(
+    apiUrl(
+      `/workspaces/${encodeURIComponent(workspaceId)}/group/topics/${encodeURIComponent(topicId)}/close`,
+    ),
+    {
+      method: "POST",
+      credentials: credentialsMode(),
+      headers: authHeaders(),
+    },
+  );
+  return unwrapApiResponse<CloseGroupTopicResult>(res);
 }
 
 // ── Global SSE Stream (`GET /api/events?workspaceId=<id>`) ──────────────────

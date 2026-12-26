@@ -5,6 +5,7 @@ import path from "node:path";
 
 import { AppError } from "../core/http.js";
 import {
+  MAX_GROUP_ALL_MENTIONS,
   MAX_GROUP_BLACKBOARD_REFS,
   MAX_GROUP_HISTORY_MESSAGES,
   MAX_GROUP_MENTIONS,
@@ -457,5 +458,224 @@ describe("HUB-18 — Cursor sync, peekUnreadForBot, buildSyncPromptBlock & purge
 
     // Idempotent purge on already-clean workspace
     expect(() => store.purgeWorkspace("ws-prompt")).not.toThrow();
+  });
+});
+
+describe("HUB-20 — Controlled @All & Roundtable Discussion Topic Persistence", () => {
+  it("expands @全员/@all/@所有人/@everyone up to 12 for L0/L1, degrades for L2/L3, avoids email false-positives, and persists 12 mentions", () => {
+    const hubDir = makeTempDir("hub-h20-all-");
+    const store = new WorkspaceGroupChatStore({ hubDir });
+
+    const bots = [
+      ...Array.from({ length: 14 }, (_, i) => ({
+        id: `bot-${i + 1}`,
+        name: `成员${i + 1}`,
+        workspaceId: "ws-1",
+        enabled: i !== 13, // bot-14 paused
+      })),
+      { id: "bot-other", name: "跨项成员", workspaceId: "ws-2", enabled: true },
+    ];
+
+    // Authorized L0/L1 expands enabled same-workspace non-self bots up to MAX_GROUP_ALL_MENTIONS (12)
+    for (const token of ["@全员", "@ALL", "@所有人", "@everyone"]) {
+      const res = resolveGroupMentions({
+        workspaceId: "ws-1",
+        workspaceBots: bots,
+        excludeBotId: "bot-1",
+        allowMentionAll: true,
+        text: `${token} 请快速同步进度`,
+      });
+      expect(res.mentionAll).toBe(true);
+      expect(res.mentionAllIgnored).toBe(false);
+      expect(res.mentions.length).toBe(MAX_GROUP_ALL_MENTIONS);
+      expect(res.mentions).not.toContain("bot-1");
+      expect(res.mentions).not.toContain("bot-14");
+      expect(res.mentions).not.toContain("bot-other");
+    }
+
+    // Unauthorized L2/L3 degrades @全员 without broadcast, while still resolving explicit normal @mentions
+    const degraded = resolveGroupMentions({
+      workspaceId: "ws-1",
+      workspaceBots: bots,
+      excludeBotId: "bot-2",
+      allowMentionAll: false,
+      text: "@全员 顺便请 @成员3 看一下",
+    });
+    expect(degraded.mentionAll).toBe(false);
+    expect(degraded.mentionAllIgnored).toBe(true);
+    expect(degraded.mentions).toEqual(["bot-3"]);
+
+    // Email address foo@all.com must NOT trigger @all
+    const emailCheck = resolveGroupMentions({
+      workspaceId: "ws-1",
+      workspaceBots: bots,
+      allowMentionAll: true,
+      text: "请发邮件到 foo@all.com 确认",
+    });
+    expect(emailCheck.mentionAll).toBe(false);
+    expect(emailCheck.mentionAllIgnored).toBe(false);
+    expect(emailCheck.mentions).toEqual([]);
+
+    // Persisting and reloading a mentionAll message keeps all 12 mentions intact
+    const authorized = resolveGroupMentions({
+      workspaceId: "ws-1",
+      workspaceBots: bots,
+      allowMentionAll: true,
+      text: "@全员 12人广播测试",
+    });
+    const saved = store.appendMessage("ws-1", {
+      senderType: "human",
+      senderId: "human",
+      senderName: "老板",
+      kind: "discussion",
+      text: "@全员 12人广播测试",
+      mentions: authorized.mentions,
+      mentionNames: authorized.mentionNames,
+      mentionAll: true,
+      topicId: "topic-test-1",
+      round: 1,
+    });
+    expect(saved.mentions.length).toBe(12);
+    expect(saved.mentionAll).toBe(true);
+    const reloaded = store.listMessages("ws-1").messages[0]!;
+    expect(reloaded.mentions.length).toBe(12);
+    expect(reloaded.mentionAll).toBe(true);
+    expect(reloaded.topicId).toBe("topic-test-1");
+    expect(reloaded.round).toBe(1);
+    expect(reloaded.kind).toBe("discussion");
+  });
+
+  it("stays backwards-compatible with legacy group-state.json without topics and handles full topic state transitions atomically", () => {
+    const hubDir = makeTempDir("hub-h20-topics-");
+    let clockMs = Date.parse("2026-12-26T02:00:00.000Z");
+    const store = new WorkspaceGroupChatStore({
+      hubDir,
+      now: () => new Date(clockMs),
+    });
+
+    // Pure reads on missing dir create nothing
+    expect(store.listTopics("ws-legacy")).toEqual([]);
+    expect(store.listActiveAndRecentTopics("ws-legacy")).toEqual([]);
+    expect(store.getTopic("ws-legacy", "topic-missing")).toBeNull();
+    expect(fs.existsSync(path.join(hubDir, "state"))).toBe(false);
+
+    // Seed legacy group-state.json WITHOUT topics field -> must read without quarantine
+    const statePath = store.stateFilePath("ws-legacy");
+    fs.mkdirSync(path.dirname(statePath), { recursive: true, mode: 0o700 });
+    fs.writeFileSync(
+      statePath,
+      JSON.stringify({
+        version: 1,
+        nextSeq: 5,
+        cursors: { "bot-a": 4 },
+        updatedAt: "2026-12-26T01:00:00.000Z",
+      }),
+      { encoding: "utf-8", mode: 0o600 },
+    );
+    expect(store.listTopics("ws-legacy")).toEqual([]);
+    expect(store.getBotCursor("ws-legacy", "bot-a")).toBe(4);
+    expect(
+      fs.readdirSync(path.dirname(statePath)).filter((f) => f.includes(".corrupt.")),
+    ).toEqual([]);
+
+    // Create a topic and verify appendMessage & advanceBotCursor preserve stored topics
+    const topic = store.createTopic("ws-legacy", {
+      openingText: "@全员 讨论下一阶段多端离线同步架构方案",
+      openingMessageId: "grp-1",
+      openingSeq: 5,
+      initiatorType: "human",
+      initiatorId: "human",
+      initiatorName: "老板",
+      moderatorBotId: "bot-leader",
+      moderatorBotName: "项目架构师",
+      participantBotIds: ["bot-fe", "bot-be"],
+      participantNames: ["hub前端", "hub后端"],
+      deadlineAt: new Date(clockMs + 90_000).toISOString(),
+    });
+    expect(topic.status).toBe("open");
+    expect(topic.title).toContain("讨论下一阶段多端离线同步架构方案");
+
+    store.appendMessage("ws-legacy", {
+      senderType: "bot",
+      senderId: "bot-fe",
+      senderName: "hub前端",
+      kind: "discussion",
+      topicId: topic.id,
+      round: 1,
+      text: "前端建议采用乐观队列",
+    });
+    store.advanceBotCursor("ws-legacy", "bot-a", 5);
+    expect(store.getTopic("ws-legacy", topic.id)?.id).toBe(topic.id);
+
+    // First participant response keeps topic open; second atomically flips open -> summarizing
+    const r1 = store.recordTopicParticipantResponse("ws-legacy", topic.id, "bot-fe");
+    expect(r1?.recorded).toBe(true);
+    expect(r1?.allResponded).toBe(false);
+    expect(r1?.transitionedToSummarizing).toBe(false);
+    expect(r1?.topic.status).toBe("open");
+
+    const r2 = store.recordTopicParticipantResponse("ws-legacy", topic.id, "bot-be");
+    expect(r2?.recorded).toBe(true);
+    expect(r2?.allResponded).toBe(true);
+    expect(r2?.transitionedToSummarizing).toBe(true);
+    expect(r2?.topic.status).toBe("summarizing");
+
+    // Atomic race check: second transitionTopicToSummarizing returns transitioned=false
+    const dupFlip = store.transitionTopicToSummarizing("ws-legacy", topic.id);
+    expect(dupFlip?.transitioned).toBe(false);
+
+    // Close with summary metadata & verify idempotency
+    const closed1 = store.closeTopic("ws-legacy", topic.id, { messageId: "grp-sum", seq: 7 });
+    expect(closed1?.changed).toBe(true);
+    expect(closed1?.topic.status).toBe("closed");
+    expect(closed1?.topic.summaryMessageId).toBe("grp-sum");
+    expect(closed1?.topic.summarySeq).toBe(7);
+    expect(store.closeTopic("ws-legacy", topic.id)?.changed).toBe(false);
+
+    // Reopen for round 2 follow-up succeeds; round 3 rejected
+    clockMs += 5_000;
+    const round2 = store.reopenTopicForFollowUp("ws-legacy", topic.id, {
+      participantBotIds: ["bot-fe"],
+      participantNames: ["hub前端"],
+      moderatorBotId: "bot-leader",
+      moderatorBotName: "项目架构师",
+      deadlineAt: new Date(clockMs + 90_000).toISOString(),
+    });
+    expect(round2.status).toBe("open");
+    expect(round2.round).toBe(2);
+    expect(round2.maxRounds).toBe(2);
+    expect(round2.respondedBotIds).toEqual([]);
+
+    expect(() =>
+      store.reopenTopicForFollowUp("ws-legacy", topic.id, {
+        participantBotIds: ["bot-fe"],
+        participantNames: ["hub前端"],
+        moderatorBotId: "bot-leader",
+        deadlineAt: new Date(clockMs + 90_000).toISOString(),
+      }),
+    ).toThrow(AppError);
+
+    // listActiveAndRecentTopics returns active topics + at most 5 recent closed topics
+    for (let i = 1; i <= 7; i++) {
+      clockMs += 1_000;
+      const t = store.createTopic("ws-legacy", {
+        openingText: `归档议题 ${i}`,
+        openingMessageId: `grp-c-${i}`,
+        openingSeq: 10 + i,
+        initiatorType: "human",
+        initiatorId: "human",
+        initiatorName: "老板",
+        moderatorBotId: "bot-leader",
+        participantBotIds: ["bot-fe"],
+        participantNames: ["hub前端"],
+        deadlineAt: new Date(clockMs + 90_000).toISOString(),
+      });
+      store.closeTopic("ws-legacy", t.id);
+    }
+    const visible = store.listActiveAndRecentTopics("ws-legacy", 5);
+    const activeCount = visible.filter((t) => t.status !== "closed").length;
+    const closedCount = visible.filter((t) => t.status === "closed").length;
+    expect(activeCount).toBe(1);
+    expect(closedCount).toBe(5);
   });
 });

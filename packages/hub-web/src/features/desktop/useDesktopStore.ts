@@ -13,6 +13,7 @@ import { create } from "zustand";
 import { HUB_AUTH_EVENT, getAuthEventTarget } from "@/lib/auth-api";
 import {
   apiAddProjectTableRowComment,
+  apiCloseGroupTopic,
   apiCreateProjectTableRow,
   apiCreateTimer,
   apiCreateTodo,
@@ -35,6 +36,7 @@ import {
   apiPostGroupMessage,
   apiPutProjectTable,
   apiReplyAction,
+  apiSummarizeGroupTopic,
   apiUpdateAction,
   apiUpdateQuietHours,
   apiUpdateTimer,
@@ -42,6 +44,7 @@ import {
   connectGlobalEvents,
   type ActionItemRecord,
   type ActionQueueCounts,
+  type CloseGroupTopicResult,
   type CommentProjectTableRowResult,
   type CreateProjectTableRowInput,
   type CreateTimerInput,
@@ -50,6 +53,7 @@ import {
   type GlobalEventsConnectionState,
   type GlobalEventsHandle,
   type GroupBotCursorStatus,
+  type GroupDiscussionTopic,
   type GroupMessageRecord,
   type HubGlobalEvent,
   type ListActionsParams,
@@ -66,6 +70,7 @@ import {
   type ReplyActionInput,
   type ReplyActionResult,
   type ScheduledTimerRecord,
+  type SummarizeGroupTopicResult,
   type TodoScope,
   type UpdateActionPatch,
   type UpdateQuietHoursInput,
@@ -111,10 +116,11 @@ export interface DesktopDataSlice {
 
   counts: DesktopSidebarCounts;
 
-  // Project Sync Group (`# 项目同步群` · HUB-18)
+  // Project Sync Group (`# 项目同步群` · HUB-18 / HUB-20)
   groupMessages: GroupMessageRecord[];
   groupLatestSeq: number;
   groupMembers: GroupBotCursorStatus[];
+  activeTopics: GroupDiscussionTopic[];
   groupUnreadCount: number;
 
   // Screen 02 / 02b — Actions
@@ -213,12 +219,20 @@ export interface DesktopStore extends DesktopDataSlice {
   ) => Promise<ProjectTableSchema>;
   deleteTable: (workspaceId: string, tableId: string) => Promise<void>;
 
-  // Project Sync Group (HUB-18)
+  // Project Sync Group (HUB-18 / HUB-20)
   refreshGroupMessages: (workspaceId: string) => Promise<void>;
   postGroupMessage: (
     workspaceId: string,
     input: PostGroupMessageInput,
   ) => Promise<PostGroupMessageResult>;
+  summarizeGroupTopic: (
+    workspaceId: string,
+    topicId: string,
+  ) => Promise<SummarizeGroupTopicResult>;
+  closeGroupTopic: (
+    workspaceId: string,
+    topicId: string,
+  ) => Promise<CloseGroupTopicResult>;
 
   // Overview & SSE
   refreshWorkspaceOverview: (workspaceId: string) => Promise<void>;
@@ -264,6 +278,7 @@ const INITIAL_STATE: DesktopDataSlice = {
   groupMessages: [],
   groupLatestSeq: 0,
   groupMembers: [],
+  activeTopics: [],
   groupUnreadCount: 0,
   actionsFilter: "all",
   actionsSearchQuery: "",
@@ -931,6 +946,7 @@ export const useDesktopStore = create<DesktopStore>((set, get) => ({
         groupMessages: res.messages,
         groupLatestSeq: res.latestSeq,
         groupMembers: res.members,
+        activeTopics: res.activeTopics ?? [],
       });
     } catch (err) {
       if (sliceGen.group !== gen) return;
@@ -948,11 +964,33 @@ export const useDesktopStore = create<DesktopStore>((set, get) => ({
       const nextMessages = exists
         ? state.groupMessages.map((m) => (m.id === res.message.id ? res.message : m))
         : [...state.groupMessages, res.message].sort((a, b) => a.seq - b.seq);
+      const nextTopics = res.topic
+        ? [res.topic, ...state.activeTopics.filter((t) => t.id !== res.topic!.id)]
+        : state.activeTopics;
       return {
         groupMessages: nextMessages,
         groupLatestSeq: Math.max(state.groupLatestSeq, res.latestSeq),
+        activeTopics: nextTopics,
       };
     });
+    void get().refreshGroupMessages(workspaceId);
+    return res;
+  },
+
+  summarizeGroupTopic: async (workspaceId, topicId) => {
+    const res = await apiSummarizeGroupTopic(workspaceId, topicId);
+    set((state) => ({
+      activeTopics: [res.topic, ...state.activeTopics.filter((t) => t.id !== res.topic.id)],
+    }));
+    void get().refreshGroupMessages(workspaceId);
+    return res;
+  },
+
+  closeGroupTopic: async (workspaceId, topicId) => {
+    const res = await apiCloseGroupTopic(workspaceId, topicId);
+    set((state) => ({
+      activeTopics: [res.topic, ...state.activeTopics.filter((t) => t.id !== res.topic.id)],
+    }));
     void get().refreshGroupMessages(workspaceId);
     return res;
   },
@@ -976,6 +1014,7 @@ export const useDesktopStore = create<DesktopStore>((set, get) => ({
             groupMessages: [],
             groupLatestSeq: 0,
             groupMembers: [],
+            activeTopics: [],
             groupUnreadCount: 0,
             counts: { ...state.counts, groupUnreadCount: 0 },
           }
@@ -1032,6 +1071,18 @@ export const useDesktopStore = create<DesktopStore>((set, get) => ({
           };
         });
       }
+      void get().refreshGroupMessages(workspaceId);
+      return;
+    }
+    if (event.type === "group_topic_updated") {
+      if (event.workspaceId !== workspaceId) return;
+      set((state) => ({
+        activeTopics: state.activeTopics.map((t) =>
+          t.id === event.topicId
+            ? { ...t, status: event.status, round: event.round, updatedAt: event.ts }
+            : t,
+        ),
+      }));
       void get().refreshGroupMessages(workspaceId);
       return;
     }

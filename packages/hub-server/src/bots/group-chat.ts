@@ -1,5 +1,5 @@
 /**
- * Hub-Bot — Workspace Project Group Chat Store, Cursor Incremental Sync & @Mention Parser
+ * Hub-Bot — Workspace Project Group Chat Store, Controlled @All, Roundtable Discussion Topics & Cursor Sync
  *
  * Physical storage per isolated workspace:
  *   - `<HUB_DIR>/state/workspaces/<workspaceId>/group-messages.jsonl` (0700 dir / 0600 file; capped at 2000 messages)
@@ -9,8 +9,9 @@
  *   - Strict `workspaceId` path-traversal rejection (`/^[a-zA-Z0-9_-]{1,64}$/` + resolved-root check)
  *   - Pure read operations NEVER create directories or files
  *   - Monotonic `seq` self-heals from JSONL max seq if `group-state.json` is missing or quarantined
+ *   - Backwards-compatible `group-state.json` optional `topics?: GroupDiscussionTopic[]` (capped at 30)
+ *   - Controlled `@全员`/`@all`/`@所有人`/`@everyone` expansion (L0/L1 only, up to 12; L2/L3 degraded)
  *   - Bot self-messages automatically advance that Bot's `lastReadSeq` cursor
- *   - `@mention` parser supports Chinese/English/digits/`-`/`_` and avoids false-matching emails (`foo@bar.com`)
  *   - `<project_group_sync>` prompt builder enforces a strict `maxChars` ceiling (default 2000 chars)
  */
 
@@ -27,23 +28,43 @@ import { createLogger } from "../core/logger.js";
 import type { BotRoleTier } from "./types.js";
 
 export type GroupMessageSenderType = "human" | "bot" | "system";
-export type GroupMessageKind = "update" | "decision" | "question" | "notice";
+export type GroupMessageKind = "update" | "decision" | "question" | "notice" | "discussion";
+export type GroupDiscussionStatus = "open" | "summarizing" | "closed";
 
 export const VALID_GROUP_WORKSPACE_ID_RE = /^[a-zA-Z0-9_-]{1,64}$/;
 export const MAX_GROUP_MESSAGE_LEN = 2000;
 export const MAX_GROUP_MENTIONS = 5;
+export const MAX_GROUP_ALL_MENTIONS = 12;
 export const MAX_GROUP_BLACKBOARD_REFS = 8;
 export const MAX_GROUP_HISTORY_MESSAGES = 2000;
 export const MAX_GROUP_SYNC_MESSAGES = 15;
 export const MAX_GROUP_SYNC_CHARS = 2000;
+export const MAX_GROUP_TOPICS_STORED = 30;
+export const MAX_DISCUSSION_ROUNDS = 2;
+export const DEFAULT_DISCUSSION_GRACE_TIMEOUT_MS = 90_000;
+
+export const GROUP_MENTION_ALL_TOKENS: ReadonlySet<string> = new Set([
+  "全员",
+  "all",
+  "所有人",
+  "everyone",
+]);
 
 const MAX_GROUP_LIST_LIMIT = 200;
 const DEFAULT_GROUP_LIST_LIMIT = 50;
 const MAX_MENTION_TOKEN_LEN = 40;
 const MAX_BLACKBOARD_REF_LEN = 128;
+const MAX_TOPIC_TITLE_LEN = 60;
 
 const VALID_SENDER_TYPES = new Set<GroupMessageSenderType>(["human", "bot", "system"]);
-const VALID_MESSAGE_KINDS = new Set<GroupMessageKind>(["update", "decision", "question", "notice"]);
+const VALID_MESSAGE_KINDS = new Set<GroupMessageKind>([
+  "update",
+  "decision",
+  "question",
+  "notice",
+  "discussion",
+]);
+const VALID_DISCUSSION_STATUSES = new Set<GroupDiscussionStatus>(["open", "summarizing", "closed"]);
 
 /**
  * Characters allowed immediately before `@` to recognize a mention (whitespace or
@@ -67,10 +88,38 @@ export interface GroupMessageRecord {
   text: string;
   mentions: string[];
   mentionNames: string[];
+  mentionAll?: boolean;
+  topicId?: string;
+  round?: number;
   blackboardRefs?: string[];
   taskId?: string;
   hopCount: number;
   ts: string;
+}
+
+export interface GroupDiscussionTopic {
+  id: string;
+  workspaceId: string;
+  title: string;
+  openingMessageId: string;
+  openingSeq: number;
+  initiatorType: "human" | "bot";
+  initiatorId: string;
+  initiatorName: string;
+  moderatorBotId: string | null;
+  moderatorBotName?: string;
+  round: number;
+  maxRounds: number;
+  participantBotIds: string[];
+  participantNames: string[];
+  respondedBotIds: string[];
+  status: GroupDiscussionStatus;
+  summaryMessageId?: string;
+  summarySeq?: number;
+  createdAt: string;
+  updatedAt: string;
+  closedAt?: string;
+  deadlineAt: string;
 }
 
 export interface GroupBotCursorStatus {
@@ -87,6 +136,7 @@ export interface WorkspaceGroupStateFile {
   version: 1;
   nextSeq: number;
   cursors: Record<string, number>;
+  topics?: GroupDiscussionTopic[];
   updatedAt: string;
 }
 
@@ -94,6 +144,7 @@ export interface GroupMentionBotRef {
   id: string;
   name: string;
   workspaceId?: string;
+  enabled?: boolean;
 }
 
 export interface ResolveGroupMentionsInput {
@@ -102,11 +153,14 @@ export interface ResolveGroupMentionsInput {
   workspaceBots: readonly GroupMentionBotRef[];
   workspaceId?: string;
   excludeBotId?: string;
+  allowMentionAll?: boolean;
 }
 
 export interface ResolveGroupMentionsResult {
   mentions: string[];
   mentionNames: string[];
+  mentionAll: boolean;
+  mentionAllIgnored: boolean;
 }
 
 export interface AppendGroupMessageInput {
@@ -118,9 +172,37 @@ export interface AppendGroupMessageInput {
   text: string;
   mentions?: string[];
   mentionNames?: string[];
+  mentionAll?: boolean;
+  topicId?: string;
+  round?: number;
   blackboardRefs?: string[];
   taskId?: string;
   hopCount?: number;
+}
+
+export interface CreateGroupDiscussionTopicInput {
+  id?: string;
+  title?: string;
+  openingText?: string;
+  openingMessageId: string;
+  openingSeq: number;
+  initiatorType: "human" | "bot";
+  initiatorId: string;
+  initiatorName: string;
+  moderatorBotId: string | null;
+  moderatorBotName?: string;
+  maxRounds?: number;
+  participantBotIds: string[];
+  participantNames: string[];
+  deadlineAt: string;
+}
+
+export interface ReopenGroupDiscussionTopicInput {
+  participantBotIds: string[];
+  participantNames: string[];
+  moderatorBotId: string | null;
+  moderatorBotName?: string;
+  deadlineAt: string;
 }
 
 export interface ListGroupMessagesOptions {
@@ -160,7 +242,12 @@ export interface WorkspaceGroupChatStoreOptions {
   hasWorkspace?: (workspaceId: string) => boolean;
 }
 
-// ── Mention Parsing & Resolution ────────────────────────────────────────────
+// ── Mention Parsing & Controlled @All Resolution ────────────────────────────
+
+export function isMentionAllToken(token: string): boolean {
+  const cleaned = token.trim().replace(/^@+/, "").toLowerCase();
+  return GROUP_MENTION_ALL_TOKENS.has(cleaned);
+}
 
 /**
  * Extracts deduplicated `@<token>` mentions from message text.
@@ -205,7 +292,8 @@ export function extractMentionTokens(text: string): string[] {
  * Merges `explicitMentions` and `@token` extracted from `text`, resolves them
  * within `workspaceBots` (exact `id` match first, then case-insensitive `name` match),
  * filters out cross-workspace bots (when `workspaceId` is provided) and `excludeBotId`,
- * deduplicates, and caps at `MAX_GROUP_MENTIONS` (5).
+ * handles controlled `@全员`/`@all`/`@所有人`/`@everyone` expansion (`allowMentionAll` for L0/L1),
+ * deduplicates, and caps at 5 (normal) or 12 (authorized `@all`).
  */
 export function resolveGroupMentions(input: ResolveGroupMentionsInput): ResolveGroupMentionsResult {
   const eligibleBots = input.workspaceBots.filter((bot) => {
@@ -215,20 +303,6 @@ export function resolveGroupMentions(input: ResolveGroupMentionsInput): ResolveG
     }
     return true;
   });
-
-  if (eligibleBots.length === 0) {
-    return { mentions: [], mentionNames: [] };
-  }
-
-  const byId = new Map<string, GroupMentionBotRef>();
-  const byLowerName = new Map<string, GroupMentionBotRef>();
-  for (const bot of eligibleBots) {
-    byId.set(bot.id, bot);
-    const lowerName = bot.name.trim().toLowerCase();
-    if (lowerName && !byLowerName.has(lowerName)) {
-      byLowerName.set(lowerName, bot);
-    }
-  }
 
   const rawCandidates: string[] = [];
   if (Array.isArray(input.explicitMentions)) {
@@ -242,13 +316,52 @@ export function resolveGroupMentions(input: ResolveGroupMentionsInput): ResolveG
     rawCandidates.push(token);
   }
 
+  const hasMentionAll = rawCandidates.some((c) => isMentionAllToken(c));
+  const excludeId = input.excludeBotId?.trim();
+
+  if (hasMentionAll && input.allowMentionAll === true) {
+    const mentions: string[] = [];
+    const mentionNames: string[] = [];
+    const seenBotIds = new Set<string>();
+    for (const bot of eligibleBots) {
+      if (mentions.length >= MAX_GROUP_ALL_MENTIONS) break;
+      if (bot.enabled === false) continue;
+      if (excludeId && bot.id === excludeId) continue;
+      if (seenBotIds.has(bot.id)) continue;
+      seenBotIds.add(bot.id);
+      mentions.push(bot.id);
+      mentionNames.push(bot.name);
+    }
+    return {
+      mentions,
+      mentionNames,
+      mentionAll: true,
+      mentionAllIgnored: false,
+    };
+  }
+
+  const mentionAllIgnored = hasMentionAll && input.allowMentionAll !== true;
+  if (eligibleBots.length === 0) {
+    return { mentions: [], mentionNames: [], mentionAll: false, mentionAllIgnored };
+  }
+
+  const byId = new Map<string, GroupMentionBotRef>();
+  const byLowerName = new Map<string, GroupMentionBotRef>();
+  for (const bot of eligibleBots) {
+    byId.set(bot.id, bot);
+    const lowerName = bot.name.trim().toLowerCase();
+    if (lowerName && !byLowerName.has(lowerName)) {
+      byLowerName.set(lowerName, bot);
+    }
+  }
+
   const mentions: string[] = [];
   const mentionNames: string[] = [];
   const seenBotIds = new Set<string>();
-  const excludeId = input.excludeBotId?.trim();
 
   for (const candidate of rawCandidates) {
     if (mentions.length >= MAX_GROUP_MENTIONS) break;
+    if (isMentionAllToken(candidate)) continue;
     const matched = byId.get(candidate) ?? byLowerName.get(candidate.toLowerCase());
     if (!matched) continue;
     if (excludeId && matched.id === excludeId) continue;
@@ -258,10 +371,121 @@ export function resolveGroupMentions(input: ResolveGroupMentionsInput): ResolveG
     mentionNames.push(matched.name);
   }
 
-  return { mentions, mentionNames };
+  return {
+    mentions,
+    mentionNames,
+    mentionAll: false,
+    mentionAllIgnored,
+  };
+}
+
+export function extractDiscussionTitle(text: string): string {
+  const firstLine = (text ?? "")
+    .split(/\r?\n/)
+    .map((line) => line.replace(/@[\p{L}\p{N}_-]+/gu, "").replace(/\s+/g, " ").trim())
+    .find((line) => line.length > 0);
+  const fallback = (text ?? "").replace(/\s+/g, " ").trim();
+  const base = firstLine || fallback || "项目圆桌讨论";
+  if (base.length <= MAX_TOPIC_TITLE_LEN) return base;
+  return `${base.slice(0, MAX_TOPIC_TITLE_LEN - 1)}…`;
 }
 
 // ── Internal Validation & Helpers ───────────────────────────────────────────
+
+function normalizeTopicRecord(raw: unknown, fallbackWorkspaceId: string): GroupDiscussionTopic | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const obj = raw as Partial<GroupDiscussionTopic>;
+  if (typeof obj.id !== "string" || !obj.id.trim()) return null;
+  if (typeof obj.openingMessageId !== "string" || !obj.openingMessageId.trim()) return null;
+  if (typeof obj.openingSeq !== "number" || !Number.isInteger(obj.openingSeq) || obj.openingSeq < 1) {
+    return null;
+  }
+  const status: GroupDiscussionStatus =
+    obj.status && VALID_DISCUSSION_STATUSES.has(obj.status) ? obj.status : "closed";
+  const round =
+    typeof obj.round === "number" && Number.isInteger(obj.round) && obj.round >= 1
+      ? Math.min(MAX_DISCUSSION_ROUNDS, obj.round)
+      : 1;
+  const maxRounds =
+    typeof obj.maxRounds === "number" && Number.isInteger(obj.maxRounds) && obj.maxRounds >= 1
+      ? Math.min(MAX_DISCUSSION_ROUNDS, Math.max(round, obj.maxRounds))
+      : round;
+  const participantBotIds = Array.isArray(obj.participantBotIds)
+    ? obj.participantBotIds
+        .filter((v): v is string => typeof v === "string" && v.trim().length > 0)
+        .slice(0, MAX_GROUP_ALL_MENTIONS)
+    : [];
+  const participantNames = Array.isArray(obj.participantNames)
+    ? obj.participantNames
+        .filter((v): v is string => typeof v === "string" && v.trim().length > 0)
+        .slice(0, MAX_GROUP_ALL_MENTIONS)
+    : [];
+  const respondedBotIds = Array.isArray(obj.respondedBotIds)
+    ? obj.respondedBotIds
+        .filter((v): v is string => typeof v === "string" && v.trim().length > 0)
+        .slice(0, MAX_GROUP_ALL_MENTIONS)
+    : [];
+
+  return {
+    id: obj.id.trim(),
+    workspaceId:
+      typeof obj.workspaceId === "string" && obj.workspaceId.trim()
+        ? obj.workspaceId.trim()
+        : fallbackWorkspaceId,
+    title: typeof obj.title === "string" && obj.title.trim() ? obj.title.trim() : "项目圆桌讨论",
+    openingMessageId: obj.openingMessageId.trim(),
+    openingSeq: obj.openingSeq,
+    initiatorType: obj.initiatorType === "bot" ? "bot" : "human",
+    initiatorId: typeof obj.initiatorId === "string" && obj.initiatorId.trim() ? obj.initiatorId.trim() : "human",
+    initiatorName: typeof obj.initiatorName === "string" && obj.initiatorName.trim() ? obj.initiatorName.trim() : "老板",
+    moderatorBotId:
+      typeof obj.moderatorBotId === "string" && obj.moderatorBotId.trim()
+        ? obj.moderatorBotId.trim()
+        : null,
+    ...(typeof obj.moderatorBotName === "string" && obj.moderatorBotName.trim()
+      ? { moderatorBotName: obj.moderatorBotName.trim() }
+      : {}),
+    round,
+    maxRounds,
+    participantBotIds,
+    participantNames,
+    respondedBotIds,
+    status,
+    ...(typeof obj.summaryMessageId === "string" && obj.summaryMessageId.trim()
+      ? { summaryMessageId: obj.summaryMessageId.trim() }
+      : {}),
+    ...(typeof obj.summarySeq === "number" && Number.isInteger(obj.summarySeq) && obj.summarySeq >= 1
+      ? { summarySeq: obj.summarySeq }
+      : {}),
+    createdAt: typeof obj.createdAt === "string" && obj.createdAt ? obj.createdAt : new Date(0).toISOString(),
+    updatedAt: typeof obj.updatedAt === "string" && obj.updatedAt ? obj.updatedAt : new Date(0).toISOString(),
+    ...(typeof obj.closedAt === "string" && obj.closedAt ? { closedAt: obj.closedAt } : {}),
+    deadlineAt: typeof obj.deadlineAt === "string" && obj.deadlineAt ? obj.deadlineAt : new Date(0).toISOString(),
+  };
+}
+
+function cloneTopic(topic: GroupDiscussionTopic): GroupDiscussionTopic {
+  return {
+    ...topic,
+    participantBotIds: [...topic.participantBotIds],
+    participantNames: [...topic.participantNames],
+    respondedBotIds: [...topic.respondedBotIds],
+  };
+}
+
+function pruneTopicsForStorage(topics: GroupDiscussionTopic[]): GroupDiscussionTopic[] {
+  if (topics.length <= MAX_GROUP_TOPICS_STORED) {
+    return topics.map(cloneTopic);
+  }
+  const active = topics
+    .filter((t) => t.status === "open" || t.status === "summarizing")
+    .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+  const closed = topics
+    .filter((t) => t.status === "closed")
+    .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+  const remainingSlots = Math.max(0, MAX_GROUP_TOPICS_STORED - active.length);
+  return [...active.slice(0, MAX_GROUP_TOPICS_STORED), ...closed.slice(0, remainingSlots)].map(cloneTopic);
+}
 
 function isValidStateFile(parsed: unknown): boolean {
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return false;
@@ -277,6 +501,9 @@ function isValidStateFile(parsed: unknown): boolean {
     if (typeof val !== "number" || !Number.isFinite(val) || val < 0) {
       return false;
     }
+  }
+  if (obj.topics !== undefined && !Array.isArray(obj.topics)) {
+    return false;
   }
   return true;
 }
@@ -294,10 +521,14 @@ function normalizeMessageRecord(raw: unknown, fallbackWorkspaceId: string): Grou
     obj.kind && VALID_MESSAGE_KINDS.has(obj.kind) ? obj.kind : "update";
 
   const mentions = Array.isArray(obj.mentions)
-    ? obj.mentions.filter((v): v is string => typeof v === "string" && v.trim().length > 0).slice(0, MAX_GROUP_MENTIONS)
+    ? obj.mentions
+        .filter((v): v is string => typeof v === "string" && v.trim().length > 0)
+        .slice(0, MAX_GROUP_ALL_MENTIONS)
     : [];
   const mentionNames = Array.isArray(obj.mentionNames)
-    ? obj.mentionNames.filter((v): v is string => typeof v === "string" && v.trim().length > 0).slice(0, MAX_GROUP_MENTIONS)
+    ? obj.mentionNames
+        .filter((v): v is string => typeof v === "string" && v.trim().length > 0)
+        .slice(0, MAX_GROUP_ALL_MENTIONS)
     : [];
   const blackboardRefs = Array.isArray(obj.blackboardRefs)
     ? obj.blackboardRefs
@@ -317,6 +548,11 @@ function normalizeMessageRecord(raw: unknown, fallbackWorkspaceId: string): Grou
     text: obj.text,
     mentions,
     mentionNames,
+    ...(obj.mentionAll === true ? { mentionAll: true } : {}),
+    ...(typeof obj.topicId === "string" && obj.topicId.trim() ? { topicId: obj.topicId.trim() } : {}),
+    ...(typeof obj.round === "number" && Number.isInteger(obj.round) && obj.round >= 1
+      ? { round: obj.round }
+      : {}),
     ...(blackboardRefs && blackboardRefs.length > 0 ? { blackboardRefs } : {}),
     ...(typeof obj.taskId === "string" && obj.taskId.trim() ? { taskId: obj.taskId.trim() } : {}),
     hopCount:
@@ -503,12 +739,35 @@ export class WorkspaceGroupChatStore {
       logger: groupChatLogger,
     });
     if (!parsed) return null;
+    const topics = Array.isArray(parsed.topics)
+      ? parsed.topics
+          .map((item) => normalizeTopicRecord(item, workspaceId))
+          .filter((t): t is GroupDiscussionTopic => t !== null)
+      : undefined;
     return {
       version: 1,
       nextSeq: parsed.nextSeq,
       cursors: { ...parsed.cursors },
+      ...(topics !== undefined ? { topics } : {}),
       updatedAt: typeof parsed.updatedAt === "string" ? parsed.updatedAt : new Date(0).toISOString(),
     };
+  }
+
+  private writeStateToDisk(workspaceId: string, state: WorkspaceGroupStateFile): void {
+    const normalized: WorkspaceGroupStateFile = {
+      version: 1,
+      nextSeq: state.nextSeq,
+      cursors: state.cursors,
+      ...(state.topics && state.topics.length > 0
+        ? { topics: pruneTopicsForStorage(state.topics) }
+        : {}),
+      updatedAt: state.updatedAt,
+    };
+    writeJsonAtomicSafe(this.stateFilePath(workspaceId), normalized, {
+      dirMode: 0o700,
+      fileMode: 0o600,
+      logger: groupChatLogger,
+    });
   }
 
   private computeMaxSeq(messages: readonly GroupMessageRecord[]): number {
@@ -527,14 +786,14 @@ export class WorkspaceGroupChatStore {
     return Math.max(stateLatest, this.computeMaxSeq(messages));
   }
 
-  // ── Public API ────────────────────────────────────────────────────────────
+  // ── Public API: Messages & Cursors ────────────────────────────────────────
 
   /**
    * Appends a new message to the workspace group chat.
-   * - Validates `text` (1..2000), `kind`, `blackboardRefs` (<= 8), `mentions` (<= 5).
+   * - Validates `text` (1..2000), `kind`, `blackboardRefs` (<= 8), `mentions` (<= 5 or <= 12 for `@all`).
    * - Atomically allocates monotonic `seq`, self-healing from JSONL max seq if state was missing/corrupt.
    * - Truncates `group-messages.jsonl` atomically to keep the latest 2000 messages when exceeding cap.
-   * - Auto-advances `cursors[senderId]` when `senderType === "bot"`.
+   * - Auto-advances `cursors[senderId]` when `senderType === "bot"`, preserving stored `topics`.
    */
   appendMessage(workspaceId: string, input: AppendGroupMessageInput): GroupMessageRecord {
     const cleanWorkspaceId = this.assertWorkspaceExists(workspaceId);
@@ -571,13 +830,14 @@ export class WorkspaceGroupChatStore {
     const kind: GroupMessageKind = input.kind ?? "update";
     if (!VALID_MESSAGE_KINDS.has(kind)) {
       throw AppError.badRequest(
-        `非法的群消息类型 kind: ${String(kind)}（允许 update | decision | question | notice）`,
+        `非法的群消息类型 kind: ${String(kind)}（允许 update | decision | question | notice | discussion）`,
         "VALIDATION_ERROR",
         { field: "kind" },
       );
     }
 
     const blackboardRefs = normalizeBlackboardRefs(input.blackboardRefs);
+    const mentionCap = input.mentionAll === true ? MAX_GROUP_ALL_MENTIONS : MAX_GROUP_MENTIONS;
 
     const mentions: string[] = [];
     const mentionNames: string[] = [];
@@ -589,11 +849,12 @@ export class WorkspaceGroupChatStore {
       if (!mId || seenMentionIds.has(mId)) continue;
       seenMentionIds.add(mId);
       mentions.push(mId);
-      const mName = typeof rawMentionNames[i] === "string" && rawMentionNames[i]!.trim()
-        ? rawMentionNames[i]!.trim()
-        : mId;
+      const mName =
+        typeof rawMentionNames[i] === "string" && rawMentionNames[i]!.trim()
+          ? rawMentionNames[i]!.trim()
+          : mId;
       mentionNames.push(mName);
-      if (mentions.length >= MAX_GROUP_MENTIONS) break;
+      if (mentions.length >= mentionCap) break;
     }
 
     const hopCount =
@@ -622,6 +883,13 @@ export class WorkspaceGroupChatStore {
       text,
       mentions,
       mentionNames,
+      ...(input.mentionAll === true ? { mentionAll: true } : {}),
+      ...(typeof input.topicId === "string" && input.topicId.trim()
+        ? { topicId: input.topicId.trim() }
+        : {}),
+      ...(typeof input.round === "number" && Number.isInteger(input.round) && input.round >= 1
+        ? { round: input.round }
+        : {}),
       ...(blackboardRefs ? { blackboardRefs } : {}),
       ...(typeof input.taskId === "string" && input.taskId.trim() ? { taskId: input.taskId.trim() } : {}),
       hopCount,
@@ -662,16 +930,12 @@ export class WorkspaceGroupChatStore {
       nextCursors[senderId] = Math.max(nextCursors[senderId] ?? 0, seq);
     }
 
-    const nextState: WorkspaceGroupStateFile = {
+    this.writeStateToDisk(cleanWorkspaceId, {
       version: 1,
       nextSeq: seq + 1,
       cursors: nextCursors,
+      ...(existingState?.topics ? { topics: existingState.topics } : {}),
       updatedAt: nowIso,
-    };
-    writeJsonAtomicSafe(this.stateFilePath(cleanWorkspaceId), nextState, {
-      dirMode: 0o700,
-      fileMode: 0o600,
-      logger: groupChatLogger,
     });
 
     return record;
@@ -705,6 +969,16 @@ export class WorkspaceGroupChatStore {
       latestSeq,
       messages,
     };
+  }
+
+  /**
+   * Pure read returning all messages belonging to a specific discussion `topicId`.
+   */
+  listMessagesByTopic(workspaceId: string, topicId: string): GroupMessageRecord[] {
+    const cleanWorkspaceId = this.assertValidWorkspaceId(workspaceId);
+    const cleanTopicId = topicId.trim();
+    if (!cleanTopicId) return [];
+    return this.readMessagesFromDisk(cleanWorkspaceId).filter((m) => m.topicId === cleanTopicId);
   }
 
   /**
@@ -752,23 +1026,354 @@ export class WorkspaceGroupChatStore {
 
     const existingMessages = this.readMessagesFromDisk(cleanWorkspaceId);
     const maxJsonlSeq = this.computeMaxSeq(existingMessages);
-    const nextState: WorkspaceGroupStateFile = {
+    this.writeStateToDisk(cleanWorkspaceId, {
       version: 1,
       nextSeq: Math.max(existingState?.nextSeq ?? 1, maxJsonlSeq + 1, 1),
       cursors: {
         ...(existingState?.cursors ?? {}),
         [cleanBotId]: targetSeq,
       },
+      ...(existingState?.topics ? { topics: existingState.topics } : {}),
       updatedAt: this.nowFn().toISOString(),
-    };
-
-    writeJsonAtomicSafe(this.stateFilePath(cleanWorkspaceId), nextState, {
-      dirMode: 0o700,
-      fileMode: 0o600,
-      logger: groupChatLogger,
     });
 
     return targetSeq;
+  }
+
+  // ── Public API: Roundtable Discussion Topics ──────────────────────────────
+
+  /**
+   * Pure read returning all stored discussion topics sorted by `updatedAt` desc.
+   */
+  listTopics(workspaceId: string): GroupDiscussionTopic[] {
+    const cleanWorkspaceId = this.assertValidWorkspaceId(workspaceId);
+    const state = this.readStateFromDisk(cleanWorkspaceId);
+    if (!state?.topics || state.topics.length === 0) return [];
+    return state.topics
+      .map(cloneTopic)
+      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+  }
+
+  /**
+   * Pure read returning all `open` / `summarizing` topics (updatedAt desc) plus up to
+   * `maxRecentClosed` (default 5) most recent `closed` topics. Zero disk writes.
+   */
+  listActiveAndRecentTopics(workspaceId: string, maxRecentClosed = 5): GroupDiscussionTopic[] {
+    const all = this.listTopics(workspaceId);
+    if (all.length === 0) return [];
+    const active = all.filter((t) => t.status === "open" || t.status === "summarizing");
+    const closed = all
+      .filter((t) => t.status === "closed")
+      .slice(0, Math.max(0, Math.floor(maxRecentClosed)));
+    return [...active, ...closed];
+  }
+
+  /**
+   * Pure read returning a single discussion topic by ID (null if absent).
+   */
+  getTopic(workspaceId: string, topicId: string): GroupDiscussionTopic | null {
+    const cleanWorkspaceId = this.assertValidWorkspaceId(workspaceId);
+    const cleanTopicId = typeof topicId === "string" ? topicId.trim() : "";
+    if (!cleanTopicId) return null;
+    const state = this.readStateFromDisk(cleanWorkspaceId);
+    const found = state?.topics?.find((t) => t.id === cleanTopicId);
+    return found ? cloneTopic(found) : null;
+  }
+
+  /**
+   * Creates and persists a new `open` roundtable discussion topic in `group-state.json`.
+   */
+  createTopic(workspaceId: string, input: CreateGroupDiscussionTopicInput): GroupDiscussionTopic {
+    const cleanWorkspaceId = this.assertWorkspaceExists(workspaceId);
+    const nowDate = this.nowFn();
+    const nowIso = nowDate.toISOString();
+
+    const maxRounds =
+      typeof input.maxRounds === "number" && Number.isInteger(input.maxRounds)
+        ? Math.min(MAX_DISCUSSION_ROUNDS, Math.max(1, input.maxRounds))
+        : 1;
+
+    const topicId =
+      input.id?.trim() ||
+      `topic-${nowDate.getTime().toString(36)}-${crypto.randomBytes(3).toString("hex")}`;
+
+    const topic: GroupDiscussionTopic = {
+      id: topicId,
+      workspaceId: cleanWorkspaceId,
+      title: input.title?.trim()
+        ? extractDiscussionTitle(input.title)
+        : extractDiscussionTitle(input.openingText ?? ""),
+      openingMessageId: input.openingMessageId,
+      openingSeq: input.openingSeq,
+      initiatorType: input.initiatorType,
+      initiatorId: input.initiatorId,
+      initiatorName: input.initiatorName,
+      moderatorBotId: input.moderatorBotId,
+      ...(input.moderatorBotName?.trim() ? { moderatorBotName: input.moderatorBotName.trim() } : {}),
+      round: 1,
+      maxRounds,
+      participantBotIds: [...input.participantBotIds].slice(0, MAX_GROUP_ALL_MENTIONS),
+      participantNames: [...input.participantNames].slice(0, MAX_GROUP_ALL_MENTIONS),
+      respondedBotIds: [],
+      status: "open",
+      createdAt: nowIso,
+      updatedAt: nowIso,
+      deadlineAt: input.deadlineAt,
+    };
+
+    const existingState = this.readStateFromDisk(cleanWorkspaceId);
+    const existingMessages = this.readMessagesFromDisk(cleanWorkspaceId);
+    const maxJsonlSeq = this.computeMaxSeq(existingMessages);
+    const nextTopics = [
+      topic,
+      ...(existingState?.topics ?? []).filter((t) => t.id !== topic.id),
+    ];
+
+    this.writeStateToDisk(cleanWorkspaceId, {
+      version: 1,
+      nextSeq: Math.max(existingState?.nextSeq ?? 1, maxJsonlSeq + 1, 1),
+      cursors: { ...(existingState?.cursors ?? {}) },
+      topics: nextTopics,
+      updatedAt: nowIso,
+    });
+
+    return cloneTopic(topic);
+  }
+
+  /**
+   * Records a participant Bot's reply on an `open` discussion topic.
+   * When all `participantBotIds` have responded and a `moderatorBotId` is assigned,
+   * atomically flips `open -> summarizing` in the same persisted state update to prevent
+   * double-trigger races against the deadline timer or manual `/summarize`.
+   */
+  recordTopicParticipantResponse(
+    workspaceId: string,
+    topicId: string,
+    botId: string,
+  ): {
+    topic: GroupDiscussionTopic;
+    recorded: boolean;
+    allResponded: boolean;
+    transitionedToSummarizing: boolean;
+  } | null {
+    const cleanWorkspaceId = this.assertWorkspaceExists(workspaceId);
+    const cleanTopicId = topicId.trim();
+    const cleanBotId = botId.trim();
+    if (!cleanTopicId || !cleanBotId) return null;
+
+    const existingState = this.readStateFromDisk(cleanWorkspaceId);
+    const topics = existingState?.topics ? existingState.topics.map(cloneTopic) : [];
+    const idx = topics.findIndex((t) => t.id === cleanTopicId);
+    if (idx === -1) return null;
+
+    const topic = topics[idx]!;
+    if (topic.status !== "open") {
+      return {
+        topic: cloneTopic(topic),
+        recorded: false,
+        allResponded: false,
+        transitionedToSummarizing: false,
+      };
+    }
+
+    if (!topic.participantBotIds.includes(cleanBotId)) {
+      return {
+        topic: cloneTopic(topic),
+        recorded: false,
+        allResponded: false,
+        transitionedToSummarizing: false,
+      };
+    }
+
+    let recorded = false;
+    if (!topic.respondedBotIds.includes(cleanBotId)) {
+      topic.respondedBotIds.push(cleanBotId);
+      recorded = true;
+    }
+
+    const respondedSet = new Set(topic.respondedBotIds);
+    const allResponded =
+      topic.participantBotIds.length > 0 &&
+      topic.participantBotIds.every((id) => respondedSet.has(id));
+
+    let transitionedToSummarizing = false;
+    if (allResponded && topic.moderatorBotId) {
+      topic.status = "summarizing";
+      transitionedToSummarizing = true;
+    }
+
+    if (recorded || transitionedToSummarizing) {
+      const nowIso = this.nowFn().toISOString();
+      topic.updatedAt = nowIso;
+      topics[idx] = topic;
+      const maxJsonlSeq = this.computeMaxSeq(this.readMessagesFromDisk(cleanWorkspaceId));
+      this.writeStateToDisk(cleanWorkspaceId, {
+        version: 1,
+        nextSeq: Math.max(existingState?.nextSeq ?? 1, maxJsonlSeq + 1, 1),
+        cursors: { ...(existingState?.cursors ?? {}) },
+        topics,
+        updatedAt: nowIso,
+      });
+    }
+
+    return {
+      topic: cloneTopic(topic),
+      recorded,
+      allResponded,
+      transitionedToSummarizing,
+    };
+  }
+
+  /**
+   * Atomically transitions a topic from `open -> summarizing`.
+   * Returns `transitioned: false` if the topic is already `summarizing` or `closed`.
+   */
+  transitionTopicToSummarizing(
+    workspaceId: string,
+    topicId: string,
+    moderatorOverride?: { botId: string; botName?: string },
+  ): { topic: GroupDiscussionTopic; transitioned: boolean } | null {
+    const cleanWorkspaceId = this.assertWorkspaceExists(workspaceId);
+    const cleanTopicId = topicId.trim();
+    if (!cleanTopicId) return null;
+
+    const existingState = this.readStateFromDisk(cleanWorkspaceId);
+    const topics = existingState?.topics ? existingState.topics.map(cloneTopic) : [];
+    const idx = topics.findIndex((t) => t.id === cleanTopicId);
+    if (idx === -1) return null;
+
+    const topic = topics[idx]!;
+    if (topic.status !== "open") {
+      return { topic: cloneTopic(topic), transitioned: false };
+    }
+
+    const nowIso = this.nowFn().toISOString();
+    topic.status = "summarizing";
+    if (moderatorOverride?.botId) {
+      topic.moderatorBotId = moderatorOverride.botId;
+      if (moderatorOverride.botName) {
+        topic.moderatorBotName = moderatorOverride.botName;
+      }
+    }
+    topic.updatedAt = nowIso;
+    topics[idx] = topic;
+
+    const maxJsonlSeq = this.computeMaxSeq(this.readMessagesFromDisk(cleanWorkspaceId));
+    this.writeStateToDisk(cleanWorkspaceId, {
+      version: 1,
+      nextSeq: Math.max(existingState?.nextSeq ?? 1, maxJsonlSeq + 1, 1),
+      cursors: { ...(existingState?.cursors ?? {}) },
+      topics,
+      updatedAt: nowIso,
+    });
+
+    return { topic: cloneTopic(topic), transitioned: true };
+  }
+
+  /**
+   * Reopens a topic for a follow-up round (hard capped at `MAX_DISCUSSION_ROUNDS = 2`).
+   */
+  reopenTopicForFollowUp(
+    workspaceId: string,
+    topicId: string,
+    input: ReopenGroupDiscussionTopicInput,
+  ): GroupDiscussionTopic {
+    const cleanWorkspaceId = this.assertWorkspaceExists(workspaceId);
+    const cleanTopicId = topicId.trim();
+    if (!cleanTopicId) {
+      throw AppError.notFound("TOPIC_NOT_FOUND", "讨论议题不存在");
+    }
+
+    const existingState = this.readStateFromDisk(cleanWorkspaceId);
+    const topics = existingState?.topics ? existingState.topics.map(cloneTopic) : [];
+    const idx = topics.findIndex((t) => t.id === cleanTopicId);
+    if (idx === -1) {
+      throw AppError.notFound("TOPIC_NOT_FOUND", `讨论议题不存在: ${cleanTopicId}`);
+    }
+
+    const topic = topics[idx]!;
+    if (topic.round >= MAX_DISCUSSION_ROUNDS) {
+      throw AppError.badRequest(
+        `讨论议题已达到最大轮次上限（${MAX_DISCUSSION_ROUNDS} 轮），请发起新议题`,
+        "VALIDATION_ERROR",
+        { field: "followUp", topicId: cleanTopicId, round: topic.round },
+      );
+    }
+
+    const nowIso = this.nowFn().toISOString();
+    topic.round += 1;
+    topic.maxRounds = Math.min(MAX_DISCUSSION_ROUNDS, Math.max(topic.maxRounds, topic.round));
+    topic.status = "open";
+    topic.respondedBotIds = [];
+    topic.participantBotIds = [...input.participantBotIds].slice(0, MAX_GROUP_ALL_MENTIONS);
+    topic.participantNames = [...input.participantNames].slice(0, MAX_GROUP_ALL_MENTIONS);
+    topic.moderatorBotId = input.moderatorBotId;
+    if (input.moderatorBotName?.trim()) {
+      topic.moderatorBotName = input.moderatorBotName.trim();
+    } else {
+      delete topic.moderatorBotName;
+    }
+    delete topic.closedAt;
+    topic.deadlineAt = input.deadlineAt;
+    topic.updatedAt = nowIso;
+    topics[idx] = topic;
+
+    const maxJsonlSeq = this.computeMaxSeq(this.readMessagesFromDisk(cleanWorkspaceId));
+    this.writeStateToDisk(cleanWorkspaceId, {
+      version: 1,
+      nextSeq: Math.max(existingState?.nextSeq ?? 1, maxJsonlSeq + 1, 1),
+      cursors: { ...(existingState?.cursors ?? {}) },
+      topics,
+      updatedAt: nowIso,
+    });
+
+    return cloneTopic(topic);
+  }
+
+  /**
+   * Closes a discussion topic (idempotent when already `closed`).
+   */
+  closeTopic(
+    workspaceId: string,
+    topicId: string,
+    summary?: { messageId?: string; seq?: number },
+  ): { topic: GroupDiscussionTopic; changed: boolean } | null {
+    const cleanWorkspaceId = this.assertWorkspaceExists(workspaceId);
+    const cleanTopicId = topicId.trim();
+    if (!cleanTopicId) return null;
+
+    const existingState = this.readStateFromDisk(cleanWorkspaceId);
+    const topics = existingState?.topics ? existingState.topics.map(cloneTopic) : [];
+    const idx = topics.findIndex((t) => t.id === cleanTopicId);
+    if (idx === -1) return null;
+
+    const topic = topics[idx]!;
+    if (topic.status === "closed") {
+      return { topic: cloneTopic(topic), changed: false };
+    }
+
+    const nowIso = this.nowFn().toISOString();
+    topic.status = "closed";
+    topic.closedAt = nowIso;
+    topic.updatedAt = nowIso;
+    if (summary?.messageId) {
+      topic.summaryMessageId = summary.messageId;
+    }
+    if (typeof summary?.seq === "number" && Number.isInteger(summary.seq) && summary.seq >= 1) {
+      topic.summarySeq = summary.seq;
+    }
+    topics[idx] = topic;
+
+    const maxJsonlSeq = this.computeMaxSeq(this.readMessagesFromDisk(cleanWorkspaceId));
+    this.writeStateToDisk(cleanWorkspaceId, {
+      version: 1,
+      nextSeq: Math.max(existingState?.nextSeq ?? 1, maxJsonlSeq + 1, 1),
+      cursors: { ...(existingState?.cursors ?? {}) },
+      topics,
+      updatedAt: nowIso,
+    });
+
+    return { topic: cloneTopic(topic), changed: true };
   }
 
   /**
@@ -841,7 +1446,7 @@ export class WorkspaceGroupChatStore {
     const openTag = `<project_group_sync workspace=${JSON.stringify(workspaceName)} unread=${JSON.stringify(String(totalUnread))} latest_seq=${JSON.stringify(String(unread.latestSeq))}>`;
     const closeTag = `</project_group_sync>`;
 
-    const wrapperLen = openTag.length + closeTag.length + 2; // "\n" after openTag and before closeTag
+    const wrapperLen = openTag.length + closeTag.length + 2;
     if (wrapperLen >= maxChars) {
       return truncateToMaxChars(`${openTag}\n${closeTag}`, maxChars);
     }
@@ -852,7 +1457,6 @@ export class WorkspaceGroupChatStore {
     const makeOmittedNotice = (count: number): string =>
       `另有 ${count} 条更早群消息未展开，按需调 read_group_messages 查看`;
 
-    // Select as many newest messages as fit within `innerBudget`, accounting for omitted notice if needed
     let selectedLines: string[] = [];
     let effectiveOmitted = Math.max(0, unread.omittedCount);
 
@@ -869,7 +1473,6 @@ export class WorkspaceGroupChatStore {
       }
     }
 
-    // Fallback when even the single newest message alone exceeds `innerBudget`
     if (selectedLines.length === 0) {
       const latestLine = formattedLines[formattedLines.length - 1]!;
       effectiveOmitted = Math.max(0, unread.omittedCount) + Math.max(0, formattedLines.length - 1);

@@ -12,8 +12,10 @@ import {
   Layers,
   Loader2,
   Lock,
+  MessageSquareText,
   RefreshCw,
   UserRound,
+  Users,
 } from "lucide-react";
 import { Avatar } from "@/icons";
 import type { BotConfig, BotRoleTier } from "@/features/bots/catalog";
@@ -22,8 +24,11 @@ import {
   applyGroupMentionSelection,
   detectGroupMentionTrigger,
   extractGroupMentionNames,
+  hasGroupMentionAll,
+  isGroupMentionAllQuery,
   tokenizeGroupMessageText,
   type GroupBotCursorStatus,
+  type GroupDiscussionTopic,
   type GroupMessageKind,
   type GroupMessageRecord,
 } from "./api";
@@ -38,12 +43,21 @@ export interface ProjectGroupViewProps {
   onNavigateToBot?: (botId: string) => void;
 }
 
+type MentionCandidate =
+  | { kind: "all"; key: "__all__"; insertText: "全员" }
+  | { kind: "bot"; key: string; bot: BotConfig; insertText: string };
+
 const KIND_OPTIONS: Array<{
   id: GroupMessageKind;
   label: string;
   badgeClass: string;
 }> = [
   { id: "update", label: "进展", badgeClass: "bg-[#F5F5F7] text-[#6E6E73]" },
+  {
+    id: "discussion",
+    label: "讨论",
+    badgeClass: "bg-[#EEF5FE] text-[#0071E3] ring-1 ring-inset ring-[#0071E3]/15",
+  },
   { id: "decision", label: "拍板", badgeClass: "bg-[#EEF5FE] text-[#0066CC]" },
   { id: "question", label: "提问", badgeClass: "bg-[#FFF4E5] text-[#B64400]" },
   { id: "notice", label: "公告", badgeClass: "bg-[#F5F5F7] text-[#424245]" },
@@ -75,10 +89,11 @@ function formatGroupTime(iso: string): string {
 }
 
 /**
- * HUB-18 `# 项目同步群` — Apple `suzhe-ui` Light-First Workspace Sync Group View.
+ * HUB-18 / HUB-20 `# 项目同步群` — Apple `suzhe-ui` Light-First Workspace Sync Group View.
  *   - 48px frosted top bar + compact Listener Sync Strip (click pill to insert `@BotName `)
- *   - Clean timeline with tier badges, kind pills, `#seq`, `@mention` blue highlights, and clickable `blackboardRefs`
- *   - Bottom composer with kind switcher, `@` frosted popover with keyboard nav, live wake preview, and `hubLocked` guard
+ *   - Active roundtable discussion progress strip (`#F5F5F7`, shown strictly when open/summarizing)
+ *   - Clean timeline with tier badges, kind pills (`讨论`), `#seq`, `@全员` `#0071E3` highlights, and clickable `blackboardRefs`
+ *   - Bottom composer with kind switcher (`讨论`), `@` frosted popover pinning `@全员`, live wake preview, and `hubLocked` guard
  */
 export function ProjectGroupView({
   workspaceId,
@@ -91,9 +106,12 @@ export function ProjectGroupView({
   const groupMessages = useDesktopStore((s) => s.groupMessages);
   const groupLatestSeq = useDesktopStore((s) => s.groupLatestSeq);
   const groupMembers = useDesktopStore((s) => s.groupMembers);
+  const activeTopics = useDesktopStore((s) => s.activeTopics);
   const loadingGroup = useDesktopStore((s) => s.loadingGroup);
   const refreshGroupMessages = useDesktopStore((s) => s.refreshGroupMessages);
   const postGroupMessage = useDesktopStore((s) => s.postGroupMessage);
+  const summarizeGroupTopic = useDesktopStore((s) => s.summarizeGroupTopic);
+  const closeGroupTopic = useDesktopStore((s) => s.closeGroupTopic);
 
   const [draftState, setDraftState] = useState<{ wsId: string; text: string }>({
     wsId: workspaceId,
@@ -104,6 +122,10 @@ export function ProjectGroupView({
   const [menuIdx, setMenuIdx] = useState(0);
   const [sending, setSending] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
+  const [topicActionBusy, setTopicActionBusy] = useState<
+    Record<string, "summarize" | "close">
+  >({});
+  const [topicActionError, setTopicActionError] = useState<string | null>(null);
 
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -131,6 +153,12 @@ export function ProjectGroupView({
     }));
   }, [groupMembers, bots, groupLatestSeq]);
 
+  // Only show live discussion strip when there is an open or summarizing topic (zero placeholder when idle)
+  const liveTopics = useMemo(
+    () => activeTopics.filter((t) => t.status === "open" || t.status === "summarizing"),
+    [activeTopics],
+  );
+
   // Auto-resize textarea up to 160px
   useEffect(() => {
     const el = textareaRef.current;
@@ -154,20 +182,30 @@ export function ProjectGroupView({
     [draft, cursorPos],
   );
 
-  const mentionCandidates = useMemo(() => {
+  const mentionCandidates = useMemo<MentionCandidate[]>(() => {
     if (!mentionTrigger) return [];
     const q = mentionTrigger.query.trim().toLowerCase();
-    return enabledBots.filter(
-      (b) =>
+    const list: MentionCandidate[] = [];
+    if (enabledBots.length > 0 && isGroupMentionAllQuery(q)) {
+      list.push({ kind: "all", key: "__all__", insertText: "全员" });
+    }
+    for (const b of enabledBots) {
+      if (
         !q ||
         b.name.toLowerCase().includes(q) ||
         (b.roleTitle ?? "").toLowerCase().includes(q) ||
-        b.tier.toLowerCase().includes(q),
-    );
+        b.tier.toLowerCase().includes(q)
+      ) {
+        list.push({ kind: "bot", key: b.id, bot: b, insertText: b.name });
+      }
+    }
+    return list;
   }, [mentionTrigger, enabledBots]);
 
   const safeMenuIdx =
     mentionCandidates.length > 0 ? Math.min(menuIdx, mentionCandidates.length - 1) : 0;
+
+  const draftHasMentionAll = useMemo(() => hasGroupMentionAll(draft), [draft]);
 
   const resolvedMentions = useMemo(
     () => extractGroupMentionNames(draft, enabledBots),
@@ -230,7 +268,7 @@ export function ProjectGroupView({
       draft,
       cursorPos,
       mentionTrigger.triggerIndex,
-      chosen.name,
+      chosen.insertText,
     );
     setDraftText(nextValue);
     setCursorPos(nextCursor);
@@ -253,7 +291,7 @@ export function ProjectGroupView({
       await postGroupMessage(workspaceId, {
         text: trimmed,
         kind,
-        ...(resolvedMentions.length > 0
+        ...(!draftHasMentionAll && resolvedMentions.length > 0
           ? { mentions: resolvedMentions.map((m) => m.id) }
           : {}),
       });
@@ -264,6 +302,42 @@ export function ProjectGroupView({
       setSubmitError(err instanceof Error && err.message ? err.message : "发送群消息失败");
     } finally {
       setSending(false);
+    }
+  }
+
+  async function handleSummarizeTopic(topic: GroupDiscussionTopic) {
+    if (hubLocked || topicActionBusy[topic.id]) return;
+    setTopicActionError(null);
+    setTopicActionBusy((prev) => ({ ...prev, [topic.id]: "summarize" }));
+    try {
+      await summarizeGroupTopic(workspaceId, topic.id);
+    } catch (err) {
+      setTopicActionError(
+        err instanceof Error && err.message ? err.message : "触发主持人总结失败",
+      );
+    } finally {
+      setTopicActionBusy((prev) => {
+        const next = { ...prev };
+        delete next[topic.id];
+        return next;
+      });
+    }
+  }
+
+  async function handleCloseTopic(topic: GroupDiscussionTopic) {
+    if (hubLocked || topicActionBusy[topic.id]) return;
+    setTopicActionError(null);
+    setTopicActionBusy((prev) => ({ ...prev, [topic.id]: "close" }));
+    try {
+      await closeGroupTopic(workspaceId, topic.id);
+    } catch (err) {
+      setTopicActionError(err instanceof Error && err.message ? err.message : "结束讨论失败");
+    } finally {
+      setTopicActionBusy((prev) => {
+        const next = { ...prev };
+        delete next[topic.id];
+        return next;
+      });
     }
   }
 
@@ -359,6 +433,82 @@ export function ProjectGroupView({
         </button>
       </header>
 
+      {/* Active Roundtable Discussion Progress Strip (zero DOM when idle) */}
+      {liveTopics.length > 0 && (
+        <div
+          role="region"
+          aria-label="活跃圆桌讨论进度"
+          className="shrink-0 divide-y divide-[#E8E8ED] border-b border-[#E8E8ED] bg-[#F5F5F7]"
+        >
+          {liveTopics.map((topic) => {
+            const busyMode = topicActionBusy[topic.id];
+            const respondedCount = topic.respondedBotIds.length;
+            const totalParticipants = topic.participantBotIds.length;
+            const canSummarize =
+              topic.status === "open" && Boolean(topic.moderatorBotId);
+
+            return (
+              <div
+                key={topic.id}
+                className="flex items-center justify-between gap-3 px-6 py-2 text-[12px]"
+              >
+                <div className="flex min-w-0 items-center gap-2">
+                  <MessageSquareText className="size-3.5 shrink-0 text-[#0071E3]" />
+                  <span className="truncate font-medium text-[#1D1D1F]">{topic.title}</span>
+                  <span className="shrink-0 rounded-full bg-white px-2 py-0.5 text-[11px] tabular-nums text-[#6E6E73]">
+                    第 {topic.round} 轮
+                  </span>
+                  {topic.status === "summarizing" ? (
+                    <span className="inline-flex shrink-0 items-center gap-1 text-[11.5px] font-medium text-[#0066CC]">
+                      <Loader2 className="size-3 animate-spin" />
+                      <span>
+                        {topic.moderatorBotName
+                          ? `${topic.moderatorBotName}总结中…`
+                          : "架构师总结中…"}
+                      </span>
+                    </span>
+                  ) : (
+                    <span className="shrink-0 tabular-nums text-[11.5px] text-[#6E6E73]">
+                      已发言 {respondedCount}/{totalParticipants}
+                    </span>
+                  )}
+                </div>
+
+                <div className="flex shrink-0 items-center gap-1.5">
+                  {canSummarize && (
+                    <button
+                      type="button"
+                      disabled={hubLocked || Boolean(busyMode)}
+                      onClick={() => void handleSummarizeTopic(topic)}
+                      className="inline-flex h-6 items-center gap-1 rounded-full bg-[#0071E3] px-2.5 text-[11px] font-medium text-white transition-colors hover:bg-[#0077ED] disabled:opacity-45"
+                    >
+                      {busyMode === "summarize" && (
+                        <Loader2 className="size-2.5 animate-spin" />
+                      )}
+                      <span>立即总结</span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    disabled={hubLocked || Boolean(busyMode)}
+                    onClick={() => void handleCloseTopic(topic)}
+                    className="inline-flex h-6 items-center gap-1 rounded-full bg-white px-2.5 text-[11px] font-medium text-[#424245] shadow-[var(--sh-card)] transition-colors hover:text-[#1D1D1F] disabled:opacity-45"
+                  >
+                    {busyMode === "close" && <Loader2 className="size-2.5 animate-spin" />}
+                    <span>结束</span>
+                  </button>
+                </div>
+              </div>
+            );
+          })}
+          {topicActionError && (
+            <div className="px-6 py-1.5 text-[11.5px] text-[#D70015]">
+              {topicActionError}
+            </div>
+          )}
+        </div>
+      )}
+
       {hubLocked && (
         <div className="flex items-center justify-center gap-1.5 border-b border-[#E8E8ED] bg-[#FFF4E5] px-4 py-2 text-xs text-[#B64400]">
           <Lock className="size-3.5 shrink-0" />
@@ -385,14 +535,26 @@ export function ProjectGroupView({
                 # {workspaceName} · 项目同步群
               </p>
               <p className="mx-auto mt-1.5 max-w-md text-[13px] leading-relaxed text-[#6E6E73]">
-                普通发言默认全员闭麦零 Token 消耗，所有成员下次被唤醒时自动按游标增量同频；需要某位成员立即回应时，输入{" "}
+                普通发言默认全员闭麦零 Token 消耗，所有成员下次被唤醒时自动按游标增量同频；输入{" "}
                 <span className="rounded bg-[#EEF5FE] px-1.5 py-0.5 font-mono text-[12px] text-[#0066CC]">
                   @Bot名
                 </span>{" "}
-                即可点名开麦。
+                点名开麦，或切至「讨论」并{" "}
+                <span className="rounded-full bg-[#0071E3] px-2 py-0.5 text-[11.5px] font-medium text-white">
+                  @全员
+                </span>{" "}
+                开启有限轮次圆桌讨论。
               </p>
               {enabledBots.length > 0 && !hubLocked && (
                 <div className="mt-5 flex flex-wrap items-center justify-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => insertBotMention("全员")}
+                    className="inline-flex items-center gap-1.5 rounded-full bg-[#EEF5FE] px-3 py-1.5 text-[12px] font-medium text-[#0071E3] transition-colors hover:bg-[#DCEBFC]"
+                  >
+                    <Users className="size-3.5" />
+                    <span>@全员</span>
+                  </button>
                   {enabledBots.slice(0, 6).map((bot) => (
                     <button
                       key={bot.id}
@@ -415,7 +577,11 @@ export function ProjectGroupView({
               const botMeta = msg.senderType === "bot" ? botById.get(msg.senderId) : undefined;
               const kindMeta = getKindMeta(msg.kind);
               const tierLabel = formatTierLabel(msg.senderType, msg.senderTier ?? botMeta?.tier);
-              const segments = tokenizeGroupMessageText(msg.text, msg.mentionNames);
+              const segments = tokenizeGroupMessageText(
+                msg.text,
+                msg.mentionNames,
+                msg.mentionAll,
+              );
 
               return (
                 <article
@@ -463,6 +629,12 @@ export function ProjectGroupView({
                       >
                         {kindMeta.label}
                       </span>
+
+                      {msg.topicId && (
+                        <span className="shrink-0 rounded-full bg-[#F5F5F7] px-2 py-0.5 text-[10px] tabular-nums text-[#6E6E73]">
+                          {msg.round ? `第 ${msg.round} 轮` : "圆桌"}
+                        </span>
+                      )}
                     </div>
 
                     <div className="flex shrink-0 items-center gap-2 text-[11px] tabular-nums text-[#86868B]">
@@ -473,7 +645,14 @@ export function ProjectGroupView({
 
                   <div className="mt-2 whitespace-pre-wrap break-words text-[13.5px] leading-[1.6] text-[#1D1D1F]">
                     {segments.map((seg, idx) =>
-                      seg.type === "mention" ? (
+                      seg.type === "mention_all" ? (
+                        <span
+                          key={`${msg.id}-seg-${idx}`}
+                          className="mx-0.5 inline-block rounded-full bg-[#0071E3] px-2 py-0.2 text-[11.5px] font-medium text-white"
+                        >
+                          {seg.value}
+                        </span>
+                      ) : seg.type === "mention" ? (
                         <span
                           key={`${msg.id}-seg-${idx}`}
                           className="mx-0.5 inline-block rounded-md bg-[#EEF5FE] px-1.5 py-0.2 text-[12.5px] font-medium text-[#0066CC]"
@@ -511,51 +690,77 @@ export function ProjectGroupView({
       {/* Bottom @Mention Composer (16px bottom margin aligned with WorkspaceSwitcher) */}
       <div className="shrink-0 bg-[#FFFFFF] px-6 pt-1 pb-4">
         <div className="relative mx-auto w-full max-w-[760px]">
-          {/* Apple Frosted `@` Mention Autocomplete Popover */}
+          {/* Apple Frosted `@` Mention Autocomplete Popover (`@全员` pinned at top) */}
           {mentionCandidates.length > 0 && !hubLocked && (
             <div
               role="listbox"
               aria-label="点名项目成员"
-              className="absolute bottom-full left-0 z-30 mb-2 w-72 max-w-full overflow-hidden rounded-[12px] border border-[#E8E8ED] bg-white/95 p-1.5 shadow-[var(--sh-popover)] backdrop-blur-xl"
+              className="absolute bottom-full left-0 z-30 mb-2 w-80 max-w-full overflow-hidden rounded-[12px] border border-[#E8E8ED] bg-white/95 p-1.5 shadow-[var(--sh-popover)] backdrop-blur-xl"
             >
               <div className="px-2 py-1 text-[10.5px] font-medium text-[#86868B]">
                 点名开麦（↑↓ 选择 · Enter / Tab 确认）
               </div>
-              {mentionCandidates.map((candidate, idx) => (
-                <button
-                  key={candidate.id}
-                  type="button"
-                  role="option"
-                  aria-selected={idx === safeMenuIdx}
-                  onMouseDown={(e) => {
-                    e.preventDefault();
-                    selectMentionCandidate(idx);
-                  }}
-                  className={`flex w-full items-center gap-2 rounded-[9px] px-2.5 py-1.5 text-left text-[12.5px] transition-colors ${
-                    idx === safeMenuIdx
-                      ? "bg-[#EEF5FE] text-[#0066CC]"
-                      : "text-[#1D1D1F] hover:bg-[#F5F5F7]"
-                  }`}
-                >
-                  <Avatar
-                    ai={{
-                      seed: candidate.avatarSeed,
-                      shape: candidate.avatarShape,
-                      name: candidate.name,
+              {mentionCandidates.map((candidate, idx) =>
+                candidate.kind === "all" ? (
+                  <button
+                    key={candidate.key}
+                    type="button"
+                    role="option"
+                    aria-selected={idx === safeMenuIdx}
+                    onMouseDown={(e) => {
+                      e.preventDefault();
+                      selectMentionCandidate(idx);
                     }}
-                    size={20}
-                  />
-                  <span className="truncate font-medium">{candidate.name}</span>
-                  <span className="ml-auto shrink-0 text-[11px] text-[#86868B]">
-                    {candidate.roleTitle ||
-                      (candidate.tier === "leader"
-                        ? "L1"
-                        : candidate.tier === "lead"
-                          ? "L2"
-                          : "L3")}
-                  </span>
-                </button>
-              ))}
+                    className={`flex w-full items-center gap-2 rounded-[9px] px-2.5 py-1.5 text-left text-[12.5px] transition-colors ${
+                      idx === safeMenuIdx
+                        ? "bg-[#EEF5FE] text-[#0066CC]"
+                        : "text-[#1D1D1F] hover:bg-[#F5F5F7]"
+                    }`}
+                  >
+                    <span className="grid size-5 shrink-0 place-items-center rounded-full bg-[#0071E3] text-white">
+                      <Users className="size-3" />
+                    </span>
+                    <span className="shrink-0 font-semibold">@全员</span>
+                    <span className="ml-auto truncate text-[11px] tabular-nums text-[#86868B]">
+                      全员广播 · 唤醒全部已启用成员 ({enabledBots.length})
+                    </span>
+                  </button>
+                ) : (
+                  <button
+                    key={candidate.key}
+                    type="button"
+                    role="option"
+                    aria-selected={idx === safeMenuIdx}
+                    onMouseDown={(e) => {
+                      e.preventDefault();
+                      selectMentionCandidate(idx);
+                    }}
+                    className={`flex w-full items-center gap-2 rounded-[9px] px-2.5 py-1.5 text-left text-[12.5px] transition-colors ${
+                      idx === safeMenuIdx
+                        ? "bg-[#EEF5FE] text-[#0066CC]"
+                        : "text-[#1D1D1F] hover:bg-[#F5F5F7]"
+                    }`}
+                  >
+                    <Avatar
+                      ai={{
+                        seed: candidate.bot.avatarSeed,
+                        shape: candidate.bot.avatarShape,
+                        name: candidate.bot.name,
+                      }}
+                      size={20}
+                    />
+                    <span className="truncate font-medium">{candidate.bot.name}</span>
+                    <span className="ml-auto shrink-0 text-[11px] text-[#86868B]">
+                      {candidate.bot.roleTitle ||
+                        (candidate.bot.tier === "leader"
+                          ? "L1"
+                          : candidate.bot.tier === "lead"
+                            ? "L2"
+                            : "L3")}
+                    </span>
+                  </button>
+                ),
+              )}
             </div>
           )}
 
@@ -567,7 +772,7 @@ export function ProjectGroupView({
                 : "focus-within:ring-2 focus-within:ring-[#0071E3]"
             }`}
           >
-            {/* Top compact toolbar: kind switcher pills + @ mention shortcut */}
+            {/* Top compact toolbar: kind switcher pills (`讨论` included) + @ mention shortcut */}
             <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-1">
                 {KIND_OPTIONS.map((opt) => {
@@ -593,7 +798,7 @@ export function ProjectGroupView({
                   type="button"
                   disabled={hubLocked || sending || enabledBots.length === 0}
                   onClick={triggerAtPopover}
-                  title="点名同项目成员开麦发言"
+                  title="点名同项目成员或 @全员 开麦发言"
                   className="ml-1 inline-flex h-6 items-center gap-1 rounded-full px-2 text-[11.5px] font-medium text-[#0066CC] transition-colors hover:bg-black/[.05] disabled:opacity-40"
                 >
                   <AtSign className="size-3" />
@@ -623,7 +828,9 @@ export function ProjectGroupView({
               placeholder={
                 hubLocked
                   ? "Hub 已锁定，暂不可发言…"
-                  : `在 #${workspaceName} 同步群发言，输入 @ 点名成员开麦（Enter 发送，Shift+Enter 换行）…`
+                  : kind === "discussion"
+                    ? `输入圆桌议题并 @全员 或 @成员表态（Enter 发送，Shift+Enter 换行）…`
+                    : `在 #${workspaceName} 同步群发言，输入 @ 点名成员开麦（Enter 发送，Shift+Enter 换行）…`
               }
               className="block max-h-[160px] w-full resize-none bg-transparent text-[14px] leading-[1.55] text-[#1D1D1F] placeholder:text-[#86868B] focus:outline-none"
             />
@@ -634,7 +841,15 @@ export function ProjectGroupView({
 
             <div className="mt-2 flex items-center justify-between gap-2">
               <div className="min-w-0 truncate text-[11.5px]">
-                {resolvedMentions.length > 0 ? (
+                {kind === "discussion" ? (
+                  <span className="font-medium text-[#0066CC]">
+                    圆桌讨论 · 默认 1 轮表态，全员说完后自动唤醒架构师总结
+                  </span>
+                ) : draftHasMentionAll ? (
+                  <span className="font-medium text-[#0071E3] tabular-nums">
+                    将广播唤醒全员（{enabledBots.length} 位已启用成员）
+                  </span>
+                ) : resolvedMentions.length > 0 ? (
                   <span className="font-medium text-[#0066CC]">
                     将点名开麦：{resolvedMentions.map((m) => `@${m.name}`).join("、")}
                   </span>

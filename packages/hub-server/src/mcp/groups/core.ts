@@ -3,7 +3,12 @@
  */
 
 import { isLocked } from "../../core/config.js";
-import { defineZodMcpTool, requiredTrimmedString, z } from "../../core/schema.js";
+import {
+  GroupMessageKindSchema,
+  defineZodMcpTool,
+  requiredTrimmedString,
+  z,
+} from "../../core/schema.js";
 import { RESTART_HUB_TOOL } from "../../bots/hub-restart.js";
 import {
   MCP_LOCKED_ERROR_TEXT,
@@ -58,22 +63,36 @@ const BLACKBOARD_WRITE_ZOD = defineZodMcpTool({
 const POST_GROUP_MESSAGE_ZOD = defineZodMcpTool({
   name: "post_group_message",
   description:
-    "向当前项目的「# 项目同步群」发送全员可见的简短进展同步、拍板结论、上线通告、每日汇总或公开提问（≤2000 字，长文档请写共享黑板并通过 blackboardRefs 贴指针）。默认全员闭麦零消耗，仅正文中 @Bot名 或 mentions 指定的同项目 Bot 会被唤醒开麦，其余倾听者下次干活时按游标自动增量同频。不替代 1v1 派单、提交代码 review 或向直属上级上报（请用 send_message），同一事项严禁群聊与私信双发。",
+    "向当前项目的「# 项目同步群」发送全员可见的简短进展同步、拍板结论、上线通告、每日汇总、公开提问或圆桌讨论意见（≤2000 字，长文档请写共享黑板并通过 blackboardRefs 贴指针）。默认全员闭麦零消耗，仅正文中 @Bot名 或 mentions 指定的同项目 Bot 会被唤醒开麦；仅老板（L0）与 L1 领导人可用 @全员 广播及发起圆桌讨论（kind=\"discussion\" / followUp=true），L2/L3 写 @全员 将自动降级为普通文本防雪崩。不替代 1v1 派单、提交代码 review 或向直属上级上报（请用 send_message），同一事项严禁群聊与私信双发。",
   schema: z.object({
-    text: requiredTrimmedString("text").describe("简短发言正文（≤2000 字；可内联 @Bot名 点名开麦）"),
-    kind: z
-      .enum(["update", "decision", "question", "notice"] as const)
-      .optional()
-      .describe("可选：发言类型（update=进展默认、decision=拍板、question=提问、notice=公告）"),
+    text: requiredTrimmedString("text").describe("简短发言正文（≤2000 字；可内联 @Bot名 点名开麦，L1/老板可用 @全员）"),
+    kind: GroupMessageKindSchema.optional().describe(
+      "可选：发言类型（update=进展默认、decision=拍板/收口、question=提问、notice=公告、discussion=圆桌讨论）",
+    ),
     mentions: z
       .array(z.string())
       .optional()
-      .describe("可选：额外显式点名开麦的同项目 Bot ID 或精确名称列表（上限 5 个）"),
+      .describe("可选：额外显式点名开麦的同项目 Bot ID 或精确名称列表（普通上限 5，授权 @全员 展开上限 12）"),
     blackboardRefs: z
       .array(z.string())
       .optional()
       .describe("可选：关联的共享黑板 key 指针列表（上限 8 个）"),
     taskId: z.string().optional().describe("可选：关联的蜂群任务单 ID"),
+    topicId: z
+      .string()
+      .optional()
+      .describe("可选：所属圆桌讨论议题 ID（参与圆桌回复、主持人收口或追问时传入；回合内漏传将自动回填）"),
+    followUp: z
+      .boolean()
+      .optional()
+      .describe("可选：仅 L1/老板可用，为 true 时对已有 topicId 发起第 2 轮追问（上限 2 轮）"),
+    maxRounds: z
+      .number()
+      .int()
+      .min(1, "maxRounds 不能小于 1")
+      .max(2, "maxRounds 不能大于 2")
+      .optional()
+      .describe("可选：发起讨论时的最大轮次（1..2，默认 1）"),
   }),
 });
 
@@ -276,6 +295,9 @@ export const HUB_COLLAB_GROUP: BotToolGroup = {
           mentions: parsed.data.mentions,
           blackboardRefs: parsed.data.blackboardRefs,
           taskId: parsed.data.taskId,
+          topicId: parsed.data.topicId,
+          followUp: parsed.data.followUp,
+          maxRounds: parsed.data.maxRounds,
         });
         return { content: [{ type: "text", text: JSON.stringify(res, null, 2) }] };
       } catch (err) {

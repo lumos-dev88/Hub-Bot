@@ -272,6 +272,14 @@ export type HubGlobalEvent =
       seq: number;
       senderName: string;
       mentions: string[];
+    }
+  | {
+      type: "group_topic_updated";
+      ts: string;
+      workspaceId: string;
+      topicId: string;
+      status: GroupDiscussionStatus;
+      round: number;
     };
 
 export interface TableRowRef {
@@ -1072,8 +1080,12 @@ export interface WsBotSocketData {
   unsubscribeBot?: () => void;
 }
 
+import type { GroupDiscussionStatus } from "./group-chat.js";
+
 export type {
   GroupBotCursorStatus,
+  GroupDiscussionStatus,
+  GroupDiscussionTopic,
   GroupMessageKind,
   GroupMessageRecord,
   GroupMessageSenderType,

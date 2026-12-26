@@ -10,6 +10,7 @@ import {
   resolveRequestId,
 } from "../core/http.js";
 import {
+  GroupMessageKindSchema,
   nullishToUndefined,
   parseBodyWithSchema,
   requiredTrimmedString,
@@ -50,17 +51,22 @@ const UpsertAnnouncementBodySchema = z.object({
 
 const PostGroupMessageBodySchema = z.object({
   text: requiredTrimmedString("群消息内容"),
-  kind: z
-    .enum(["update", "decision", "question", "notice"] as const, {
-      error: "字段 kind 必须是 update / decision / question / notice",
-    })
-    .optional(),
+  kind: GroupMessageKindSchema.optional(),
   mentions: z.array(z.string({ error: "字段 mentions 必须是字符串数组" })).optional(),
   blackboardRefs: z
     .array(z.string({ error: "字段 blackboardRefs 必须是字符串数组" }))
     .optional(),
   taskId: nullishToUndefined(z.string({ error: "字段 taskId 必须是字符串" })),
   senderName: nullishToUndefined(z.string({ error: "字段 senderName 必须是字符串" })),
+  topicId: nullishToUndefined(z.string({ error: "字段 topicId 必须是字符串" })),
+  followUp: nullishToUndefined(z.boolean({ error: "字段 followUp 必须是布尔值" })),
+  maxRounds: nullishToUndefined(
+    z
+      .number({ error: "字段 maxRounds 必须是 1 或 2 的整数" })
+      .int("字段 maxRounds 必须是整数")
+      .min(1, "maxRounds 不能小于 1")
+      .max(2, "maxRounds 不能大于 2"),
+  ),
 });
 
 function safeDecodeSegment(raw: string, field: string): string {
@@ -132,8 +138,37 @@ export async function handleWorkspaceRoutes(
         mentions: body.mentions,
         blackboardRefs: body.blackboardRefs,
         taskId: body.taskId,
+        topicId: body.topicId,
+        followUp: body.followUp,
+        maxRounds: body.maxRounds,
       });
       return apiOk(requestId, result, { status: 201 });
+    }
+
+    // POST /workspaces/:workspaceId/group/topics/:topicId/summarize
+    if (
+      req.method === "POST" &&
+      segments.length === 6 &&
+      segments[2] === "group" &&
+      segments[3] === "topics" &&
+      segments[5] === "summarize"
+    ) {
+      const topicId = safeDecodeSegment(segments[4]!, "topicId");
+      const result = manager.summarizeWorkspaceGroupTopic(workspaceId, topicId);
+      return apiOk(requestId, result);
+    }
+
+    // POST /workspaces/:workspaceId/group/topics/:topicId/close
+    if (
+      req.method === "POST" &&
+      segments.length === 6 &&
+      segments[2] === "group" &&
+      segments[3] === "topics" &&
+      segments[5] === "close"
+    ) {
+      const topicId = safeDecodeSegment(segments[4]!, "topicId");
+      const result = manager.closeWorkspaceGroupTopic(workspaceId, topicId);
+      return apiOk(requestId, result);
     }
 
     // GET /workspaces/:workspaceId/announcements

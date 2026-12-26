@@ -348,3 +348,465 @@ describe("HUB-18 — Project Sync Group Runtime, Piggyback Sync, @Mention Wakeup
     }
   });
 });
+
+describe("HUB-20 — Controlled @All Staggered Concurrency & Moderator Roundtable Discussion Runtime", () => {
+  it("enforces L0/L1 @全员 expansion with workspace concurrency cap=3 and degrades L2/L3 @全员 to prevent avalanches", async () => {
+    const hubDir = makeTempDir("hub-h20-all-gate-");
+    const store = new BotStore(hubDir);
+    const wsId = store.defaultWorkspaceId();
+    const bots = Array.from({ length: 5 }, (_, i) =>
+      store.createBot({
+        name: `成员${i + 1}`,
+        framework: "custom",
+        tier: i === 0 ? "leader" : "worker",
+        enabled: true,
+      }),
+    );
+
+    let activeCount = 0;
+    let peakActive = 0;
+    const completedBotIds: string[] = [];
+    const promptsByBot = new Map<string, string[]>();
+
+    const manager = new BotRuntimeManager({
+      store,
+      isHubLocked: () => false,
+      streamCoalesceMs: 0,
+      crashRecoveryDelayMs: -1,
+      maxConcurrentGroupWakes: 3,
+      createAdapter: (bot) => ({
+        framework: "custom",
+        start: async () => {},
+        stop: async () => {},
+        interrupt: async () => {},
+        health: () => ({ ok: true, status: "running", sessionId: `sid-${bot.id}` }),
+        sendPrompt: async (input) => {
+          activeCount += 1;
+          peakActive = Math.max(peakActive, activeCount);
+          const list = promptsByBot.get(bot.id) ?? [];
+          list.push(input.text);
+          promptsByBot.set(bot.id, list);
+          await new Promise((r) => setTimeout(r, 45));
+          activeCount -= 1;
+          completedBotIds.push(bot.id);
+          return { finalText: `ok:${bot.name}`, stopReason: "end_turn" };
+        },
+      }),
+    });
+
+    try {
+      // 1) L3 worker trying @全员 is degraded -> zero broadcast wakeups
+      const workerAttempt = manager.postWorkspaceGroupMessage({
+        workspaceId: wsId,
+        senderType: "bot",
+        senderId: bots[1]!.id,
+        text: "@全员 随便喊一下大家",
+      });
+      expect(workerAttempt.mentionAllIgnored).toBe(true);
+      expect(workerAttempt.message.mentionAll).toBeUndefined();
+      expect(workerAttempt.wokenBotIds).toEqual([]);
+
+      // 2) L0 human posts @全员 -> wakes all 5 bots staggered at max concurrency 3
+      const bossBroadcast = manager.postWorkspaceGroupMessage({
+        workspaceId: wsId,
+        senderType: "human",
+        senderId: "human",
+        senderName: "老板",
+        kind: "question",
+        text: "@全员 各自简短汇报一下当前进展",
+      });
+      expect(bossBroadcast.message.mentionAll).toBe(true);
+      expect(bossBroadcast.wokenBotIds.length).toBe(5);
+
+      await waitFor(() => completedBotIds.length === 5, 4_000);
+      expect(peakActive).toBeLessThanOrEqual(3);
+      expect(peakActive).toBeGreaterThanOrEqual(2);
+      expect(promptsByBot.get(bots[0]!.id)?.[0]).toContain("本次为 @全员 并发征集");
+    } finally {
+      await manager.stopAll();
+    }
+  });
+
+  it("runs full roundtable lifecycle: defers L1 moderator, auto-backfills omitted topicId, triggers single summary on completion, auto-closes on decision, and supports round 2 follow-up", async () => {
+    const hubDir = makeTempDir("hub-h20-roundtable-");
+    const store = new BotStore(hubDir);
+    const wsId = store.defaultWorkspaceId();
+    const archBot = store.createBot({ name: "项目架构师", framework: "custom", tier: "leader", enabled: true });
+    const feBot = store.createBot({ name: "hub前端", framework: "custom", tier: "worker", enabled: true });
+    const beBot = store.createBot({ name: "hub后端", framework: "custom", tier: "worker", enabled: true });
+
+    const events: HubGlobalEvent[] = [];
+    const archPrompts: string[] = [];
+    const participantPrompts = new Map<string, string[]>();
+
+    const manager = new BotRuntimeManager({
+      store,
+      isHubLocked: () => false,
+      streamCoalesceMs: 0,
+      crashRecoveryDelayMs: -1,
+      discussionGraceTimeoutMs: 10_000,
+      createAdapter: (bot) => ({
+        framework: "custom",
+        start: async () => {},
+        stop: async () => {},
+        interrupt: async () => {},
+        health: () => ({ ok: true, status: "running", sessionId: `sid-${bot.id}` }),
+        sendPrompt: async (input) => {
+          if (bot.id === feBot.id) {
+            const arr = participantPrompts.get(bot.id) ?? [];
+            arr.push(input.text);
+            participantPrompts.set(bot.id, arr);
+            // Participant intentionally OMITS topicId -> manager MUST auto-backfill from activeTurn!
+            manager.postWorkspaceGroupMessage({
+              workspaceId: wsId,
+              senderType: "bot",
+              senderId: feBot.id,
+              kind: "discussion",
+              text: "前端视角：建议保持单行轻进度条",
+            });
+          } else if (bot.id === beBot.id) {
+            const arr = participantPrompts.get(bot.id) ?? [];
+            arr.push(input.text);
+            participantPrompts.set(bot.id, arr);
+            manager.postWorkspaceGroupMessage({
+              workspaceId: wsId,
+              senderType: "bot",
+              senderId: beBot.id,
+              kind: "discussion",
+              text: "后端视角：建议原子状态机防双触发",
+            });
+          } else if (bot.id === archBot.id) {
+            archPrompts.push(input.text);
+            // Verify idempotency race while summarizing: manual summarize MUST NOT double-trigger
+            const currentTopics = manager.groupChat.listTopics(wsId);
+            const active = currentTopics[0]!;
+            const dup = manager.summarizeWorkspaceGroupTopic(wsId, active.id);
+            expect(dup.triggered).toBe(false);
+
+            // Moderator omits topicId on decision -> auto-backfills & auto-closes topic!
+            manager.postWorkspaceGroupMessage({
+              workspaceId: wsId,
+              senderType: "bot",
+              senderId: archBot.id,
+              kind: "decision",
+              text: "综合前后端意见，拍板落地极简圆桌讨论方案。",
+            });
+          }
+          return { finalText: `done:${bot.name}`, stopReason: "end_turn" };
+        },
+      }),
+    });
+
+    const unsub = manager.subscribeGlobalEvents((ev) => events.push(ev));
+    try {
+      // 1) Open discussion with @全员 -> ONLY feBot & beBot woken in round 1; archBot deferred as moderator!
+      const opened = manager.postWorkspaceGroupMessage({
+        workspaceId: wsId,
+        senderType: "human",
+        senderId: "human",
+        senderName: "老板",
+        kind: "discussion",
+        text: "@全员 讨论同步群圆桌模式交互与后端护栏",
+      });
+      expect(opened.topic).toBeDefined();
+      const topicId = opened.topic!.id;
+      expect(opened.topic!.status).toBe("open");
+      expect(opened.topic!.moderatorBotId).toBe(archBot.id);
+      expect([...opened.wokenBotIds].sort()).toEqual([feBot.id, beBot.id].sort());
+      expect(opened.wakeSkipped).toContainEqual({ botId: archBot.id, reason: "deferred_as_moderator" });
+
+      // Wait for both participants to reply -> moderator auto-wakes -> decision auto-closes topic
+      await waitFor(() => manager.groupChat.getTopic(wsId, topicId)?.status === "closed", 4_000);
+      await new Promise((r) => setTimeout(r, 40));
+
+      // Moderator was woken EXACTLY ONCE (zero double-wake!)
+      expect(archPrompts.length).toBe(1);
+      expect(archPrompts[0]).toContain("<project_group_discussion_summary");
+      expect(archPrompts[0]).toContain("前端视角：建议保持单行轻进度条");
+      expect(archPrompts[0]).toContain("后端视角：建议原子状态机防双触发");
+
+      const closedTopic = manager.groupChat.getTopic(wsId, topicId)!;
+      expect(closedTopic.status).toBe("closed");
+      expect(closedTopic.respondedBotIds.sort()).toEqual([feBot.id, beBot.id].sort());
+      expect(closedTopic.summaryMessageId).toBeDefined();
+      expect(closedTopic.summarySeq).toBeGreaterThanOrEqual(4);
+      expect(closedTopic.closedAt).toBeDefined();
+
+      // Verify omitted topicId was auto-backfilled on feBot's message
+      const topicMessages = manager.groupChat.listMessagesByTopic(wsId, topicId);
+      expect(topicMessages.some((m) => m.senderId === feBot.id && m.topicId === topicId)).toBe(true);
+      expect(topicMessages.some((m) => m.senderId === archBot.id && m.kind === "decision")).toBe(true);
+
+      // Verify SSE group_topic_updated sequence (open -> summarizing -> closed)
+      const topicEvStatuses = events
+        .filter((e) => e.type === "group_topic_updated" && e.topicId === topicId)
+        .map((e) => (e.type === "group_topic_updated" ? e.status : ""));
+      expect(topicEvStatuses).toContain("open");
+      expect(topicEvStatuses).toContain("summarizing");
+      expect(topicEvStatuses).toContain("closed");
+
+      // 2) Round 2 follow-up reopens topic and completes round 2
+      const followUp = manager.postWorkspaceGroupMessage({
+        workspaceId: wsId,
+        senderType: "human",
+        senderId: "human",
+        senderName: "老板",
+        kind: "discussion",
+        topicId,
+        followUp: true,
+        text: "@hub前端 @hub后端 第二轮补充：确认下超时时间默认 90 秒是否合适？",
+      });
+      expect(followUp.topic?.round).toBe(2);
+      expect(followUp.topic?.maxRounds).toBe(2);
+      expect(followUp.topic?.status).toBe("open");
+      expect([...followUp.wokenBotIds].sort()).toEqual([feBot.id, beBot.id].sort());
+
+      await waitFor(
+        () =>
+          archPrompts.length === 2 &&
+          manager.groupChat.getTopic(wsId, topicId)?.status === "closed",
+        4_000,
+      );
+      expect(manager.groupChat.getTopic(wsId, topicId)?.round).toBe(2);
+
+      // Round 3 follow-up must be rejected
+      expect(() =>
+        manager.postWorkspaceGroupMessage({
+          workspaceId: wsId,
+          senderType: "human",
+          senderId: "human",
+          kind: "discussion",
+          topicId,
+          followUp: true,
+          text: "@hub前端 第三轮追问应被拒绝",
+        }),
+      ).toThrow("最大轮次上限");
+    } finally {
+      unsub();
+      await manager.stopAll();
+    }
+  });
+
+  it("triggers deadline timeout fallback when a participant stays silent and exposes REST /summarize, /close, NO_MODERATOR_AVAILABLE & 423 HUB_LOCKED", async () => {
+    const hubDir = makeTempDir("hub-h20-timeout-rest-");
+    const store = new BotStore(hubDir);
+    const ws1 = store.createWorkspace({ name: "有主持人项目" });
+    const wsNoMod = store.createWorkspace({ name: "无主持人项目" });
+
+    const archBot = store.createBot({ name: "主持人L1", workspaceId: ws1.id, framework: "custom", tier: "leader", enabled: true });
+    const activeBot = store.createBot({ name: "积极员工", workspaceId: ws1.id, framework: "custom", tier: "worker", enabled: true });
+    const silentBot = store.createBot({ name: "沉默员工", workspaceId: ws1.id, framework: "custom", tier: "worker", enabled: true });
+    const soloWorker = store.createBot({ name: "孤立员工", workspaceId: wsNoMod.id, framework: "custom", tier: "worker", enabled: true });
+
+    let locked = false;
+    const modPrompts: string[] = [];
+
+    const manager = new BotRuntimeManager({
+      store,
+      isHubLocked: () => locked,
+      streamCoalesceMs: 0,
+      crashRecoveryDelayMs: -1,
+      discussionGraceTimeoutMs: 90,
+      createAdapter: (bot) => ({
+        framework: "custom",
+        start: async () => {},
+        stop: async () => {},
+        interrupt: async () => {},
+        health: () => ({ ok: true, status: "running", sessionId: `sid-${bot.id}` }),
+        sendPrompt: async (input) => {
+          if (bot.id === activeBot.id) {
+            manager.postWorkspaceGroupMessage({
+              workspaceId: ws1.id,
+              senderType: "bot",
+              senderId: activeBot.id,
+              kind: "discussion",
+              text: "积极员工已表态",
+            });
+          } else if (bot.id === archBot.id) {
+            modPrompts.push(input.text);
+          }
+          // silentBot intentionally does NOT call post_group_message
+          return { finalText: "ok", stopReason: "end_turn" };
+        },
+      }),
+    });
+
+    const savedHubDir = process.env.HUB_BOT_DIR;
+    const savedApiToken = process.env.HUB_API_TOKEN;
+    const testToken = "test-hub20-token";
+    process.env.HUB_BOT_DIR = hubDir;
+    process.env.HUB_API_TOKEN = testToken;
+    const authHeaders = { Authorization: `Bearer ${testToken}` };
+    const server = startHttpServer({ port: 0, host: "127.0.0.1" }, manager);
+    const baseUrl = `http://127.0.0.1:${server.port}`;
+
+    try {
+      // 1) Timeout fallback wakes L1 moderator with silent member listed
+      const timeoutTopicRes = await fetch(`${baseUrl}/api/workspaces/${ws1.id}/group/messages`, {
+        method: "POST",
+        headers: { ...authHeaders, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          kind: "discussion",
+          text: "@积极员工 @沉默员工 超时兜底测试",
+        }),
+      });
+      expect(timeoutTopicRes.status).toBe(201);
+      const t1Json = (await timeoutTopicRes.json()) as {
+        ok: boolean;
+        data: { topic: { id: string; status: string } };
+      };
+      const t1Id = t1Json.data.topic.id;
+
+      await waitFor(() => modPrompts.length === 1, 3_000);
+      expect(modPrompts[0]).toContain("reason=\"timeout\"");
+      expect(modPrompts[0]).toContain("超时未发言成员：沉默员工");
+      expect(manager.groupChat.getTopic(ws1.id, t1Id)?.status).toBe("summarizing");
+
+      // GET /group/messages includes activeTopics
+      const getRes = await fetch(`${baseUrl}/api/workspaces/${ws1.id}/group/messages`, {
+        headers: authHeaders,
+      });
+      expect(getRes.status).toBe(200);
+      const getJson = (await getRes.json()) as {
+        ok: boolean;
+        data: { activeTopics: Array<{ id: string; status: string }> };
+      };
+      expect(getJson.data.activeTopics.some((t) => t.id === t1Id && t.status === "summarizing")).toBe(true);
+
+      // Idempotent POST /summarize on already summarizing topic -> triggered=false
+      const dupSumRes = await fetch(
+        `${baseUrl}/api/workspaces/${ws1.id}/group/topics/${t1Id}/summarize`,
+        { method: "POST", headers: authHeaders },
+      );
+      expect(dupSumRes.status).toBe(200);
+      const dupSumJson = (await dupSumRes.json()) as { ok: boolean; data: { triggered: boolean } };
+      expect(dupSumJson.data.triggered).toBe(false);
+
+      // POST /close closes topic cleanly (idempotent)
+      const closeRes = await fetch(
+        `${baseUrl}/api/workspaces/${ws1.id}/group/topics/${t1Id}/close`,
+        { method: "POST", headers: authHeaders },
+      );
+      expect(closeRes.status).toBe(200);
+      const closeJson = (await closeRes.json()) as { ok: boolean; data: { topic: { status: string } } };
+      expect(closeJson.data.topic.status).toBe("closed");
+
+      // 2) Workspace without enabled L1 moderator returns 400 NO_MODERATOR_AVAILABLE on /summarize
+      const noModTopic = manager.groupChat.createTopic(wsNoMod.id, {
+        openingText: "无主持人议题",
+        openingMessageId: "grp-nm-1",
+        openingSeq: 1,
+        initiatorType: "human",
+        initiatorId: "human",
+        initiatorName: "老板",
+        moderatorBotId: null,
+        participantBotIds: [soloWorker.id],
+        participantNames: [soloWorker.name],
+        deadlineAt: new Date(Date.now() + 60_000).toISOString(),
+      });
+      const noModRes = await fetch(
+        `${baseUrl}/api/workspaces/${wsNoMod.id}/group/topics/${noModTopic.id}/summarize`,
+        { method: "POST", headers: authHeaders },
+      );
+      expect(noModRes.status).toBe(400);
+      const noModJson = (await noModRes.json()) as { ok: boolean; error: { code: string } };
+      expect(noModJson.ok).toBe(false);
+      expect(noModJson.error.code).toBe("NO_MODERATOR_AVAILABLE");
+
+      // 3) Hub locked returns 423 HUB_LOCKED on both /summarize and /close
+      locked = true;
+      const lockedSum = await fetch(
+        `${baseUrl}/api/workspaces/${wsNoMod.id}/group/topics/${noModTopic.id}/summarize`,
+        { method: "POST", headers: authHeaders },
+      );
+      expect(lockedSum.status).toBe(423);
+      const lockedClose = await fetch(
+        `${baseUrl}/api/workspaces/${wsNoMod.id}/group/topics/${noModTopic.id}/close`,
+        { method: "POST", headers: authHeaders },
+      );
+      expect(lockedClose.status).toBe(423);
+    } finally {
+      server.stop(true);
+      await manager.stopAll();
+      if (savedHubDir === undefined) delete process.env.HUB_BOT_DIR;
+      else process.env.HUB_BOT_DIR = savedHubDir;
+      if (savedApiToken === undefined) delete process.env.HUB_API_TOKEN;
+      else process.env.HUB_API_TOKEN = savedApiToken;
+    }
+  });
+
+  it("suppresses accidental @全员/@member wakeups when moderator closes a summarizing topic (even without kind='decision')", async () => {
+    const hubDir = makeTempDir("hub-group20-close-nowake-");
+    const store = new BotStore(hubDir);
+    const wakeCounts = new Map<string, number>();
+
+    let manager!: BotRuntimeManager;
+    manager = new BotRuntimeManager({
+      store,
+      isHubLocked: () => false,
+      createAdapter: (bot) => ({
+        framework: "custom",
+        start: async () => {},
+        stop: async () => {},
+        interrupt: async () => {},
+        health: () => ({ ok: true, status: "running" as const }),
+        sendPrompt: async (input) => {
+          wakeCounts.set(bot.id, (wakeCounts.get(bot.id) ?? 0) + 1);
+          if (bot.tier === "worker") {
+            manager.postWorkspaceGroupMessage({
+              workspaceId: bot.workspaceId,
+              senderType: "bot",
+              senderId: bot.id,
+              kind: "discussion",
+              text: `${bot.name} 意见已提交`,
+            });
+          } else if (input.text.includes("project_group_discussion_summary")) {
+            // Moderator replies with default kind="update" AND quotes "@全员" & "@前端" in prose!
+            manager.postWorkspaceGroupMessage({
+              workspaceId: bot.workspaceId,
+              senderType: "bot",
+              senderId: bot.id,
+              text: "总结完毕：采纳 @前端 建议并落地受控 @全员 方案。",
+            });
+          }
+          return { finalText: "ok" };
+        },
+      }),
+      log: () => {},
+      logError: () => {},
+    });
+
+    try {
+      const ws = manager.createWorkspace({ name: "收口防再唤项目" });
+      const leader = store.createBot({ workspaceId: ws.id, name: "架构师", tier: "leader", framework: "custom" });
+      const fe = store.createBot({ workspaceId: ws.id, name: "前端", tier: "worker", reportsTo: leader.id, framework: "custom" });
+      const be = store.createBot({ workspaceId: ws.id, name: "后端", tier: "worker", reportsTo: leader.id, framework: "custom" });
+
+      const opened = manager.postWorkspaceGroupMessage({
+        workspaceId: ws.id,
+        senderType: "human",
+        senderId: "human",
+        kind: "discussion",
+        text: "@全员 讨论收口规则",
+      });
+      expect(opened.topic?.status).toBe("open");
+
+      await waitFor(() => manager.groupChat.getTopic(ws.id, opened.topic!.id)?.status === "closed");
+      // Give any stray wakeup a brief window to surface if buggy
+      await new Promise((r) => setTimeout(r, 40));
+
+      const finalTopic = manager.groupChat.getTopic(ws.id, opened.topic!.id);
+      expect(finalTopic?.status).toBe("closed");
+      expect(wakeCounts.get(fe.id)).toBe(1);
+      expect(wakeCounts.get(be.id)).toBe(1);
+      expect(wakeCounts.get(leader.id)).toBe(1);
+
+      const listed = manager.listWorkspaceGroupMessages(ws.id);
+      expect(listed.messages).toHaveLength(4);
+      expect(listed.messages[3]?.mentionAll).toBeUndefined();
+      expect(listed.messages[3]?.mentions).toEqual([]);
+    } finally {
+      await manager.stopAll();
+    }
+  });
+});
