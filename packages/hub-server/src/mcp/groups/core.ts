@@ -13,6 +13,7 @@ import { RESTART_HUB_TOOL } from "../../bots/hub-restart.js";
 import {
   MCP_LOCKED_ERROR_TEXT,
   cleanDirList,
+  hasAnyBoundChannelForBot,
   type BotMcpToolDefinition,
   type BotToolGroup,
 } from "../types.js";
@@ -118,7 +119,13 @@ export const HUB_CORE_GROUP: BotToolGroup = {
   id: "hub-core",
   label: "Hub 核心工具",
   alwaysEnabled: true,
-  listTools: () => [SEND_CHANNEL_REPLY_TOOL, RESTART_HUB_TOOL, GET_CHAT_HISTORY_TOOL],
+  // Mount `send_channel_reply` automatically whenever any communication channel is bound
+  // (regardless of Bot tier); keep callable & lock-guarded for backward compatibility.
+  hiddenCompatToolNames: ["send_channel_reply"],
+  listTools: (ctx) =>
+    hasAnyBoundChannelForBot(ctx.manager, ctx.botId)
+      ? [SEND_CHANNEL_REPLY_TOOL, RESTART_HUB_TOOL, GET_CHAT_HISTORY_TOOL]
+      : [RESTART_HUB_TOOL, GET_CHAT_HISTORY_TOOL],
   async callTool(ctx, name, args) {
     const lockedCheck = ctx.isHubLocked ?? isLocked;
 

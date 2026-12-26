@@ -899,6 +899,10 @@ echo '{"type":"item.completed","item":{"type":"agent_message","text":"Hello from
     });
 
     try {
+      // Unbound bot omits send_channel_reply; binding DevTailor mounts it automatically
+      const pair = store.generateDevTailorPairCode(bot.id, 34781, "127.0.0.1");
+      store.exchangeDevTailorPairCode(pair.connectCode, "Chrome Test");
+
       const listRes = await handleBotMcpRequest(
         new Request(`http://127.0.0.1:9900/mcp/bots/${bot.id}`, {
           method: "POST",

@@ -122,3 +122,15 @@ export function isChannelBoundForBot(
       return false;
   }
 }
+
+export function hasAnyBoundChannelForBot(
+  manager: BotRuntimeManager,
+  botId: string,
+): boolean {
+  return (
+    isChannelBoundForBot(manager, botId, "wechat") ||
+    isChannelBoundForBot(manager, botId, "dingtalk") ||
+    isChannelBoundForBot(manager, botId, "feishu") ||
+    isChannelBoundForBot(manager, botId, "devtailor")
+  );
+}

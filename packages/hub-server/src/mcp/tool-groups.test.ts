@@ -72,12 +72,11 @@ describe("Bot MCP tool groups (auto-mounted by channel binding)", () => {
     const browserCalls: Array<{ name: string; args: Record<string, unknown> }> = [];
     manager.setDevTailorBrowserTools(createStubBrowserTools(browserCalls));
 
-    // 1. Before binding DevTailor: hub-core + hub-collab + hub-swarm (worker tier) tools are always exposed
+    // 1. Before binding any channel: channel-bound tools (send_channel_reply, hub-schedule, devtailor) are absent
     const listBefore = (await mcpPost(manager, bot.id, { jsonrpc: "2.0", id: 1, method: "tools/list" })) as {
       result: { tools: Array<{ name: string }> };
     };
     expect(listBefore.result.tools.map((t) => t.name)).toEqual([
-      "send_channel_reply",
       "restart_hub",
       "get_chat_history",
       "blackboard_read",
@@ -110,7 +109,7 @@ describe("Bot MCP tool groups (auto-mounted by channel binding)", () => {
     expect(callBefore.error?.code).toBe(-32601);
     expect(browserCalls.length).toBe(0);
 
-    // 2. Bind DevTailor via pair code -> entire devtailor group mounts automatically
+    // 2. Bind DevTailor via pair code -> channel-driven tools (send_channel_reply, hub-schedule, devtailor) mount automatically
     const pair = store.generateDevTailorPairCode(bot.id, 34781, "127.0.0.1");
     const paired = store.exchangeDevTailorPairCode(pair.connectCode, "Chrome Sidebar");
     expect(paired).not.toBeNull();
@@ -131,6 +130,9 @@ describe("Bot MCP tool groups (auto-mounted by channel binding)", () => {
       "get_org_chart",
       "list_team_tasks",
       "update_task_status",
+      "schedule_reminder",
+      "list_reminders",
+      "cancel_reminder",
       "push_action_item",
       "list_action_items",
       "list_tables",
@@ -152,7 +154,7 @@ describe("Bot MCP tool groups (auto-mounted by channel binding)", () => {
     expect(summaryBound.find((g) => g.id === "hub-core")).toMatchObject({ enabled: true, toolCount: 3 });
     expect(summaryBound.find((g) => g.id === "hub-collab")).toMatchObject({ enabled: true, toolCount: 4 });
     expect(summaryBound.find((g) => g.id === "hub-swarm")).toMatchObject({ enabled: true, toolCount: 5 });
-    expect(summaryBound.find((g) => g.id === "hub-schedule")).toMatchObject({ enabled: false, toolCount: 0 });
+    expect(summaryBound.find((g) => g.id === "hub-schedule")).toMatchObject({ enabled: true, toolCount: 3 });
     expect(summaryBound.find((g) => g.id === "hub-inbox")).toMatchObject({ enabled: true, toolCount: 2 });
     expect(summaryBound.find((g) => g.id === "hub-todos")).toMatchObject({ enabled: false, toolCount: 0 });
     expect(summaryBound.find((g) => g.id === "hub-tables")).toMatchObject({ enabled: true, toolCount: 3 });
@@ -169,13 +171,12 @@ describe("Bot MCP tool groups (auto-mounted by channel binding)", () => {
     expect(browserCalls).toEqual([{ name: "get_page_snapshot", args: { level: "summary" } }]);
     expect(callAfterBind.result.content[0].text).toContain("get_page_snapshot");
 
-    // 3. Revoke DevTailor device -> group automatically unmounts
+    // 3. Revoke DevTailor device -> channel-driven tools automatically unmount
     expect(store.revokeDevTailorToken(bot.id, paired!.tokenId)).toBe(true);
     const listAfterRevoke = (await mcpPost(manager, bot.id, { jsonrpc: "2.0", id: 5, method: "tools/list" })) as {
       result: { tools: Array<{ name: string }> };
     };
     expect(listAfterRevoke.result.tools.map((t) => t.name)).toEqual([
-      "send_channel_reply",
       "restart_hub",
       "get_chat_history",
       "blackboard_read",

@@ -37,7 +37,7 @@ import {
 
 // ── Backward-Compatible Re-exports ──────────────────────────────────────────
 export {
-  MCP_LOCKED_ERROR_TEXT, READ_ONLY_MCP_TOOLS, isChannelBoundForBot,
+  MCP_LOCKED_ERROR_TEXT, READ_ONLY_MCP_TOOLS, hasAnyBoundChannelForBot, isChannelBoundForBot,
   type BotMcpToolCallResult, type BotMcpToolDefinition, type BotToolContext, type BotToolGroup, type BotToolGroupId,
 } from "./types.js";
 export {

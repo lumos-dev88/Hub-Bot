@@ -19,7 +19,12 @@ import {
 } from "../../core/schema.js";
 import { isInQuietHours } from "../../bots/quiet-hours.js";
 import type { BotRoleTier } from "../../bots/types.js";
-import type { BotMcpToolCallResult, BotMcpToolDefinition, BotToolGroup } from "../types.js";
+import {
+  hasAnyBoundChannelForBot,
+  type BotMcpToolCallResult,
+  type BotMcpToolDefinition,
+  type BotToolGroup,
+} from "../types.js";
 
 const SCHEDULE_REMINDER_ZOD = defineZodMcpTool({
   name: "schedule_reminder",
@@ -177,11 +182,13 @@ export const HUB_SCHEDULE_GROUP: BotToolGroup = {
   id: "hub-schedule",
   label: "持久化定时提醒与唤醒调度",
   alwaysEnabled: true,
+  // Mount automatically whenever any communication channel is bound (channel-driven, not tier-gated);
+  // keep callable & lock/scope-guarded for backward compatibility.
   hiddenCompatToolNames: ["schedule_reminder", "list_reminders", "cancel_reminder"],
-  listTools: (ctx) => {
-    const tier = ctx.manager.store.getBot(ctx.botId)?.tier;
-    return tier === "leader" ? [SCHEDULE_REMINDER_TOOL, LIST_REMINDERS_TOOL, CANCEL_REMINDER_TOOL] : [];
-  },
+  listTools: (ctx) =>
+    hasAnyBoundChannelForBot(ctx.manager, ctx.botId)
+      ? [SCHEDULE_REMINDER_TOOL, LIST_REMINDERS_TOOL, CANCEL_REMINDER_TOOL]
+      : [],
   async callTool(ctx, name, args) {
     if (name !== "schedule_reminder" && name !== "list_reminders" && name !== "cancel_reminder") {
       return null;
