@@ -47,6 +47,7 @@ export type ApiErrorCode =
   | "CHANNEL_NOT_SUPPORTED"
   | "ROUTE_NOT_FOUND"
   | "CONFLICT"
+  | "MERGE_CONFLICT"
   | "HUB_LOCKED"
   | "BOT_PAUSED"
   | "TTS_NOT_CONFIGURED"
@@ -126,8 +127,12 @@ export class AppError extends Error {
     return new AppError(404, code, message);
   }
 
-  static conflict(code: "CONFLICT" | "BOT_PAUSED" | "LEASE_EVICTED", message: string): AppError {
-    return new AppError(409, code, message);
+  static conflict(
+    code: "CONFLICT" | "BOT_PAUSED" | "LEASE_EVICTED" | "MERGE_CONFLICT",
+    message: string,
+    details?: unknown,
+  ): AppError {
+    return new AppError(409, code, message, details);
   }
 
   static locked(message = "Hub 当前处于紧急锁定状态"): AppError {

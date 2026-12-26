@@ -329,19 +329,22 @@ type InspectChangesRequest struct {
 
 // InspectChangesResult is returned by inspect_changes.
 type InspectChangesResult struct {
-	BotID        string             `json:"botId"`
-	WorkingDir   string             `json:"workingDir"`
-	Mode         string             `json:"mode"` // "git" | "snapshot"
-	GitEngine    GitEngineInfo      `json:"gitEngine"`
-	Branch       string             `json:"branch,omitempty"`
-	BaseTime     string             `json:"baseTime,omitempty"`
-	Files        []ChangedFileEntry `json:"files"`
-	TotalFiles   int                `json:"totalFiles"`
-	SkippedCount int                `json:"skippedCount,omitempty"`
-	SelectedPath string             `json:"selectedPath,omitempty"`
-	Diff         string             `json:"diff,omitempty"`
-	Binary       bool               `json:"binary,omitempty"`
-	Truncated    bool               `json:"truncated,omitempty"`
+	BotID          string             `json:"botId"`
+	WorkingDir     string             `json:"workingDir"`
+	Mode           string             `json:"mode"` // "git" | "snapshot"
+	GitEngine      GitEngineInfo      `json:"gitEngine"`
+	Branch         string             `json:"branch,omitempty"`
+	BehindCount    int                `json:"behindCount,omitempty"`
+	AheadCount     int                `json:"aheadCount,omitempty"`
+	TrackingRemote string             `json:"trackingRemote,omitempty"`
+	BaseTime       string             `json:"baseTime,omitempty"`
+	Files          []ChangedFileEntry `json:"files"`
+	TotalFiles     int                `json:"totalFiles"`
+	SkippedCount   int                `json:"skippedCount,omitempty"`
+	SelectedPath   string             `json:"selectedPath,omitempty"`
+	Diff           string             `json:"diff,omitempty"`
+	Binary         bool               `json:"binary,omitempty"`
+	Truncated      bool               `json:"truncated,omitempty"`
 }
 
 // FileEntry describes a file or directory returned by list_files.
@@ -389,19 +392,25 @@ type GrepFilesResult struct {
 
 // GitSyncRequest is the payload of git_sync RPC.
 type GitSyncRequest struct {
-	RepoURL    string `json:"repoUrl"`
-	Branch     string `json:"branch,omitempty"`
-	RemoteName string `json:"remoteName,omitempty"`
+	RepoURL        string `json:"repoUrl"`
+	Branch         string `json:"branch,omitempty"`
+	RemoteName     string `json:"remoteName,omitempty"`
+	FFOnly         *bool  `json:"ffOnly,omitempty"`
+	CheckoutBranch string `json:"checkoutBranch,omitempty"`
 }
 
 // GitSyncResult is returned by git_sync RPC.
 type GitSyncResult struct {
-	BotID      string `json:"botId"`
-	Engine     string `json:"engine"` // "system" | "builtin"
-	RemoteName string `json:"remoteName"`
-	Branch     string `json:"branch"`
-	HeadCommit string `json:"headCommit,omitempty"`
-	Synced     bool   `json:"synced"`
+	BotID          string `json:"botId"`
+	Engine         string `json:"engine"` // "system" | "builtin"
+	RemoteName     string `json:"remoteName"`
+	Branch         string `json:"branch"`
+	HeadCommit     string `json:"headCommit,omitempty"`
+	Synced         bool   `json:"synced"`
+	FastForwarded  bool   `json:"fastForwarded,omitempty"`
+	DirtySkippedFF bool   `json:"dirtySkippedFf,omitempty"`
+	BehindCount    int    `json:"behindCount,omitempty"`
+	AheadCount     int    `json:"aheadCount,omitempty"`
 }
 
 // GitPushBranchRequest is the payload of git_push_branch RPC.

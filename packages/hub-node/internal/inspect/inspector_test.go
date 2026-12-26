@@ -294,3 +294,62 @@ func TestGitModeInspectChangesAndDiff256KBCap(t *testing.T) {
 		})
 	}
 }
+
+func TestInspectChangesReportsLocalBehindAndAheadCounts(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("system git not installed")
+	}
+
+	bareDir := filepath.Join(t.TempDir(), "remote.git")
+	if out, err := exec.Command("git", "init", "--bare", bareDir).CombinedOutput(); err != nil {
+		t.Fatalf("git init --bare: %v %s", err, string(out))
+	}
+
+	workDir := t.TempDir()
+	runGit := func(dir string, args ...string) {
+		t.Helper()
+		if out, err := exec.Command("git", append([]string{"-C", dir}, args...)...).CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v %s", args, err, string(out))
+		}
+	}
+	runGit(workDir, "init", "-b", "main")
+	runGit(workDir, "config", "user.name", "Test")
+	runGit(workDir, "config", "user.email", "test@local")
+	_ = os.WriteFile(filepath.Join(workDir, "f.txt"), []byte("1\n"), 0o600)
+	runGit(workDir, "add", "f.txt")
+	runGit(workDir, "commit", "-m", "c1")
+	runGit(workDir, "remote", "add", "hub-internal", bareDir)
+	runGit(workDir, "push", "hub-internal", "main:refs/heads/main")
+
+	// Advance bare repo by 2 commits from a peer clone, then fetch locally without merging.
+	peerDir := t.TempDir()
+	runGit(peerDir, "clone", bareDir, ".")
+	runGit(peerDir, "config", "user.name", "Peer")
+	runGit(peerDir, "config", "user.email", "peer@local")
+	_ = os.WriteFile(filepath.Join(peerDir, "f.txt"), []byte("2\n"), 0o600)
+	runGit(peerDir, "add", "f.txt")
+	runGit(peerDir, "commit", "-m", "c2")
+	_ = os.WriteFile(filepath.Join(peerDir, "f.txt"), []byte("3\n"), 0o600)
+	runGit(peerDir, "add", "f.txt")
+	runGit(peerDir, "commit", "-m", "c3")
+	runGit(peerDir, "push", "origin", "main")
+
+	runGit(workDir, "fetch", "hub-internal")
+	// Add 1 local commit so ahead=1, behind=2
+	_ = os.WriteFile(filepath.Join(workDir, "local.txt"), []byte("local\n"), 0o600)
+	runGit(workDir, "add", "local.txt")
+	runGit(workDir, "commit", "-m", "local-c")
+
+	for _, engine := range []string{"system", "builtin"} {
+		t.Run(engine, func(t *testing.T) {
+			ins := New(gitclient.NewClient(engine))
+			res, err := ins.InspectChanges(context.Background(), "nbot-1", workDir, domain.InspectChangesRequest{})
+			if err != nil {
+				t.Fatalf("InspectChanges (%s): %v", engine, err)
+			}
+			if res.BehindCount != 2 || res.AheadCount != 1 || res.TrackingRemote != "hub-internal/main" {
+				t.Fatalf("expected behind=2 ahead=1 tracking=hub-internal/main (%s), got %+v", engine, res)
+			}
+		})
+	}
+}

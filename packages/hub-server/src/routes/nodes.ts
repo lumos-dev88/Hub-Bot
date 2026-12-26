@@ -58,6 +58,8 @@ const RemoteBotGitSyncBodySchema = z.object({
   repoUrl: requiredTrimmedString("缺少仓库地址 repoUrl"),
   branch: nullishToUndefined(z.string({ error: "字段 branch 必须是字符串" })),
   remoteName: nullishToUndefined(z.string({ error: "字段 remoteName 必须是字符串" })),
+  ffOnly: nullishToUndefined(z.boolean({ error: "字段 ffOnly 必须是布尔值" })),
+  checkoutBranch: nullishToUndefined(z.string({ error: "字段 checkoutBranch 必须是字符串" })),
 });
 
 const RemoteBotGitPushBodySchema = z.object({
@@ -242,6 +244,8 @@ export async function handleNodeRoutes(
           repoUrl: body.repoUrl,
           ...(body.branch ? { branch: body.branch } : {}),
           ...(body.remoteName ? { remoteName: body.remoteName } : {}),
+          ...(body.ffOnly !== undefined ? { ffOnly: body.ffOnly } : {}),
+          ...(body.checkoutBranch ? { checkoutBranch: body.checkoutBranch } : {}),
         });
         return apiOk(requestId, data);
       }

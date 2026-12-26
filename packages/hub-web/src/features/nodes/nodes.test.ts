@@ -15,15 +15,19 @@ import {
   apiAdoptRemoteBot,
   apiCreateInternalGitRepo,
   apiCreateRemoteBot,
+  apiDeleteInternalGitBranch,
   apiDeleteRemoteBot,
   apiFetchEdgeNodes,
+  apiFetchInternalGitDiff,
   apiFetchInternalGitRepos,
   apiFetchRemoteBotMessages,
   apiFetchRemoteNodeLogs,
   apiGrepRemoteBotFiles,
   apiInspectRemoteBotChanges,
   apiInterruptRemoteBot,
+  apiListInternalGitBranches,
   apiListRemoteBotFiles,
+  apiMergeInternalGitBranch,
   apiPairEdgeNode,
   apiPushRemoteBotGitBranch,
   apiReadRemoteBotFile,
@@ -35,6 +39,8 @@ import {
   apiSyncRemoteBotGit,
   apiUpdateRemoteBot,
   buildHubNodeWsUrl,
+  extractMergeConflictFiles,
+  normalizeBranchFileStatus,
   type EdgeNodeView,
   type NodeBotView,
 } from "./api";
@@ -952,5 +958,179 @@ describe("HUB-25 — Edge Nodes REST API, single-WS subscribeNodeBot multiplexin
     });
     const postBotCall = createdRequests.find((r) => r.url === "/api/bots" && r.body);
     expect((postBotCall?.body as { nodeKey?: string })?.nodeKey).toBe("pair-1");
+  });
+
+  test("8) HUB-31: internal Git branch PR diff (summary & lazy path), serial merge, 409 MERGE_CONFLICT extraction, branch delete & behindCount", async () => {
+    expect(normalizeBranchFileStatus("A")).toBe("added");
+    expect(normalizeBranchFileStatus("D")).toBe("deleted");
+    expect(normalizeBranchFileStatus("R100")).toBe("renamed");
+    expect(normalizeBranchFileStatus("M")).toBe("modified");
+    expect(normalizeBranchFileStatus("??")).toBe("untracked");
+
+    const calls: Array<{ method: string; url: string; body?: unknown }> = [];
+
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      const method = (init?.method ?? "GET").toUpperCase();
+      const body = init?.body ? JSON.parse(String(init.body)) : undefined;
+      calls.push({ method, url, body });
+
+      if (url === "/api/nodes/pair-1/bots/nbot-1/changes" && method === "GET") {
+        return envelopeOk({
+          botId: "nbot-1",
+          workingDir: "/workspace/app",
+          mode: "git",
+          gitEngine: { mode: "builtin", systemAvailable: false },
+          branch: "bot/nbot-1",
+          behindCount: 3,
+          aheadCount: 2,
+          trackingRemote: "hub-internal",
+          files: [{ path: "src/index.ts", status: "modified" }],
+          totalFiles: 1,
+        });
+      }
+      if (url === "/api/git/repos/ws-default/demo/branches" && method === "GET") {
+        return envelopeOk({
+          workspaceId: "ws-default",
+          name: "demo",
+          defaultBranch: "main",
+          branches: [
+            { name: "main", commit: "1111111", isBotBranch: false },
+            { name: "bot/nbot-1", commit: "2222222", isBotBranch: true, updatedAt: "2026-12-26T08:30:00.000Z" },
+          ],
+        });
+      }
+      if (url === "/api/git/repos/ws-default/demo/diff?base=main&head=bot%2Fnbot-1" && method === "GET") {
+        return envelopeOk({
+          workspaceId: "ws-default",
+          name: "demo",
+          base: "main",
+          head: "bot/nbot-1",
+          aheadCount: 2,
+          behindCount: 1,
+          commits: [
+            {
+              hash: "2222222abcdef",
+              shortHash: "2222222",
+              subject: "feat: add branch review",
+              author: "nbot-1",
+              date: "2026-12-26T08:30:00.000Z",
+            },
+          ],
+          files: [{ path: "src/index.ts", status: "M" }],
+          diff: "",
+          truncated: false,
+        });
+      }
+      if (
+        url ===
+          "/api/git/repos/ws-default/demo/diff?base=main&head=bot%2Fnbot-1&path=src%2Findex.ts" &&
+        method === "GET"
+      ) {
+        return envelopeOk({
+          workspaceId: "ws-default",
+          name: "demo",
+          base: "main",
+          head: "bot/nbot-1",
+          selectedPath: "src/index.ts",
+          files: [{ path: "src/index.ts", status: "M" }],
+          diff: "@@ -1 +1 @@\n-a\n+b\n",
+          truncated: false,
+        });
+      }
+      if (url === "/api/git/repos/ws-default/demo/merge" && method === "POST") {
+        const reqBody = body as { sourceBranch?: string };
+        if (reqBody.sourceBranch === "bot/conflict") {
+          return Response.json(
+            {
+              ok: false,
+              requestId: "req-conflict",
+              error: {
+                code: "MERGE_CONFLICT",
+                message: "合入冲突",
+                details: { conflictFiles: ["src/index.ts", "README.md"] },
+              },
+            },
+            { status: 409 },
+          );
+        }
+        return envelopeOk({
+          workspaceId: "ws-default",
+          name: "demo",
+          sourceBranch: "bot/nbot-1",
+          targetBranch: "main",
+          strategy: "squash",
+          baseCommit: "1111111",
+          sourceCommit: "2222222",
+          mergedCommit: "3333333abcdef",
+          deletedSourceBranch: true,
+          localSyncStatus: "synced",
+        });
+      }
+      if (url === "/api/git/repos/ws-default/demo/branch?name=bot%2Fold" && method === "DELETE") {
+        return envelopeOk({
+          deleted: true,
+          workspaceId: "ws-default",
+          name: "demo",
+          branch: "bot/old",
+        });
+      }
+      return envelopeErr("NOT_FOUND", `unexpected ${method} ${url}`, 404);
+    }) as typeof fetch;
+
+    // 1. InspectChangesResult preserves behindCount / aheadCount / trackingRemote
+    const inspect = await apiInspectRemoteBotChanges("pair-1", "nbot-1");
+    expect(inspect.behindCount).toBe(3);
+    expect(inspect.aheadCount).toBe(2);
+    expect(inspect.trackingRemote).toBe("hub-internal");
+
+    // 2. List branches + PR diff summary + lazy per-file diff
+    const branches = await apiListInternalGitBranches("ws-default", "demo");
+    expect(branches.defaultBranch).toBe("main");
+    expect(branches.branches.filter((b) => b.isBotBranch).map((b) => b.name)).toEqual(["bot/nbot-1"]);
+
+    const summary = await apiFetchInternalGitDiff("ws-default", "demo", "main", "bot/nbot-1");
+    expect(summary.aheadCount).toBe(2);
+    expect(summary.behindCount).toBe(1);
+    expect(summary.commits?.[0]?.shortHash).toBe("2222222");
+
+    const fileDiff = await apiFetchInternalGitDiff(
+      "ws-default",
+      "demo",
+      "main",
+      "bot/nbot-1",
+      "src/index.ts",
+    );
+    expect(fileDiff.selectedPath).toBe("src/index.ts");
+    expect(fileDiff.diff).toContain("+b");
+
+    // 3. Merge branch success
+    const merged = await apiMergeInternalGitBranch("ws-default", "demo", {
+      sourceBranch: "bot/nbot-1",
+      targetBranch: "main",
+      strategy: "squash",
+      deleteSourceBranch: true,
+      syncToLocalWorkspace: true,
+    });
+    expect(merged.mergedCommit).toBe("3333333abcdef");
+    expect(merged.localSyncStatus).toBe("synced");
+
+    // 4. 409 MERGE_CONFLICT extracts details.conflictFiles cleanly
+    let conflictErr: unknown = null;
+    try {
+      await apiMergeInternalGitBranch("ws-default", "demo", {
+        sourceBranch: "bot/conflict",
+      });
+    } catch (err) {
+      conflictErr = err;
+    }
+    expect(extractMergeConflictFiles(conflictErr)).toEqual(["src/index.ts", "README.md"]);
+    expect(extractMergeConflictFiles(new Error("other"))).toBeNull();
+
+    // 5. Delete bot/* branch
+    const deleted = await apiDeleteInternalGitBranch("ws-default", "demo", "bot/old");
+    expect(deleted.deleted).toBe(true);
+    expect(deleted.branch).toBe("bot/old");
+    expect(calls.some((c) => c.method === "DELETE" && c.url.includes("name=bot%2Fold"))).toBe(true);
   });
 });

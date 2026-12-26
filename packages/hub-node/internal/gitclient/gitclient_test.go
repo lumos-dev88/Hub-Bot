@@ -305,3 +305,170 @@ func TestResolveRepoURLSameOriginRules(t *testing.T) {
 		t.Fatalf("expected sameOrigin=true and credentials stripped: u=%q same=%v err=%v", u3, same3, err)
 	}
 }
+
+func TestSyncRepoLocalConfigFFOnlyDirtySkipCheckoutBranchAndLocalBehindCount(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("system git not installed")
+	}
+
+	const nodeToken = "hn_hub31_sync_token_abcdef"
+
+	for _, engineMode := range []string{"system", "builtin"} {
+		t.Run(engineMode, func(t *testing.T) {
+			// Isolate global gitconfig to prove we NEVER write to global ~/.gitconfig.
+			globalCfg := filepath.Join(t.TempDir(), "global.gitconfig")
+			t.Setenv("GIT_CONFIG_GLOBAL", globalCfg)
+
+			srv, bareDir, _, _ := startSmartGitHTTPServer(t, nodeToken)
+			hubWSURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/ws/node"
+			auth := AuthContext{HubURL: hubWSURL, NodeToken: nodeToken}
+
+			// Seed bare repo with initial commit c1 on main via a seed clone.
+			seedDir := t.TempDir()
+			runSeedGit := func(args ...string) string {
+				t.Helper()
+				cmd := exec.Command("git", append([]string{"-C", seedDir}, args...)...)
+				out, err := cmd.CombinedOutput()
+				if err != nil {
+					t.Fatalf("seed git %v failed: %v (%s)", args, err, string(out))
+				}
+				return strings.TrimSpace(string(out))
+			}
+			runSeedGit("init", "-b", "main")
+			runSeedGit("config", "user.name", "Seed")
+			runSeedGit("config", "user.email", "seed@local")
+			if err := os.WriteFile(filepath.Join(seedDir, "README.md"), []byte("v1\n"), 0o600); err != nil {
+				t.Fatalf("write README v1: %v", err)
+			}
+			runSeedGit("add", "README.md")
+			runSeedGit("commit", "-m", "c1")
+			c1 := runSeedGit("rev-parse", "HEAD")
+			runSeedGit("remote", "add", "bare", bareDir)
+			runSeedGit("push", "bare", "main:refs/heads/main")
+
+			client := NewClient(engineMode)
+			ctx := context.Background()
+
+			// 1. Initial Sync into clean edge dir
+			edgeDir := t.TempDir()
+			res1, err := client.Sync(ctx, edgeDir, domain.GitSyncRequest{
+				RepoURL: "/git/ws-default/demo.git",
+				Branch:  "main",
+			}, auth)
+			if err != nil {
+				t.Fatalf("initial Sync (%s): %v", engineMode, err)
+			}
+			if res1.Branch != "main" || res1.HeadCommit != c1 || res1.BehindCount != 0 || res1.AheadCount != 0 {
+				t.Fatalf("unexpected initial Sync (%s): %+v", engineMode, res1)
+			}
+
+			// Assert repo-local core.autocrlf = false and global config untouched!
+			localCfgBytes, err := os.ReadFile(filepath.Join(edgeDir, ".git", "config"))
+			if err != nil {
+				t.Fatalf("read local .git/config: %v", err)
+			}
+			if !strings.Contains(strings.ToLower(string(localCfgBytes)), "autocrlf = false") {
+				t.Fatalf("expected repo-local core.autocrlf = false in .git/config (%s):\n%s", engineMode, string(localCfgBytes))
+			}
+			if _, statErr := os.Stat(globalCfg); !os.IsNotExist(statErr) {
+				t.Fatalf("global gitconfig was unexpectedly touched (%s)", engineMode)
+			}
+
+			// 2. Advance remote main by 1 commit (c2) and sync clean edgeDir with ffOnly=true
+			if err := os.WriteFile(filepath.Join(seedDir, "README.md"), []byte("v2\n"), 0o600); err != nil {
+				t.Fatalf("write README v2: %v", err)
+			}
+			runSeedGit("add", "README.md")
+			runSeedGit("commit", "-m", "c2")
+			c2 := runSeedGit("rev-parse", "HEAD")
+			runSeedGit("push", "bare", "main:refs/heads/main")
+
+			ffTrue := true
+			resFF, err := client.Sync(ctx, edgeDir, domain.GitSyncRequest{
+				RepoURL: "/git/ws-default/demo.git",
+				Branch:  "main",
+				FFOnly:  &ffTrue,
+			}, auth)
+			if err != nil {
+				t.Fatalf("clean ffOnly Sync (%s): %v", engineMode, err)
+			}
+			if !resFF.FastForwarded || resFF.DirtySkippedFF || resFF.HeadCommit != c2 || resFF.BehindCount != 0 {
+				t.Fatalf("expected FastForwarded=true at %s (%s), got %+v", c2, engineMode, resFF)
+			}
+			readmeBytes, _ := os.ReadFile(filepath.Join(edgeDir, "README.md"))
+			if string(readmeBytes) != "v2\n" {
+				t.Fatalf("expected fast-forwarded README v2 (%s), got %q", engineMode, string(readmeBytes))
+			}
+
+			// 3. Make edgeDir dirty, advance remote main by 2 commits (c3, c4) -> Sync must skip FF & report BehindCount=2!
+			if err := os.WriteFile(filepath.Join(edgeDir, "README.md"), []byte("local-dirty-edit\n"), 0o600); err != nil {
+				t.Fatalf("dirty edit README: %v", err)
+			}
+			if err := os.WriteFile(filepath.Join(seedDir, "extra1.txt"), []byte("e1\n"), 0o600); err != nil {
+				t.Fatalf("write extra1: %v", err)
+			}
+			runSeedGit("add", "extra1.txt")
+			runSeedGit("commit", "-m", "c3")
+			if err := os.WriteFile(filepath.Join(seedDir, "extra2.txt"), []byte("e2\n"), 0o600); err != nil {
+				t.Fatalf("write extra2: %v", err)
+			}
+			runSeedGit("add", "extra2.txt")
+			runSeedGit("commit", "-m", "c4")
+			c4 := runSeedGit("rev-parse", "HEAD")
+			runSeedGit("push", "bare", "main:refs/heads/main")
+
+			resDirty, err := client.Sync(ctx, edgeDir, domain.GitSyncRequest{
+				RepoURL: "/git/ws-default/demo.git",
+				Branch:  "main",
+				FFOnly:  &ffTrue,
+			}, auth)
+			if err != nil {
+				t.Fatalf("dirty Sync (%s): %v", engineMode, err)
+			}
+			if resDirty.FastForwarded || !resDirty.DirtySkippedFF || resDirty.HeadCommit != c2 || resDirty.BehindCount != 2 || resDirty.AheadCount != 0 {
+				t.Fatalf("expected DirtySkippedFF=true BehindCount=2 (%s), got %+v", engineMode, resDirty)
+			}
+			// Local dirty file MUST be untouched!
+			dirtyCheck, _ := os.ReadFile(filepath.Join(edgeDir, "README.md"))
+			if string(dirtyCheck) != "local-dirty-edit\n" {
+				t.Fatalf("dirty local edit was overwritten (%s): %q", engineMode, string(dirtyCheck))
+			}
+
+			// 4. Pure local Status() MUST report BehindCount=2 and TrackingRemote="hub-internal/main" with zero network!
+			st, err := client.Status(ctx, edgeDir)
+			if err != nil {
+				t.Fatalf("Status (%s): %v", engineMode, err)
+			}
+			if st.BehindCount != 2 || st.AheadCount != 0 || st.TrackingRemote != "hub-internal/main" || st.DirtyCount != 1 {
+				t.Fatalf("unexpected local Status ahead/behind (%s): %+v", engineMode, st)
+			}
+
+			// 5. Reject illegal checkoutBranch ("main")
+			_, badErr := client.Sync(ctx, edgeDir, domain.GitSyncRequest{
+				RepoURL:        "/git/ws-default/demo.git",
+				Branch:         "main",
+				CheckoutBranch: "main",
+			}, auth)
+			var appErr *domain.AppError
+			if !errors.As(badErr, &appErr) || appErr.Code != domain.ErrValidation {
+				t.Fatalf("expected VALIDATION_ERROR for checkoutBranch=main (%s), got %v", engineMode, badErr)
+			}
+
+			// 6. Clean worktree + valid checkoutBranch="bot/task-31" cuts branch directly from latest remote main (c4)!
+			if err := os.WriteFile(filepath.Join(edgeDir, "README.md"), []byte("v2\n"), 0o600); err != nil {
+				t.Fatalf("restore README: %v", err)
+			}
+			resTask, err := client.Sync(ctx, edgeDir, domain.GitSyncRequest{
+				RepoURL:        "/git/ws-default/demo.git",
+				Branch:         "main",
+				CheckoutBranch: "bot/task-31",
+			}, auth)
+			if err != nil {
+				t.Fatalf("checkoutBranch Sync (%s): %v", engineMode, err)
+			}
+			if resTask.Branch != "bot/task-31" || resTask.HeadCommit != c4 || resTask.BehindCount != 0 {
+				t.Fatalf("expected branch=bot/task-31 at %s (%s), got %+v", c4, engineMode, resTask)
+			}
+		})
+	}
+}

@@ -1,12 +1,13 @@
 /**
- * Hub-Bot Web — Lazy-Loaded Cross-Device Read-Only Code Changes Review Modal (HUB-26)
+ * Hub-Bot Web — Lazy-Loaded Cross-Device Code Review & Branch PR Modal (HUB-26 + HUB-31)
  *
- * Loaded via `React.lazy` from `EdgeNodesView.tsx` to keep initial bundle lean.
+ * Loaded via `React.lazy` from `EdgeNodesView.tsx` & `BotsWorkbench.tsx`.
  * Strictly follows `hub-bot-desktop-ui` & React 19 + Zustand v5 rules:
  *   - 22px Apple Dialog, pure linear `×` close button, zero green dots, zero native `<select>`
- *   - Left: changed files list + lightweight filename filter + Git/Snapshot mode header
- *   - Right: lazy per-file diff fetch (`?path=...`), Shiki `diff` syntax highlighting + `@tanstack/react-virtual`
- *   - Bottom: one-click follow-up in remote chat + minimalist push to internal bare Git branch (`bot/*`)
+ *   - 2-state Apple segmented toggle: 「工作区改动」 / 「分支审查 (PR)」
+ *   - Reuses lazy per-file diff fetching + Shiki `diff` highlighting + `@tanstack/react-virtual`
+ *   - Branch PR view supports merge (`merge`/`squash`/`ff-only`), delete `bot/*` branch with confirm,
+ *     and 409 `MERGE_CONFLICT` conflict-file listing with one-click chat follow-up.
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
@@ -16,17 +17,23 @@ import type { ThemedToken } from "shiki/core";
 import {
   AlertTriangle,
   Check,
+  ChevronDown,
+  ChevronRight,
   FileCode,
   FileDiff,
   GitBranch,
+  GitCommitHorizontal,
+  GitMerge,
   Loader2,
   MessageSquare,
   Plus,
   RefreshCw,
   Search,
+  Trash2,
   Upload,
   X,
 } from "lucide-react";
+import { Checkbox } from "@/components/ui/checkbox";
 import {
   Select,
   SelectContent,
@@ -36,11 +43,22 @@ import {
 } from "@/components/ui/select";
 import { highlightCodeLines } from "@/features/native-chat/codeHighlight";
 import {
+  apiDeleteInternalGitBranch,
+  apiFetchInternalGitDiff,
   apiInspectRemoteBotChanges,
+  apiListInternalGitBranches,
+  apiMergeInternalGitBranch,
+  extractMergeConflictFiles,
+  normalizeBranchFileStatus,
   type ChangedFileEntry,
   type ChangedFileStatus,
   type EdgeNodeView,
   type InspectChangesResult,
+  type InternalGitBranchDiffResult,
+  type InternalGitBranchEntry,
+  type InternalGitMergeStrategy,
+  type LocalWorkspaceSyncStatus,
+  type MergeInternalGitBranchResult,
   type NodeBotView,
   type RemoteGitPushResult,
 } from "./api";
@@ -61,6 +79,8 @@ export interface RemoteChangesModalProps {
   ) => void;
 }
 
+type ReviewModalTab = "workspace" | "branch-pr";
+
 interface CachedFileDiff {
   diff: string;
   binary: boolean;
@@ -68,6 +88,7 @@ interface CachedFileDiff {
 }
 
 const EMPTY_FILES: ChangedFileEntry[] = [];
+const EMPTY_BRANCHES: InternalGitBranchEntry[] = [];
 
 function formatShortTime(iso?: string): string {
   if (!iso) return "刚刚";
@@ -86,6 +107,19 @@ function formatBytes(bytes?: number): string {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function formatLocalSyncNote(status: LocalWorkspaceSyncStatus, message?: string): string {
+  switch (status) {
+    case "synced":
+      return "已快进同步至本地主仓";
+    case "skipped_dirty":
+      return message || "本地主仓存在未提交改动，已跳过自动回写";
+    case "skipped_branch_mismatch":
+      return message || "本地主仓未切在目标分支，已跳过自动回写";
+    default:
+      return "仅更新中心内部裸仓";
+  }
 }
 
 function statusMeta(status: ChangedFileStatus): {
@@ -270,6 +304,9 @@ function RemoteChangesModalBody({
   const createInternalGitRepo = useNodesStore((s) => s.createInternalGitRepo);
   const pushRemoteBotGitBranch = useNodesStore((s) => s.pushRemoteBotGitBranch);
 
+  const [activeTab, setActiveTab] = useState<ReviewModalTab>("workspace");
+
+  // ── Tab 1: Workspace Changes State ──────────────────────────────────────
   const [changes, setChanges] = useState<InspectChangesResult | null>(null);
   const [loadingList, setLoadingList] = useState(true);
   const [listError, setListError] = useState<string | null>(null);
@@ -290,8 +327,39 @@ function RemoteChangesModalBody({
   const [pushResult, setPushResult] = useState<RemoteGitPushResult | null>(null);
   const [pushError, setPushError] = useState<string | null>(null);
 
+  // ── Tab 2: Branch Review (PR) & Serial Merge State (HUB-31) ─────────────
+  const [prBranches, setPrBranches] = useState<InternalGitBranchEntry[]>(EMPTY_BRANCHES);
+  const [prDefaultBranch, setPrDefaultBranch] = useState("main");
+  const [loadingPrBranches, setLoadingPrBranches] = useState(false);
+  const [prBranchError, setPrBranchError] = useState<string | null>(null);
+  const [selectedPrBranchName, setSelectedPrBranchName] = useState("");
+
+  const [prSummary, setPrSummary] = useState<InternalGitBranchDiffResult | null>(null);
+  const [loadingPrSummary, setLoadingPrSummary] = useState(false);
+  const [prSummaryError, setPrSummaryError] = useState<string | null>(null);
+  const [prFileQuery, setPrFileQuery] = useState("");
+  const [commitsExpanded, setCommitsExpanded] = useState(false);
+
+  const [selectedPrFilePath, setSelectedPrFilePath] = useState<string | null>(null);
+  const [prDiffByPath, setPrDiffByPath] = useState<Record<string, CachedFileDiff>>({});
+  const [loadingPrDiffPath, setLoadingPrDiffPath] = useState<string | null>(null);
+  const [prDiffError, setPrDiffError] = useState<string | null>(null);
+
+  const [mergeStrategy, setMergeStrategy] = useState<InternalGitMergeStrategy>("merge");
+  const [deleteAfterMerge, setDeleteAfterMerge] = useState(true);
+  const [merging, setMerging] = useState(false);
+  const [mergeResult, setMergeResult] = useState<MergeInternalGitBranchResult | null>(null);
+  const [mergeError, setMergeError] = useState<string | null>(null);
+  const [conflictFiles, setConflictFiles] = useState<string[] | null>(null);
+
+  const [deleteBranchConfirmOpen, setDeleteBranchConfirmOpen] = useState(false);
+  const [deletingBranch, setDeletingBranch] = useState(false);
+
   const listGenRef = useRef(0);
   const diffGenRef = useRef(0);
+  const prBranchesGenRef = useRef(0);
+  const prSummaryGenRef = useRef(0);
+  const prDiffGenRef = useRef(0);
 
   const loadChangesList = useCallback(
     async (refreshBaseline = false) => {
@@ -357,7 +425,137 @@ function RemoteChangesModalBody({
     [repos, effectiveRepoName],
   );
 
-  async function handleSelectFile(entry: ChangedFileEntry) {
+  const botPrBranches = useMemo(
+    () => prBranches.filter((b) => b.isBotBranch || b.name.startsWith("bot/")),
+    [prBranches],
+  );
+
+  const effectivePrBranch = useMemo(() => {
+    if (selectedPrBranchName && botPrBranches.some((b) => b.name === selectedPrBranchName)) {
+      return selectedPrBranchName;
+    }
+    const ownBranch = `bot/${botView.bot.id}`;
+    if (botPrBranches.some((b) => b.name === ownBranch)) {
+      return ownBranch;
+    }
+    return botPrBranches[0]?.name ?? "";
+  }, [selectedPrBranchName, botPrBranches, botView.bot.id]);
+
+  // Fetch branches when PR tab is active and repo changes
+  const fetchPrBranchesForRepo = useCallback(
+    async (repoName: string) => {
+      if (!repoName) {
+        setPrBranches(EMPTY_BRANCHES);
+        setPrSummary(null);
+        return;
+      }
+      const gen = ++prBranchesGenRef.current;
+      setLoadingPrBranches(true);
+      setPrBranchError(null);
+      try {
+        const res = await apiListInternalGitBranches(wsId, repoName);
+        if (prBranchesGenRef.current !== gen) return;
+        setPrDefaultBranch(res.defaultBranch || "main");
+        setPrBranches(res.branches ?? EMPTY_BRANCHES);
+      } catch (err) {
+        if (prBranchesGenRef.current !== gen) return;
+        setPrBranchError(err instanceof Error ? err.message : String(err));
+        setPrBranches(EMPTY_BRANCHES);
+      } finally {
+        if (prBranchesGenRef.current === gen) {
+          setLoadingPrBranches(false);
+        }
+      }
+    },
+    [wsId],
+  );
+
+  // Fetch branch diff summary (metadata + changed file list, no path)
+  const fetchPrSummaryForBranch = useCallback(
+    async (repoName: string, base: string, head: string) => {
+      if (!repoName || !head) {
+        setPrSummary(null);
+        return;
+      }
+      const gen = ++prSummaryGenRef.current;
+      setLoadingPrSummary(true);
+      setPrSummaryError(null);
+      setPrDiffByPath({});
+      setPrDiffError(null);
+      setSelectedPrFilePath(null);
+      try {
+        const res = await apiFetchInternalGitDiff(wsId, repoName, base, head);
+        if (prSummaryGenRef.current !== gen) return;
+        setPrSummary(res);
+      } catch (err) {
+        if (prSummaryGenRef.current !== gen) return;
+        setPrSummaryError(err instanceof Error ? err.message : String(err));
+        setPrSummary(null);
+      } finally {
+        if (prSummaryGenRef.current === gen) {
+          setLoadingPrSummary(false);
+        }
+      }
+    },
+    [wsId],
+  );
+
+  // Async effect to load branches when entering PR tab or switching repo
+  useEffect(() => {
+    if (activeTab !== "branch-pr" || !effectiveRepoName) return;
+    const gen = ++prBranchesGenRef.current;
+    let cancelled = false;
+    void apiListInternalGitBranches(wsId, effectiveRepoName)
+      .then((res) => {
+        if (cancelled || prBranchesGenRef.current !== gen) return;
+        setPrDefaultBranch(res.defaultBranch || "main");
+        setPrBranches(res.branches ?? EMPTY_BRANCHES);
+        setPrBranchError(null);
+      })
+      .catch((err) => {
+        if (cancelled || prBranchesGenRef.current !== gen) return;
+        setPrBranchError(err instanceof Error ? err.message : String(err));
+        setPrBranches(EMPTY_BRANCHES);
+      })
+      .finally(() => {
+        if (!cancelled && prBranchesGenRef.current === gen) {
+          setLoadingPrBranches(false);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeTab, effectiveRepoName, wsId]);
+
+  // Async effect to load branch diff file list when active PR branch changes
+  useEffect(() => {
+    if (activeTab !== "branch-pr" || !effectiveRepoName || !effectivePrBranch) return;
+    const gen = ++prSummaryGenRef.current;
+    let cancelled = false;
+    void apiFetchInternalGitDiff(wsId, effectiveRepoName, prDefaultBranch, effectivePrBranch)
+      .then((res) => {
+        if (cancelled || prSummaryGenRef.current !== gen) return;
+        setPrSummary(res);
+        setPrSummaryError(null);
+        setPrDiffByPath({});
+        setSelectedPrFilePath(null);
+      })
+      .catch((err) => {
+        if (cancelled || prSummaryGenRef.current !== gen) return;
+        setPrSummaryError(err instanceof Error ? err.message : String(err));
+        setPrSummary(null);
+      })
+      .finally(() => {
+        if (!cancelled && prSummaryGenRef.current === gen) {
+          setLoadingPrSummary(false);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeTab, effectiveRepoName, prDefaultBranch, effectivePrBranch, wsId]);
+
+  async function handleSelectWorkspaceFile(entry: ChangedFileEntry) {
     setSelectedPath(entry.path);
     setDiffError(null);
     if (diffByPath[entry.path]) return;
@@ -383,6 +581,41 @@ function RemoteChangesModalBody({
     } finally {
       if (diffGenRef.current === gen) {
         setLoadingDiffPath(null);
+      }
+    }
+  }
+
+  async function handleSelectPrFile(filePath: string) {
+    if (!effectiveRepoName || !effectivePrBranch) return;
+    setSelectedPrFilePath(filePath);
+    setPrDiffError(null);
+    if (prDiffByPath[filePath]) return;
+
+    const gen = ++prDiffGenRef.current;
+    setLoadingPrDiffPath(filePath);
+    try {
+      const res = await apiFetchInternalGitDiff(
+        wsId,
+        effectiveRepoName,
+        prDefaultBranch,
+        effectivePrBranch,
+        filePath,
+      );
+      if (prDiffGenRef.current !== gen) return;
+      setPrDiffByPath((prev) => ({
+        ...prev,
+        [filePath]: {
+          diff: res.diff ?? "",
+          binary: false,
+          truncated: Boolean(res.truncated),
+        },
+      }));
+    } catch (err) {
+      if (prDiffGenRef.current !== gen) return;
+      setPrDiffError(err instanceof Error ? err.message : String(err));
+    } finally {
+      if (prDiffGenRef.current === gen) {
+        setLoadingPrDiffPath(null);
       }
     }
   }
@@ -414,6 +647,7 @@ function RemoteChangesModalBody({
       const res = await pushRemoteBotGitBranch(node.id, botView.bot.id, {
         repoUrl: selectedRepo.clonePath,
         branch: `bot/${botView.bot.id}`,
+        remoteName: "hub-internal",
         commitMessage: commitMessage.trim() || undefined,
       });
       setPushResult(res);
@@ -427,6 +661,84 @@ function RemoteChangesModalBody({
     }
   }
 
+  async function handleMergeBranch() {
+    if (!effectiveRepoName || !effectivePrBranch || merging || hubLocked) return;
+    setMerging(true);
+    setMergeError(null);
+    setMergeResult(null);
+    setConflictFiles(null);
+    try {
+      const res = await apiMergeInternalGitBranch(wsId, effectiveRepoName, {
+        sourceBranch: effectivePrBranch,
+        targetBranch: prDefaultBranch,
+        strategy: mergeStrategy,
+        deleteSourceBranch: deleteAfterMerge,
+        syncToLocalWorkspace: true,
+      });
+      setMergeResult(res);
+      await Promise.all([
+        fetchPrBranchesForRepo(effectiveRepoName),
+        refreshInternalGitRepos(wsId),
+      ]);
+      if (res.deletedSourceBranch) {
+        setPrSummary(null);
+        setSelectedPrFilePath(null);
+        setPrDiffByPath({});
+      } else {
+        void fetchPrSummaryForBranch(effectiveRepoName, prDefaultBranch, effectivePrBranch);
+      }
+    } catch (err) {
+      const conflicts = extractMergeConflictFiles(err);
+      if (conflicts !== null) {
+        setConflictFiles(conflicts);
+        setMergeError(
+          err instanceof Error ? err.message : `分支 ${effectivePrBranch} 合入 ${prDefaultBranch} 存在冲突`,
+        );
+      } else {
+        setMergeError(err instanceof Error ? err.message : String(err));
+      }
+    } finally {
+      setMerging(false);
+    }
+  }
+
+  async function handleConfirmDeleteBranch() {
+    if (!effectiveRepoName || !effectivePrBranch || deletingBranch || hubLocked) return;
+    setDeletingBranch(true);
+    setMergeError(null);
+    setConflictFiles(null);
+    try {
+      await apiDeleteInternalGitBranch(wsId, effectiveRepoName, effectivePrBranch);
+      setDeleteBranchConfirmOpen(false);
+      setSelectedPrBranchName("");
+      setPrSummary(null);
+      setSelectedPrFilePath(null);
+      setPrDiffByPath({});
+      await Promise.all([
+        fetchPrBranchesForRepo(effectiveRepoName),
+        refreshInternalGitRepos(wsId),
+      ]);
+    } catch (err) {
+      setMergeError(err instanceof Error ? err.message : String(err));
+      setDeleteBranchConfirmOpen(false);
+    } finally {
+      setDeletingBranch(false);
+    }
+  }
+
+  function switchToPrTab(preferredBranch?: string) {
+    setMergeResult(null);
+    setMergeError(null);
+    setConflictFiles(null);
+    if (preferredBranch) {
+      setSelectedPrBranchName(preferredBranch);
+    }
+    if (effectiveRepoName) {
+      setLoadingPrBranches(true);
+    }
+    setActiveTab("branch-pr");
+  }
+
   const allFiles = changes?.files ?? EMPTY_FILES;
   const filteredFiles = useMemo(() => {
     const q = fileQuery.trim().toLowerCase();
@@ -434,13 +746,39 @@ function RemoteChangesModalBody({
     return allFiles.filter((f) => f.path.toLowerCase().includes(q));
   }, [allFiles, fileQuery]);
 
+  const prFiles = useMemo<ChangedFileEntry[]>(() => {
+    const raw = prSummary?.files ?? [];
+    return raw.map((f) => ({
+      path: f.path,
+      status: normalizeBranchFileStatus(f.status),
+    }));
+  }, [prSummary?.files]);
+
+  const filteredPrFiles = useMemo(() => {
+    const q = prFileQuery.trim().toLowerCase();
+    if (!q) return prFiles;
+    return prFiles.filter((f) => f.path.toLowerCase().includes(q));
+  }, [prFiles, prFileQuery]);
+
   const selectedEntry = useMemo(
     () => (selectedPath ? allFiles.find((f) => f.path === selectedPath) ?? null : null),
     [allFiles, selectedPath],
   );
   const activeDiff = selectedPath ? diffByPath[selectedPath] ?? null : null;
+
+  const selectedPrEntry = useMemo(
+    () => (selectedPrFilePath ? prFiles.find((f) => f.path === selectedPrFilePath) ?? null : null),
+    [prFiles, selectedPrFilePath],
+  );
+  const activePrDiff = selectedPrFilePath ? prDiffByPath[selectedPrFilePath] ?? null : null;
+
   const targetBranch = `bot/${botView.bot.id}`;
   const canPush = Boolean(selectedRepo && node.online && !hubLocked && !pushing);
+  const canMerge = Boolean(
+    effectiveRepoName && effectivePrBranch && !hubLocked && !merging && !deletingBranch,
+  );
+  const isRefreshingActive =
+    activeTab === "workspace" ? loadingList : loadingPrBranches || loadingPrSummary;
 
   return (
     <DialogPrimitive.Root
@@ -451,57 +789,107 @@ function RemoteChangesModalBody({
     >
       <DialogPrimitive.Portal>
         <DialogPrimitive.Overlay className="fixed inset-0 z-50 bg-black/25 backdrop-blur-sm data-[state=open]:animate-in data-[state=closed]:animate-out data-[state=closed]:fade-out-0 data-[state=open]:fade-in-0" />
-        <DialogPrimitive.Content className="fixed left-1/2 top-1/2 z-50 flex h-[min(78vh,740px)] w-[min(1040px,94vw)] -translate-x-1/2 -translate-y-1/2 flex-col overflow-hidden rounded-[22px] border border-[#E8E8ED] bg-[#FFFFFF] text-[#1D1D1F] tracking-normal shadow-[var(--sh-modal)] outline-none">
+        <DialogPrimitive.Content className="fixed left-1/2 top-1/2 z-50 flex h-[min(82vh,780px)] w-[min(1060px,94vw)] -translate-x-1/2 -translate-y-1/2 flex-col overflow-hidden rounded-[22px] border border-[#E8E8ED] bg-[#FFFFFF] text-[#1D1D1F] tracking-normal shadow-[var(--sh-modal)] outline-none">
           {/* Header */}
           <div className="flex shrink-0 items-start justify-between gap-4 border-b border-[#EBEBF0] px-6 py-4">
             <div className="min-w-0 flex-1">
-              <div className="flex flex-wrap items-baseline gap-2">
-                <DialogPrimitive.Title className="inline-flex items-center gap-2 text-[16px] font-semibold text-[#1D1D1F]">
-                  <FileDiff className="size-4 text-[#0071E3]" />
-                  <span>远程变更审查</span>
-                </DialogPrimitive.Title>
-                <span className="truncate text-xs text-[#6E6E73]">
-                  {node.name} / {botView.bot.name}
-                </span>
+              <div className="flex flex-wrap items-center gap-3">
+                <div className="flex items-baseline gap-2">
+                  <DialogPrimitive.Title className="inline-flex items-center gap-2 text-[16px] font-semibold text-[#1D1D1F]">
+                    <FileDiff className="size-4 text-[#0071E3]" />
+                    <span>远程变更审查</span>
+                  </DialogPrimitive.Title>
+                  <span className="truncate text-xs text-[#6E6E73]">
+                    {node.name} / {botView.bot.name}
+                  </span>
+                </div>
+
+                {/* Lightweight 2-State Apple Segmented Control */}
+                <div
+                  role="tablist"
+                  aria-label="审查视图切换"
+                  className="inline-flex rounded-[10px] bg-[#E8E8ED] p-0.5"
+                >
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={activeTab === "workspace"}
+                    onClick={() => setActiveTab("workspace")}
+                    className={`h-7 rounded-[8px] px-3 text-xs font-medium transition-all ${
+                      activeTab === "workspace"
+                        ? "bg-white text-[#1D1D1F] shadow-[var(--sh-card)]"
+                        : "text-[#6E6E73] hover:text-[#1D1D1F]"
+                    }`}
+                  >
+                    工作区改动
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={activeTab === "branch-pr"}
+                    onClick={() => switchToPrTab()}
+                    className={`inline-flex h-7 items-center gap-1 rounded-[8px] px-3 text-xs font-medium transition-all ${
+                      activeTab === "branch-pr"
+                        ? "bg-white text-[#1D1D1F] shadow-[var(--sh-card)]"
+                        : "text-[#6E6E73] hover:text-[#1D1D1F]"
+                    }`}
+                  >
+                    <GitMerge className="size-3" />
+                    <span>分支审查 (PR)</span>
+                  </button>
+                </div>
               </div>
 
               <DialogPrimitive.Description asChild>
                 <div className="mt-1.5 flex flex-wrap items-center gap-2 text-[11.5px] text-[#6E6E73]">
-                  {changes ? (
-                    <>
-                      {changes.mode === "git" ? (
-                        <span className="inline-flex items-center gap-1 rounded-full bg-[#EEF5FE] px-2.5 py-0.5 font-mono text-[11px] font-medium text-[#0066CC]">
-                          <GitBranch className="size-3" />
-                          <span>{changes.branch || "HEAD"}</span>
+                  {activeTab === "workspace" ? (
+                    changes ? (
+                      <>
+                        {changes.mode === "git" ? (
+                          <>
+                            <span className="inline-flex items-center gap-1 rounded-full bg-[#EEF5FE] px-2.5 py-0.5 font-mono text-[11px] font-medium text-[#0066CC]">
+                              <GitBranch className="size-3" />
+                              <span>{changes.branch || "HEAD"}</span>
+                            </span>
+                            {(changes.behindCount ?? 0) > 0 && (
+                              <span className="num rounded-full bg-[#F5F5F7] px-2.5 py-0.5 text-[11px] font-medium text-[#424245]">
+                                落后远端 {changes.behindCount} 个提交
+                              </span>
+                            )}
+                          </>
+                        ) : (
+                          <>
+                            <span className="inline-flex items-center gap-1 rounded-full bg-[#FFF4E5] px-2.5 py-0.5 text-[11px] font-medium text-[#B64400]">
+                              <span>非 Git 目录快照 · 基准 {formatShortTime(changes.baseTime)}</span>
+                            </span>
+                            <button
+                              type="button"
+                              disabled={loadingList}
+                              onClick={() => void loadChangesList(true)}
+                              className="inline-flex h-6 items-center gap-1 rounded-full bg-[#F5F5F7] px-2.5 text-[11px] font-medium text-[#0066CC] transition-colors hover:bg-[#E8E8ED] disabled:opacity-50"
+                            >
+                              <RefreshCw className={`size-3 ${loadingList ? "animate-spin" : ""}`} />
+                              <span>刷新基准</span>
+                            </button>
+                          </>
+                        )}
+
+                        <span className="rounded-full bg-[#F5F5F7] px-2 py-0.5 text-[11px] text-[#6E6E73]">
+                          Git: {changes.gitEngine.mode === "system" ? "系统" : "内置"}
                         </span>
-                      ) : (
-                        <>
-                          <span className="inline-flex items-center gap-1 rounded-full bg-[#FFF4E5] px-2.5 py-0.5 text-[11px] font-medium text-[#B64400]">
-                            <span>非 Git 目录快照 · 基准 {formatShortTime(changes.baseTime)}</span>
-                          </span>
-                          <button
-                            type="button"
-                            disabled={loadingList}
-                            onClick={() => void loadChangesList(true)}
-                            className="inline-flex h-6 items-center gap-1 rounded-full bg-[#F5F5F7] px-2.5 text-[11px] font-medium text-[#0066CC] transition-colors hover:bg-[#E8E8ED] disabled:opacity-50"
-                          >
-                            <RefreshCw className={`size-3 ${loadingList ? "animate-spin" : ""}`} />
-                            <span>刷新基准</span>
-                          </button>
-                        </>
-                      )}
 
-                      <span className="rounded-full bg-[#F5F5F7] px-2 py-0.5 text-[11px] text-[#6E6E73]">
-                        Git: {changes.gitEngine.mode === "system" ? "系统" : "内置"}
-                      </span>
-
-                      <span className="num text-[11px] text-[#86868B]">
-                        共 {changes.totalFiles} 个变更文件
-                        {changes.skippedCount ? ` · 已跳过 ${changes.skippedCount} 项敏感/忽略` : ""}
-                      </span>
-                    </>
+                        <span className="num text-[11px] text-[#86868B]">
+                          共 {changes.totalFiles} 个变更文件
+                          {changes.skippedCount ? ` · 已跳过 ${changes.skippedCount} 项敏感/忽略` : ""}
+                        </span>
+                      </>
+                    ) : (
+                      <span>按需只读拉取目标设备工作区改动，单文件点击后才请求 Diff。</span>
+                    )
                   ) : (
-                    <span>按需只读拉取目标设备工作区改动，单文件点击后才请求 Diff。</span>
+                    <span>
+                      在中心内部裸仓审阅 <code className="font-mono">bot/*</code> 分支提交与差异，确认无误后串行合入主分支。
+                    </span>
                   )}
                 </div>
               </DialogPrimitive.Description>
@@ -510,13 +898,26 @@ function RemoteChangesModalBody({
             <div className="flex shrink-0 items-center gap-1.5">
               <button
                 type="button"
-                title="重新扫描变更列表"
-                aria-label="刷新变更列表"
-                disabled={loadingList}
-                onClick={() => void loadChangesList(false)}
+                title={activeTab === "workspace" ? "重新扫描变更列表" : "刷新分支与差异"}
+                aria-label="刷新当前审查视图"
+                disabled={isRefreshingActive}
+                onClick={() => {
+                  if (activeTab === "workspace") {
+                    void loadChangesList(false);
+                  } else if (effectiveRepoName) {
+                    void fetchPrBranchesForRepo(effectiveRepoName);
+                    if (effectivePrBranch) {
+                      void fetchPrSummaryForBranch(
+                        effectiveRepoName,
+                        prDefaultBranch,
+                        effectivePrBranch,
+                      );
+                    }
+                  }
+                }}
                 className="grid size-8 place-items-center rounded-full bg-[#F5F5F7] text-[#6E6E73] transition-colors hover:bg-[#E8E8ED] hover:text-[#1D1D1F] disabled:opacity-45"
               >
-                <RefreshCw className={`size-3.5 ${loadingList ? "animate-spin" : ""}`} />
+                <RefreshCw className={`size-3.5 ${isRefreshingActive ? "animate-spin" : ""}`} />
               </button>
               <button
                 type="button"
@@ -529,315 +930,802 @@ function RemoteChangesModalBody({
             </div>
           </div>
 
-          {/* Main Split Body */}
-          <div className="flex min-h-0 flex-1 overflow-hidden">
-            {/* Left File List */}
-            <aside className="flex w-[280px] shrink-0 flex-col border-r border-[#EBEBF0] bg-[#F5F5F7]">
-              <div className="border-b border-[#EBEBF0] p-3">
-                <div className="relative">
-                  <Search className="pointer-events-none absolute left-3 top-1/2 size-3.5 -translate-y-1/2 text-[#86868B]" />
-                  <input
-                    value={fileQuery}
-                    onChange={(e) => setFileQuery(e.target.value)}
-                    placeholder="过滤变更文件…"
-                    aria-label="过滤变更文件路径"
-                    className="h-8 w-full rounded-full bg-[#FFFFFF] pl-8 pr-7 text-xs text-[#1D1D1F] placeholder:text-[#86868B] shadow-[var(--sh-card)] outline-none focus:ring-2 focus:ring-[#0071E3]"
-                  />
-                  {fileQuery && (
-                    <button
-                      type="button"
-                      aria-label="清空文件过滤"
-                      onClick={() => setFileQuery("")}
-                      className="absolute right-2.5 top-1/2 -translate-y-1/2 text-[#86868B] hover:text-[#1D1D1F]"
-                    >
-                      <X className="size-3" />
-                    </button>
-                  )}
-                </div>
-              </div>
-
-              <div className="min-h-0 flex-1 overflow-y-auto p-2 space-y-1">
-                {loadingList ? (
-                  <div className="flex items-center justify-center gap-2 py-12 text-xs text-[#86868B]">
-                    <Loader2 className="size-3.5 animate-spin" />
-                    <span>正在扫描远程变更…</span>
-                  </div>
-                ) : listError ? (
-                  <div className="rounded-[12px] bg-[#FFF1F0] p-3 text-xs text-[#D70015]">
-                    {listError}
-                  </div>
-                ) : filteredFiles.length === 0 ? (
-                  <div className="px-3 py-12 text-center text-xs text-[#86868B]">
-                    {allFiles.length === 0 ? "当前工作区暂无变更文件。" : "无匹配文件路径。"}
-                  </div>
-                ) : (
-                  filteredFiles.map((entry) => {
-                    const active = selectedPath === entry.path;
-                    const meta = statusMeta(entry.status);
-                    const { base, dir } = splitPathParts(entry.path);
-                    return (
-                      <button
-                        key={entry.path}
-                        type="button"
-                        onClick={() => void handleSelectFile(entry)}
-                        className={`flex w-full items-start gap-2 rounded-[11px] px-2.5 py-2 text-left transition-all ${
-                          active
-                            ? "bg-[#FFFFFF] text-[#1D1D1F] shadow-[var(--sh-card)]"
-                            : "text-[#1D1D1F] hover:bg-black/[.04]"
-                        }`}
-                      >
-                        <span
-                          title={meta.label}
-                          className={`mt-0.5 inline-flex size-5 shrink-0 items-center justify-center rounded-md font-mono text-[10.5px] font-semibold ${meta.className}`}
+          {activeTab === "workspace" ? (
+            <>
+              {/* Workspace Tab Main Split Body */}
+              <div className="flex min-h-0 flex-1 overflow-hidden">
+                <aside className="flex w-[280px] shrink-0 flex-col border-r border-[#EBEBF0] bg-[#F5F5F7]">
+                  <div className="border-b border-[#EBEBF0] p-3">
+                    <div className="relative">
+                      <Search className="pointer-events-none absolute left-3 top-1/2 size-3.5 -translate-y-1/2 text-[#86868B]" />
+                      <input
+                        value={fileQuery}
+                        onChange={(e) => setFileQuery(e.target.value)}
+                        placeholder="过滤变更文件…"
+                        aria-label="过滤变更文件路径"
+                        className="h-8 w-full rounded-full bg-[#FFFFFF] pl-8 pr-7 text-xs text-[#1D1D1F] placeholder:text-[#86868B] shadow-[var(--sh-card)] outline-none focus:ring-2 focus:ring-[#0071E3]"
+                      />
+                      {fileQuery && (
+                        <button
+                          type="button"
+                          aria-label="清空文件过滤"
+                          onClick={() => setFileQuery("")}
+                          className="absolute right-2.5 top-1/2 -translate-y-1/2 text-[#86868B] hover:text-[#1D1D1F]"
                         >
-                          {meta.short}
-                        </span>
-                        <div className="min-w-0 flex-1">
-                          <div className="truncate font-mono text-[12px] font-medium text-[#1D1D1F]">
-                            {base}
-                          </div>
-                          {dir && (
-                            <div className="truncate font-mono text-[10.5px] text-[#86868B]">
-                              {dir}
-                            </div>
-                          )}
-                          <div className="mt-0.5 flex items-center gap-1.5 text-[10px] text-[#86868B]">
-                            {entry.binary && (
-                              <span className="rounded bg-[#E8E8ED] px-1 text-[#6E6E73]">
-                                二进制
-                              </span>
-                            )}
-                            {entry.sizeBytes !== undefined && (
-                              <span className="num">{formatBytes(entry.sizeBytes)}</span>
-                            )}
-                          </div>
-                        </div>
-                      </button>
-                    );
-                  })
-                )}
-              </div>
-            </aside>
-
-            {/* Right Lazy Per-File Diff Viewer */}
-            <section className="flex min-w-0 flex-1 flex-col bg-[#FFFFFF]">
-              {!selectedPath ? (
-                <div className="flex flex-1 flex-col items-center justify-center px-6 text-center">
-                  <div className="mb-2.5 grid size-10 place-items-center rounded-2xl bg-[#F5F5F7] text-[#6E6E73]">
-                    <FileCode className="size-5" />
-                  </div>
-                  <div className="text-[13.5px] font-medium text-[#1D1D1F]">
-                    {allFiles.length > 0 ? "选择左侧文件按需加载 Diff" : "工作区干净，暂无改动"}
-                  </div>
-                  <p className="mt-1 max-w-xs text-xs text-[#86868B]">
-                    仅在点击具体文件时才通过只读通道拉取该文件差异，保护公网带宽与浏览器帧率。
-                  </p>
-                </div>
-              ) : (
-                <>
-                  {/* Selected File Action Subheader */}
-                  <div className="flex shrink-0 items-center justify-between gap-3 border-b border-[#EBEBF0] px-4 py-2.5">
-                    <div className="flex min-w-0 items-center gap-2">
-                      <span className="truncate font-mono text-xs font-medium text-[#1D1D1F]">
-                        {selectedPath}
-                      </span>
-                      {selectedEntry && (
-                        <span
-                          className={`shrink-0 rounded-full px-2 py-0.5 text-[10.5px] font-medium ${statusMeta(selectedEntry.status).className}`}
-                        >
-                          {statusMeta(selectedEntry.status).label}
-                        </span>
+                          <X className="size-3" />
+                        </button>
                       )}
                     </div>
-
-                    <button
-                      type="button"
-                      onClick={() => {
-                        onFollowUpInChat(
-                          node.id,
-                          botView.bot.id,
-                          selectedPath,
-                          changes?.mode ?? "git",
-                        );
-                        onClose();
-                      }}
-                      className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-full bg-[#EEF5FE] px-3 text-[11.5px] font-medium text-[#0066CC] transition-colors hover:bg-[#DCEBFC]"
-                    >
-                      <MessageSquare className="size-3" />
-                      <span>带路径回聊追问</span>
-                    </button>
                   </div>
 
-                  {/* Truncated Warning */}
-                  {activeDiff?.truncated && (
-                    <div className="flex shrink-0 items-center gap-2 border-b border-[#EBEBF0] bg-[#FFF4E5] px-4 py-1.5 text-[11.5px] text-[#B64400]">
-                      <AlertTriangle className="size-3.5 shrink-0" />
-                      <span>Diff 内容超过 256 KB 上限，已截断展示前部片段。</span>
-                    </div>
-                  )}
-
-                  {loadingDiffPath === selectedPath ? (
-                    <div className="flex flex-1 items-center justify-center gap-2 text-xs text-[#86868B]">
-                      <Loader2 className="size-4 animate-spin" />
-                      <span>正在按需拉取单文件 Diff…</span>
-                    </div>
-                  ) : diffError ? (
-                    <div className="m-4 rounded-[12px] bg-[#FFF1F0] px-4 py-3 text-xs text-[#D70015]">
-                      {diffError}
-                    </div>
-                  ) : activeDiff?.binary ? (
-                    <div className="flex flex-1 flex-col items-center justify-center px-6 text-center">
-                      <AlertTriangle className="mb-2 size-5 text-[#B64400]" />
-                      <div className="text-[13px] font-medium text-[#1D1D1F]">
-                        二进制文件不支持文本 Diff 预览
+                  <div className="min-h-0 flex-1 space-y-1 overflow-y-auto p-2">
+                    {loadingList ? (
+                      <div className="flex items-center justify-center gap-2 py-12 text-xs text-[#86868B]">
+                        <Loader2 className="size-3.5 animate-spin" />
+                        <span>正在扫描远程变更…</span>
                       </div>
-                      <p className="mt-1 text-xs text-[#86868B]">
-                        可通过「带路径回聊追问」向远程 Bot 确认该文件改动详情。
+                    ) : listError ? (
+                      <div className="rounded-[12px] bg-[#FFF1F0] p-3 text-xs text-[#D70015]">
+                        {listError}
+                      </div>
+                    ) : filteredFiles.length === 0 ? (
+                      <div className="px-3 py-12 text-center text-xs text-[#86868B]">
+                        {allFiles.length === 0 ? "当前工作区暂无变更文件。" : "无匹配文件路径。"}
+                      </div>
+                    ) : (
+                      filteredFiles.map((entry) => {
+                        const active = selectedPath === entry.path;
+                        const meta = statusMeta(entry.status);
+                        const { base, dir } = splitPathParts(entry.path);
+                        return (
+                          <button
+                            key={entry.path}
+                            type="button"
+                            onClick={() => void handleSelectWorkspaceFile(entry)}
+                            className={`flex w-full items-start gap-2 rounded-[11px] px-2.5 py-2 text-left transition-all ${
+                              active
+                                ? "bg-[#FFFFFF] text-[#1D1D1F] shadow-[var(--sh-card)]"
+                                : "text-[#1D1D1F] hover:bg-black/[.04]"
+                            }`}
+                          >
+                            <span
+                              title={meta.label}
+                              className={`mt-0.5 inline-flex size-5 shrink-0 items-center justify-center rounded-md font-mono text-[10.5px] font-semibold ${meta.className}`}
+                            >
+                              {meta.short}
+                            </span>
+                            <div className="min-w-0 flex-1">
+                              <div className="truncate font-mono text-[12px] font-medium text-[#1D1D1F]">
+                                {base}
+                              </div>
+                              {dir && (
+                                <div className="truncate font-mono text-[10.5px] text-[#86868B]">
+                                  {dir}
+                                </div>
+                              )}
+                              <div className="mt-0.5 flex items-center gap-1.5 text-[10px] text-[#86868B]">
+                                {entry.binary && (
+                                  <span className="rounded bg-[#E8E8ED] px-1 text-[#6E6E73]">
+                                    二进制
+                                  </span>
+                                )}
+                                {entry.sizeBytes !== undefined && (
+                                  <span className="num">{formatBytes(entry.sizeBytes)}</span>
+                                )}
+                              </div>
+                            </div>
+                          </button>
+                        );
+                      })
+                    )}
+                  </div>
+                </aside>
+
+                <section className="flex min-w-0 flex-1 flex-col bg-[#FFFFFF]">
+                  {!selectedPath ? (
+                    <div className="flex flex-1 flex-col items-center justify-center px-6 text-center">
+                      <div className="mb-2.5 grid size-10 place-items-center rounded-2xl bg-[#F5F5F7] text-[#6E6E73]">
+                        <FileCode className="size-5" />
+                      </div>
+                      <div className="text-[13.5px] font-medium text-[#1D1D1F]">
+                        {allFiles.length > 0 ? "选择左侧文件按需加载 Diff" : "工作区干净，暂无改动"}
+                      </div>
+                      <p className="mt-1 max-w-xs text-xs text-[#86868B]">
+                        仅在点击具体文件时才通过只读通道拉取该文件差异，保护公网带宽与浏览器帧率。
                       </p>
                     </div>
                   ) : (
-                    <VirtualizedDiffViewer diffText={activeDiff?.diff ?? ""} />
+                    <>
+                      <div className="flex shrink-0 items-center justify-between gap-3 border-b border-[#EBEBF0] px-4 py-2.5">
+                        <div className="flex min-w-0 items-center gap-2">
+                          <span className="truncate font-mono text-xs font-medium text-[#1D1D1F]">
+                            {selectedPath}
+                          </span>
+                          {selectedEntry && (
+                            <span
+                              className={`shrink-0 rounded-full px-2 py-0.5 text-[10.5px] font-medium ${statusMeta(selectedEntry.status).className}`}
+                            >
+                              {statusMeta(selectedEntry.status).label}
+                            </span>
+                          )}
+                        </div>
+
+                        <button
+                          type="button"
+                          onClick={() => {
+                            onFollowUpInChat(
+                              node.id,
+                              botView.bot.id,
+                              selectedPath,
+                              changes?.mode ?? "git",
+                            );
+                            onClose();
+                          }}
+                          className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-full bg-[#EEF5FE] px-3 text-[11.5px] font-medium text-[#0066CC] transition-colors hover:bg-[#DCEBFC]"
+                        >
+                          <MessageSquare className="size-3" />
+                          <span>带路径回聊追问</span>
+                        </button>
+                      </div>
+
+                      {activeDiff?.truncated && (
+                        <div className="flex shrink-0 items-center gap-2 border-b border-[#EBEBF0] bg-[#FFF4E5] px-4 py-1.5 text-[11.5px] text-[#B64400]">
+                          <AlertTriangle className="size-3.5 shrink-0" />
+                          <span>Diff 内容超过 256 KB 上限，已截断展示前部片段。</span>
+                        </div>
+                      )}
+
+                      {loadingDiffPath === selectedPath ? (
+                        <div className="flex flex-1 items-center justify-center gap-2 text-xs text-[#86868B]">
+                          <Loader2 className="size-4 animate-spin" />
+                          <span>正在按需拉取单文件 Diff…</span>
+                        </div>
+                      ) : diffError ? (
+                        <div className="m-4 rounded-[12px] bg-[#FFF1F0] px-4 py-3 text-xs text-[#D70015]">
+                          {diffError}
+                        </div>
+                      ) : activeDiff?.binary ? (
+                        <div className="flex flex-1 flex-col items-center justify-center px-6 text-center">
+                          <AlertTriangle className="mb-2 size-5 text-[#B64400]" />
+                          <div className="text-[13px] font-medium text-[#1D1D1F]">
+                            二进制文件不支持文本 Diff 预览
+                          </div>
+                          <p className="mt-1 text-xs text-[#86868B]">
+                            可通过「带路径回聊追问」向远程 Bot 确认该文件改动详情。
+                          </p>
+                        </div>
+                      ) : (
+                        <VirtualizedDiffViewer diffText={activeDiff?.diff ?? ""} />
+                      )}
+                    </>
                   )}
-                </>
-              )}
-            </section>
-          </div>
+                </section>
+              </div>
 
-          {/* Bottom Action Bar — Push to Internal Git Branch (`bot/*`) */}
-          <div className="shrink-0 border-t border-[#EBEBF0] bg-[#F5F5F7]/80 px-6 py-3">
-            <div className="flex flex-wrap items-center gap-2">
-              <div className="flex items-center gap-1.5">
-                <span className="text-[11.5px] font-medium text-[#424245]">内部裸仓</span>
-                {repos.length > 0 ? (
-                  <Select
-                    value={effectiveRepoName}
-                    onValueChange={setSelectedRepoName}
-                    disabled={loadingGitRepos || pushing}
-                  >
-                    <SelectTrigger
-                      aria-label="选择内部 Git 仓库"
-                      className="h-8 w-40 bg-[#FFFFFF] text-xs"
+              {/* Workspace Tab Bottom Bar — Push to Internal Git Branch */}
+              <div className="shrink-0 border-t border-[#EBEBF0] bg-[#F5F5F7]/80 px-6 py-3">
+                <div className="flex flex-wrap items-center gap-2">
+                  <div className="flex items-center gap-1.5">
+                    <span className="text-[11.5px] font-medium text-[#424245]">内部裸仓</span>
+                    {repos.length > 0 ? (
+                      <Select
+                        value={effectiveRepoName}
+                        onValueChange={setSelectedRepoName}
+                        disabled={loadingGitRepos || pushing}
+                      >
+                        <SelectTrigger
+                          aria-label="选择内部 Git 仓库"
+                          className="h-8 w-40 bg-[#FFFFFF] text-xs"
+                        >
+                          <SelectValue placeholder="选择内部仓库" />
+                        </SelectTrigger>
+                        <SelectContent>
+                          {repos.map((r) => (
+                            <SelectItem key={r.name} value={r.name}>
+                              {r.name}
+                            </SelectItem>
+                          ))}
+                        </SelectContent>
+                      </Select>
+                    ) : (
+                      <span className="rounded-lg bg-white px-2.5 py-1.5 text-[11.5px] text-[#86868B]">
+                        {loadingGitRepos ? "加载仓库…" : "暂无内部仓"}
+                      </span>
+                    )}
+
+                    <button
+                      type="button"
+                      disabled={hubLocked || creatingRepoBusy}
+                      onClick={() => setCreatingRepoOpen((v) => !v)}
+                      className="inline-flex h-8 items-center gap-1 rounded-full bg-white px-2.5 text-[11.5px] font-medium text-[#0066CC] shadow-[var(--sh-card)] transition-colors hover:bg-[#EEF5FE] disabled:opacity-45"
                     >
-                      <SelectValue placeholder="选择内部仓库" />
-                    </SelectTrigger>
-                    <SelectContent>
-                      {repos.map((r) => (
-                        <SelectItem key={r.name} value={r.name}>
-                          {r.name}
-                        </SelectItem>
-                      ))}
-                    </SelectContent>
-                  </Select>
-                ) : (
-                  <span className="rounded-lg bg-white px-2.5 py-1.5 text-[11.5px] text-[#86868B]">
-                    {loadingGitRepos ? "加载仓库…" : "暂无内部仓"}
-                  </span>
+                      <Plus className="size-3" />
+                      <span>新建内部仓</span>
+                    </button>
+                  </div>
+
+                  <input
+                    value={commitMessage}
+                    onChange={(e) => setCommitMessage(e.target.value)}
+                    disabled={hubLocked || !node.online || pushing}
+                    placeholder={`提交说明（可选 · 推送至 ${targetBranch}）`}
+                    className="h-8 min-w-[180px] flex-1 rounded-full bg-[#FFFFFF] px-3.5 text-xs text-[#1D1D1F] placeholder:text-[#86868B] shadow-[var(--sh-card)] outline-none focus:ring-2 focus:ring-[#0071E3] disabled:opacity-50"
+                  />
+
+                  <button
+                    type="button"
+                    disabled={!canPush}
+                    title={
+                      hubLocked
+                        ? "Hub 已锁定，禁止推送"
+                        : !node.online
+                          ? "边缘设备离线"
+                          : !selectedRepo
+                            ? "请先新建或选择一个内部仓库"
+                            : `将远程变更推送至内部 Git 分支 ${targetBranch}（远端 hub-internal）`
+                    }
+                    onClick={() => void handlePushBranch()}
+                    className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-full bg-[#0071E3] px-4 text-xs font-medium text-white transition-colors hover:bg-[#0077ED] disabled:opacity-45"
+                  >
+                    {pushing ? (
+                      <Loader2 className="size-3.5 animate-spin" />
+                    ) : (
+                      <Upload className="size-3.5" />
+                    )}
+                    <span>{pushing ? "推送中…" : "推内部 Git 分支"}</span>
+                  </button>
+                </div>
+
+                {creatingRepoOpen && (
+                  <form
+                    onSubmit={handleCreateRepo}
+                    className="mt-2.5 flex flex-wrap items-center gap-2 rounded-[12px] bg-white px-3 py-2 shadow-[var(--sh-card)]"
+                  >
+                    <span className="text-[11.5px] font-medium text-[#424245]">新内部仓名称</span>
+                    <input
+                      autoFocus
+                      value={newRepoName}
+                      onChange={(e) => setNewRepoName(e.target.value)}
+                      placeholder="例如：demo-service（字母数字._-）"
+                      className="h-7 min-w-[180px] flex-1 rounded-lg bg-[#F5F5F7] px-2.5 font-mono text-xs text-[#1D1D1F] placeholder:text-[#86868B] outline-none focus:bg-white focus:ring-1 focus:ring-[#0071E3]"
+                    />
+                    <button
+                      type="submit"
+                      disabled={!newRepoName.trim() || creatingRepoBusy}
+                      className="h-7 rounded-full bg-[#0071E3] px-3 text-[11.5px] font-medium text-white hover:bg-[#0077ED] disabled:opacity-45"
+                    >
+                      {creatingRepoBusy ? "创建中…" : "创建"}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setCreatingRepoOpen(false);
+                        setNewRepoName("");
+                      }}
+                      className="h-7 rounded-full bg-[#E8E8ED] px-3 text-[11.5px] font-medium text-[#424245] hover:bg-[#DCDCE2]"
+                    >
+                      取消
+                    </button>
+                  </form>
                 )}
 
-                <button
-                  type="button"
-                  disabled={hubLocked || creatingRepoBusy}
-                  onClick={() => setCreatingRepoOpen((v) => !v)}
-                  className="inline-flex h-8 items-center gap-1 rounded-full bg-white px-2.5 text-[11.5px] font-medium text-[#0066CC] shadow-[var(--sh-card)] transition-colors hover:bg-[#EEF5FE] disabled:opacity-45"
-                >
-                  <Plus className="size-3" />
-                  <span>新建内部仓</span>
-                </button>
-              </div>
-
-              <input
-                value={commitMessage}
-                onChange={(e) => setCommitMessage(e.target.value)}
-                disabled={hubLocked || !node.online || pushing}
-                placeholder={`提交说明（可选 · 推送至 ${targetBranch}）`}
-                className="h-8 min-w-[180px] flex-1 rounded-full bg-[#FFFFFF] px-3.5 text-xs text-[#1D1D1F] placeholder:text-[#86868B] shadow-[var(--sh-card)] outline-none focus:ring-2 focus:ring-[#0071E3] disabled:opacity-50"
-              />
-
-              <button
-                type="button"
-                disabled={!canPush}
-                title={
-                  hubLocked
-                    ? "Hub 已锁定，禁止推送"
-                    : !node.online
-                      ? "边缘设备离线"
-                      : !selectedRepo
-                        ? "请先新建或选择一个内部仓库"
-                        : `将远程变更推送至内部 Git 分支 ${targetBranch}`
-                }
-                onClick={() => void handlePushBranch()}
-                className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-full bg-[#0071E3] px-4 text-xs font-medium text-white transition-colors hover:bg-[#0077ED] disabled:opacity-45"
-              >
-                {pushing ? (
-                  <Loader2 className="size-3.5 animate-spin" />
-                ) : (
-                  <Upload className="size-3.5" />
+                {pushResult && (
+                  <div className="mt-2 flex flex-wrap items-center gap-2 text-[11.5px] text-[#0066CC]">
+                    <Check className="size-3.5 shrink-0" />
+                    <span className="font-mono">
+                      已推送 {pushResult.branch} ({pushResult.commitHash.slice(0, 7)})
+                    </span>
+                    <span className="num text-[#6E6E73]">
+                      · {pushResult.filesCommitted} 个文件 · 引擎{" "}
+                      {pushResult.engine === "system" ? "系统" : "内置"}
+                    </span>
+                    {pushResult.skippedFiles && pushResult.skippedFiles.length > 0 && (
+                      <span className="rounded-full bg-[#FFF4E5] px-2 py-0.5 text-[11px] text-[#B64400]">
+                        已拦截跳过 {pushResult.skippedFiles.length} 个敏感/超大文件
+                      </span>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => switchToPrTab(pushResult.branch)}
+                      className="ml-auto inline-flex items-center gap-1 rounded-full bg-[#EEF5FE] px-2.5 py-0.5 text-[11px] font-medium text-[#0066CC] hover:bg-[#DCEBFC]"
+                    >
+                      <GitMerge className="size-3" />
+                      <span>前往分支审查 (PR)</span>
+                    </button>
+                  </div>
                 )}
-                <span>{pushing ? "推送中…" : "推内部 Git 分支"}</span>
-              </button>
-            </div>
 
-            {/* Inline Create Internal Bare Repo Form */}
-            {creatingRepoOpen && (
-              <form
-                onSubmit={handleCreateRepo}
-                className="mt-2.5 flex flex-wrap items-center gap-2 rounded-[12px] bg-white px-3 py-2 shadow-[var(--sh-card)]"
-              >
-                <span className="text-[11.5px] font-medium text-[#424245]">新内部仓名称</span>
-                <input
-                  autoFocus
-                  value={newRepoName}
-                  onChange={(e) => setNewRepoName(e.target.value)}
-                  placeholder="例如：demo-service（字母数字._-）"
-                  className="h-7 min-w-[180px] flex-1 rounded-lg bg-[#F5F5F7] px-2.5 font-mono text-xs text-[#1D1D1F] placeholder:text-[#86868B] outline-none focus:bg-white focus:ring-1 focus:ring-[#0071E3]"
-                />
-                <button
-                  type="submit"
-                  disabled={!newRepoName.trim() || creatingRepoBusy}
-                  className="h-7 rounded-full bg-[#0071E3] px-3 text-[11.5px] font-medium text-white hover:bg-[#0077ED] disabled:opacity-45"
-                >
-                  {creatingRepoBusy ? "创建中…" : "创建"}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setCreatingRepoOpen(false);
-                    setNewRepoName("");
-                  }}
-                  className="h-7 rounded-full bg-[#E8E8ED] px-3 text-[11.5px] font-medium text-[#424245] hover:bg-[#DCDCE2]"
-                >
-                  取消
-                </button>
-              </form>
-            )}
-
-            {/* Push Feedback */}
-            {pushResult && (
-              <div className="mt-2 flex flex-wrap items-center gap-2 text-[11.5px] text-[#0066CC]">
-                <Check className="size-3.5 shrink-0" />
-                <span className="font-mono">
-                  已推送 {pushResult.branch} ({pushResult.commitHash.slice(0, 7)})
-                </span>
-                <span className="num text-[#6E6E73]">
-                  · {pushResult.filesCommitted} 个文件 · 引擎{" "}
-                  {pushResult.engine === "system" ? "系统" : "内置"}
-                </span>
-                {pushResult.skippedFiles && pushResult.skippedFiles.length > 0 && (
-                  <span className="rounded-full bg-[#FFF4E5] px-2 py-0.5 text-[11px] text-[#B64400]">
-                    已拦截跳过 {pushResult.skippedFiles.length} 个敏感/超大文件
-                  </span>
+                {pushError && (
+                  <div className="mt-2 rounded-[10px] bg-[#FFF1F0] px-3 py-1.5 text-[11.5px] text-[#D70015]">
+                    {pushError}
+                  </div>
                 )}
               </div>
-            )}
+            </>
+          ) : (
+            <>
+              {/* Branch PR Tab Top Selector & Ahead/Behind + Commits Strip */}
+              <div className="shrink-0 border-b border-[#EBEBF0] bg-[#F5F5F7]/70 px-6 py-2.5">
+                <div className="flex flex-wrap items-center gap-2.5">
+                  <div className="flex items-center gap-1.5">
+                    <span className="text-[11.5px] font-medium text-[#424245]">内部仓库</span>
+                    {repos.length > 0 ? (
+                      <Select
+                        value={effectiveRepoName}
+                        onValueChange={(nextRepo) => {
+                          setSelectedRepoName(nextRepo);
+                          setSelectedPrBranchName("");
+                          setMergeResult(null);
+                          setMergeError(null);
+                          setConflictFiles(null);
+                          setLoadingPrBranches(true);
+                        }}
+                        disabled={loadingGitRepos || merging}
+                      >
+                        <SelectTrigger
+                          aria-label="选择审阅仓库"
+                          className="h-8 w-40 bg-[#FFFFFF] text-xs"
+                        >
+                          <SelectValue placeholder="选择内部仓库" />
+                        </SelectTrigger>
+                        <SelectContent>
+                          {repos.map((r) => (
+                            <SelectItem key={r.name} value={r.name}>
+                              {r.name}
+                            </SelectItem>
+                          ))}
+                        </SelectContent>
+                      </Select>
+                    ) : (
+                      <span className="rounded-lg bg-white px-2.5 py-1.5 text-[11.5px] text-[#86868B]">
+                        暂无内部仓库
+                      </span>
+                    )}
+                  </div>
 
-            {pushError && (
-              <div className="mt-2 rounded-[10px] bg-[#FFF1F0] px-3 py-1.5 text-[11.5px] text-[#D70015]">
-                {pushError}
+                  <div className="flex items-center gap-1.5">
+                    <span className="text-[11.5px] font-medium text-[#424245]">待审分支</span>
+                    {botPrBranches.length > 0 ? (
+                      <Select
+                        value={effectivePrBranch}
+                        onValueChange={(nextBranch) => {
+                          setSelectedPrBranchName(nextBranch);
+                          setMergeResult(null);
+                          setMergeError(null);
+                          setConflictFiles(null);
+                          setLoadingPrSummary(true);
+                        }}
+                        disabled={loadingPrBranches || merging}
+                      >
+                        <SelectTrigger
+                          aria-label="选择待审 bot 分支"
+                          className="h-8 w-52 bg-[#FFFFFF] font-mono text-xs"
+                        >
+                          <SelectValue placeholder="选择 bot/* 分支" />
+                        </SelectTrigger>
+                        <SelectContent>
+                          {botPrBranches.map((b) => (
+                            <SelectItem key={b.name} value={b.name}>
+                              {b.name}
+                            </SelectItem>
+                          ))}
+                        </SelectContent>
+                      </Select>
+                    ) : (
+                      <span className="rounded-lg bg-white px-2.5 py-1.5 text-[11.5px] text-[#86868B]">
+                        {loadingPrBranches ? "加载分支…" : "暂无待审 bot/* 分支"}
+                      </span>
+                    )}
+                  </div>
+
+                  {effectivePrBranch && (
+                    <span className="inline-flex items-center gap-1 rounded-full bg-white px-2.5 py-1 font-mono text-[11px] text-[#424245]">
+                      <span>→ {prDefaultBranch}</span>
+                    </span>
+                  )}
+
+                  {prSummary && (
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="num rounded-full bg-[#EEF5FE] px-2 py-0.5 text-[11px] font-medium text-[#0066CC]">
+                        领先 +{prSummary.aheadCount ?? 0}
+                      </span>
+                      {(prSummary.behindCount ?? 0) > 0 && (
+                        <span className="num rounded-full bg-[#E8E8ED] px-2 py-0.5 text-[11px] font-medium text-[#424245]">
+                          落后 -{prSummary.behindCount}
+                        </span>
+                      )}
+                      {prSummary.commits && prSummary.commits.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => setCommitsExpanded((v) => !v)}
+                          className="inline-flex items-center gap-1 rounded-full bg-white px-2.5 py-0.5 text-[11px] font-medium text-[#424245] shadow-[var(--sh-card)] hover:text-[#1D1D1F]"
+                        >
+                          {commitsExpanded ? (
+                            <ChevronDown className="size-3" />
+                          ) : (
+                            <ChevronRight className="size-3" />
+                          )}
+                          <GitCommitHorizontal className="size-3 text-[#6E6E73]" />
+                          <span className="num">最近 {prSummary.commits.length} 条提交</span>
+                        </button>
+                      )}
+                    </div>
+                  )}
+                </div>
+
+                {prBranchError && (
+                  <div className="mt-2 rounded-[10px] bg-[#FFF1F0] px-3 py-1.5 text-xs text-[#D70015]">
+                    {prBranchError}
+                  </div>
+                )}
+
+                {/* Collapsible Compact Commits Summary */}
+                {commitsExpanded && prSummary?.commits && prSummary.commits.length > 0 && (
+                  <div className="mt-2 max-h-28 space-y-1 overflow-y-auto rounded-[10px] bg-white p-2 shadow-[var(--sh-card)]">
+                    {prSummary.commits.map((c) => (
+                      <div
+                        key={c.hash}
+                        className="flex items-center justify-between gap-2 text-[11.5px]"
+                      >
+                        <div className="flex min-w-0 items-center gap-2">
+                          <span className="num shrink-0 font-mono text-[11px] text-[#0066CC]">
+                            {c.shortHash}
+                          </span>
+                          <span className="truncate text-[#1D1D1F]">{c.subject}</span>
+                        </div>
+                        <span className="num shrink-0 text-[10.5px] text-[#86868B]">
+                          {c.author} · {formatShortTime(c.date)}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                )}
               </div>
-            )}
-          </div>
+
+              {/* Branch PR Tab Main Split Body */}
+              <div className="flex min-h-0 flex-1 overflow-hidden">
+                <aside className="flex w-[280px] shrink-0 flex-col border-r border-[#EBEBF0] bg-[#F5F5F7]">
+                  <div className="border-b border-[#EBEBF0] p-3">
+                    <div className="relative">
+                      <Search className="pointer-events-none absolute left-3 top-1/2 size-3.5 -translate-y-1/2 text-[#86868B]" />
+                      <input
+                        value={prFileQuery}
+                        onChange={(e) => setPrFileQuery(e.target.value)}
+                        placeholder="过滤分支变更文件…"
+                        aria-label="过滤分支变更文件路径"
+                        className="h-8 w-full rounded-full bg-[#FFFFFF] pl-8 pr-7 text-xs text-[#1D1D1F] placeholder:text-[#86868B] shadow-[var(--sh-card)] outline-none focus:ring-2 focus:ring-[#0071E3]"
+                      />
+                      {prFileQuery && (
+                        <button
+                          type="button"
+                          aria-label="清空分支文件过滤"
+                          onClick={() => setPrFileQuery("")}
+                          className="absolute right-2.5 top-1/2 -translate-y-1/2 text-[#86868B] hover:text-[#1D1D1F]"
+                        >
+                          <X className="size-3" />
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="min-h-0 flex-1 space-y-1 overflow-y-auto p-2">
+                    {loadingPrSummary ? (
+                      <div className="flex items-center justify-center gap-2 py-12 text-xs text-[#86868B]">
+                        <Loader2 className="size-3.5 animate-spin" />
+                        <span>正在加载分支文件列表…</span>
+                      </div>
+                    ) : prSummaryError ? (
+                      <div className="rounded-[12px] bg-[#FFF1F0] p-3 text-xs text-[#D70015]">
+                        {prSummaryError}
+                      </div>
+                    ) : !effectivePrBranch ? (
+                      <div className="px-3 py-12 text-center text-xs text-[#86868B]">
+                        当前内部仓库暂无待审 `bot/*` 分支；可先在「工作区改动」推送。
+                      </div>
+                    ) : filteredPrFiles.length === 0 ? (
+                      <div className="px-3 py-12 text-center text-xs text-[#86868B]">
+                        {prFiles.length === 0
+                          ? `与 ${prDefaultBranch} 相比暂无文件差异。`
+                          : "无匹配文件路径。"}
+                      </div>
+                    ) : (
+                      filteredPrFiles.map((entry) => {
+                        const active = selectedPrFilePath === entry.path;
+                        const meta = statusMeta(entry.status);
+                        const { base, dir } = splitPathParts(entry.path);
+                        return (
+                          <button
+                            key={entry.path}
+                            type="button"
+                            onClick={() => void handleSelectPrFile(entry.path)}
+                            className={`flex w-full items-start gap-2 rounded-[11px] px-2.5 py-2 text-left transition-all ${
+                              active
+                                ? "bg-[#FFFFFF] text-[#1D1D1F] shadow-[var(--sh-card)]"
+                                : "text-[#1D1D1F] hover:bg-black/[.04]"
+                            }`}
+                          >
+                            <span
+                              title={meta.label}
+                              className={`mt-0.5 inline-flex size-5 shrink-0 items-center justify-center rounded-md font-mono text-[10.5px] font-semibold ${meta.className}`}
+                            >
+                              {meta.short}
+                            </span>
+                            <div className="min-w-0 flex-1">
+                              <div className="truncate font-mono text-[12px] font-medium text-[#1D1D1F]">
+                                {base}
+                              </div>
+                              {dir && (
+                                <div className="truncate font-mono text-[10.5px] text-[#86868B]">
+                                  {dir}
+                                </div>
+                              )}
+                            </div>
+                          </button>
+                        );
+                      })
+                    )}
+                  </div>
+                </aside>
+
+                <section className="flex min-w-0 flex-1 flex-col bg-[#FFFFFF]">
+                  {!selectedPrFilePath ? (
+                    <div className="flex flex-1 flex-col items-center justify-center px-6 text-center">
+                      <div className="mb-2.5 grid size-10 place-items-center rounded-2xl bg-[#F5F5F7] text-[#6E6E73]">
+                        <GitMerge className="size-5" />
+                      </div>
+                      <div className="text-[13.5px] font-medium text-[#1D1D1F]">
+                        {prFiles.length > 0
+                          ? "点击左侧分支变更文件按需加载 Diff"
+                          : "暂无分支差异可审查"}
+                      </div>
+                      <p className="mt-1 max-w-xs text-xs text-[#86868B]">
+                        逐文件按需拉取 {prDefaultBranch}...{effectivePrBranch || "bot/*"} 差异，审毕后在底部一键合入。
+                      </p>
+                    </div>
+                  ) : (
+                    <>
+                      <div className="flex shrink-0 items-center justify-between gap-3 border-b border-[#EBEBF0] px-4 py-2.5">
+                        <div className="flex min-w-0 items-center gap-2">
+                          <span className="truncate font-mono text-xs font-medium text-[#1D1D1F]">
+                            {selectedPrFilePath}
+                          </span>
+                          {selectedPrEntry && (
+                            <span
+                              className={`shrink-0 rounded-full px-2 py-0.5 text-[10.5px] font-medium ${statusMeta(selectedPrEntry.status).className}`}
+                            >
+                              {statusMeta(selectedPrEntry.status).label}
+                            </span>
+                          )}
+                        </div>
+
+                        <button
+                          type="button"
+                          onClick={() => {
+                            onFollowUpInChat(
+                              node.id,
+                              botView.bot.id,
+                              selectedPrFilePath,
+                              "git",
+                            );
+                            onClose();
+                          }}
+                          className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-full bg-[#EEF5FE] px-3 text-[11.5px] font-medium text-[#0066CC] transition-colors hover:bg-[#DCEBFC]"
+                        >
+                          <MessageSquare className="size-3" />
+                          <span>带路径回聊追问</span>
+                        </button>
+                      </div>
+
+                      {activePrDiff?.truncated && (
+                        <div className="flex shrink-0 items-center gap-2 border-b border-[#EBEBF0] bg-[#FFF4E5] px-4 py-1.5 text-[11.5px] text-[#B64400]">
+                          <AlertTriangle className="size-3.5 shrink-0" />
+                          <span>Diff 内容超过 256 KB 上限，已截断展示前部片段。</span>
+                        </div>
+                      )}
+
+                      {loadingPrDiffPath === selectedPrFilePath ? (
+                        <div className="flex flex-1 items-center justify-center gap-2 text-xs text-[#86868B]">
+                          <Loader2 className="size-4 animate-spin" />
+                          <span>正在按需拉取分支单文件 Diff…</span>
+                        </div>
+                      ) : prDiffError ? (
+                        <div className="m-4 rounded-[12px] bg-[#FFF1F0] px-4 py-3 text-xs text-[#D70015]">
+                          {prDiffError}
+                        </div>
+                      ) : (
+                        <VirtualizedDiffViewer diffText={activePrDiff?.diff ?? ""} />
+                      )}
+                    </>
+                  )}
+                </section>
+              </div>
+
+              {/* Branch PR Tab Bottom Bar — Serial Merge & Delete Branch */}
+              <div className="shrink-0 border-t border-[#EBEBF0] bg-[#F5F5F7]/80 px-6 py-3">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex flex-wrap items-center gap-3">
+                    <div className="flex items-center gap-1.5">
+                      <span className="text-[11.5px] font-medium text-[#424245]">合并策略</span>
+                      <Select
+                        value={mergeStrategy}
+                        onValueChange={(v) => setMergeStrategy(v as InternalGitMergeStrategy)}
+                        disabled={merging || hubLocked}
+                      >
+                        <SelectTrigger
+                          aria-label="选择合并策略"
+                          className="h-8 w-40 bg-[#FFFFFF] text-xs"
+                        >
+                          <SelectValue />
+                        </SelectTrigger>
+                        <SelectContent>
+                          <SelectItem value="merge">标准合并 (merge)</SelectItem>
+                          <SelectItem value="squash">压缩合并 (squash)</SelectItem>
+                          <SelectItem value="ff-only">快进合并 (ff-only)</SelectItem>
+                        </SelectContent>
+                      </Select>
+                    </div>
+
+                    <label className="inline-flex cursor-pointer items-center gap-2 text-xs text-[#424245]">
+                      <Checkbox
+                        checked={deleteAfterMerge}
+                        disabled={merging || hubLocked}
+                        onCheckedChange={(checked) => setDeleteAfterMerge(checked === true)}
+                      />
+                      <span>合入后删除分支</span>
+                    </label>
+                  </div>
+
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={!effectivePrBranch || hubLocked || merging || deletingBranch}
+                      onClick={() => setDeleteBranchConfirmOpen(true)}
+                      className="inline-flex h-8 items-center gap-1 rounded-full bg-white px-3 text-xs font-medium text-[#6E6E73] shadow-[var(--sh-card)] transition-colors hover:bg-[#FFF1F0] hover:text-[#D70015] disabled:opacity-45"
+                    >
+                      <Trash2 className="size-3.5" />
+                      <span>删除分支</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      disabled={!canMerge}
+                      title={
+                        hubLocked
+                          ? "Hub 已锁定，禁止合入"
+                          : !effectivePrBranch
+                            ? "请选择待审 bot/* 分支"
+                            : `串行合入 ${effectivePrBranch} 至 ${prDefaultBranch}`
+                      }
+                      onClick={() => void handleMergeBranch()}
+                      className="inline-flex h-8 items-center gap-1.5 rounded-full bg-[#0071E3] px-4 text-xs font-medium text-white transition-colors hover:bg-[#0077ED] disabled:opacity-45"
+                    >
+                      {merging ? (
+                        <Loader2 className="size-3.5 animate-spin" />
+                      ) : (
+                        <GitMerge className="size-3.5" />
+                      )}
+                      <span>{merging ? "合入中…" : `合入 ${prDefaultBranch}`}</span>
+                    </button>
+                  </div>
+                </div>
+
+                {/* Merge Success Banner */}
+                {mergeResult && (
+                  <div className="mt-2.5 flex flex-wrap items-center gap-2 rounded-[10px] bg-[#EEF5FE] px-3 py-2 text-[11.5px] text-[#0066CC]">
+                    <Check className="size-3.5 shrink-0" />
+                    <span className="font-mono font-medium">
+                      已合入 {mergeResult.targetBranch} ({mergeResult.mergedCommit.slice(0, 7)})
+                    </span>
+                    <span className="text-[#424245]">
+                      · {formatLocalSyncNote(mergeResult.localSyncStatus, mergeResult.localSyncMessage)}
+                    </span>
+                    {mergeResult.deletedSourceBranch && (
+                      <span className="text-[#6E6E73]">
+                        · 已清理分支 {mergeResult.sourceBranch}
+                      </span>
+                    )}
+                  </div>
+                )}
+
+                {/* 409 MERGE_CONFLICT Inline Alert with One-Click Chat Notification */}
+                {conflictFiles !== null && (
+                  <div className="mt-2.5 rounded-[12px] bg-[#FFF1F0] px-3.5 py-2.5 text-xs text-[#D70015]">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-1.5 font-medium">
+                        <AlertTriangle className="size-3.5 shrink-0" />
+                        <span>
+                          合入冲突（409 MERGE_CONFLICT），裸仓未受影响
+                          {conflictFiles.length > 0 ? ` · ${conflictFiles.length} 个冲突文件` : ""}
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const targetDesc =
+                            conflictFiles.length > 0
+                              ? `${conflictFiles.join(", ")}（${effectivePrBranch} 合入 ${prDefaultBranch} 冲突，请先同步最新 ${prDefaultBranch} 解冲突后重推）`
+                              : `${effectivePrBranch} 合入 ${prDefaultBranch} 存在冲突，请先同步最新 ${prDefaultBranch} 解冲突后重推`;
+                          onFollowUpInChat(node.id, botView.bot.id, targetDesc, "git");
+                          onClose();
+                        }}
+                        className="inline-flex h-7 items-center gap-1 rounded-full bg-white px-3 text-[11.5px] font-medium text-[#0066CC] shadow-[var(--sh-card)] hover:bg-[#EEF5FE]"
+                      >
+                        <MessageSquare className="size-3" />
+                        <span>在对话中通知员工解冲突</span>
+                      </button>
+                    </div>
+                    {conflictFiles.length > 0 && (
+                      <div className="mt-2 flex flex-wrap gap-1.5">
+                        {conflictFiles.map((f) => (
+                          <span
+                            key={f}
+                            className="rounded-md bg-white/90 px-2 py-0.5 font-mono text-[11px] text-[#B3261E]"
+                          >
+                            {f}
+                          </span>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {mergeError && conflictFiles === null && (
+                  <div className="mt-2 rounded-[10px] bg-[#FFF1F0] px-3 py-1.5 text-[11.5px] text-[#D70015]">
+                    {mergeError}
+                  </div>
+                )}
+              </div>
+            </>
+          )}
         </DialogPrimitive.Content>
       </DialogPrimitive.Portal>
+
+      {/* Delete Bot Branch Secondary Confirmation Dialog */}
+      <DialogPrimitive.Root
+        open={deleteBranchConfirmOpen}
+        onOpenChange={(nextOpen) => {
+          if (!nextOpen) setDeleteBranchConfirmOpen(false);
+        }}
+      >
+        <DialogPrimitive.Portal>
+          <DialogPrimitive.Overlay className="fixed inset-0 z-[60] bg-black/25 backdrop-blur-sm" />
+          <DialogPrimitive.Content className="fixed left-1/2 top-1/2 z-[60] w-[min(420px,92vw)] -translate-x-1/2 -translate-y-1/2 rounded-[22px] border border-[#E8E8ED] bg-[#FFFFFF] p-6 text-[#1D1D1F] tracking-normal shadow-[var(--sh-modal)] outline-none">
+            <div className="flex items-start justify-between gap-3">
+              <DialogPrimitive.Title className="text-[16px] font-semibold text-[#1D1D1F]">
+                确认删除分支「{effectivePrBranch}」？
+              </DialogPrimitive.Title>
+              <button
+                type="button"
+                aria-label="关闭删除确认"
+                onClick={() => setDeleteBranchConfirmOpen(false)}
+                className="p-0.5 text-[#86868B] hover:text-[#1D1D1F]"
+              >
+                <X className="size-4" />
+              </button>
+            </div>
+            <DialogPrimitive.Description className="mt-2 text-xs leading-relaxed text-[#6E6E73]">
+              将从中心内部裸仓「{effectiveRepoName}」删除该 <code className="font-mono">bot/*</code> 分支，不会删除边缘设备本地工作区文件。
+            </DialogPrimitive.Description>
+            <div className="mt-5 flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setDeleteBranchConfirmOpen(false)}
+                className="h-9 rounded-full bg-[#E8E8ED] px-4 text-xs font-medium text-[#1D1D1F] hover:bg-[#DCDCE2]"
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                disabled={deletingBranch}
+                onClick={() => void handleConfirmDeleteBranch()}
+                className="h-9 rounded-full bg-[#D70015] px-4 text-xs font-medium text-white hover:bg-[#B80012] disabled:opacity-50"
+              >
+                {deletingBranch ? "删除中…" : "确认删除分支"}
+              </button>
+            </div>
+          </DialogPrimitive.Content>
+        </DialogPrimitive.Portal>
+      </DialogPrimitive.Root>
     </DialogPrimitive.Root>
   );
 }

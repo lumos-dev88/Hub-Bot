@@ -17,12 +17,15 @@ type AuthContext struct {
 	NodeToken string
 }
 
-// StatusSummary describes a Git repository's branch and dirty working-tree files.
+// StatusSummary describes a Git repository's branch, ahead/behind counts, and dirty working-tree files.
 type StatusSummary struct {
-	IsGitRepo  bool
-	Branch     string
-	DirtyCount int
-	Files      []domain.ChangedFileEntry
+	IsGitRepo      bool
+	Branch         string
+	DirtyCount     int
+	BehindCount    int
+	AheadCount     int
+	TrackingRemote string
+	Files          []domain.ChangedFileEntry
 }
 
 // Client abstracts Git operations across the system `git` CLI and embedded pure-Go `go-git/v5`.

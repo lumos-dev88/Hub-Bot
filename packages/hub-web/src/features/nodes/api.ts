@@ -6,6 +6,7 @@
  */
 
 import {
+  HubApiClientError,
   apiUrl,
   authHeaders,
   credentialsMode,
@@ -208,6 +209,9 @@ export interface InspectChangesResult {
   gitEngine: GitEngineInfo;
   branch?: string;
   baseTime?: string;
+  behindCount?: number;
+  aheadCount?: number;
+  trackingRemote?: string;
   files: ChangedFileEntry[];
   totalFiles: number;
   skippedCount?: number;
@@ -259,6 +263,8 @@ export interface RemoteGitSyncInput {
   repoUrl: string;
   branch?: string;
   remoteName?: string;
+  ffOnly?: boolean;
+  checkoutBranch?: string;
 }
 
 export interface RemoteGitSyncResult {
@@ -267,6 +273,10 @@ export interface RemoteGitSyncResult {
   remoteName: string;
   branch: string;
   headCommit?: string;
+  fastForwarded?: boolean;
+  dirtySkippedFf?: boolean;
+  behindCount?: number;
+  aheadCount?: number;
   synced: true;
 }
 
@@ -302,6 +312,114 @@ export interface CreateInternalGitRepoInput {
   workspaceId?: string;
   name: string;
   seedFromDir?: string;
+}
+
+// ── HUB-31 Internal Git Branch Review (PR) & Serial Merge Types ────────────
+
+export interface InternalGitBranchEntry {
+  name: string;
+  commit: string;
+  updatedAt?: string;
+  isBotBranch: boolean;
+}
+
+export interface ListInternalGitBranchesResult {
+  workspaceId: string;
+  name: string;
+  defaultBranch: string;
+  branches: InternalGitBranchEntry[];
+}
+
+export interface InternalGitCommitSummary {
+  hash: string;
+  shortHash: string;
+  subject: string;
+  author: string;
+  date: string;
+}
+
+export interface InternalGitBranchDiffFile {
+  path: string;
+  status: string;
+}
+
+export interface InternalGitBranchDiffResult {
+  workspaceId: string;
+  name: string;
+  base: string;
+  head: string;
+  files: InternalGitBranchDiffFile[];
+  diff: string;
+  truncated: boolean;
+  aheadCount?: number;
+  behindCount?: number;
+  commits?: InternalGitCommitSummary[];
+  selectedPath?: string;
+}
+
+export type InternalGitMergeStrategy = "merge" | "squash" | "ff-only";
+
+export type LocalWorkspaceSyncStatus =
+  | "synced"
+  | "skipped_dirty"
+  | "skipped_branch_mismatch"
+  | "not_configured";
+
+export interface MergeInternalGitBranchInput {
+  sourceBranch: string;
+  targetBranch?: string;
+  strategy?: InternalGitMergeStrategy;
+  commitMessage?: string;
+  deleteSourceBranch?: boolean;
+  syncToLocalWorkspace?: boolean;
+}
+
+export interface MergeInternalGitBranchResult {
+  workspaceId: string;
+  name: string;
+  sourceBranch: string;
+  targetBranch: string;
+  strategy: InternalGitMergeStrategy;
+  baseCommit: string;
+  sourceCommit: string;
+  mergedCommit: string;
+  deletedSourceBranch: boolean;
+  localSyncStatus: LocalWorkspaceSyncStatus;
+  localSyncMessage?: string;
+}
+
+export interface DeleteInternalGitBranchResult {
+  deleted: true;
+  workspaceId: string;
+  name: string;
+  branch: string;
+}
+
+/**
+ * Extracts `conflictFiles` from a 409 `MERGE_CONFLICT` `HubApiClientError`.
+ * Returns `null` when the error is not a merge conflict.
+ */
+export function extractMergeConflictFiles(err: unknown): string[] | null {
+  if (!(err instanceof HubApiClientError)) return null;
+  if (err.code !== "MERGE_CONFLICT" && err.status !== 409) return null;
+  const details = err.details as { conflictFiles?: unknown } | undefined;
+  if (details && Array.isArray(details.conflictFiles)) {
+    return details.conflictFiles.filter((f): f is string => typeof f === "string" && f.length > 0);
+  }
+  return [];
+}
+
+/**
+ * Normalizes git `--name-status` single-letter codes (`A`/`M`/`D`/`R100`) or
+ * word statuses into `ChangedFileStatus` for unified file-list badges.
+ */
+export function normalizeBranchFileStatus(raw: string): ChangedFileStatus {
+  const upper = raw.trim().toUpperCase();
+  if (upper === "A" || upper === "ADDED") return "added";
+  if (upper === "D" || upper === "DELETED") return "deleted";
+  if (upper.startsWith("R") || upper === "RENAMED") return "renamed";
+  if (upper === "?" || upper === "??" || upper === "UNTRACKED") return "untracked";
+  return "modified";
 }
 
 export const DEFAULT_NODE_FRAMEWORKS: DetectedFramework[] = [
@@ -677,6 +795,82 @@ export async function apiCreateInternalGitRepo(
     body: JSON.stringify(input),
   });
   return unwrapApiResponse<{ repo: InternalGitRepoInfo }>(res);
+}
+
+// ── HUB-31 Internal Git Branch Review (PR), Merge & Delete REST ────────────
+
+export async function apiListInternalGitBranches(
+  workspaceId: string,
+  repo: string,
+): Promise<ListInternalGitBranchesResult> {
+  const res = await fetch(
+    apiUrl(
+      `/git/repos/${encodeURIComponent(workspaceId)}/${encodeURIComponent(repo)}/branches`,
+    ),
+    {
+      credentials: credentialsMode(),
+      headers: authHeaders(),
+    },
+  );
+  return unwrapApiResponse<ListInternalGitBranchesResult>(res);
+}
+
+export async function apiFetchInternalGitDiff(
+  workspaceId: string,
+  repo: string,
+  base: string,
+  head: string,
+  path?: string,
+): Promise<InternalGitBranchDiffResult> {
+  const qs = buildQuery({ base, head, path });
+  const res = await fetch(
+    apiUrl(
+      `/git/repos/${encodeURIComponent(workspaceId)}/${encodeURIComponent(repo)}/diff${qs}`,
+    ),
+    {
+      credentials: credentialsMode(),
+      headers: authHeaders(),
+    },
+  );
+  return unwrapApiResponse<InternalGitBranchDiffResult>(res);
+}
+
+export async function apiMergeInternalGitBranch(
+  workspaceId: string,
+  repo: string,
+  input: MergeInternalGitBranchInput,
+): Promise<MergeInternalGitBranchResult> {
+  const res = await fetch(
+    apiUrl(
+      `/git/repos/${encodeURIComponent(workspaceId)}/${encodeURIComponent(repo)}/merge`,
+    ),
+    {
+      method: "POST",
+      credentials: credentialsMode(),
+      headers: authHeaders({ "Content-Type": "application/json" }),
+      body: JSON.stringify(input),
+    },
+  );
+  return unwrapApiResponse<MergeInternalGitBranchResult>(res);
+}
+
+export async function apiDeleteInternalGitBranch(
+  workspaceId: string,
+  repo: string,
+  branch: string,
+): Promise<DeleteInternalGitBranchResult> {
+  const qs = buildQuery({ name: branch });
+  const res = await fetch(
+    apiUrl(
+      `/git/repos/${encodeURIComponent(workspaceId)}/${encodeURIComponent(repo)}/branch${qs}`,
+    ),
+    {
+      method: "DELETE",
+      credentials: credentialsMode(),
+      headers: authHeaders(),
+    },
+  );
+  return unwrapApiResponse<DeleteInternalGitBranchResult>(res);
 }
 
 // ── HUB-27 Adopt Remote Edge Bot as Center Swarm Employee ──────────────────

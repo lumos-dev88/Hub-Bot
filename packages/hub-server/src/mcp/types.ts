@@ -88,6 +88,7 @@ export const READ_ONLY_MCP_TOOLS: ReadonlySet<string> = new Set([
   "node_inspect_changes",
   "node_read_file",
   "node_grep_files",
+  "git_review_branch",
   "memory_search",
   "wait_mailbox",
   "list_devices",

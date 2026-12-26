@@ -277,6 +277,19 @@ function BotChangesModalBody({ botId }: { botId: string }) {
                 )}
               </span>
 
+              {summary.mode === "git" && (summary.behindCount ?? 0) > 0 && (
+                <span
+                  title={
+                    summary.trackingRemote
+                      ? `相对远端 ${summary.trackingRemote} 落后 ${summary.behindCount} 个提交`
+                      : `落后远端 ${summary.behindCount} 个提交`
+                  }
+                  className="inline-flex items-center rounded-full bg-[#FFF4E5] px-2.5 py-0.5 text-[11.5px] font-medium text-[#B64400] num"
+                >
+                  落后远端 {summary.behindCount} 个提交
+                </span>
+              )}
+
               <span className="text-[#86868B]">
                 {formatGitEngineLabel(summary.gitEngine)}
               </span>

@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	goruntime "runtime"
 	"sort"
 	"strings"
 	"time"
@@ -68,7 +69,87 @@ func ensureBuiltinRemote(repo *git.Repository, remoteName, cleanURL string) erro
 			config.RefSpec(fmt.Sprintf("+refs/heads/*:refs/remotes/%s/*", remoteName)),
 		},
 	}
+	// Idempotently write repo-local core.autocrlf=false (and core.longpaths=true on Windows).
+	coreSec := cfg.Raw.Section("core")
+	coreSec.SetOption("autocrlf", "false")
+	if goruntime.GOOS == "windows" {
+		coreSec.SetOption("longpaths", "true")
+	}
 	return repo.SetConfig(cfg)
+}
+
+const maxAncestorWalkCommits = 2000
+
+func collectAncestors(repo *git.Repository, start plumbing.Hash) map[plumbing.Hash]struct{} {
+	visited := make(map[plumbing.Hash]struct{})
+	if start.IsZero() {
+		return visited
+	}
+	queue := []plumbing.Hash{start}
+	visited[start] = struct{}{}
+	for len(queue) > 0 && len(visited) < maxAncestorWalkCommits {
+		cur := queue[0]
+		queue = queue[1:]
+		commit, err := repo.CommitObject(cur)
+		if err != nil {
+			continue
+		}
+		for _, p := range commit.ParentHashes {
+			if _, ok := visited[p]; !ok {
+				visited[p] = struct{}{}
+				queue = append(queue, p)
+			}
+		}
+	}
+	return visited
+}
+
+func computeBuiltinAheadBehind(repo *git.Repository, headHash, targetHash plumbing.Hash) (ahead int, behind int, headIsAncestor bool) {
+	if headHash.IsZero() || targetHash.IsZero() {
+		return 0, 0, false
+	}
+	if headHash == targetHash {
+		return 0, 0, true
+	}
+	headSet := collectAncestors(repo, headHash)
+	targetSet := collectAncestors(repo, targetHash)
+	_, headIsAncestor = targetSet[headHash]
+	for h := range headSet {
+		if _, ok := targetSet[h]; !ok {
+			ahead++
+		}
+	}
+	for h := range targetSet {
+		if _, ok := headSet[h]; !ok {
+			behind++
+		}
+	}
+	return ahead, behind, headIsAncestor
+}
+
+func resolveBuiltinTrackingRef(repo *git.Repository, branch string, preferredRemote string) (plumbing.Hash, string) {
+	if preferredRemote != "" && branch != "" {
+		if ref, err := repo.Reference(plumbing.NewRemoteReferenceName(preferredRemote, branch), true); err == nil {
+			return ref.Hash(), preferredRemote + "/" + branch
+		}
+	}
+	if branch != "" {
+		if ref, err := repo.Reference(plumbing.NewRemoteReferenceName(DefaultRemoteName, branch), true); err == nil {
+			return ref.Hash(), DefaultRemoteName + "/" + branch
+		}
+		if cfg, err := repo.Config(); err == nil {
+			if brCfg, ok := cfg.Branches[branch]; ok && brCfg.Remote != "" && brCfg.Merge != "" {
+				mergeShort := brCfg.Merge.Short()
+				if ref, rErr := repo.Reference(plumbing.NewRemoteReferenceName(brCfg.Remote, mergeShort), true); rErr == nil {
+					return ref.Hash(), brCfg.Remote + "/" + mergeShort
+				}
+			}
+		}
+		if ref, err := repo.Reference(plumbing.NewRemoteReferenceName("origin", branch), true); err == nil {
+			return ref.Hash(), "origin/" + branch
+		}
+	}
+	return plumbing.ZeroHash, ""
 }
 
 func readCurrentBranch(repo *git.Repository) string {
@@ -127,11 +208,25 @@ func (c *BuiltinClient) Status(_ context.Context, dir string) (StatusSummary, er
 		return files[i].Path < files[j].Path
 	})
 
+	branch := readCurrentBranch(repo)
+	var ahead, behind int
+	var tracking string
+	if headRef, hErr := repo.Head(); hErr == nil {
+		var targetHash plumbing.Hash
+		targetHash, tracking = resolveBuiltinTrackingRef(repo, branch, "")
+		if !targetHash.IsZero() {
+			ahead, behind, _ = computeBuiltinAheadBehind(repo, headRef.Hash(), targetHash)
+		}
+	}
+
 	return StatusSummary{
-		IsGitRepo:  true,
-		Branch:     readCurrentBranch(repo),
-		DirtyCount: len(files),
-		Files:      files,
+		IsGitRepo:      true,
+		Branch:         branch,
+		DirtyCount:     len(files),
+		BehindCount:    behind,
+		AheadCount:     ahead,
+		TrackingRemote: tracking,
+		Files:          files,
 	}, nil
 }
 
@@ -197,6 +292,12 @@ func (c *BuiltinClient) Sync(ctx context.Context, dir string, req domain.GitSync
 	if err != nil {
 		return domain.GitSyncResult{}, err
 	}
+	checkoutBranch := strings.TrimSpace(req.CheckoutBranch)
+	if checkoutBranch != "" {
+		if err := ValidateBotBranch(checkoutBranch); err != nil {
+			return domain.GitSyncResult{}, err
+		}
+	}
 	cleanURL, sameOrigin, err := ResolveRepoURL(req.RepoURL, auth.HubURL)
 	if err != nil {
 		return domain.GitSyncResult{}, err
@@ -228,54 +329,143 @@ func (c *BuiltinClient) Sync(ctx context.Context, dir string, req domain.GitSync
 		return domain.GitSyncResult{}, domain.InternalError("builtin git fetch failed", fetchErr)
 	}
 
-	_, headErr := repo.Head()
+	ffOnly := req.FFOnly == nil || *req.FFOnly
+
+	headRef, headErr := repo.Head()
 	headUnborn := headErr != nil
+	curBranch := readCurrentBranch(repo)
+
 	targetBranch := strings.TrimSpace(req.Branch)
-
-	checkoutFromRemote := func(branchName string) bool {
-		remRefName := plumbing.NewRemoteReferenceName(remoteName, branchName)
-		remRef, rErr := repo.Reference(remRefName, true)
-		if rErr != nil {
-			return false
+	if targetBranch == "" {
+		if curBranch != "" {
+			if _, rErr := repo.Reference(plumbing.NewRemoteReferenceName(remoteName, curBranch), true); rErr == nil {
+				targetBranch = curBranch
+			}
 		}
-		localRefName := plumbing.NewBranchReferenceName(branchName)
-		if _, lErr := repo.Reference(localRefName, true); lErr != nil {
-			_ = repo.Storer.SetReference(plumbing.NewHashReference(localRefName, remRef.Hash()))
-		}
-		wt, wErr := repo.Worktree()
-		if wErr != nil {
-			return false
-		}
-		if err := wt.Checkout(&git.CheckoutOptions{
-			Branch: localRefName,
-			Keep:   !headUnborn,
-		}); err == nil {
-			return true
-		}
-		return false
-	}
-
-	if targetBranch != "" {
-		checkoutFromRemote(targetBranch)
-	} else if headUnborn {
-		for _, candidate := range []string{"main", "master"} {
-			if checkoutFromRemote(candidate) {
-				break
+		if targetBranch == "" {
+			for _, candidate := range []string{"main", "master"} {
+				if _, rErr := repo.Reference(plumbing.NewRemoteReferenceName(remoteName, candidate), true); rErr == nil {
+					targetBranch = candidate
+					break
+				}
 			}
 		}
 	}
 
+	var remoteHash plumbing.Hash
+	if targetBranch != "" {
+		if ref, rErr := repo.Reference(plumbing.NewRemoteReferenceName(remoteName, targetBranch), true); rErr == nil {
+			remoteHash = ref.Hash()
+		}
+	}
+
+	wt, wtErr := repo.Worktree()
+	dirtyCount := 0
+	if wtErr == nil {
+		if st, stErr := wt.Status(); stErr == nil {
+			for relPath, fs := range st {
+				norm := strings.ReplaceAll(relPath, "\\", "/")
+				if norm == "" || HasIgnoredDirSegment(norm) {
+					continue
+				}
+				if fs.Worktree != git.Unmodified || fs.Staging != git.Unmodified {
+					dirtyCount++
+				}
+			}
+		}
+	}
+
+	var (
+		fastForwarded  bool
+		dirtySkippedFF bool
+	)
+
+	if headUnborn {
+		if checkoutBranch != "" && !remoteHash.IsZero() && wt != nil {
+			localRef := plumbing.NewBranchReferenceName(checkoutBranch)
+			_ = repo.Storer.SetReference(plumbing.NewHashReference(localRef, remoteHash))
+			if err := wt.Checkout(&git.CheckoutOptions{Branch: localRef}); err != nil {
+				return domain.GitSyncResult{}, domain.InternalError("builtin checkout task branch failed", err)
+			}
+		} else if !remoteHash.IsZero() && targetBranch != "" && wt != nil {
+			localRef := plumbing.NewBranchReferenceName(targetBranch)
+			if _, lErr := repo.Reference(localRef, true); lErr != nil {
+				_ = repo.Storer.SetReference(plumbing.NewHashReference(localRef, remoteHash))
+			}
+			_ = wt.Checkout(&git.CheckoutOptions{Branch: localRef})
+		}
+	} else {
+		// Safe clean fast-forward on targetBranch when ffOnly is enabled.
+		if ffOnly && !remoteHash.IsZero() && curBranch != "" && curBranch == targetBranch && headRef.Hash() != remoteHash {
+			if dirtyCount > 0 {
+				dirtySkippedFF = true
+			} else if wt != nil {
+				_, _, isAnc := computeBuiltinAheadBehind(repo, headRef.Hash(), remoteHash)
+				if isAnc {
+					localRef := plumbing.NewBranchReferenceName(targetBranch)
+					if err := repo.Storer.SetReference(plumbing.NewHashReference(localRef, remoteHash)); err == nil {
+						if err := wt.Reset(&git.ResetOptions{Commit: remoteHash, Mode: git.HardReset}); err == nil {
+							fastForwarded = true
+						}
+					}
+				}
+			}
+		}
+
+		// Optional bot/* task branch creation/switch.
+		if checkoutBranch != "" && curBranch != checkoutBranch && wt != nil {
+			branchRef := plumbing.NewBranchReferenceName(checkoutBranch)
+			if _, bErr := repo.Reference(branchRef, true); bErr == nil {
+				if err := wt.Checkout(&git.CheckoutOptions{Branch: branchRef, Keep: true}); err != nil {
+					return domain.GitSyncResult{}, domain.InternalError("builtin checkout task branch failed", err)
+				}
+			} else {
+				baseHash := headRef.Hash()
+				if !remoteHash.IsZero() && dirtyCount == 0 {
+					baseHash = remoteHash
+				}
+				if err := repo.Storer.SetReference(plumbing.NewHashReference(branchRef, baseHash)); err != nil {
+					return domain.GitSyncResult{}, domain.InternalError("builtin create task branch failed", err)
+				}
+				if dirtyCount == 0 {
+					if err := wt.Checkout(&git.CheckoutOptions{Branch: branchRef}); err != nil {
+						return domain.GitSyncResult{}, domain.InternalError("builtin checkout new task branch failed", err)
+					}
+				} else {
+					if err := repo.Storer.SetReference(plumbing.NewSymbolicReference(plumbing.HEAD, branchRef)); err != nil {
+						return domain.GitSyncResult{}, domain.InternalError("builtin switch HEAD to task branch failed", err)
+					}
+				}
+			}
+		}
+	}
+
+	finalBranch := readCurrentBranch(repo)
 	headCommit := ""
+	var ahead, behind int
 	if h, hErr := repo.Head(); hErr == nil {
 		headCommit = h.Hash().String()
+		compareHash := remoteHash
+		if finalBranch != "" {
+			if bRef, rErr := repo.Reference(plumbing.NewRemoteReferenceName(remoteName, finalBranch), true); rErr == nil {
+				compareHash = bRef.Hash()
+			}
+		}
+		if !compareHash.IsZero() {
+			ahead, behind, _ = computeBuiltinAheadBehind(repo, h.Hash(), compareHash)
+		}
 	}
 
 	return domain.GitSyncResult{
-		Engine:     "builtin",
-		RemoteName: remoteName,
-		Branch:     readCurrentBranch(repo),
-		HeadCommit: headCommit,
-		Synced:     true,
+		Engine:         "builtin",
+		RemoteName:     remoteName,
+		Branch:         finalBranch,
+		HeadCommit:     headCommit,
+		Synced:         true,
+		FastForwarded:  fastForwarded,
+		DirtySkippedFF: dirtySkippedFF,
+		BehindCount:    behind,
+		AheadCount:     ahead,
 	}, nil
 }
 

@@ -58,11 +58,19 @@ const NODE_GREP_FILES_ZOD = defineZodMcpTool({
 const SYNC_WORKSPACE_REPO_ZOD = defineZodMcpTool({
   name: "sync_workspace_repo",
   description:
-    "【边缘员工专属】自动将当前项目主仓最新已提交代码刷新到中心内部安全裸仓，并免凭证同步拉取到本机边缘工作区（默认远端名 hub-internal 不覆写原有 origin；空目录自动初始化检出，已有分支仅安全 fetch 不强覆本地改动）。",
+    "【边缘员工专属】自动将当前项目主仓最新已提交代码刷新到中心内部安全裸仓，并免凭证同步拉取到本机边缘工作区（默认远端名 hub-internal 不覆写原有 origin；干净工作区自动 fast-forward，可选自动切出 bot/* 任务分支，脏工作区绝不强覆本地改动）。",
   schema: z.object({
-    branch: z.string().optional().describe("可选：目标分支名（缺省自动对齐项目默认分支或主仓当前分支）"),
+    branch: z.string().optional().describe("可选：目标基准分支名（缺省自动对齐项目默认分支或主仓当前分支）"),
     remoteName: z.string().optional().describe("可选：远端名称（默认 hub-internal，不覆写用户原 origin）"),
     repoName: z.string().optional().describe("可选：显式指定中心内部裸仓名称"),
+    checkoutBranch: z
+      .string()
+      .optional()
+      .describe("可选：同步后自动切出或切换至指定 bot/* 任务分支（未带 bot/ 前缀将自动补齐）"),
+    ffOnly: z
+      .boolean()
+      .optional()
+      .describe("可选：当前分支与目标基准一致且工作区干净时自动 fast-forward（默认 true）"),
   }),
 });
 
@@ -78,11 +86,49 @@ const PUSH_WORKSPACE_BRANCH_ZOD = defineZodMcpTool({
   }),
 });
 
+const GIT_REVIEW_BRANCH_ZOD = defineZodMcpTool({
+  name: "git_review_branch",
+  description:
+    "【仅本机 L1 领导人 · 只读】查看中心内部裸仓中指定 bot/* 分支相对基准分支（默认 main）的领先/落后提交数、最近提交记录（最多 20 条）、变更文件清单与差异；传入 path 可按需查看单文件 diff。",
+  schema: z.object({
+    repoName: z.string().optional().describe("可选：显式指定中心内部裸仓名称（缺省自动定位当前项目仓库）"),
+    sourceBranch: requiredTrimmedString("sourceBranch").describe("待审阅的分支名（通常为 bot/*）"),
+    baseBranch: z.string().optional().describe("可选：对比基准分支名（缺省为裸仓默认分支，通常为 main）"),
+    path: z.string().optional().describe("可选：仅拉取该相对路径单文件的 diff"),
+  }),
+});
+
+const GIT_MERGE_BRANCH_ZOD = defineZodMcpTool({
+  name: "git_merge_branch",
+  description:
+    "【仅本机 L1 领导人】在中心内部裸仓中串行将 bot/* 分支合入目标主分支（支持 merge / squash / ff-only）；合流前自动对齐本地主仓基线，合流后默认删除源分支并在本地主仓干净时安全 fast-forward 回写，发生冲突时绝不污染裸仓并返回结构化冲突文件清单。",
+  schema: z.object({
+    repoName: z.string().optional().describe("可选：显式指定中心内部裸仓名称（缺省自动定位当前项目仓库）"),
+    sourceBranch: requiredTrimmedString("sourceBranch").describe("待合入的 bot/* 分支名"),
+    targetBranch: z.string().optional().describe("可选：目标主分支名（缺省为裸仓默认分支，通常为 main）"),
+    strategy: z
+      .enum(["merge", "squash", "ff-only"])
+      .optional()
+      .describe("可选：合流策略（merge | squash | ff-only，默认 merge）"),
+    commitMessage: z.string().optional().describe("可选：合流提交说明文字"),
+    deleteSourceBranch: z
+      .boolean()
+      .optional()
+      .describe("可选：合流成功后是否自动删除源 bot/* 分支（默认 true）"),
+    syncToLocalWorkspace: z
+      .boolean()
+      .optional()
+      .describe("可选：是否先对齐本地主仓基线并在合流后于干净工作区安全快进回写（默认 true）"),
+  }),
+});
+
 export const NODE_INSPECT_CHANGES_TOOL: BotMcpToolDefinition = NODE_INSPECT_CHANGES_ZOD.definition;
 export const NODE_READ_FILE_TOOL: BotMcpToolDefinition = NODE_READ_FILE_ZOD.definition;
 export const NODE_GREP_FILES_TOOL: BotMcpToolDefinition = NODE_GREP_FILES_ZOD.definition;
 export const SYNC_WORKSPACE_REPO_TOOL: BotMcpToolDefinition = SYNC_WORKSPACE_REPO_ZOD.definition;
 export const PUSH_WORKSPACE_BRANCH_TOOL: BotMcpToolDefinition = PUSH_WORKSPACE_BRANCH_ZOD.definition;
+export const GIT_REVIEW_BRANCH_TOOL: BotMcpToolDefinition = GIT_REVIEW_BRANCH_ZOD.definition;
+export const GIT_MERGE_BRANCH_TOOL: BotMcpToolDefinition = GIT_MERGE_BRANCH_ZOD.definition;
 
 function formatSafeJsonResult(data: unknown): string {
   const json = JSON.stringify(data, null, 2);
@@ -103,15 +149,170 @@ export const HUB_NODES_REVIEW_GROUP: BotToolGroup = {
   label: "边缘节点代码审查与 Git 同步",
   isEnabled: (ctx) => ctx.manager.edgeNodes.listNodes().length > 0,
   listTools: (ctx) => {
-    const base = [NODE_INSPECT_CHANGES_TOOL, NODE_READ_FILE_TOOL, NODE_GREP_FILES_TOOL];
+    const tools: BotMcpToolDefinition[] = [
+      NODE_INSPECT_CHANGES_TOOL,
+      NODE_READ_FILE_TOOL,
+      NODE_GREP_FILES_TOOL,
+    ];
     const self = ctx.manager.store.getBot(ctx.botId);
     if (self?.executionHost?.kind === "edge") {
-      return [...base, SYNC_WORKSPACE_REPO_TOOL, PUSH_WORKSPACE_BRANCH_TOOL];
+      tools.push(SYNC_WORKSPACE_REPO_TOOL, PUSH_WORKSPACE_BRANCH_TOOL);
+    } else if (self?.tier === "leader") {
+      tools.push(GIT_REVIEW_BRANCH_TOOL, GIT_MERGE_BRANCH_TOOL);
     }
-    return base;
+    return tools;
   },
   async callTool(ctx, name, args) {
     const lockedCheck = ctx.isHubLocked ?? isLocked;
+
+    if (name === "git_review_branch") {
+      const parsed = GIT_REVIEW_BRANCH_ZOD.parseArgs(args);
+      if (!parsed.ok) return parsed.error;
+
+      const self = ctx.manager.store.getBot(ctx.botId);
+      if (!self || self.tier !== "leader" || self.executionHost?.kind === "edge") {
+        return {
+          isError: true,
+          content: [
+            {
+              type: "text",
+              text: "分支审查失败: [403 FORBIDDEN] 仅本机 L1 领导人（leader）可调用 git_review_branch",
+            },
+          ],
+        };
+      }
+
+      try {
+        const source = await ctx.manager.resolveWorkspaceGitSource(self.workspaceId, {
+          repoName: parsed.data.repoName,
+          branch: parsed.data.baseBranch,
+        });
+        if (source.mode === "external") {
+          return {
+            isError: true,
+            content: [
+              {
+                type: "text",
+                text: "分支审查失败: [400 VALIDATION_ERROR] 当前项目配置为外部 Git 远端，无法通过中心内部裸仓审查分支",
+              },
+            ],
+          };
+        }
+
+        // Best-effort lightweight refresh of base branch when Hub is unlocked; strictly read-only while locked.
+        if (!lockedCheck() && source.localDir) {
+          try {
+            await ctx.manager.syncWorkspaceInternalRepo(self.workspaceId, {
+              repoName: source.repoName,
+              branch: parsed.data.baseBranch,
+              preserveAheadBare: true,
+            });
+          } catch {
+            // Fall through to read existing bare repo
+          }
+        }
+
+        const repoInfo = await ctx.manager.gitRepos.getRepo(source.workspaceId, source.repoName);
+        if (!repoInfo) {
+          throw AppError.notFound(
+            "REPO_NOT_FOUND",
+            `内部 Git 仓库不存在: ${source.workspaceId}/${source.repoName}`,
+          );
+        }
+        const baseBranch = parsed.data.baseBranch?.trim() || repoInfo.defaultBranch;
+        const diff = await ctx.manager.gitRepos.diffRefs(
+          source.workspaceId,
+          source.repoName,
+          baseBranch,
+          parsed.data.sourceBranch,
+          { path: parsed.data.path },
+        );
+        return { content: [{ type: "text", text: formatSafeJsonResult(diff) }] };
+      } catch (err) {
+        return formatRpcError(err);
+      }
+    }
+
+    if (name === "git_merge_branch") {
+      if (lockedCheck()) {
+        return { isError: true, content: [{ type: "text", text: MCP_LOCKED_ERROR_TEXT }] };
+      }
+      const parsed = GIT_MERGE_BRANCH_ZOD.parseArgs(args);
+      if (!parsed.ok) return parsed.error;
+
+      const self = ctx.manager.store.getBot(ctx.botId);
+      if (!self || self.tier !== "leader" || self.executionHost?.kind === "edge") {
+        return {
+          isError: true,
+          content: [
+            {
+              type: "text",
+              text: "合流分支失败: [403 FORBIDDEN] 仅本机 L1 领导人（leader）可调用 git_merge_branch",
+            },
+          ],
+        };
+      }
+
+      try {
+        const source = await ctx.manager.resolveWorkspaceGitSource(self.workspaceId, {
+          repoName: parsed.data.repoName,
+          branch: parsed.data.targetBranch,
+        });
+        if (source.mode === "external") {
+          return {
+            isError: true,
+            content: [
+              {
+                type: "text",
+                text: "合流分支失败: [400 VALIDATION_ERROR] 当前项目配置为外部 Git 远端，无法通过中心内部裸仓执行合流",
+              },
+            ],
+          };
+        }
+
+        let syncBackToLocalDir: string | undefined;
+        if (parsed.data.syncToLocalWorkspace !== false && source.localDir) {
+          await ctx.manager.syncWorkspaceInternalRepo(self.workspaceId, {
+            repoName: source.repoName,
+            branch: parsed.data.targetBranch,
+            preserveAheadBare: true,
+          });
+          syncBackToLocalDir = source.localDir;
+        }
+
+        const result = await ctx.manager.gitRepos.mergeBranchIntoMain({
+          workspaceId: source.workspaceId,
+          name: source.repoName,
+          sourceBranch: parsed.data.sourceBranch,
+          targetBranch: parsed.data.targetBranch,
+          strategy: parsed.data.strategy,
+          commitMessage: parsed.data.commitMessage,
+          deleteSourceBranch: parsed.data.deleteSourceBranch,
+          syncBackToLocalDir,
+        });
+
+        return { content: [{ type: "text", text: formatSafeJsonResult(result) }] };
+      } catch (err) {
+        if (err instanceof AppError && err.code === "MERGE_CONFLICT") {
+          return {
+            isError: true,
+            content: [
+              {
+                type: "text",
+                text: formatSafeJsonResult({
+                  error: {
+                    code: err.code,
+                    message: err.message,
+                    details: err.details,
+                  },
+                }),
+              },
+            ],
+          };
+        }
+        return formatRpcError(err);
+      }
+    }
 
     if (name === "sync_workspace_repo") {
       if (lockedCheck()) {
@@ -138,9 +339,15 @@ export const HUB_NODES_REVIEW_GROUP: BotToolGroup = {
       }
 
       try {
+        const normalizedCheckoutBranch = parsed.data.checkoutBranch?.trim()
+          ? normalizeEdgePushBranch(parsed.data.checkoutBranch, remoteBotId)
+          : undefined;
+        const ffOnly = parsed.data.ffOnly ?? true;
+
         const syncRes = await ctx.manager.syncWorkspaceInternalRepo(self.workspaceId, {
           repoName: parsed.data.repoName,
           branch: parsed.data.branch,
+          preserveAheadBare: true,
         });
         const remoteName = parsed.data.remoteName?.trim() || "hub-internal";
         const edgeRes = await ctx.manager.edgeNodes.callRpc<{
@@ -149,6 +356,10 @@ export const HUB_NODES_REVIEW_GROUP: BotToolGroup = {
           branch?: string;
           headCommit?: string;
           synced?: boolean;
+          fastForwarded?: boolean;
+          dirtySkippedFf?: boolean;
+          behindCount?: number;
+          aheadCount?: number;
         }>(
           nodeId,
           "git_sync",
@@ -157,19 +368,28 @@ export const HUB_NODES_REVIEW_GROUP: BotToolGroup = {
             repoUrl: syncRes.repoUrl,
             remoteName,
             branch: syncRes.branch,
+            ffOnly,
+            ...(normalizedCheckoutBranch ? { checkoutBranch: normalizedCheckoutBranch } : {}),
           },
           NODE_GIT_RPC_TIMEOUT_MS,
         );
 
-        const effectiveBranch = edgeRes?.branch || syncRes.branch;
+        const effectiveBranch = edgeRes?.branch || normalizedCheckoutBranch || syncRes.branch;
         const centerHeadCommit = syncRes.headCommit;
         const edgeHeadCommit = edgeRes?.headCommit;
         const edgeUpToDate = Boolean(
           centerHeadCommit && edgeHeadCommit && centerHeadCommit === edgeHeadCommit,
         );
-        const nextStepHint = edgeUpToDate
-          ? "边缘工作区已与中心最新提交对齐，可直接开展开发工作。"
-          : `已安全拉取远端最新提交至 ${remoteName}/${effectiveBranch}（未强覆本机改动）；如需快进合并请按需执行 git merge --ff-only ${remoteName}/${effectiveBranch}。`;
+        const fastForwarded = edgeRes?.fastForwarded === true;
+        const dirtySkippedFf = edgeRes?.dirtySkippedFf === true;
+        const behindCount = typeof edgeRes?.behindCount === "number" ? edgeRes.behindCount : 0;
+        const aheadCount = typeof edgeRes?.aheadCount === "number" ? edgeRes.aheadCount : 0;
+
+        const nextStepHint = dirtySkippedFf
+          ? `边缘工作区存在未提交改动，已安全跳过自动快进（保留本地修改）；请提交或暂存后再同步 ${remoteName}/${syncRes.branch}。`
+          : fastForwarded || edgeUpToDate
+            ? "边缘工作区已与中心最新提交对齐，可直接开展开发工作。"
+            : `已安全拉取远端最新提交至 ${remoteName}/${effectiveBranch}（未强覆本机改动）；如需快进合并请按需执行 git merge --ff-only ${remoteName}/${effectiveBranch}。`;
 
         return {
           content: [
@@ -181,6 +401,10 @@ export const HUB_NODES_REVIEW_GROUP: BotToolGroup = {
                 ...(centerHeadCommit ? { centerHeadCommit } : {}),
                 ...(edgeHeadCommit ? { edgeHeadCommit } : {}),
                 edgeUpToDate,
+                fastForwarded,
+                dirtySkippedFf,
+                behindCount,
+                aheadCount,
                 ...(edgeRes?.engine ? { engine: edgeRes.engine } : {}),
                 synced: edgeRes?.synced !== false,
                 nextStepHint,

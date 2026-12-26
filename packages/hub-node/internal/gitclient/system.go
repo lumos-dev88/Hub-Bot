@@ -8,7 +8,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	goruntime "runtime"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -107,12 +109,81 @@ func (c *SystemClient) Status(ctx context.Context, dir string) (StatusSummary, e
 	}
 
 	files := parsePorcelainZ(dir, raw)
+	ahead, behind, tracking := c.computeLocalAheadBehind(ctx, dir, branch, "")
 	return StatusSummary{
-		IsGitRepo:  true,
-		Branch:     branch,
-		DirtyCount: len(files),
-		Files:      files,
+		IsGitRepo:      true,
+		Branch:         branch,
+		DirtyCount:     len(files),
+		BehindCount:    behind,
+		AheadCount:     ahead,
+		TrackingRemote: tracking,
+		Files:          files,
 	}, nil
+}
+
+// ensureRepoLocalConfig idempotently applies cross-platform repo-local git settings
+// without ever modifying global ~/.gitconfig.
+func (c *SystemClient) ensureRepoLocalConfig(ctx context.Context, dir string) {
+	_, _ = c.runGit(ctx, dir, defaultGitReadTimeout, "", false, "config", "--local", "core.autocrlf", "false")
+	if goruntime.GOOS == "windows" {
+		_, _ = c.runGit(ctx, dir, defaultGitReadTimeout, "", false, "config", "--local", "core.longpaths", "true")
+	}
+}
+
+// computeLocalAheadBehind calculates ahead/behind commit counts strictly from local refs (zero network).
+func (c *SystemClient) computeLocalAheadBehind(ctx context.Context, dir, branch, preferredRef string) (ahead int, behind int, tracking string) {
+	if _, headErr := c.runGit(ctx, dir, defaultGitReadTimeout, "", false, "rev-parse", "--verify", "--quiet", "HEAD"); headErr != nil {
+		return 0, 0, ""
+	}
+
+	var targetRef string
+	if preferredRef != "" {
+		if _, err := c.runGit(ctx, dir, defaultGitReadTimeout, "", false, "rev-parse", "--verify", "--quiet", preferredRef); err == nil {
+			targetRef = preferredRef
+			tracking = strings.TrimPrefix(preferredRef, "refs/remotes/")
+		}
+	}
+
+	if targetRef == "" && branch != "" {
+		// 1. Prefer hub-internal/<branch>
+		cand := "refs/remotes/" + DefaultRemoteName + "/" + branch
+		if _, err := c.runGit(ctx, dir, defaultGitReadTimeout, "", false, "rev-parse", "--verify", "--quiet", cand); err == nil {
+			targetRef = cand
+			tracking = DefaultRemoteName + "/" + branch
+		}
+	}
+	if targetRef == "" {
+		// 2. Fallback to configured upstream @{u}
+		if out, err := c.runGit(ctx, dir, defaultGitReadTimeout, "", false, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"); err == nil {
+			up := strings.TrimSpace(string(out))
+			if up != "" {
+				targetRef = "@{u}"
+				tracking = up
+			}
+		}
+	}
+	if targetRef == "" && branch != "" {
+		// 3. Fallback to origin/<branch>
+		cand := "refs/remotes/origin/" + branch
+		if _, err := c.runGit(ctx, dir, defaultGitReadTimeout, "", false, "rev-parse", "--verify", "--quiet", cand); err == nil {
+			targetRef = cand
+			tracking = "origin/" + branch
+		}
+	}
+	if targetRef == "" {
+		return 0, 0, ""
+	}
+
+	out, err := c.runGit(ctx, dir, defaultGitReadTimeout, "", false, "rev-list", "--left-right", "--count", "HEAD..."+targetRef)
+	if err != nil {
+		return 0, 0, tracking
+	}
+	parts := strings.Fields(strings.TrimSpace(string(out)))
+	if len(parts) == 2 {
+		ahead, _ = strconv.Atoi(parts[0])
+		behind, _ = strconv.Atoi(parts[1])
+	}
+	return ahead, behind, tracking
 }
 
 func parsePorcelainZ(dir string, raw []byte) []domain.ChangedFileEntry {
@@ -208,6 +279,12 @@ func (c *SystemClient) Sync(ctx context.Context, dir string, req domain.GitSyncR
 	if err != nil {
 		return domain.GitSyncResult{}, err
 	}
+	checkoutBranch := strings.TrimSpace(req.CheckoutBranch)
+	if checkoutBranch != "" {
+		if err := ValidateBotBranch(checkoutBranch); err != nil {
+			return domain.GitSyncResult{}, err
+		}
+	}
 	cleanURL, sameOrigin, err := ResolveRepoURL(req.RepoURL, auth.HubURL)
 	if err != nil {
 		return domain.GitSyncResult{}, err
@@ -218,6 +295,7 @@ func (c *SystemClient) Sync(ctx context.Context, dir string, req domain.GitSyncR
 			return domain.GitSyncResult{}, domain.InternalError("git init failed", err)
 		}
 	}
+	c.ensureRepoLocalConfig(ctx, dir)
 
 	if err := c.ensureRemote(ctx, dir, remoteName, cleanURL); err != nil {
 		return domain.GitSyncResult{}, domain.InternalError("configure git remote failed", err)
@@ -227,25 +305,94 @@ func (c *SystemClient) Sync(ctx context.Context, dir string, req domain.GitSyncR
 		return domain.GitSyncResult{}, domain.InternalError("git fetch failed", err)
 	}
 
-	targetBranch := strings.TrimSpace(req.Branch)
+	ffOnly := req.FFOnly == nil || *req.FFOnly
+
 	_, hasHeadErr := c.runGit(ctx, dir, defaultGitReadTimeout, "", false, "rev-parse", "--verify", "HEAD")
 	headUnborn := hasHeadErr != nil
 
+	curBranchOut, _ := c.runGit(ctx, dir, defaultGitReadTimeout, "", false, "symbolic-ref", "--short", "HEAD")
+	curBranch := strings.TrimSpace(string(curBranchOut))
+
+	targetBranch := strings.TrimSpace(req.Branch)
+	if targetBranch == "" {
+		if curBranch != "" {
+			if _, err := c.runGit(ctx, dir, defaultGitReadTimeout, "", false, "rev-parse", "--verify", "--quiet", "refs/remotes/"+remoteName+"/"+curBranch); err == nil {
+				targetBranch = curBranch
+			}
+		}
+		if targetBranch == "" {
+			for _, candidate := range []string{"main", "master"} {
+				if _, err := c.runGit(ctx, dir, defaultGitReadTimeout, "", false, "rev-parse", "--verify", "--quiet", "refs/remotes/"+remoteName+"/"+candidate); err == nil {
+					targetBranch = candidate
+					break
+				}
+			}
+		}
+	}
+
+	remoteRef := ""
 	if targetBranch != "" {
-		remoteRef := "refs/remotes/" + remoteName + "/" + targetBranch
-		if _, err := c.runGit(ctx, dir, defaultGitReadTimeout, "", false, "rev-parse", "--verify", remoteRef); err == nil {
-			if _, localErr := c.runGit(ctx, dir, defaultGitReadTimeout, "", false, "rev-parse", "--verify", "refs/heads/"+targetBranch); localErr != nil {
+		cand := "refs/remotes/" + remoteName + "/" + targetBranch
+		if _, err := c.runGit(ctx, dir, defaultGitReadTimeout, "", false, "rev-parse", "--verify", "--quiet", cand); err == nil {
+			remoteRef = cand
+		}
+	}
+
+	rawStatus, _ := c.runGit(ctx, dir, defaultGitReadTimeout, "", false, "status", "--porcelain=v1", "-z", "-uall")
+	dirtyCount := len(parsePorcelainZ(dir, rawStatus))
+
+	var (
+		fastForwarded  bool
+		dirtySkippedFF bool
+	)
+
+	if headUnborn {
+		if checkoutBranch != "" && remoteRef != "" {
+			if _, err := c.runGit(ctx, dir, defaultGitReadTimeout, "", false, "checkout", "-b", checkoutBranch, remoteRef); err != nil {
+				return domain.GitSyncResult{}, domain.InternalError("git checkout task branch failed", err)
+			}
+		} else if remoteRef != "" && targetBranch != "" {
+			if _, localErr := c.runGit(ctx, dir, defaultGitReadTimeout, "", false, "rev-parse", "--verify", "--quiet", "refs/heads/"+targetBranch); localErr != nil {
 				_, _ = c.runGit(ctx, dir, defaultGitReadTimeout, "", false, "checkout", "-b", targetBranch, remoteRef)
-			} else if headUnborn {
+			} else {
 				_, _ = c.runGit(ctx, dir, defaultGitReadTimeout, "", false, "checkout", targetBranch)
 			}
 		}
-	} else if headUnborn {
-		for _, candidate := range []string{"main", "master"} {
-			remoteRef := "refs/remotes/" + remoteName + "/" + candidate
-			if _, err := c.runGit(ctx, dir, defaultGitReadTimeout, "", false, "rev-parse", "--verify", remoteRef); err == nil {
-				_, _ = c.runGit(ctx, dir, defaultGitReadTimeout, "", false, "checkout", "-b", candidate, remoteRef)
-				break
+	} else {
+		// If currently on targetBranch and ffOnly is enabled, safely fast-forward only when worktree is clean.
+		if ffOnly && remoteRef != "" && curBranch != "" && curBranch == targetBranch {
+			oldHeadOut, _ := c.runGit(ctx, dir, defaultGitReadTimeout, "", false, "rev-parse", "HEAD")
+			remHeadOut, _ := c.runGit(ctx, dir, defaultGitReadTimeout, "", false, "rev-parse", remoteRef)
+			oldHead := strings.TrimSpace(string(oldHeadOut))
+			remHead := strings.TrimSpace(string(remHeadOut))
+			if oldHead != "" && remHead != "" && oldHead != remHead {
+				if dirtyCount > 0 {
+					dirtySkippedFF = true
+				} else {
+					if _, ffErr := c.runGit(ctx, dir, defaultGitReadTimeout, "", false, "merge", "--ff-only", remoteRef); ffErr == nil {
+						newHeadOut, _ := c.runGit(ctx, dir, defaultGitReadTimeout, "", false, "rev-parse", "HEAD")
+						if strings.TrimSpace(string(newHeadOut)) != oldHead {
+							fastForwarded = true
+						}
+					}
+				}
+			}
+		}
+
+		// If caller asked to checkout/create a bot/* task branch, do so without clobbering uncommitted edits.
+		if checkoutBranch != "" && curBranch != checkoutBranch {
+			if _, existsErr := c.runGit(ctx, dir, defaultGitReadTimeout, "", false, "rev-parse", "--verify", "--quiet", "refs/heads/"+checkoutBranch); existsErr == nil {
+				if _, err := c.runGit(ctx, dir, defaultGitReadTimeout, "", false, "checkout", checkoutBranch); err != nil {
+					return domain.GitSyncResult{}, domain.InternalError("git checkout task branch failed", err)
+				}
+			} else {
+				startPoint := "HEAD"
+				if remoteRef != "" && dirtyCount == 0 {
+					startPoint = remoteRef
+				}
+				if _, err := c.runGit(ctx, dir, defaultGitReadTimeout, "", false, "checkout", "-b", checkoutBranch, startPoint); err != nil {
+					return domain.GitSyncResult{}, domain.InternalError("git create task branch failed", err)
+				}
 			}
 		}
 	}
@@ -258,12 +405,25 @@ func (c *SystemClient) Sync(ctx context.Context, dir string, req domain.GitSyncR
 		headCommit = strings.TrimSpace(string(headOut))
 	}
 
+	preferredRef := remoteRef
+	if branch != "" {
+		branchRemoteRef := "refs/remotes/" + remoteName + "/" + branch
+		if _, err := c.runGit(ctx, dir, defaultGitReadTimeout, "", false, "rev-parse", "--verify", "--quiet", branchRemoteRef); err == nil {
+			preferredRef = branchRemoteRef
+		}
+	}
+	ahead, behind, _ := c.computeLocalAheadBehind(ctx, dir, branch, preferredRef)
+
 	return domain.GitSyncResult{
-		Engine:     "system",
-		RemoteName: remoteName,
-		Branch:     branch,
-		HeadCommit: headCommit,
-		Synced:     true,
+		Engine:         "system",
+		RemoteName:     remoteName,
+		Branch:         branch,
+		HeadCommit:     headCommit,
+		Synced:         true,
+		FastForwarded:  fastForwarded,
+		DirtySkippedFF: dirtySkippedFF,
+		BehindCount:    behind,
+		AheadCount:     ahead,
 	}, nil
 }
 
@@ -289,6 +449,7 @@ func (c *SystemClient) PushBranch(ctx context.Context, dir string, botID string,
 			return domain.GitPushBranchResult{}, domain.InternalError("git init failed", err)
 		}
 	}
+	c.ensureRepoLocalConfig(ctx, dir)
 	if err := c.ensureRemote(ctx, dir, remoteName, cleanURL); err != nil {
 		return domain.GitPushBranchResult{}, domain.InternalError("configure git remote failed", err)
 	}

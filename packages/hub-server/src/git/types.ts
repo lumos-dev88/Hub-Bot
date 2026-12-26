@@ -26,6 +26,14 @@ export interface InternalGitDiffFile {
   status: string;
 }
 
+export interface InternalGitCommitSummary {
+  hash: string;
+  shortHash: string;
+  subject: string;
+  author: string;
+  date: string;
+}
+
 export interface InternalGitDiffResult {
   workspaceId: string;
   name: string;
@@ -34,6 +42,43 @@ export interface InternalGitDiffResult {
   files: InternalGitDiffFile[];
   diff: string;
   truncated: boolean;
+  aheadCount: number;
+  behindCount: number;
+  commits: InternalGitCommitSummary[];
+  selectedPath?: string;
+}
+
+export type InternalGitMergeStrategy = "merge" | "squash" | "ff-only";
+
+export type InternalGitLocalSyncStatus =
+  | "synced"
+  | "skipped_dirty"
+  | "skipped_branch_mismatch"
+  | "not_configured";
+
+export interface InternalGitMergeInput {
+  workspaceId: string;
+  name: string;
+  sourceBranch: string;
+  targetBranch?: string;
+  strategy?: InternalGitMergeStrategy;
+  commitMessage?: string;
+  deleteSourceBranch?: boolean;
+  syncBackToLocalDir?: string;
+}
+
+export interface InternalGitMergeResult {
+  workspaceId: string;
+  name: string;
+  sourceBranch: string;
+  targetBranch: string;
+  strategy: InternalGitMergeStrategy;
+  baseCommit: string;
+  sourceCommit: string;
+  mergedCommit: string;
+  deletedSourceBranch: boolean;
+  localSyncStatus: InternalGitLocalSyncStatus;
+  localSyncMessage?: string;
 }
 
 export interface GitReceivePackRefUpdate {

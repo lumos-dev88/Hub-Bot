@@ -161,14 +161,17 @@ func (ins *Inspector) inspectGit(ctx context.Context, botID, workingDir string, 
 	}
 
 	res := domain.InspectChangesResult{
-		BotID:        botID,
-		WorkingDir:   workingDir,
-		Mode:         "git",
-		GitEngine:    engineInfo,
-		Branch:       summary.Branch,
-		Files:        filtered,
-		TotalFiles:   len(filtered),
-		SkippedCount: skipped,
+		BotID:          botID,
+		WorkingDir:     workingDir,
+		Mode:           "git",
+		GitEngine:      engineInfo,
+		Branch:         summary.Branch,
+		BehindCount:    summary.BehindCount,
+		AheadCount:     summary.AheadCount,
+		TrackingRemote: summary.TrackingRemote,
+		Files:          filtered,
+		TotalFiles:     len(filtered),
+		SkippedCount:   skipped,
 	}
 
 	if selectedPath == "" {

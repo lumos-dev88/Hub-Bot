@@ -2004,7 +2004,7 @@ export class BotRuntimeManager {
 
   async syncWorkspaceInternalRepo(
     workspaceId: string,
-    opts?: { repoName?: string; branch?: string },
+    opts?: { repoName?: string; branch?: string; preserveAheadBare?: boolean },
   ): Promise<{
     mode: "internal" | "external";
     workspaceId: string;
@@ -2035,6 +2035,7 @@ export class BotRuntimeManager {
         name: source.repoName,
         localDir: source.localDir,
         branch: opts?.branch?.trim() || source.defaultBranch,
+        preserveAheadBare: opts?.preserveAheadBare,
       });
       return {
         mode: "internal",

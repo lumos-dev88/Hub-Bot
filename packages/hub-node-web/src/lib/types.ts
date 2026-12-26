@@ -255,6 +255,9 @@ export interface InspectChangesResult {
   gitEngine: GitEngineInfo;
   branch?: string;
   baseTime?: string;
+  behindCount?: number;
+  aheadCount?: number;
+  trackingRemote?: string;
   files: ChangedFileEntry[];
   totalFiles: number;
   skippedCount?: number;

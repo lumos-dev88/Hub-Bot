@@ -390,6 +390,9 @@ describe("node-api", () => {
           mode: "git",
           gitEngine: { mode: "system", systemAvailable: true, version: "2.49.0" },
           branch: "bot/nbot-1",
+          behindCount: 3,
+          aheadCount: 1,
+          trackingRemote: "hub-internal/main",
           files: [{ path: "src/index.ts", status: "modified", sizeBytes: 120 }],
           totalFiles: 1,
         },
@@ -399,6 +402,9 @@ describe("node-api", () => {
     const listRes = await fetchBotChanges("nbot-1");
     expect(listRes.mode).toBe("git");
     expect(listRes.branch).toBe("bot/nbot-1");
+    expect(listRes.behindCount).toBe(3);
+    expect(listRes.aheadCount).toBe(1);
+    expect(listRes.trackingRemote).toBe("hub-internal/main");
     expect(listRes.files).toHaveLength(1);
     expect(listRes.diff).toBeUndefined();
 

@@ -17,8 +17,13 @@ import { AppError } from "../core/http.js";
 import { createLogger } from "../core/logger.js";
 import type {
   InternalGitBranchInfo,
+  InternalGitCommitSummary,
   InternalGitDiffFile,
   InternalGitDiffResult,
+  InternalGitLocalSyncStatus,
+  InternalGitMergeInput,
+  InternalGitMergeResult,
+  InternalGitMergeStrategy,
   InternalGitRepoInfo,
 } from "./types.js";
 
@@ -98,6 +103,32 @@ export function assertValidGitRef(raw: string, field: "base" | "head" | "branch"
   ) {
     throw AppError.badRequest(`非法的 Git 引用 ${field}: ${trimmed || "(空)"}`, "VALIDATION_ERROR", {
       field,
+    });
+  }
+  return trimmed;
+}
+
+export function assertValidGitRelPath(raw: string): string {
+  const trimmed = typeof raw === "string" ? raw.trim() : "";
+  if (
+    !trimmed ||
+    trimmed.length > 512 ||
+    trimmed.startsWith("/") ||
+    trimmed.startsWith("-") ||
+    trimmed.includes("\\") ||
+    trimmed.includes("\0") ||
+    trimmed.includes("\r") ||
+    trimmed.includes("\n") ||
+    /^[a-zA-Z]:/.test(trimmed)
+  ) {
+    throw AppError.badRequest(`非法的文件相对路径: ${trimmed || "(空)"}`, "VALIDATION_ERROR", {
+      field: "path",
+    });
+  }
+  const segments = trimmed.split("/");
+  if (segments.some((seg) => !seg || seg === "." || seg === "..")) {
+    throw AppError.badRequest(`非法的文件相对路径: ${trimmed}`, "VALIDATION_ERROR", {
+      field: "path",
     });
   }
   return trimmed;
@@ -296,13 +327,36 @@ export interface InternalGitStoreOptions {
 export class InternalGitStore {
   readonly hubDir: string;
   readonly gitRoot: string;
+  private readonly repoLocks = new Map<string, Promise<void>>();
 
   constructor(opts: InternalGitStoreOptions) {
     this.hubDir = opts.hubDir;
     this.gitRoot = path.resolve(opts.hubDir, "git");
   }
 
-  private assertNotInsideHubDir(absLocalDir: string): void {
+  private async withRepoLock<T>(repoKey: string, fn: () => Promise<T>): Promise<T> {
+    const prev = this.repoLocks.get(repoKey) ?? Promise.resolve();
+    let release!: () => void;
+    const next = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const tail = prev.then(
+      () => next,
+      () => next,
+    );
+    this.repoLocks.set(repoKey, tail);
+    await prev.catch(() => {});
+    try {
+      return await fn();
+    } finally {
+      release();
+      if (this.repoLocks.get(repoKey) === tail) {
+        this.repoLocks.delete(repoKey);
+      }
+    }
+  }
+
+  private isInsideHubDir(absLocalDir: string): boolean {
     const lexHub = path.resolve(this.hubDir);
     const realHub = realpathSafe(this.hubDir);
     const lexTarget = path.resolve(absLocalDir);
@@ -311,12 +365,16 @@ export class InternalGitStore {
     const inside = (candidate: string, root: string) =>
       candidate === root || candidate.startsWith(`${root}${path.sep}`);
 
-    if (
+    return (
       inside(lexTarget, lexHub) ||
       inside(lexTarget, realHub) ||
       inside(realTarget, lexHub) ||
       inside(realTarget, realHub)
-    ) {
+    );
+  }
+
+  private assertNotInsideHubDir(absLocalDir: string): void {
+    if (this.isInsideHubDir(absLocalDir)) {
       throw AppError.forbidden("禁止将 Hub 状态目录 (<HUB_DIR>) 同步至内部 Git 仓库");
     }
   }
@@ -588,6 +646,7 @@ export class InternalGitStore {
     name: string;
     localDir: string;
     branch?: string;
+    preserveAheadBare?: boolean;
   }): Promise<{
     repo: InternalGitRepoInfo;
     branch: string;
@@ -597,6 +656,28 @@ export class InternalGitStore {
   }> {
     const cleanWs = assertValidGitId(input.workspaceId, "workspaceId");
     const cleanName = assertValidGitId(input.name.replace(/\.git$/i, ""), "name");
+    return await this.withRepoLock(`${cleanWs}/${cleanName}`, async () =>
+      this.ensureSyncedFromLocalDirUnlocked(cleanWs, cleanName, input),
+    );
+  }
+
+  private async ensureSyncedFromLocalDirUnlocked(
+    cleanWs: string,
+    cleanName: string,
+    input: {
+      workspaceId: string;
+      name: string;
+      localDir: string;
+      branch?: string;
+      preserveAheadBare?: boolean;
+    },
+  ): Promise<{
+    repo: InternalGitRepoInfo;
+    branch: string;
+    headCommit?: string;
+    created: boolean;
+    sourceMode: "git" | "snapshot";
+  }> {
     const rawLocal = (input.localDir ?? "").trim();
     if (!rawLocal) {
       throw AppError.badRequest("localDir 不能为空", "VALIDATION_ERROR", { field: "localDir" });
@@ -675,14 +756,69 @@ export class InternalGitStore {
           srcRef = `refs/heads/${targetBranch}`;
         }
       }
-      const pushRes = await runGitCommand(
-        ["-C", absLocal, "push", "--force", dirPath, `${srcRef}:refs/heads/${targetBranch}`],
-        { timeoutMs: 45_000 },
-      );
-      if (pushRes.code !== 0) {
-        throw AppError.internal(`刷新中心内部裸仓失败: ${pushRes.stderr.trim()}`);
+      if (input.preserveAheadBare) {
+        const bareRevRes = await runGitCommand([
+          "--git-dir",
+          dirPath,
+          "rev-parse",
+          "--verify",
+          `refs/heads/${targetBranch}^{commit}`,
+        ]);
+        const localRevRes = await runGitCommand([
+          "-C",
+          absLocal,
+          "rev-parse",
+          "--verify",
+          `${srcRef}^{commit}`,
+        ]);
+        const bareCommit = bareRevRes.code === 0 ? bareRevRes.stdout.trim() : "";
+        const localCommit = localRevRes.code === 0 ? localRevRes.stdout.trim() : "";
+        let skipPush = false;
+        if (bareCommit && localCommit) {
+          if (bareCommit === localCommit) {
+            skipPush = true;
+          } else {
+            const ancRes = await runGitCommand([
+              "--git-dir",
+              dirPath,
+              "merge-base",
+              "--is-ancestor",
+              localCommit,
+              bareCommit,
+            ]);
+            if (ancRes.code === 0) {
+              // Bare repo is already strictly ahead of local repo (e.g., previous merged PR skipped dirty local writeback).
+              // Never rewind bare targetBranch!
+              skipPush = true;
+            }
+          }
+        }
+        if (!skipPush) {
+          const pushRes = await runGitCommand(
+            ["-C", absLocal, "push", dirPath, `${srcRef}:refs/heads/${targetBranch}`],
+            { timeoutMs: 45_000 },
+          );
+          if (pushRes.code !== 0) {
+            gitLogger.warn("保留领先裸仓基线：跳过非 fast-forward 的本地推送", {
+              workspaceId: cleanWs,
+              name: cleanName,
+              branch: targetBranch,
+              stderr: pushRes.stderr.trim(),
+            });
+          } else {
+            await runGitCommand(["--git-dir", dirPath, "symbolic-ref", "HEAD", `refs/heads/${targetBranch}`]);
+          }
+        }
+      } else {
+        const pushRes = await runGitCommand(
+          ["-C", absLocal, "push", "--force", dirPath, `${srcRef}:refs/heads/${targetBranch}`],
+          { timeoutMs: 45_000 },
+        );
+        if (pushRes.code !== 0) {
+          throw AppError.internal(`刷新中心内部裸仓失败: ${pushRes.stderr.trim()}`);
+        }
+        await runGitCommand(["--git-dir", dirPath, "symbolic-ref", "HEAD", `refs/heads/${targetBranch}`]);
       }
-      await runGitCommand(["--git-dir", dirPath, "symbolic-ref", "HEAD", `refs/heads/${targetBranch}`]);
     } else {
       // Non-Git directory: clone existing branch into tmpdir (preserving history), replace with safe tree, commit if changed
       const tmpStage = fs.mkdtempSync(path.join(os.tmpdir(), "hub-git-sync-"));
@@ -847,16 +983,386 @@ export class InternalGitStore {
     };
   }
 
+  async deleteBranch(
+    workspaceId: string,
+    rawName: string,
+    rawBranch: string,
+  ): Promise<{ deleted: true; workspaceId: string; name: string; branch: string }> {
+    const cleanWs = assertValidGitId(workspaceId, "workspaceId");
+    const cleanName = assertValidGitId(rawName.replace(/\.git$/i, ""), "repo");
+    const branch = assertValidGitRef(rawBranch, "branch");
+    const dirPath = this.repoDir(cleanWs, cleanName);
+
+    if (!fs.existsSync(dirPath)) {
+      throw AppError.notFound("REPO_NOT_FOUND", `内部 Git 仓库不存在: ${cleanWs}/${cleanName}`);
+    }
+
+    const headRefRes = await runGitCommand(["--git-dir", dirPath, "symbolic-ref", "--short", "HEAD"]).catch(
+      () => ({ code: 1, stdout: "", stderr: "" }),
+    );
+    const defaultBranch = headRefRes.code === 0 && headRefRes.stdout.trim() ? headRefRes.stdout.trim() : "main";
+
+    if (
+      !branch.startsWith("bot/") ||
+      branch === "main" ||
+      branch === "master" ||
+      branch === defaultBranch
+    ) {
+      throw AppError.forbidden(`仅允许删除 bot/* 分支，禁止删除受保护分支: ${branch}`);
+    }
+
+    return await this.withRepoLock(`${cleanWs}/${cleanName}`, async () => {
+      const existsRes = await runGitCommand([
+        "--git-dir",
+        dirPath,
+        "rev-parse",
+        "--verify",
+        `refs/heads/${branch}`,
+      ]);
+      if (existsRes.code !== 0) {
+        throw AppError.badRequest(`分支不存在: ${branch}`, "VALIDATION_ERROR", { field: "branch" });
+      }
+      const delRes = await runGitCommand([
+        "--git-dir",
+        dirPath,
+        "update-ref",
+        "-d",
+        `refs/heads/${branch}`,
+      ]);
+      if (delRes.code !== 0) {
+        throw AppError.internal(`删除分支失败: ${delRes.stderr.trim()}`);
+      }
+      gitLogger.info("已删除内部裸仓 bot 分支", { workspaceId: cleanWs, name: cleanName, branch });
+      return { deleted: true, workspaceId: cleanWs, name: cleanName, branch };
+    });
+  }
+
+  private async syncMergedTargetBackToLocal(
+    bareDir: string,
+    targetBranch: string,
+    rawLocalDir?: string,
+  ): Promise<{ localSyncStatus: InternalGitLocalSyncStatus; localSyncMessage?: string }> {
+    const trimmed = rawLocalDir?.trim();
+    if (!trimmed) {
+      return { localSyncStatus: "not_configured" };
+    }
+    const absLocal = path.resolve(trimmed);
+    if (this.isInsideHubDir(absLocal)) {
+      return {
+        localSyncStatus: "not_configured",
+        localSyncMessage: "目标目录位于受保护的 <HUB_DIR> 内，已跳过本地主仓回写",
+      };
+    }
+    try {
+      if (!fs.existsSync(absLocal) || !fs.statSync(absLocal).isDirectory()) {
+        return {
+          localSyncStatus: "not_configured",
+          localSyncMessage: "本地主仓目录不存在，已跳过回写",
+        };
+      }
+    } catch {
+      return {
+        localSyncStatus: "not_configured",
+        localSyncMessage: "本地主仓目录不可访问，已跳过回写",
+      };
+    }
+
+    const isGitRes = await runGitCommand(["-C", absLocal, "rev-parse", "--is-inside-work-tree"]).catch(
+      () => ({ code: 1, stdout: "", stderr: "" }),
+    );
+    if (isGitRes.code !== 0 || isGitRes.stdout.trim() !== "true") {
+      return {
+        localSyncStatus: "not_configured",
+        localSyncMessage: "本地目录不是有效的 Git 仓库，已跳过回写",
+      };
+    }
+
+    const curBranchRes = await runGitCommand(["-C", absLocal, "symbolic-ref", "--short", "HEAD"]).catch(
+      () => ({ code: 1, stdout: "", stderr: "" }),
+    );
+    const curBranch = curBranchRes.code === 0 ? curBranchRes.stdout.trim() : "";
+    if (!curBranch || curBranch !== targetBranch) {
+      return {
+        localSyncStatus: "skipped_branch_mismatch",
+        localSyncMessage: `本地主仓当前位于 ${curBranch || "(detached HEAD)"}，与目标分支 ${targetBranch} 不一致，已跳过自动快进回写`,
+      };
+    }
+
+    const statusRes = await runGitCommand(["-C", absLocal, "status", "--porcelain"]);
+    if (statusRes.code !== 0 || statusRes.stdout.trim().length > 0) {
+      return {
+        localSyncStatus: "skipped_dirty",
+        localSyncMessage: "本地主仓存在未提交或未跟踪改动，已跳过自动回写以避免覆盖",
+      };
+    }
+
+    const fetchRes = await runGitCommand(
+      ["-C", absLocal, "fetch", bareDir, `refs/heads/${targetBranch}`],
+      { timeoutMs: 30_000 },
+    );
+    if (fetchRes.code !== 0) {
+      return {
+        localSyncStatus: "skipped_dirty",
+        localSyncMessage: `从中心裸仓拉取 ${targetBranch} 失败（${fetchRes.stderr.trim()}），已跳过回写`,
+      };
+    }
+
+    const ffRes = await runGitCommand(["-C", absLocal, "merge", "--ff-only", "FETCH_HEAD"], {
+      timeoutMs: 20_000,
+    });
+    if (ffRes.code !== 0) {
+      return {
+        localSyncStatus: "skipped_dirty",
+        localSyncMessage: `本地主仓无法 fast-forward 到最新 ${targetBranch}（${ffRes.stderr.trim()}），已跳过避免覆盖`,
+      };
+    }
+
+    return {
+      localSyncStatus: "synced",
+      localSyncMessage: `已安全 fast-forward 回写本地主仓分支 ${targetBranch}`,
+    };
+  }
+
+  async mergeBranchIntoMain(input: InternalGitMergeInput): Promise<InternalGitMergeResult> {
+    const cleanWs = assertValidGitId(input.workspaceId, "workspaceId");
+    const cleanName = assertValidGitId(input.name.replace(/\.git$/i, ""), "name");
+    const sourceBranch = assertValidGitRef(input.sourceBranch, "branch");
+    if (!sourceBranch.startsWith("bot/")) {
+      throw AppError.badRequest(
+        `仅允许合入 bot/* 分支: ${sourceBranch}`,
+        "VALIDATION_ERROR",
+        { field: "sourceBranch" },
+      );
+    }
+
+    const strategy: InternalGitMergeStrategy = input.strategy ?? "merge";
+    if (strategy !== "merge" && strategy !== "squash" && strategy !== "ff-only") {
+      throw AppError.badRequest(
+        `不支持的合流策略: ${String(strategy)}（仅允许 merge | squash | ff-only）`,
+        "VALIDATION_ERROR",
+        { field: "strategy" },
+      );
+    }
+
+    return await this.withRepoLock(`${cleanWs}/${cleanName}`, async () => {
+      const dirPath = this.repoDir(cleanWs, cleanName);
+      if (!fs.existsSync(dirPath)) {
+        throw AppError.notFound("REPO_NOT_FOUND", `内部 Git 仓库不存在: ${cleanWs}/${cleanName}`);
+      }
+
+      const headRefRes = await runGitCommand([
+        "--git-dir",
+        dirPath,
+        "symbolic-ref",
+        "--short",
+        "HEAD",
+      ]).catch(() => ({ code: 1, stdout: "", stderr: "" }));
+      const defaultBranch =
+        headRefRes.code === 0 && headRefRes.stdout.trim() ? headRefRes.stdout.trim() : "main";
+      const targetBranch = input.targetBranch?.trim()
+        ? assertValidGitRef(input.targetBranch, "branch")
+        : defaultBranch;
+
+      if (sourceBranch === targetBranch) {
+        throw AppError.badRequest("源分支与目标分支不能相同", "VALIDATION_ERROR", {
+          field: "sourceBranch",
+        });
+      }
+
+      const baseRevRes = await runGitCommand([
+        "--git-dir",
+        dirPath,
+        "rev-parse",
+        "--verify",
+        `refs/heads/${targetBranch}^{commit}`,
+      ]);
+      if (baseRevRes.code !== 0 || !baseRevRes.stdout.trim()) {
+        throw AppError.badRequest(`目标分支不存在: ${targetBranch}`, "VALIDATION_ERROR", {
+          field: "targetBranch",
+        });
+      }
+      const baseCommit = baseRevRes.stdout.trim();
+
+      const srcRevRes = await runGitCommand([
+        "--git-dir",
+        dirPath,
+        "rev-parse",
+        "--verify",
+        `refs/heads/${sourceBranch}^{commit}`,
+      ]);
+      if (srcRevRes.code !== 0 || !srcRevRes.stdout.trim()) {
+        throw AppError.badRequest(`源分支不存在: ${sourceBranch}`, "VALIDATION_ERROR", {
+          field: "sourceBranch",
+        });
+      }
+      const sourceCommit = srcRevRes.stdout.trim();
+
+      const tmpWork = fs.mkdtempSync(path.join(os.tmpdir(), "hub-git-merge-"));
+      let mergedCommit = baseCommit;
+      let deletedSourceBranch = false;
+
+      try {
+        try {
+          fs.chmodSync(tmpWork, 0o700);
+        } catch {
+          // best-effort on non-POSIX
+        }
+
+        const cloneRes = await runGitCommand(
+          ["clone", "--no-hardlinks", "--branch", targetBranch, dirPath, tmpWork],
+          { timeoutMs: 45_000 },
+        );
+        if (cloneRes.code !== 0) {
+          throw AppError.internal(`克隆临时合流工作树失败: ${cloneRes.stderr.trim()}`);
+        }
+
+        await runGitCommand(["-C", tmpWork, "config", "user.name", "Hub-Bot"]);
+        await runGitCommand(["-C", tmpWork, "config", "user.email", "hub-bot@local"]);
+
+        const commitMessage =
+          input.commitMessage?.trim() ||
+          (strategy === "squash"
+            ? `Merge branch '${sourceBranch}' into ${targetBranch} (squash)`
+            : `Merge branch '${sourceBranch}' into ${targetBranch}`);
+
+        let mergeRes: { code: number; stdout: string; stderr: string };
+        if (strategy === "merge") {
+          mergeRes = await runGitCommand(
+            ["-C", tmpWork, "merge", "--no-ff", "-m", commitMessage, `origin/${sourceBranch}`],
+            { timeoutMs: 30_000 },
+          );
+        } else if (strategy === "squash") {
+          mergeRes = await runGitCommand(
+            ["-C", tmpWork, "merge", "--squash", `origin/${sourceBranch}`],
+            { timeoutMs: 30_000 },
+          );
+        } else {
+          mergeRes = await runGitCommand(
+            ["-C", tmpWork, "merge", "--ff-only", `origin/${sourceBranch}`],
+            { timeoutMs: 30_000 },
+          );
+        }
+
+        if (mergeRes.code !== 0) {
+          const conflictRes = await runGitCommand([
+            "-C",
+            tmpWork,
+            "diff",
+            "--name-only",
+            "--diff-filter=U",
+          ]).catch(() => ({ code: 1, stdout: "", stderr: "" }));
+          const conflictFiles = conflictRes.stdout
+            .split(/\r?\n/)
+            .map((line) => line.trim())
+            .filter(Boolean);
+
+          await runGitCommand(["-C", tmpWork, "merge", "--abort"]).catch(() => {});
+
+          const reason =
+            conflictFiles.length > 0
+              ? `合入分支 ${sourceBranch} 到 ${targetBranch} 存在 ${conflictFiles.length} 个文件冲突: ${conflictFiles.slice(0, 5).join(", ")}`
+              : strategy === "ff-only"
+                ? `无法 fast-forward 合入分支 ${sourceBranch} 到 ${targetBranch}（分支历史已分叉，请先同步主分支或改用 merge/squash）`
+                : `合入分支 ${sourceBranch} 到 ${targetBranch} 冲突: ${(mergeRes.stderr || mergeRes.stdout).trim()}`;
+
+          throw AppError.conflict("MERGE_CONFLICT", reason, {
+            conflictFiles,
+            baseCommit,
+            sourceCommit,
+            sourceBranch,
+            targetBranch,
+          });
+        }
+
+        if (strategy === "squash") {
+          const stagedCheck = await runGitCommand(["-C", tmpWork, "diff", "--cached", "--quiet"]);
+          if (stagedCheck.code !== 0) {
+            const commitRes = await runGitCommand(["-C", tmpWork, "commit", "-m", commitMessage]);
+            if (commitRes.code !== 0) {
+              throw AppError.internal(`创建 squash 合流提交失败: ${commitRes.stderr.trim()}`);
+            }
+          }
+        }
+
+        const headAfterRes = await runGitCommand(["-C", tmpWork, "rev-parse", "HEAD"]);
+        if (headAfterRes.code !== 0 || !headAfterRes.stdout.trim()) {
+          throw AppError.internal(`读取合流后提交哈希失败: ${headAfterRes.stderr.trim()}`);
+        }
+        mergedCommit = headAfterRes.stdout.trim();
+
+        const pushRes = await runGitCommand(
+          ["-C", tmpWork, "push", "origin", `HEAD:refs/heads/${targetBranch}`],
+          { timeoutMs: 45_000 },
+        );
+        if (pushRes.code !== 0) {
+          throw AppError.internal(`推送合流结果至中心裸仓失败: ${pushRes.stderr.trim()}`);
+        }
+
+        if (input.deleteSourceBranch !== false) {
+          const delRes = await runGitCommand([
+            "--git-dir",
+            dirPath,
+            "update-ref",
+            "-d",
+            `refs/heads/${sourceBranch}`,
+          ]);
+          deletedSourceBranch = delRes.code === 0;
+        }
+      } finally {
+        try {
+          fs.rmSync(tmpWork, { recursive: true, force: true });
+        } catch {
+          // ignore cleanup failure
+        }
+      }
+
+      const localSync = await this.syncMergedTargetBackToLocal(
+        dirPath,
+        targetBranch,
+        input.syncBackToLocalDir,
+      );
+
+      gitLogger.info("已完成中心内部裸仓串行合流", {
+        workspaceId: cleanWs,
+        name: cleanName,
+        sourceBranch,
+        targetBranch,
+        strategy,
+        baseCommit: baseCommit.slice(0, 8),
+        sourceCommit: sourceCommit.slice(0, 8),
+        mergedCommit: mergedCommit.slice(0, 8),
+        deletedSourceBranch,
+        localSyncStatus: localSync.localSyncStatus,
+      });
+
+      return {
+        workspaceId: cleanWs,
+        name: cleanName,
+        sourceBranch,
+        targetBranch,
+        strategy,
+        baseCommit,
+        sourceCommit,
+        mergedCommit,
+        deletedSourceBranch,
+        localSyncStatus: localSync.localSyncStatus,
+        ...(localSync.localSyncMessage ? { localSyncMessage: localSync.localSyncMessage } : {}),
+      };
+    });
+  }
+
   async diffRefs(
     workspaceId: string,
     rawName: string,
     rawBase: string,
     rawHead: string,
+    opts?: { path?: string },
   ): Promise<InternalGitDiffResult> {
     const cleanWs = assertValidGitId(workspaceId, "workspaceId");
     const cleanName = assertValidGitId(rawName.replace(/\.git$/i, ""), "repo");
     const base = assertValidGitRef(rawBase, "base");
     const head = assertValidGitRef(rawHead, "head");
+    const selectedPath = opts?.path?.trim() ? assertValidGitRelPath(opts.path.trim()) : undefined;
     const dirPath = this.repoDir(cleanWs, cleanName);
 
     if (!fs.existsSync(dirPath)) {
@@ -873,16 +1379,50 @@ export class InternalGitStore {
       throw AppError.badRequest(`目标分支或提交不存在: ${head}`, "VALIDATION_ERROR", { field: "head" });
     }
 
-    const nameStatusRes = await runGitCommand([
+    // Use Git's standard 3-dot PR diff (`base...head`, i.e. merge-base(base, head)..head)
+    // whenever a common ancestor exists, so commits added to `base` after branching never
+    // appear as false deletions on `head`. Fall back to 2-dot `[base, head]` only for unrelated histories.
+    const mergeBaseRes = await runGitCommand([
       "--git-dir",
       dirPath,
-      "diff",
-      "--no-ext-diff",
-      "--name-status",
+      "merge-base",
       base,
       head,
-      "--",
+    ]).catch(() => ({ code: 1, stdout: "", stderr: "" }));
+    const diffRangeArgs =
+      mergeBaseRes.code === 0 && mergeBaseRes.stdout.trim()
+        ? [`${base}...${head}`]
+        : [base, head];
+
+    const [nameStatusRes, revListRes, logRes] = await Promise.all([
+      runGitCommand([
+        "--git-dir",
+        dirPath,
+        "diff",
+        "--no-ext-diff",
+        "--name-status",
+        ...diffRangeArgs,
+        "--",
+      ]),
+      runGitCommand([
+        "--git-dir",
+        dirPath,
+        "rev-list",
+        "--left-right",
+        "--count",
+        `${base}...${head}`,
+      ]).catch(() => ({ code: 1, stdout: "", stderr: "" })),
+      runGitCommand([
+        "--git-dir",
+        dirPath,
+        "log",
+        "-n",
+        "20",
+        "--format=%H%x1f%h%x1f%s%x1f%an%x1f%cI",
+        `${base}..${head}`,
+      ]).catch(() => ({ code: 1, stdout: "", stderr: "" })),
     ]);
+
     if (nameStatusRes.code !== 0) {
       throw AppError.internal(`计算变更文件清单失败: ${nameStatusRes.stderr.trim()}`);
     }
@@ -904,14 +1444,40 @@ export class InternalGitStore {
       files.push({ path: filePath, status });
     }
 
-    const proc = Bun.spawn(
-      ["git", "--git-dir", dirPath, "diff", "--no-ext-diff", base, head, "--"],
-      {
-        stdout: "pipe",
-        stderr: "pipe",
-        env: { ...process.env, GIT_TERMINAL_PROMPT: "0" },
-      },
-    );
+    let behindCount = 0;
+    let aheadCount = 0;
+    if (revListRes.code === 0 && revListRes.stdout.trim()) {
+      const [leftRaw, rightRaw] = revListRes.stdout.trim().split(/\s+/);
+      behindCount = Number.parseInt(leftRaw ?? "0", 10) || 0;
+      aheadCount = Number.parseInt(rightRaw ?? "0", 10) || 0;
+    }
+
+    const commits: InternalGitCommitSummary[] = [];
+    if (logRes.code === 0 && logRes.stdout.trim()) {
+      for (const line of logRes.stdout.trim().split(/\r?\n/)) {
+        if (!line.trim()) continue;
+        const [hash, shortHash, subject, author, date] = line.split("\x1f");
+        if (!hash || !shortHash) continue;
+        commits.push({
+          hash,
+          shortHash,
+          subject: subject ?? "",
+          author: author ?? "",
+          date: date ?? "",
+        });
+      }
+    }
+
+    const diffArgs = ["git", "--git-dir", dirPath, "diff", "--no-ext-diff", ...diffRangeArgs, "--"];
+    if (selectedPath) {
+      diffArgs.push(selectedPath);
+    }
+
+    const proc = Bun.spawn(diffArgs, {
+      stdout: "pipe",
+      stderr: "pipe",
+      env: { ...process.env, GIT_TERMINAL_PROMPT: "0" },
+    });
     const timer = setTimeout(() => {
       try {
         proc.kill("SIGKILL");
@@ -938,6 +1504,10 @@ export class InternalGitStore {
         files,
         diff: text,
         truncated,
+        aheadCount,
+        behindCount,
+        commits,
+        ...(selectedPath ? { selectedPath } : {}),
       };
     } finally {
       clearTimeout(timer);

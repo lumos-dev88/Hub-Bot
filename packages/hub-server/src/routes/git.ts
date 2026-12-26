@@ -18,6 +18,7 @@ import {
   requiredTrimmedString,
   z,
 } from "../core/schema.js";
+import { resolveGitTopLevel } from "../git/store.js";
 
 const CreateGitRepoBodySchema = z.object({
   workspaceId: nullishToUndefined(z.string({ error: "字段 workspaceId 必须是字符串" })),
@@ -29,6 +30,19 @@ const SyncWorkspaceGitBodySchema = z.object({
   workspaceId: nullishToUndefined(z.string({ error: "字段 workspaceId 必须是字符串" })),
   repoName: nullishToUndefined(z.string({ error: "字段 repoName 必须是字符串" })),
   branch: nullishToUndefined(z.string({ error: "字段 branch 必须是字符串" })),
+});
+
+const MergeGitBranchBodySchema = z.object({
+  sourceBranch: requiredTrimmedString("缺少待合入分支 sourceBranch"),
+  targetBranch: nullishToUndefined(z.string({ error: "字段 targetBranch 必须是字符串" })),
+  strategy: nullishToUndefined(
+    z.enum(["merge", "squash", "ff-only"], {
+      error: "字段 strategy 必须是 merge、squash 或 ff-only",
+    }),
+  ),
+  commitMessage: nullishToUndefined(z.string({ error: "字段 commitMessage 必须是字符串" })),
+  deleteSourceBranch: nullishToUndefined(z.boolean({ error: "字段 deleteSourceBranch 必须是布尔值" })),
+  syncToLocalWorkspace: nullishToUndefined(z.boolean({ error: "字段 syncToLocalWorkspace 必须是布尔值" })),
 });
 
 export async function handleGitManagementRoutes(
@@ -119,14 +133,78 @@ export async function handleGitManagementRoutes(
       return apiOk(requestId, result);
     }
 
-    // GET /api/git/repos/:workspaceId/:repo/diff?base=&head=
+    // GET /api/git/repos/:workspaceId/:repo/diff?base=&head=&path=
     const diffMatch = /^\/git\/repos\/([^/]+)\/([^/]+)\/diff$/.exec(routePath);
     if (diffMatch && method === "GET") {
       const workspaceId = decodeURIComponent(diffMatch[1]!);
       const repo = decodeURIComponent(diffMatch[2]!);
       const base = url.searchParams.get("base")?.trim() || "";
       const head = url.searchParams.get("head")?.trim() || "";
-      const result = await manager.gitRepos.diffRefs(workspaceId, repo, base, head);
+      const filePath = url.searchParams.get("path")?.trim() || undefined;
+      const result = await manager.gitRepos.diffRefs(workspaceId, repo, base, head, {
+        path: filePath,
+      });
+      return apiOk(requestId, result);
+    }
+
+    // POST /api/git/repos/:workspaceId/:repo/merge
+    const mergeMatch = /^\/git\/repos\/([^/]+)\/([^/]+)\/merge$/.exec(routePath);
+    if (mergeMatch && method === "POST") {
+      if (manager.isHubLocked()) {
+        throw AppError.locked("Hub 当前处于紧急锁定状态，禁止合流内部 Git 分支");
+      }
+      const workspaceId = decodeURIComponent(mergeMatch[1]!);
+      const repo = decodeURIComponent(mergeMatch[2]!);
+      const body = await parseBodyWithSchema(req, MergeGitBranchBodySchema);
+
+      let syncBackToLocalDir: string | undefined;
+      if (body.syncToLocalWorkspace !== false) {
+        try {
+          const source = await manager.resolveWorkspaceGitSource(workspaceId, {
+            repoName: repo,
+            branch: body.targetBranch,
+          });
+          if (source.mode === "internal" && source.localDir) {
+            const gitTop = await resolveGitTopLevel(source.localDir);
+            if (gitTop) {
+              await manager.gitRepos.ensureSyncedFromLocalDir({
+                workspaceId,
+                name: repo,
+                localDir: source.localDir,
+                branch: body.targetBranch,
+                preserveAheadBare: true,
+              });
+              syncBackToLocalDir = source.localDir;
+            }
+          }
+        } catch {
+          // Workspace may not have a configured local Git root; proceed with pure bare repo merge.
+        }
+      }
+
+      const result = await manager.gitRepos.mergeBranchIntoMain({
+        workspaceId,
+        name: repo,
+        sourceBranch: body.sourceBranch,
+        targetBranch: body.targetBranch,
+        strategy: body.strategy,
+        commitMessage: body.commitMessage,
+        deleteSourceBranch: body.deleteSourceBranch,
+        syncBackToLocalDir,
+      });
+      return apiOk(requestId, result);
+    }
+
+    // DELETE /api/git/repos/:workspaceId/:repo/branch?name=bot/...
+    const deleteBranchMatch = /^\/git\/repos\/([^/]+)\/([^/]+)\/branch$/.exec(routePath);
+    if (deleteBranchMatch && method === "DELETE") {
+      if (manager.isHubLocked()) {
+        throw AppError.locked("Hub 当前处于紧急锁定状态，禁止删除内部 Git 分支");
+      }
+      const workspaceId = decodeURIComponent(deleteBranchMatch[1]!);
+      const repo = decodeURIComponent(deleteBranchMatch[2]!);
+      const branchName = url.searchParams.get("name")?.trim() || "";
+      const result = await manager.gitRepos.deleteBranch(workspaceId, repo, branchName);
       return apiOk(requestId, result);
     }
 
