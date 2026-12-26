@@ -6,6 +6,7 @@ import {
   computeBackoffWithJitter,
   createBot,
   deleteBot,
+  fetchBotChanges,
   fetchBotMessages,
   fetchBots,
   fetchNodeHealth,
@@ -284,5 +285,110 @@ describe("node-api", () => {
     expect(formatUptime(125)).toBe("2m 5s");
     expect(formatUptime(3665)).toBe("1h 1m");
     expect(formatUptime(90000)).toBe("1d 1h");
+  });
+
+  test("fetchBotChanges queries on-demand REST endpoint with path, refreshBaseline, and propagates 403", async () => {
+    const urls: string[] = [];
+
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      urls.push(url);
+
+      if (url.includes("path=.env")) {
+        return Response.json(
+          {
+            ok: false,
+            error: { code: "FORBIDDEN", message: "禁止读取敏感文件 .env" },
+            requestId: "req_403",
+          },
+          { status: 403 },
+        );
+      }
+
+      if (url.includes("refreshBaseline=true")) {
+        return Response.json({
+          ok: true,
+          requestId: "req_snap",
+          data: {
+            botId: "nbot-1",
+            workingDir: "/tmp/demo",
+            mode: "snapshot",
+            gitEngine: { mode: "builtin", systemAvailable: false },
+            baseTime: "2026-12-26T06:40:00Z",
+            files: [],
+            totalFiles: 0,
+            skippedCount: 2,
+          },
+        });
+      }
+
+      if (url.includes("path=src%2Findex.ts")) {
+        return Response.json({
+          ok: true,
+          requestId: "req_diff",
+          data: {
+            botId: "nbot-1",
+            workingDir: "/tmp/demo",
+            mode: "git",
+            gitEngine: { mode: "system", systemAvailable: true, version: "2.49.0" },
+            branch: "bot/nbot-1",
+            files: [{ path: "src/index.ts", status: "modified", sizeBytes: 120 }],
+            totalFiles: 1,
+            selectedPath: "src/index.ts",
+            diff: "@@ -1,1 +1,1 @@\n-old\n+new\n",
+            binary: false,
+            truncated: true,
+          },
+        });
+      }
+
+      return Response.json({
+        ok: true,
+        requestId: "req_list",
+        data: {
+          botId: "nbot-1",
+          workingDir: "/tmp/demo",
+          mode: "git",
+          gitEngine: { mode: "system", systemAvailable: true, version: "2.49.0" },
+          branch: "bot/nbot-1",
+          files: [{ path: "src/index.ts", status: "modified", sizeBytes: 120 }],
+          totalFiles: 1,
+        },
+      });
+    }) as typeof fetch;
+
+    const listRes = await fetchBotChanges("nbot-1");
+    expect(listRes.mode).toBe("git");
+    expect(listRes.branch).toBe("bot/nbot-1");
+    expect(listRes.files).toHaveLength(1);
+    expect(listRes.diff).toBeUndefined();
+
+    const diffRes = await fetchBotChanges("nbot-1", { path: "src/index.ts" });
+    expect(diffRes.selectedPath).toBe("src/index.ts");
+    expect(diffRes.truncated).toBe(true);
+    expect(diffRes.diff).toContain("+new");
+
+    const snapRes = await fetchBotChanges("nbot-1", { refreshBaseline: true });
+    expect(snapRes.mode).toBe("snapshot");
+    expect(snapRes.gitEngine.mode).toBe("builtin");
+    expect(snapRes.baseTime).toBe("2026-12-26T06:40:00Z");
+    expect(snapRes.skippedCount).toBe(2);
+
+    let forbiddenErr: unknown;
+    try {
+      await fetchBotChanges("nbot-1", { path: ".env" });
+    } catch (err) {
+      forbiddenErr = err;
+    }
+    expect(forbiddenErr).toBeInstanceOf(NodeApiError);
+    expect((forbiddenErr as NodeApiError).status).toBe(403);
+    expect((forbiddenErr as NodeApiError).code).toBe("FORBIDDEN");
+
+    expect(urls).toEqual([
+      "/api/bots/nbot-1/changes",
+      "/api/bots/nbot-1/changes?path=src%2Findex.ts",
+      "/api/bots/nbot-1/changes?refreshBaseline=true",
+      "/api/bots/nbot-1/changes?path=.env",
+    ]);
   });
 });

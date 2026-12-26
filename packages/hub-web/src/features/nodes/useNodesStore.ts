@@ -10,30 +10,40 @@
 
 import { create } from "zustand";
 import {
+  apiCreateInternalGitRepo,
   apiCreateRemoteBot,
   apiDeleteRemoteBot,
   apiFetchEdgeNodes,
+  apiFetchInternalGitRepos,
   apiFetchRemoteBotMessages,
   apiFetchRemoteNodeLogs,
   apiInterruptRemoteBot,
   apiPairEdgeNode,
+  apiPushRemoteBotGitBranch,
   apiRestartRemoteBot,
   apiRevokeEdgeNode,
   apiSendRemoteBotPrompt,
   apiStartRemoteBot,
   apiStopRemoteBot,
+  apiSyncRemoteBotGit,
   apiUpdateRemoteBot,
   connectRemoteNodeBotWs,
+  type CreateInternalGitRepoInput,
   type CreateRemoteBotInput,
   type EdgeNodeView,
   type FetchRemoteLogsParams,
   type HubWsNodeBotSubscriptionHandle,
+  type InternalGitRepoInfo,
   type NodeBotStreamEvent,
   type NodeBotView,
   type NodeChatMessage,
   type NodeChatToolItem,
   type NodeLogEntry,
   type PairEdgeNodeResult,
+  type RemoteGitPushInput,
+  type RemoteGitPushResult,
+  type RemoteGitSyncInput,
+  type RemoteGitSyncResult,
   type UpdateRemoteBotInput,
 } from "./api";
 
@@ -63,6 +73,10 @@ export function remoteBotKey(nodeId: string, botId: string): string {
   return `${nodeId}::${botId}`;
 }
 
+export const EMPTY_REMOTE_MESSAGES: NodeChatMessage[] = [];
+export const EMPTY_NODE_LOGS: NodeLogEntry[] = [];
+export const EMPTY_INTERNAL_GIT_REPOS: InternalGitRepoInfo[] = [];
+
 export const EMPTY_REMOTE_STREAM: RemoteBotStreamState = {
   isStreaming: false,
   stopping: false,
@@ -80,8 +94,12 @@ export interface NodesStoreState {
   messagesByKey: Record<string, NodeChatMessage[]>;
   loadingMessagesByKey: Record<string, boolean>;
   streamByKey: Record<string, RemoteBotStreamState>;
+  chatDraftByKey: Record<string, string>;
+  draftFocusSeq: number;
   logsByNode: Record<string, NodeLogEntry[]>;
   loadingLogsByNode: Record<string, boolean>;
+  gitReposByWorkspace: Record<string, InternalGitRepoInfo[]>;
+  loadingGitRepos: boolean;
   lastError: string | null;
 }
 
@@ -104,7 +122,22 @@ export interface NodesStore extends NodesStoreState {
 
   fetchNodeLogs: (nodeKey: string, params?: FetchRemoteLogsParams) => Promise<NodeLogEntry[]>;
 
+  refreshInternalGitRepos: (workspaceId: string) => Promise<InternalGitRepoInfo[]>;
+  createInternalGitRepo: (input: CreateInternalGitRepoInput) => Promise<InternalGitRepoInfo>;
+  syncRemoteBotGit: (
+    nodeKey: string,
+    botId: string,
+    input: RemoteGitSyncInput,
+  ) => Promise<RemoteGitSyncResult>;
+  pushRemoteBotGitBranch: (
+    nodeKey: string,
+    botId: string,
+    input: RemoteGitPushInput,
+  ) => Promise<RemoteGitPushResult>;
+
   openRemoteBotChat: (nodeId: string, botId: string) => void;
+  openRemoteBotChatWithDraft: (nodeId: string, botId: string, draftText: string) => void;
+  setRemoteChatDraft: (nodeId: string, botId: string, text: string) => void;
   closeRemoteBotChat: () => void;
   fetchRemoteMessages: (nodeId: string, botId: string, limit?: number) => Promise<void>;
   connectRemoteBot: (nodeId: string, botId: string) => () => void;
@@ -124,8 +157,12 @@ const INITIAL_STATE: NodesStoreState = {
   messagesByKey: {},
   loadingMessagesByKey: {},
   streamByKey: {},
+  chatDraftByKey: {},
+  draftFocusSeq: 0,
   logsByNode: {},
   loadingLogsByNode: {},
+  gitReposByWorkspace: {},
+  loadingGitRepos: false,
   lastError: null,
 };
 
@@ -138,6 +175,7 @@ interface ActiveRemoteWsSlot {
 
 let activeRemoteWs: ActiveRemoteWsSlot | null = null;
 let nodesRefreshGen = 0;
+let nextDraftSeq = 0;
 const messagesFetchGen = new Map<string, number>();
 
 function upsertBotInNodes(
@@ -479,6 +517,76 @@ export const useNodesStore = create<NodesStore>((set, get) => ({
   openRemoteBotChat: (nodeId, botId) =>
     set({ selectedNodeId: nodeId, activeRemoteBot: { nodeId, botId } }),
 
+  openRemoteBotChatWithDraft: (nodeId, botId, draftText) => {
+    const key = remoteBotKey(nodeId, botId);
+    nextDraftSeq += 1;
+    set((state) => ({
+      selectedNodeId: nodeId,
+      activeRemoteBot: { nodeId, botId },
+      chatDraftByKey: {
+        ...state.chatDraftByKey,
+        [key]: draftText,
+      },
+      draftFocusSeq: nextDraftSeq,
+    }));
+  },
+
+  setRemoteChatDraft: (nodeId, botId, text) => {
+    const key = remoteBotKey(nodeId, botId);
+    set((state) => ({
+      chatDraftByKey: {
+        ...state.chatDraftByKey,
+        [key]: text,
+      },
+    }));
+  },
+
+  refreshInternalGitRepos: async (workspaceId) => {
+    const ws = workspaceId || "ws-default";
+    set({ loadingGitRepos: true });
+    try {
+      const res = await apiFetchInternalGitRepos(ws);
+      const repos = res.repos ?? [];
+      set((state) => ({
+        loadingGitRepos: false,
+        gitReposByWorkspace: { ...state.gitReposByWorkspace, [ws]: repos },
+      }));
+      return repos;
+    } catch (err) {
+      set({
+        loadingGitRepos: false,
+        lastError: err instanceof Error ? err.message : String(err),
+      });
+      return get().gitReposByWorkspace[ws] ?? EMPTY_INTERNAL_GIT_REPOS;
+    }
+  },
+
+  createInternalGitRepo: async (input) => {
+    const ws = input.workspaceId || "ws-default";
+    const { repo } = await apiCreateInternalGitRepo({ ...input, workspaceId: ws });
+    set((state) => {
+      const existing = state.gitReposByWorkspace[ws] ?? EMPTY_INTERNAL_GIT_REPOS;
+      const next = [repo, ...existing.filter((r) => r.name !== repo.name)];
+      return {
+        gitReposByWorkspace: { ...state.gitReposByWorkspace, [ws]: next },
+        lastError: null,
+      };
+    });
+    return repo;
+  },
+
+  syncRemoteBotGit: async (nodeKey, botId, input) => {
+    const res = await apiSyncRemoteBotGit(nodeKey, botId, input);
+    void get().refreshNodes();
+    return res;
+  },
+
+  pushRemoteBotGitBranch: async (nodeKey, botId, input) => {
+    const res = await apiPushRemoteBotGitBranch(nodeKey, botId, input);
+    void get().refreshNodes();
+    return res;
+  },
+
   closeRemoteBotChat: () => {
     if (activeRemoteWs) {
       activeRemoteWs.cleanup();
@@ -666,6 +774,7 @@ export const useNodesStore = create<NodesStore>((set, get) => ({
       prevCleanup();
     }
     nodesRefreshGen = 0;
+    nextDraftSeq = 0;
     messagesFetchGen.clear();
     set({ ...INITIAL_STATE });
   },

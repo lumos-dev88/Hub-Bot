@@ -24,6 +24,8 @@ import { handleTodoRoutes } from "./routes/todos.js";
 import { handleSettingsRoutes } from "./routes/settings.js";
 import { handleTtsRoutes } from "./routes/tts.js";
 import { handleNodeRoutes } from "./routes/nodes.js";
+import { handleGitManagementRoutes } from "./routes/git.js";
+import { handleGitSmartHttp } from "./git/smart-http.js";
 import { getBotManager, type BotRuntimeManager } from "./bots/manager.js";
 import { handleBotMcpRequest } from "./mcp/mcp-endpoint.js";
 import {
@@ -142,6 +144,7 @@ export function startHttpServer(
       const apiToken = readAuthToken();
       const isWsUpgrade = req.method === "GET" && routePath === "/ws";
       const isEdgeNodeWsUpgrade = req.method === "GET" && routePath === "/ws/node";
+      const isGitSmartHttpReq = url.pathname.startsWith("/git/");
       const isPublicHealthCheck = req.method === "GET" && routePath === "/health";
       const isDashboardAuthReq = req.method === "POST" && routePath === "/dashboard-auth";
       const isDashboardLogoutReq = req.method === "POST" && routePath === "/dashboard-logout";
@@ -150,6 +153,7 @@ export function startHttpServer(
       if (
         apiToken &&
         !isEdgeNodeWsUpgrade &&
+        !isGitSmartHttpReq &&
         !isPublicHealthCheck &&
         !isStaticAsset &&
         !isDashboardAuthReq &&
@@ -170,6 +174,21 @@ export function startHttpServer(
 
       // ── Routes ──────────────────────────────────────────────────────────
       try {
+        // Internal Bare Git Smart HTTP (`/git/:workspaceId/:repo.git/*` — independent auth, lock guard, no idempotency/SPA)
+        if (isGitSmartHttpReq) {
+          const gitHttpRes = await handleGitSmartHttp(
+            req,
+            url,
+            {
+              gitRepos: manager.gitRepos,
+              edgeNodes: manager.edgeNodes,
+              isHubLocked: () => manager.isHubLocked(),
+            },
+            requestId,
+          );
+          if (gitHttpRes) return finish(gitHttpRes);
+        }
+
         // Edge Node Federation WebSocket (`/ws/node` — authenticated strictly via per-node pairing token)
         if (isEdgeNodeWsUpgrade) {
           const authHeader = req.headers.get("Authorization") ?? "";
@@ -284,6 +303,9 @@ export function startHttpServer(
 
           const nodeRes = await handleNodeRoutes(req, routePath, manager, requestId);
           if (nodeRes) return nodeRes;
+
+          const gitRes = await handleGitManagementRoutes(req, routePath, manager, requestId);
+          if (gitRes) return gitRes;
 
           const botRes = await handleBotRoutes(req, routePath, manager, requestId);
           if (botRes) return botRes;

@@ -41,6 +41,7 @@ export type BotToolGroupId =
   | "hub-tables"
   | "hub-memory"
   | "hub-scout"
+  | "hub-nodes"
   | "channel-voice"
   | BotChannelType;
 
@@ -84,6 +85,9 @@ export const READ_ONLY_MCP_TOOLS: ReadonlySet<string> = new Set([
   "get_row",
   "scout_status",
   "scout_result",
+  "node_inspect_changes",
+  "node_read_file",
+  "node_grep_files",
   "memory_search",
   "wait_mailbox",
   "list_devices",

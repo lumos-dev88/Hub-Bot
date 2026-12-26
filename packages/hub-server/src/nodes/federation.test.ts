@@ -5,6 +5,11 @@ import path from "node:path";
 import { BotRuntimeManager } from "../bots/manager.js";
 import { BotStore } from "../bots/store.js";
 import { startHttpServer } from "../http-server.js";
+import {
+  READ_ONLY_MCP_TOOLS,
+  callToolForBot,
+  listToolsForBot,
+} from "../mcp/tool-groups.js";
 import { closeAllBotWebSockets } from "../routes/bots.js";
 import { EdgeNodeRegistry } from "./registry.js";
 import { hashEdgeNodeToken } from "./store.js";
@@ -656,6 +661,263 @@ describe("HUB-25 — Edge Node Federation Gateway (/ws/node, SHA-256 pairing, 12
       expect((caught as { status?: number; code?: string }).code).toBe("NODE_RPC_TIMEOUT");
     } finally {
       registry.stop();
+    }
+  });
+
+  it("persists gitEngine from node_hello, proxies HUB-26 inspect/git REST endpoints with lock rules, and conditionally enables read-only HUB_NODES_REVIEW_GROUP MCP tools", async () => {
+    const hubDir = makeTempDir("hub-h26-nodes-review-");
+    let locked = false;
+    const store = new BotStore(hubDir);
+    const leaderBot = store.createBot({ name: "架构师", framework: "custom", tier: "leader", enabled: true });
+    const manager = new BotRuntimeManager({
+      store,
+      isHubLocked: () => locked,
+      streamCoalesceMs: 0,
+      crashRecoveryDelayMs: -1,
+      log: () => {},
+      logError: () => {},
+    });
+
+    const savedHubDir = process.env.HUB_BOT_DIR;
+    const savedApiToken = process.env.HUB_API_TOKEN;
+    const adminToken = "hub26-nodes-review-token-xyz";
+    process.env.HUB_BOT_DIR = hubDir;
+    process.env.HUB_API_TOKEN = adminToken;
+
+    const srv = startHttpServer({ port: 0, host: "127.0.0.1" }, manager);
+    const httpBase = `http://127.0.0.1:${srv.port}`;
+    const wsBase = `ws://127.0.0.1:${srv.port}`;
+
+    let edgeWs: WebSocket | null = null;
+
+    try {
+      const mcpCtx = {
+        botId: leaderBot.id,
+        manager,
+        isHubLocked: () => locked,
+        restartHandler: () => ({ accepted: false, message: "disabled" }),
+      };
+
+      // 1. Before any paired edge node exists, HUB_NODES_REVIEW_GROUP MUST NOT be mounted!
+      const toolsBeforePair = listToolsForBot(mcpCtx).map((t) => t.name);
+      expect(toolsBeforePair).not.toContain("node_inspect_changes");
+      expect(toolsBeforePair).not.toContain("node_read_file");
+      expect(toolsBeforePair).not.toContain("node_grep_files");
+      expect(READ_ONLY_MCP_TOOLS.has("node_inspect_changes")).toBe(true);
+      expect(READ_ONLY_MCP_TOOLS.has("node_read_file")).toBe(true);
+      expect(READ_ONLY_MCP_TOOLS.has("node_grep_files")).toBe(true);
+
+      // 2. Pair edge node -> HUB_NODES_REVIEW_GROUP automatically appears in tools/list
+      const { node, nodeToken } = manager.edgeNodes.pairNode("Win-Edge-Box");
+      const pairingId = node.pairingId;
+
+      const toolsAfterPair = listToolsForBot(mcpCtx).map((t) => t.name);
+      expect(toolsAfterPair).toContain("node_inspect_changes");
+      expect(toolsAfterPair).toContain("node_read_file");
+      expect(toolsAfterPair).toContain("node_grep_files");
+
+      // 3. Mock edge connects and reports gitEngine in node_hello + handles 6 new RPCs
+      edgeWs = new WebSocket(`${wsBase}/ws/node?token=${encodeURIComponent(nodeToken)}`);
+      edgeWs.onmessage = (ev) => {
+        const msg = JSON.parse(String(ev.data)) as Record<string, unknown>;
+        if (msg.type === "hub_welcome") {
+          edgeWs!.send(
+            JSON.stringify({
+              type: "node_hello",
+              nodeId: "node-win-01",
+              name: "Windows-Builder",
+              hostname: "win-box",
+              os: "windows",
+              arch: "amd64",
+              version: "0.2.0",
+              gitEngine: { mode: "builtin", systemAvailable: false, version: "go-git/v5" },
+              bots: [{ id: "nbot-win-1", name: "WinBot", framework: "codex", status: "running" }],
+              detectedFrameworks: [{ framework: "codex", available: true }],
+              ts: new Date().toISOString(),
+            }),
+          );
+          return;
+        }
+        if (msg.type === "rpc_request") {
+          const reqId = String(msg.reqId);
+          const method = String(msg.method);
+          const params = (msg.params ?? {}) as Record<string, unknown>;
+          let data: unknown;
+          switch (method) {
+            case "inspect_changes":
+              data = {
+                botId: params.botId,
+                workingDir: "C:\\work\\app",
+                mode: "snapshot",
+                gitEngine: { mode: "builtin", systemAvailable: false, version: "go-git/v5" },
+                baseTime: "2026-12-26T06:00:00.000Z",
+                files: [{ path: "src/app.ts", status: "modified" }],
+                totalFiles: 1,
+                ...(params.path ? { selectedPath: params.path, diff: "--- a/src/app.ts\n+++ b/src/app.ts\n+ok" } : {}),
+              };
+              break;
+            case "list_files":
+              data = {
+                botId: params.botId,
+                root: ".",
+                entries: [{ path: "src/app.ts", name: "app.ts", isDir: false, sizeBytes: 42 }],
+                truncated: false,
+              };
+              break;
+            case "read_file":
+              data = {
+                botId: params.botId,
+                path: params.path,
+                content: "const token = 'sk-secret-key-999999999999';\nexport const ok = true;\n",
+                totalLines: 2,
+                startLine: 1,
+                endLine: 2,
+                truncated: false,
+                binary: false,
+              };
+              break;
+            case "grep_files":
+              data = {
+                botId: params.botId,
+                query: params.query,
+                matches: [{ path: "src/app.ts", line: 2, text: "export const ok = true;" }],
+                truncated: false,
+              };
+              break;
+            case "git_sync":
+              data = {
+                botId: params.botId,
+                engine: "builtin",
+                remoteName: params.remoteName ?? "hub-internal",
+                branch: params.branch ?? "main",
+                synced: true,
+              };
+              break;
+            case "git_push_branch":
+              data = {
+                botId: params.botId,
+                engine: "builtin",
+                remoteName: params.remoteName ?? "hub-internal",
+                branch: params.branch ?? `bot/${String(params.botId)}`,
+                commitHash: "1234567890abcdef1234567890abcdef12345678",
+                pushed: true,
+                filesCommitted: 1,
+              };
+              break;
+          }
+          edgeWs!.send(JSON.stringify({ type: "rpc_response", reqId, ok: true, data }));
+        }
+      };
+
+      await waitFor(() => manager.edgeNodes.getNodeView("node-win-01")?.gitEngine?.mode === "builtin");
+      expect(manager.edgeNodes.getNodeView(pairingId)?.gitEngine).toEqual({
+        mode: "builtin",
+        systemAvailable: false,
+        version: "go-git/v5",
+      });
+
+      // 4. While Hub is LOCKED: 4 read-only REST proxies & 3 MCP review tools MUST stay allowed,
+      //    while git/sync & git/push MUST return 423 HUB_LOCKED!
+      locked = true;
+      const auth = { Authorization: `Bearer ${adminToken}` };
+      const authJson = { Authorization: `Bearer ${adminToken}`, "Content-Type": "application/json" };
+
+      expect(
+        (await fetch(`${httpBase}/api/nodes/node-win-01/bots/nbot-win-1/changes?path=src/app.ts`, { headers: auth }))
+          .status,
+      ).toBe(200);
+      expect(
+        (await fetch(`${httpBase}/api/nodes/node-win-01/bots/nbot-win-1/files?maxDepth=2`, { headers: auth })).status,
+      ).toBe(200);
+      expect(
+        (await fetch(`${httpBase}/api/nodes/node-win-01/bots/nbot-win-1/file?path=src/app.ts`, { headers: auth }))
+          .status,
+      ).toBe(200);
+      expect(
+        (await fetch(`${httpBase}/api/nodes/node-win-01/bots/nbot-win-1/grep?query=ok`, { headers: auth })).status,
+      ).toBe(200);
+
+      // Mutating git/sync & git/push blocked with 423 while locked
+      expect(
+        (
+          await fetch(`${httpBase}/api/nodes/node-win-01/bots/nbot-win-1/git/sync`, {
+            method: "POST",
+            headers: authJson,
+            body: JSON.stringify({ repoUrl: "/git/ws-default/demo.git" }),
+          })
+        ).status,
+      ).toBe(423);
+      expect(
+        (
+          await fetch(`${httpBase}/api/nodes/node-win-01/bots/nbot-win-1/git/push`, {
+            method: "POST",
+            headers: authJson,
+            body: JSON.stringify({ repoUrl: "/git/ws-default/demo.git" }),
+          })
+        ).status,
+      ).toBe(423);
+
+      // All 3 MCP read-only review tools stay executable while locked AND redact secrets!
+      const mcpChanges = await callToolForBot(mcpCtx, "node_inspect_changes", {
+        nodeKey: "node-win-01",
+        botId: "nbot-win-1",
+      });
+      expect(mcpChanges?.isError).toBeUndefined();
+      expect(mcpChanges?.content[0]?.text).toContain("src/app.ts");
+
+      const mcpRead = await callToolForBot(mcpCtx, "node_read_file", {
+        nodeKey: "node-win-01",
+        botId: "nbot-win-1",
+        path: "src/app.ts",
+      });
+      expect(mcpRead?.isError).toBeUndefined();
+      expect(mcpRead?.content[0]?.text).not.toContain("sk-secret-key-999999999999");
+      expect(mcpRead?.content[0]?.text).toContain("export const ok = true;");
+
+      const mcpGrep = await callToolForBot(mcpCtx, "node_grep_files", {
+        nodeKey: "node-win-01",
+        botId: "nbot-win-1",
+        query: "ok",
+      });
+      expect(mcpGrep?.isError).toBeUndefined();
+      expect(mcpGrep?.content[0]?.text).toContain("src/app.ts");
+
+      // 5. Unlock -> git/sync & git/push succeed
+      locked = false;
+      const syncRes = await fetch(`${httpBase}/api/nodes/node-win-01/bots/nbot-win-1/git/sync`, {
+        method: "POST",
+        headers: authJson,
+        body: JSON.stringify({ repoUrl: "/git/ws-default/demo.git", branch: "main" }),
+      });
+      expect(syncRes.status).toBe(200);
+      expect(((await syncRes.json()) as { data: { synced: boolean } }).data.synced).toBe(true);
+
+      const pushRes = await fetch(`${httpBase}/api/nodes/node-win-01/bots/nbot-win-1/git/push`, {
+        method: "POST",
+        headers: authJson,
+        body: JSON.stringify({ repoUrl: "/git/ws-default/demo.git", branch: "bot/nbot-win-1" }),
+      });
+      expect(pushRes.status).toBe(200);
+      expect(((await pushRes.json()) as { data: { pushed: boolean } }).data.pushed).toBe(true);
+
+      // 6. Disconnect -> persisted gitEngine survives in GET /api/nodes even while offline!
+      edgeWs.close();
+      await waitFor(() => manager.edgeNodes.getNodeView(pairingId)?.online === false);
+      expect(manager.edgeNodes.getNodeView(pairingId)?.gitEngine).toEqual({
+        mode: "builtin",
+        systemAvailable: false,
+        version: "go-git/v5",
+      });
+    } finally {
+      try {
+        edgeWs?.close();
+      } catch {}
+      srv.stop(true);
+      await manager.stopAll();
+      if (savedHubDir === undefined) delete process.env.HUB_BOT_DIR;
+      else process.env.HUB_BOT_DIR = savedHubDir;
+      if (savedApiToken === undefined) delete process.env.HUB_API_TOKEN;
+      else process.env.HUB_API_TOKEN = savedApiToken;
     }
   });
 });

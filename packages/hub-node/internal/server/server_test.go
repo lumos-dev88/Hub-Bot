@@ -421,3 +421,74 @@ func TestEmptyWebDistDoesNotLeakCWDAndBlocksForeignOrigin(t *testing.T) {
 	}
 	_ = conn.Close(websocket.StatusNormalClosure, "")
 }
+
+func TestLocalInspectRESTRoutesAndNodeGitEngine(t *testing.T) {
+	ts, _ := newTestServer(t, "", "")
+
+	// GET /api/node/info includes gitEngine
+	resp, env := doJSON(t, http.MethodGet, ts.URL+"/api/node/info", nil, nil)
+	if resp.StatusCode != http.StatusOK || env["ok"] != true {
+		t.Fatalf("GET /api/node/info failed: %d %+v", resp.StatusCode, env)
+	}
+	data := env["data"].(map[string]any)
+	gitEng, ok := data["gitEngine"].(map[string]any)
+	if !ok || (gitEng["mode"] != "system" && gitEng["mode"] != "builtin") {
+		t.Fatalf("expected gitEngine in /api/node/info, got %+v", data["gitEngine"])
+	}
+
+	workDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(workDir, "app.go"), []byte("package app\n// hello marker\n"), 0o600); err != nil {
+		t.Fatalf("write app.go: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(workDir, ".env"), []byte("SECRET=1\n"), 0o600); err != nil {
+		t.Fatalf("write .env: %v", err)
+	}
+
+	disabled := false
+	respCreate, envCreate := doJSON(t, http.MethodPost, ts.URL+"/api/bots", map[string]any{
+		"name":       "InspectBot",
+		"framework":  "custom",
+		"command":    "/usr/bin/true",
+		"workingDir": workDir,
+		"enabled":    disabled,
+	}, nil)
+	if respCreate.StatusCode != http.StatusCreated {
+		t.Fatalf("create bot failed: %d %+v", respCreate.StatusCode, envCreate)
+	}
+	botID := envCreate["data"].(map[string]any)["bot"].(map[string]any)["id"].(string)
+
+	// 1. GET /api/bots/{id}/changes (initial snapshot baseline, then modify)
+	rChg, envChg := doJSON(t, http.MethodGet, ts.URL+"/api/bots/"+botID+"/changes", nil, nil)
+	if rChg.StatusCode != http.StatusOK || envChg["data"].(map[string]any)["mode"] != "snapshot" {
+		t.Fatalf("GET changes baseline failed: %d %+v", rChg.StatusCode, envChg)
+	}
+	if err := os.WriteFile(filepath.Join(workDir, "app.go"), []byte("package app\n// hello marker v2\n"), 0o600); err != nil {
+		t.Fatalf("modify app.go: %v", err)
+	}
+	rChg2, envChg2 := doJSON(t, http.MethodGet, ts.URL+"/api/bots/"+botID+"/changes?path=app.go", nil, nil)
+	if rChg2.StatusCode != http.StatusOK || !strings.Contains(envChg2["data"].(map[string]any)["diff"].(string), "+// hello marker v2") {
+		t.Fatalf("GET changes diff failed: %d %+v", rChg2.StatusCode, envChg2)
+	}
+
+	// 2. GET /api/bots/{id}/files
+	rFiles, envFiles := doJSON(t, http.MethodGet, ts.URL+"/api/bots/"+botID+"/files?maxDepth=2", nil, nil)
+	if rFiles.StatusCode != http.StatusOK || len(envFiles["data"].(map[string]any)["entries"].([]any)) != 1 {
+		t.Fatalf("GET files failed: %d %+v", rFiles.StatusCode, envFiles)
+	}
+
+	// 3. GET /api/bots/{id}/file (normal + 403 on .env)
+	rFile, envFile := doJSON(t, http.MethodGet, ts.URL+"/api/bots/"+botID+"/file?path=app.go&startLine=1&endLine=2", nil, nil)
+	if rFile.StatusCode != http.StatusOK || !strings.Contains(envFile["data"].(map[string]any)["content"].(string), "package app") {
+		t.Fatalf("GET file failed: %d %+v", rFile.StatusCode, envFile)
+	}
+	rSens, envSens := doJSON(t, http.MethodGet, ts.URL+"/api/bots/"+botID+"/file?path=.env", nil, nil)
+	if rSens.StatusCode != http.StatusForbidden || envSens["error"].(map[string]any)["code"] != string(domain.ErrForbidden) {
+		t.Fatalf("expected 403 FORBIDDEN on .env, got %d %+v", rSens.StatusCode, envSens)
+	}
+
+	// 4. GET /api/bots/{id}/grep
+	rGrep, envGrep := doJSON(t, http.MethodGet, ts.URL+"/api/bots/"+botID+"/grep?query=marker", nil, nil)
+	if rGrep.StatusCode != http.StatusOK || len(envGrep["data"].(map[string]any)["matches"].([]any)) != 1 {
+		t.Fatalf("GET grep failed: %d %+v", rGrep.StatusCode, envGrep)
+	}
+}

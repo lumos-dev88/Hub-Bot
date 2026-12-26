@@ -12,7 +12,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"testing"
 	"time"
 
@@ -405,7 +404,7 @@ func TestAdapterInterruptAndProcessTreeKill(t *testing.T) {
 		// Give OS a brief moment to reap the SIGKILLed grandchild.
 		deadline := time.Now().Add(2 * time.Second)
 		for time.Now().Before(deadline) {
-			if err := syscall.Kill(gcPID, 0); err != nil {
+			if !isProcessAlive(gcPID) {
 				return // grandchild is gone!
 			}
 			time.Sleep(50 * time.Millisecond)

@@ -26,6 +26,12 @@ export type {
 
 export type NodeFrameworkId = "antigravity" | "opencode" | "custom";
 
+export interface GitEngineInfo {
+  mode: "system" | "builtin";
+  systemAvailable: boolean;
+  version?: string;
+}
+
 export interface DetectedFramework {
   id: NodeFrameworkId;
   label: string;
@@ -64,6 +70,8 @@ export interface NodeBotRuntime {
   currentModelId?: string;
   availableModels?: Array<{ modelId: string; name: string }>;
   lastError?: string;
+  gitBranch?: string;
+  gitDirtyCount?: number;
   updatedAt: string;
 }
 
@@ -86,6 +94,7 @@ export interface EdgeNodeView {
   tokenPreview: string;
   bots: NodeBotView[];
   detectedFrameworks: DetectedFramework[];
+  gitEngine?: GitEngineInfo;
   createdAt: string;
   connectedAt?: string;
   lastSeenAt?: string;
@@ -153,6 +162,125 @@ export interface FetchRemoteLogsParams {
   limit?: number;
   botId?: string;
   level?: NodeLogLevel;
+}
+
+// ── HUB-26 Cross-Device Read-Only Code Review & Internal Git Types ─────────
+
+export type ChangedFileStatus =
+  | "added"
+  | "modified"
+  | "deleted"
+  | "untracked"
+  | "renamed";
+
+export interface ChangedFileEntry {
+  path: string;
+  status: ChangedFileStatus;
+  sizeBytes?: number;
+  binary?: boolean;
+}
+
+export interface InspectChangesResult {
+  botId: string;
+  workingDir: string;
+  mode: "git" | "snapshot";
+  gitEngine: GitEngineInfo;
+  branch?: string;
+  baseTime?: string;
+  files: ChangedFileEntry[];
+  totalFiles: number;
+  skippedCount?: number;
+  selectedPath?: string;
+  diff?: string;
+  binary?: boolean;
+  truncated?: boolean;
+}
+
+export interface RemoteFileEntry {
+  path: string;
+  name: string;
+  isDir: boolean;
+  sizeBytes: number;
+}
+
+export interface RemoteListFilesResult {
+  botId: string;
+  root: string;
+  entries: RemoteFileEntry[];
+  truncated: boolean;
+}
+
+export interface RemoteReadFileResult {
+  botId: string;
+  path: string;
+  content: string;
+  totalLines: number;
+  startLine: number;
+  endLine: number;
+  truncated: boolean;
+  binary: boolean;
+}
+
+export interface RemoteGrepMatch {
+  path: string;
+  line: number;
+  text: string;
+}
+
+export interface RemoteGrepFilesResult {
+  botId: string;
+  query: string;
+  matches: RemoteGrepMatch[];
+  truncated: boolean;
+}
+
+export interface RemoteGitSyncInput {
+  repoUrl: string;
+  branch?: string;
+  remoteName?: string;
+}
+
+export interface RemoteGitSyncResult {
+  botId: string;
+  engine: "system" | "builtin";
+  remoteName: string;
+  branch: string;
+  headCommit?: string;
+  synced: true;
+}
+
+export interface RemoteGitPushInput {
+  repoUrl: string;
+  branch?: string;
+  commitMessage?: string;
+  remoteName?: string;
+}
+
+export interface RemoteGitPushResult {
+  botId: string;
+  engine: "system" | "builtin";
+  remoteName: string;
+  branch: string;
+  commitHash: string;
+  pushed: true;
+  filesCommitted: number;
+  skippedFiles?: string[];
+}
+
+export interface InternalGitRepoInfo {
+  workspaceId: string;
+  name: string;
+  clonePath: string;
+  defaultBranch: string;
+  branches: string[];
+  headCommit?: string;
+  updatedAt: string;
+}
+
+export interface CreateInternalGitRepoInput {
+  workspaceId?: string;
+  name: string;
+  seedFromDir?: string;
 }
 
 export const DEFAULT_NODE_FRAMEWORKS: DetectedFramework[] = [
@@ -391,6 +519,143 @@ export async function apiFetchRemoteNodeLogs(
     },
   );
   return unwrapApiResponse<{ entries: NodeLogEntry[] }>(res);
+}
+
+// ── HUB-26 Remote Bot Read-Only Code Review & Internal Git REST ─────────────
+
+export async function apiInspectRemoteBotChanges(
+  nodeKey: string,
+  botId: string,
+  opts?: { path?: string; refreshBaseline?: boolean },
+): Promise<InspectChangesResult> {
+  const qs = buildQuery({
+    path: opts?.path,
+    refreshBaseline: opts?.refreshBaseline ? "true" : undefined,
+  });
+  const res = await fetch(
+    apiUrl(`/nodes/${encodeURIComponent(nodeKey)}/bots/${encodeURIComponent(botId)}/changes${qs}`),
+    {
+      credentials: credentialsMode(),
+      headers: authHeaders(),
+    },
+  );
+  return unwrapApiResponse<InspectChangesResult>(res);
+}
+
+export async function apiListRemoteBotFiles(
+  nodeKey: string,
+  botId: string,
+  opts?: { path?: string; maxDepth?: number },
+): Promise<RemoteListFilesResult> {
+  const qs = buildQuery({
+    path: opts?.path,
+    maxDepth: opts?.maxDepth,
+  });
+  const res = await fetch(
+    apiUrl(`/nodes/${encodeURIComponent(nodeKey)}/bots/${encodeURIComponent(botId)}/files${qs}`),
+    {
+      credentials: credentialsMode(),
+      headers: authHeaders(),
+    },
+  );
+  return unwrapApiResponse<RemoteListFilesResult>(res);
+}
+
+export async function apiReadRemoteBotFile(
+  nodeKey: string,
+  botId: string,
+  opts: { path: string; startLine?: number; endLine?: number },
+): Promise<RemoteReadFileResult> {
+  const qs = buildQuery({
+    path: opts.path,
+    startLine: opts.startLine,
+    endLine: opts.endLine,
+  });
+  const res = await fetch(
+    apiUrl(`/nodes/${encodeURIComponent(nodeKey)}/bots/${encodeURIComponent(botId)}/file${qs}`),
+    {
+      credentials: credentialsMode(),
+      headers: authHeaders(),
+    },
+  );
+  return unwrapApiResponse<RemoteReadFileResult>(res);
+}
+
+export async function apiGrepRemoteBotFiles(
+  nodeKey: string,
+  botId: string,
+  opts: { query: string; path?: string; maxResults?: number },
+): Promise<RemoteGrepFilesResult> {
+  const qs = buildQuery({
+    query: opts.query,
+    path: opts.path,
+    maxResults: opts.maxResults,
+  });
+  const res = await fetch(
+    apiUrl(`/nodes/${encodeURIComponent(nodeKey)}/bots/${encodeURIComponent(botId)}/grep${qs}`),
+    {
+      credentials: credentialsMode(),
+      headers: authHeaders(),
+    },
+  );
+  return unwrapApiResponse<RemoteGrepFilesResult>(res);
+}
+
+export async function apiSyncRemoteBotGit(
+  nodeKey: string,
+  botId: string,
+  input: RemoteGitSyncInput,
+): Promise<RemoteGitSyncResult> {
+  const res = await fetch(
+    apiUrl(`/nodes/${encodeURIComponent(nodeKey)}/bots/${encodeURIComponent(botId)}/git/sync`),
+    {
+      method: "POST",
+      credentials: credentialsMode(),
+      headers: authHeaders({ "Content-Type": "application/json" }),
+      body: JSON.stringify(input),
+    },
+  );
+  return unwrapApiResponse<RemoteGitSyncResult>(res);
+}
+
+export async function apiPushRemoteBotGitBranch(
+  nodeKey: string,
+  botId: string,
+  input: RemoteGitPushInput,
+): Promise<RemoteGitPushResult> {
+  const res = await fetch(
+    apiUrl(`/nodes/${encodeURIComponent(nodeKey)}/bots/${encodeURIComponent(botId)}/git/push`),
+    {
+      method: "POST",
+      credentials: credentialsMode(),
+      headers: authHeaders({ "Content-Type": "application/json" }),
+      body: JSON.stringify(input),
+    },
+  );
+  return unwrapApiResponse<RemoteGitPushResult>(res);
+}
+
+export async function apiFetchInternalGitRepos(
+  workspaceId?: string,
+): Promise<{ repos: InternalGitRepoInfo[] }> {
+  const qs = buildQuery({ workspaceId });
+  const res = await fetch(apiUrl(`/git/repos${qs}`), {
+    credentials: credentialsMode(),
+    headers: authHeaders(),
+  });
+  return unwrapApiResponse<{ repos: InternalGitRepoInfo[] }>(res);
+}
+
+export async function apiCreateInternalGitRepo(
+  input: CreateInternalGitRepoInput,
+): Promise<{ repo: InternalGitRepoInfo }> {
+  const res = await fetch(apiUrl("/git/repos"), {
+    method: "POST",
+    credentials: credentialsMode(),
+    headers: authHeaders({ "Content-Type": "application/json" }),
+    body: JSON.stringify(input),
+  });
+  return unwrapApiResponse<{ repo: InternalGitRepoInfo }>(res);
 }
 
 // ── Multiplexed Remote Bot Streaming over shared singleton `/ws` ────────────

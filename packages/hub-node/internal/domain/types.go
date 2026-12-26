@@ -98,6 +98,8 @@ type NodeBotRuntime struct {
 	SessionID       string           `json:"sessionId,omitempty"`
 	CurrentModelID  string           `json:"currentModelId,omitempty"`
 	AvailableModels []BotModelOption `json:"availableModels,omitempty"`
+	GitBranch       string           `json:"gitBranch,omitempty"`
+	GitDirtyCount   *int             `json:"gitDirtyCount,omitempty"`
 	LastError       string           `json:"lastError,omitempty"`
 	UpdatedAt       string           `json:"updatedAt"`
 }
@@ -178,6 +180,13 @@ type NodeBotStats struct {
 	Running int `json:"running"`
 }
 
+// GitEngineInfo describes the active Git execution engine on this edge node.
+type GitEngineInfo struct {
+	Mode            string `json:"mode"` // "system" | "builtin"
+	SystemAvailable bool   `json:"systemAvailable"`
+	Version         string `json:"version,omitempty"`
+}
+
 // NodeInfo is returned by GET /api/node/info and PUT /api/node/config.
 type NodeInfo struct {
 	NodeID             string              `json:"nodeId"`
@@ -192,6 +201,7 @@ type NodeInfo struct {
 	BotStats           NodeBotStats        `json:"botStats"`
 	HubUplink          HubUplinkView       `json:"hubUplink"`
 	DetectedFrameworks []DetectedFramework `json:"detectedFrameworks"`
+	GitEngine          *GitEngineInfo      `json:"gitEngine,omitempty"`
 }
 
 // HealthInfo is returned by GET /health.
@@ -289,6 +299,117 @@ type BotStreamEvent struct {
 	Status      string `json:"status,omitempty"`
 	ActiveTurns *int   `json:"activeTurns,omitempty"`
 	TS          string `json:"ts"`
+}
+
+// ChangedFileEntry represents a single changed file in inspect_changes.
+type ChangedFileEntry struct {
+	Path      string `json:"path"`
+	Status    string `json:"status"` // "added" | "modified" | "deleted" | "untracked" | "renamed"
+	SizeBytes int64  `json:"sizeBytes,omitempty"`
+	Binary    bool   `json:"binary,omitempty"`
+}
+
+// InspectChangesRequest configures inspect_changes RPC / local REST.
+type InspectChangesRequest struct {
+	Path            string `json:"path,omitempty"`
+	RefreshBaseline bool   `json:"refreshBaseline,omitempty"`
+}
+
+// InspectChangesResult is returned by inspect_changes.
+type InspectChangesResult struct {
+	BotID        string             `json:"botId"`
+	WorkingDir   string             `json:"workingDir"`
+	Mode         string             `json:"mode"` // "git" | "snapshot"
+	GitEngine    GitEngineInfo      `json:"gitEngine"`
+	Branch       string             `json:"branch,omitempty"`
+	BaseTime     string             `json:"baseTime,omitempty"`
+	Files        []ChangedFileEntry `json:"files"`
+	TotalFiles   int                `json:"totalFiles"`
+	SkippedCount int                `json:"skippedCount,omitempty"`
+	SelectedPath string             `json:"selectedPath,omitempty"`
+	Diff         string             `json:"diff,omitempty"`
+	Binary       bool               `json:"binary,omitempty"`
+	Truncated    bool               `json:"truncated,omitempty"`
+}
+
+// FileEntry describes a file or directory returned by list_files.
+type FileEntry struct {
+	Path      string `json:"path"`
+	Name      string `json:"name"`
+	IsDir     bool   `json:"isDir"`
+	SizeBytes int64  `json:"sizeBytes"`
+}
+
+// ListFilesResult is returned by list_files.
+type ListFilesResult struct {
+	BotID     string      `json:"botId"`
+	Root      string      `json:"root"`
+	Entries   []FileEntry `json:"entries"`
+	Truncated bool        `json:"truncated"`
+}
+
+// ReadFileResult is returned by read_file.
+type ReadFileResult struct {
+	BotID      string `json:"botId"`
+	Path       string `json:"path"`
+	Content    string `json:"content"`
+	TotalLines int    `json:"totalLines"`
+	StartLine  int    `json:"startLine"`
+	EndLine    int    `json:"endLine"`
+	Truncated  bool   `json:"truncated"`
+	Binary     bool   `json:"binary"`
+}
+
+// GrepMatch describes a single line match returned by grep_files.
+type GrepMatch struct {
+	Path string `json:"path"`
+	Line int    `json:"line"`
+	Text string `json:"text"`
+}
+
+// GrepFilesResult is returned by grep_files.
+type GrepFilesResult struct {
+	BotID     string      `json:"botId"`
+	Query     string      `json:"query"`
+	Matches   []GrepMatch `json:"matches"`
+	Truncated bool        `json:"truncated"`
+}
+
+// GitSyncRequest is the payload of git_sync RPC.
+type GitSyncRequest struct {
+	RepoURL    string `json:"repoUrl"`
+	Branch     string `json:"branch,omitempty"`
+	RemoteName string `json:"remoteName,omitempty"`
+}
+
+// GitSyncResult is returned by git_sync RPC.
+type GitSyncResult struct {
+	BotID      string `json:"botId"`
+	Engine     string `json:"engine"` // "system" | "builtin"
+	RemoteName string `json:"remoteName"`
+	Branch     string `json:"branch"`
+	HeadCommit string `json:"headCommit,omitempty"`
+	Synced     bool   `json:"synced"`
+}
+
+// GitPushBranchRequest is the payload of git_push_branch RPC.
+type GitPushBranchRequest struct {
+	RepoURL       string `json:"repoUrl"`
+	Branch        string `json:"branch,omitempty"`
+	CommitMessage string `json:"commitMessage,omitempty"`
+	RemoteName    string `json:"remoteName,omitempty"`
+}
+
+// GitPushBranchResult is returned by git_push_branch RPC.
+type GitPushBranchResult struct {
+	BotID          string   `json:"botId"`
+	Engine         string   `json:"engine"` // "system" | "builtin"
+	RemoteName     string   `json:"remoteName"`
+	Branch         string   `json:"branch"`
+	CommitHash     string   `json:"commitHash"`
+	Pushed         bool     `json:"pushed"`
+	FilesCommitted int      `json:"filesCommitted"`
+	SkippedFiles   []string `json:"skippedFiles,omitempty"`
 }
 
 // MaskToken produces a non-reversible masked preview of a secret token.

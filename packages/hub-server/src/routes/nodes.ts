@@ -53,6 +53,28 @@ const RemoteBotPromptBodySchema = z.object({
   text: requiredTrimmedString("消息内容 text 不能为空"),
 });
 
+const RemoteBotGitSyncBodySchema = z.object({
+  repoUrl: requiredTrimmedString("缺少仓库地址 repoUrl"),
+  branch: nullishToUndefined(z.string({ error: "字段 branch 必须是字符串" })),
+  remoteName: nullishToUndefined(z.string({ error: "字段 remoteName 必须是字符串" })),
+});
+
+const RemoteBotGitPushBodySchema = z.object({
+  repoUrl: requiredTrimmedString("缺少仓库地址 repoUrl"),
+  branch: nullishToUndefined(z.string({ error: "字段 branch 必须是字符串" })),
+  commitMessage: nullishToUndefined(z.string({ error: "字段 commitMessage 必须是字符串" })),
+  remoteName: nullishToUndefined(z.string({ error: "字段 remoteName 必须是字符串" })),
+});
+
+const INSPECT_RPC_TIMEOUT_MS = 15_000;
+
+function parseOptionalPositiveInt(raw: string | null): number | undefined {
+  if (!raw || !raw.trim()) return undefined;
+  const parsed = Number.parseInt(raw.trim(), 10);
+  if (!Number.isFinite(parsed) || parsed < 1) return undefined;
+  return parsed;
+}
+
 function parseOptionalLimit(raw: string | null, defaultVal: number, maxVal: number): number {
   if (!raw || !raw.trim()) return defaultVal;
   const parsed = Number.parseInt(raw.trim(), 10);
@@ -167,14 +189,120 @@ export async function handleNodeRoutes(
       }
     }
 
-    // /api/nodes/:nodeKey/bots/:botId/(start|stop|restart|interrupt|messages|prompt)
-    const botActionMatch = /^\/nodes\/([^/]+)\/bots\/([^/]+)\/(start|stop|restart|interrupt|messages|prompt)$/.exec(
-      routePath,
-    );
+    // /api/nodes/:nodeKey/bots/:botId/git/(sync|push)
+    const botGitMatch = /^\/nodes\/([^/]+)\/bots\/([^/]+)\/git\/(sync|push)$/.exec(routePath);
+    if (botGitMatch && method === "POST") {
+      assertNotLocked(manager);
+      const nodeKey = decodeURIComponent(botGitMatch[1]!);
+      const botId = decodeURIComponent(botGitMatch[2]!);
+      const gitAction = botGitMatch[3]!;
+
+      if (gitAction === "sync") {
+        const body = await parseBodyWithSchema(req, RemoteBotGitSyncBodySchema);
+        const data = await manager.edgeNodes.callRpc(nodeKey, "git_sync", {
+          botId,
+          repoUrl: body.repoUrl,
+          ...(body.branch ? { branch: body.branch } : {}),
+          ...(body.remoteName ? { remoteName: body.remoteName } : {}),
+        });
+        return apiOk(requestId, data);
+      }
+
+      const body = await parseBodyWithSchema(req, RemoteBotGitPushBodySchema);
+      const data = await manager.edgeNodes.callRpc(nodeKey, "git_push_branch", {
+        botId,
+        repoUrl: body.repoUrl,
+        ...(body.branch ? { branch: body.branch } : {}),
+        ...(body.commitMessage ? { commitMessage: body.commitMessage } : {}),
+        ...(body.remoteName ? { remoteName: body.remoteName } : {}),
+      });
+      return apiOk(requestId, data);
+    }
+
+    // /api/nodes/:nodeKey/bots/:botId/(start|stop|restart|interrupt|messages|prompt|changes|files|file|grep)
+    const botActionMatch =
+      /^\/nodes\/([^/]+)\/bots\/([^/]+)\/(start|stop|restart|interrupt|messages|prompt|changes|files|file|grep)$/.exec(
+        routePath,
+      );
     if (botActionMatch) {
       const nodeKey = decodeURIComponent(botActionMatch[1]!);
       const botId = decodeURIComponent(botActionMatch[2]!);
       const action = botActionMatch[3]!;
+
+      if (action === "changes" && method === "GET") {
+        const filePath = url.searchParams.get("path")?.trim() || undefined;
+        const refreshRaw = url.searchParams.get("refreshBaseline")?.trim().toLowerCase();
+        const refreshBaseline = refreshRaw === "true" || refreshRaw === "1";
+        const data = await manager.edgeNodes.callRpc(
+          nodeKey,
+          "inspect_changes",
+          {
+            botId,
+            ...(filePath ? { path: filePath } : {}),
+            ...(refreshBaseline ? { refreshBaseline: true } : {}),
+          },
+          INSPECT_RPC_TIMEOUT_MS,
+        );
+        return apiOk(requestId, data);
+      }
+
+      if (action === "files" && method === "GET") {
+        const dirPath = url.searchParams.get("path")?.trim() || undefined;
+        const maxDepth = parseOptionalPositiveInt(url.searchParams.get("maxDepth"));
+        const data = await manager.edgeNodes.callRpc(
+          nodeKey,
+          "list_files",
+          {
+            botId,
+            ...(dirPath ? { path: dirPath } : {}),
+            ...(maxDepth !== undefined ? { maxDepth: Math.min(5, maxDepth) } : {}),
+          },
+          INSPECT_RPC_TIMEOUT_MS,
+        );
+        return apiOk(requestId, data);
+      }
+
+      if (action === "file" && method === "GET") {
+        const filePath = url.searchParams.get("path")?.trim() || "";
+        if (!filePath) {
+          throw AppError.badRequest("缺少文件路径参数 path", "VALIDATION_ERROR", { field: "path" });
+        }
+        const startLine = parseOptionalPositiveInt(url.searchParams.get("startLine"));
+        const endLine = parseOptionalPositiveInt(url.searchParams.get("endLine"));
+        const data = await manager.edgeNodes.callRpc(
+          nodeKey,
+          "read_file",
+          {
+            botId,
+            path: filePath,
+            ...(startLine !== undefined ? { startLine } : {}),
+            ...(endLine !== undefined ? { endLine } : {}),
+          },
+          INSPECT_RPC_TIMEOUT_MS,
+        );
+        return apiOk(requestId, data);
+      }
+
+      if (action === "grep" && method === "GET") {
+        const query = url.searchParams.get("query")?.trim() || "";
+        if (!query) {
+          throw AppError.badRequest("缺少搜索关键词 query", "VALIDATION_ERROR", { field: "query" });
+        }
+        const dirPath = url.searchParams.get("path")?.trim() || undefined;
+        const maxResults = parseOptionalPositiveInt(url.searchParams.get("maxResults"));
+        const data = await manager.edgeNodes.callRpc(
+          nodeKey,
+          "grep_files",
+          {
+            botId,
+            query,
+            ...(dirPath ? { path: dirPath } : {}),
+            ...(maxResults !== undefined ? { maxResults: Math.min(200, maxResults) } : {}),
+          },
+          INSPECT_RPC_TIMEOUT_MS,
+        );
+        return apiOk(requestId, data);
+      }
 
       if (action === "messages" && method === "GET") {
         const limit = parseOptionalLimit(url.searchParams.get("limit"), 100, 1000);

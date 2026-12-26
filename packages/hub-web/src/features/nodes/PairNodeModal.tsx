@@ -85,7 +85,7 @@ function PairNodeModalBody({
               <DialogPrimitive.Description className="mt-1 text-xs text-[#6E6E73]">
                 {result
                   ? "明文令牌仅展示这一次，请复制到目标设备的 hub-node 配置中完成接入。"
-                  : "边缘设备通过纯出站 WebSocket 接入中心 Hub，无需开放入站端口。"}
+                  : "边缘设备通过纯出站 WebSocket 接入中心 Hub，目标设备无需预装 Git、无需开放入站端口。"}
               </DialogPrimitive.Description>
             </div>
             <button

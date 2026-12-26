@@ -142,13 +142,16 @@ export function RemoteBotChatPanel({
   hubLocked = false,
   onClose,
 }: RemoteBotChatPanelProps) {
-  const [draft, setDraft] = useState("");
   const scrollRef = useRef<HTMLDivElement>(null);
+  const textareaRef = useRef<HTMLTextAreaElement>(null);
 
   const key = remoteBotKey(node.id, botView.bot.id);
   const messages = useNodesStore((s) => s.messagesByKey[key] ?? EMPTY_MESSAGES);
   const loadingMessages = useNodesStore((s) => Boolean(s.loadingMessagesByKey[key]));
   const stream = useNodesStore((s) => s.streamByKey[key] ?? EMPTY_REMOTE_STREAM);
+  const draft = useNodesStore((s) => s.chatDraftByKey[key] ?? "");
+  const draftFocusSeq = useNodesStore((s) => s.draftFocusSeq);
+  const setRemoteChatDraft = useNodesStore((s) => s.setRemoteChatDraft);
   const connectionState = useNodesStore((s) => s.connectionState);
   const connectRemoteBot = useNodesStore((s) => s.connectRemoteBot);
   const fetchRemoteMessages = useNodesStore((s) => s.fetchRemoteMessages);
@@ -158,6 +161,12 @@ export function RemoteBotChatPanel({
   useEffect(() => {
     return connectRemoteBot(node.id, botView.bot.id);
   }, [node.id, botView.bot.id, connectRemoteBot]);
+
+  useEffect(() => {
+    if (draftFocusSeq > 0) {
+      textareaRef.current?.focus();
+    }
+  }, [draftFocusSeq]);
 
   useEffect(() => {
     const el = scrollRef.current;
@@ -175,7 +184,7 @@ export function RemoteBotChatPanel({
   function handleSubmit() {
     if (!canSend) return;
     const text = draft.trim();
-    setDraft("");
+    setRemoteChatDraft(node.id, botView.bot.id, "");
     void sendRemotePrompt(node.id, botView.bot.id, text);
   }
 
@@ -314,8 +323,9 @@ export function RemoteBotChatPanel({
       <div className="shrink-0 border-t border-[#EBEBF0] bg-[#FFFFFF] px-4 py-3">
         <div className="rounded-[16px] border-2 border-transparent bg-[#F5F5F7] px-3 py-2 transition-colors focus-within:border-[#0071E3] focus-within:bg-white">
           <textarea
+            ref={textareaRef}
             value={draft}
-            onChange={(e) => setDraft(e.target.value)}
+            onChange={(e) => setRemoteChatDraft(node.id, botView.bot.id, e.target.value)}
             onKeyDown={handleKeyDown}
             rows={2}
             disabled={!node.online || hubLocked || botView.runtime.status === "stopped"}

@@ -15,6 +15,8 @@ import (
 	"github.com/lumos-dev88/hub-bot/packages/hub-node/internal/acp"
 	"github.com/lumos-dev88/hub-bot/packages/hub-node/internal/buildinfo"
 	"github.com/lumos-dev88/hub-bot/packages/hub-node/internal/domain"
+	"github.com/lumos-dev88/hub-bot/packages/hub-node/internal/gitclient"
+	"github.com/lumos-dev88/hub-bot/packages/hub-node/internal/inspect"
 	"github.com/lumos-dev88/hub-bot/packages/hub-node/internal/store"
 	"github.com/lumos-dev88/hub-bot/packages/hub-node/internal/uplink"
 )
@@ -38,6 +40,7 @@ type botSlot struct {
 	activeTurnID     string
 	activeTurnCancel context.CancelFunc
 	interruptedTurn  string
+	gitMetaAt        time.Time
 	deleting         bool
 }
 
@@ -55,6 +58,10 @@ func (s *botSlot) viewLocked() domain.NodeBotView {
 	if rt.AvailableModels != nil {
 		rt.AvailableModels = append([]domain.BotModelOption(nil), rt.AvailableModels...)
 	}
+	if rt.GitDirtyCount != nil {
+		v := *rt.GitDirtyCount
+		rt.GitDirtyCount = &v
+	}
 	return domain.NodeBotView{
 		Bot:     rec,
 		Runtime: rt,
@@ -63,13 +70,14 @@ func (s *botSlot) viewLocked() domain.NodeBotView {
 
 // ManagerOptions configures the multi-Bot edge runtime manager.
 type ManagerOptions struct {
-	Store          *store.Store
-	Logger         *Logger
-	RunnerFactory  domain.RunnerFactory
-	DetectFn       func() []domain.DetectedFramework
-	ListenAddr     string
-	AutoStartBots  bool
-	UplinkOpts     *uplink.Options
+	Store         *store.Store
+	Logger        *Logger
+	RunnerFactory domain.RunnerFactory
+	DetectFn      func() []domain.DetectedFramework
+	GitClient     gitclient.Client
+	ListenAddr    string
+	AutoStartBots bool
+	UplinkOpts    *uplink.Options
 }
 
 // Manager owns node configuration, N independent Bot slots, event fan-out, and optional federation uplink.
@@ -78,6 +86,8 @@ type Manager struct {
 	logger        *Logger
 	runnerFactory domain.RunnerFactory
 	detectFn      func() []domain.DetectedFramework
+	gitClient     gitclient.Client
+	inspector     *inspect.Inspector
 	listenAddr    string
 	startedAt     time.Time
 
@@ -111,6 +121,11 @@ func NewManager(opts ManagerOptions) (*Manager, error) {
 	if detectFn == nil {
 		detectFn = acp.DetectFrameworks
 	}
+	gc := opts.GitClient
+	if gc == nil {
+		gc = gitclient.NewClient("")
+	}
+	ins := inspect.New(gc)
 	nodeCfg, err := opts.Store.LoadOrInitNodeConfig()
 	if err != nil {
 		return nil, fmt.Errorf("load node config: %w", err)
@@ -122,6 +137,8 @@ func NewManager(opts ManagerOptions) (*Manager, error) {
 		logger:        logger,
 		runnerFactory: runnerFactory,
 		detectFn:      detectFn,
+		gitClient:     gc,
+		inspector:     ins,
 		listenAddr:    opts.ListenAddr,
 		startedAt:     time.Now().UTC(),
 		nodeCfg:       nodeCfg,
@@ -281,6 +298,7 @@ func (m *Manager) NodeInfo() domain.NodeInfo {
 		s.mu.Unlock()
 	}
 	host, _ := os.Hostname()
+	engineInfo := m.gitClient.EngineInfo()
 	return domain.NodeInfo{
 		NodeID:     cfg.NodeID,
 		Name:       cfg.Name,
@@ -297,6 +315,7 @@ func (m *Manager) NodeInfo() domain.NodeInfo {
 		},
 		HubUplink:          m.uplink.View(),
 		DetectedFrameworks: m.detectFn(),
+		GitEngine:          &engineInfo,
 	}
 }
 
@@ -305,6 +324,7 @@ func (m *Manager) buildHelloPayload() uplink.HelloPayload {
 	cfg := m.nodeCfg
 	m.mu.RUnlock()
 	host, _ := os.Hostname()
+	engineInfo := m.gitClient.EngineInfo()
 	return uplink.HelloPayload{
 		Type:               "node_hello",
 		NodeID:             cfg.NodeID,
@@ -315,6 +335,7 @@ func (m *Manager) buildHelloPayload() uplink.HelloPayload {
 		Version:            buildinfo.Version,
 		Bots:               m.ListBots(),
 		DetectedFrameworks: m.detectFn(),
+		GitEngine:          &engineInfo,
 		TS:                 nowISO(),
 	}
 }
@@ -396,6 +417,7 @@ func (m *Manager) ListBots() []domain.NodeBotView {
 	views := make([]domain.NodeBotView, 0, len(slots))
 	for _, s := range slots {
 		m.syncSlotHealth(s)
+		m.refreshSlotGitMetaBestEffort(s, false)
 		s.mu.Lock()
 		views = append(views, s.viewLocked())
 		s.mu.Unlock()
@@ -415,6 +437,7 @@ func (m *Manager) GetBot(botID string) (domain.NodeBotView, error) {
 		return domain.NodeBotView{}, err
 	}
 	m.syncSlotHealth(slot)
+	m.refreshSlotGitMetaBestEffort(slot, false)
 	slot.mu.Lock()
 	defer slot.mu.Unlock()
 	return slot.viewLocked(), nil
@@ -1234,6 +1257,160 @@ func (m *Manager) emitBotEvent(botID string, ev domain.BotStreamEvent) {
 	for _, fn := range subs {
 		fn(ev)
 	}
+}
+
+// ── Read-Only Code Inspection & Internal Git Operations ─────────────────────
+
+const gitMetaCacheTTL = 5 * time.Second
+
+func (m *Manager) refreshSlotGitMetaBestEffort(slot *botSlot, force bool) {
+	slot.mu.Lock()
+	workingDir := slot.record.WorkingDir
+	lastChecked := slot.gitMetaAt
+	slot.mu.Unlock()
+
+	if !force && !lastChecked.IsZero() && time.Since(lastChecked) < gitMetaCacheTTL {
+		return
+	}
+
+	var branch string
+	var dirtyPtr *int
+	if m.gitClient.IsGitRepo(workingDir) {
+		ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+		st, err := m.gitClient.Status(ctx, workingDir)
+		cancel()
+		if err == nil && st.IsGitRepo {
+			branch = st.Branch
+			dirty := 0
+			for _, f := range st.Files {
+				if !gitclient.IsSensitivePath(f.Path) {
+					dirty++
+				}
+			}
+			dirtyPtr = &dirty
+		}
+	}
+
+	slot.mu.Lock()
+	slot.runtime.GitBranch = branch
+	slot.runtime.GitDirtyCount = dirtyPtr
+	slot.gitMetaAt = time.Now()
+	slot.mu.Unlock()
+}
+
+func (m *Manager) currentGitAuth() gitclient.AuthContext {
+	m.mu.RLock()
+	cfg := m.nodeCfg.HubUplink
+	m.mu.RUnlock()
+	return gitclient.AuthContext{
+		HubURL:    cfg.HubURL,
+		NodeToken: cfg.NodeToken,
+	}
+}
+
+func (m *Manager) InspectChanges(ctx context.Context, botID string, req domain.InspectChangesRequest) (domain.InspectChangesResult, error) {
+	slot, err := m.getSlot(botID)
+	if err != nil {
+		return domain.InspectChangesResult{}, err
+	}
+	slot.mu.Lock()
+	workingDir := slot.record.WorkingDir
+	slot.mu.Unlock()
+
+	res, err := m.inspector.InspectChanges(ctx, botID, workingDir, req)
+	if err != nil {
+		return domain.InspectChangesResult{}, err
+	}
+	if res.Mode == "git" {
+		dirty := res.TotalFiles
+		slot.mu.Lock()
+		slot.runtime.GitBranch = res.Branch
+		slot.runtime.GitDirtyCount = &dirty
+		slot.gitMetaAt = time.Now()
+		slot.mu.Unlock()
+	}
+	return res, nil
+}
+
+func (m *Manager) ListFiles(ctx context.Context, botID string, relPath string, maxDepth int) (domain.ListFilesResult, error) {
+	slot, err := m.getSlot(botID)
+	if err != nil {
+		return domain.ListFilesResult{}, err
+	}
+	slot.mu.Lock()
+	workingDir := slot.record.WorkingDir
+	slot.mu.Unlock()
+	return m.inspector.ListFiles(ctx, botID, workingDir, relPath, maxDepth)
+}
+
+func (m *Manager) ReadFile(ctx context.Context, botID string, relPath string, startLine int, endLine int) (domain.ReadFileResult, error) {
+	slot, err := m.getSlot(botID)
+	if err != nil {
+		return domain.ReadFileResult{}, err
+	}
+	slot.mu.Lock()
+	workingDir := slot.record.WorkingDir
+	slot.mu.Unlock()
+	return m.inspector.ReadFile(ctx, botID, workingDir, relPath, startLine, endLine)
+}
+
+func (m *Manager) GrepFiles(ctx context.Context, botID string, query string, relPath string, maxResults int) (domain.GrepFilesResult, error) {
+	slot, err := m.getSlot(botID)
+	if err != nil {
+		return domain.GrepFilesResult{}, err
+	}
+	slot.mu.Lock()
+	workingDir := slot.record.WorkingDir
+	slot.mu.Unlock()
+	return m.inspector.GrepFiles(ctx, botID, workingDir, query, relPath, maxResults)
+}
+
+func (m *Manager) GitSync(ctx context.Context, botID string, req domain.GitSyncRequest) (domain.GitSyncResult, error) {
+	slot, err := m.getSlot(botID)
+	if err != nil {
+		return domain.GitSyncResult{}, err
+	}
+	slot.mu.Lock()
+	workingDir := slot.record.WorkingDir
+	slot.mu.Unlock()
+
+	res, err := m.gitClient.Sync(ctx, workingDir, req, m.currentGitAuth())
+	if err != nil {
+		return domain.GitSyncResult{}, err
+	}
+	res.BotID = botID
+
+	m.refreshSlotGitMetaBestEffort(slot, true)
+	slot.mu.Lock()
+	view := slot.viewLocked()
+	slot.mu.Unlock()
+	m.logger.Info("git", botID, fmt.Sprintf("git_sync completed (engine=%s, remote=%s, branch=%s)", res.Engine, res.RemoteName, res.Branch))
+	m.emitBotUpdated(view)
+	return res, nil
+}
+
+func (m *Manager) GitPushBranch(ctx context.Context, botID string, req domain.GitPushBranchRequest) (domain.GitPushBranchResult, error) {
+	slot, err := m.getSlot(botID)
+	if err != nil {
+		return domain.GitPushBranchResult{}, err
+	}
+	slot.mu.Lock()
+	workingDir := slot.record.WorkingDir
+	slot.mu.Unlock()
+
+	res, err := m.gitClient.PushBranch(ctx, workingDir, botID, req, m.currentGitAuth())
+	if err != nil {
+		return domain.GitPushBranchResult{}, err
+	}
+	res.BotID = botID
+
+	m.refreshSlotGitMetaBestEffort(slot, true)
+	slot.mu.Lock()
+	view := slot.viewLocked()
+	slot.mu.Unlock()
+	m.logger.Info("git", botID, fmt.Sprintf("git_push_branch completed (engine=%s, remote=%s, branch=%s, commit=%s, files=%d, skipped=%d)", res.Engine, res.RemoteName, res.Branch, res.CommitHash, res.FilesCommitted, len(res.SkippedFiles)))
+	m.emitBotUpdated(view)
+	return res, nil
 }
 
 // ── Helpers ─────────────────────────────────────────────────────────────────

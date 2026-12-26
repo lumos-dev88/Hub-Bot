@@ -21,6 +21,7 @@ import type {
   EdgeNodeRpcMethod,
   EdgeNodeSocketLike,
   EdgeNodeView,
+  GitEngineInfo,
   NodeBotStreamEvent,
   NodeBotView,
 } from "./types.js";
@@ -29,6 +30,7 @@ const nodesLogger = createLogger({ module: "nodes" });
 
 const DEFAULT_RPC_TIMEOUT_MS = 25_000;
 const START_RPC_TIMEOUT_MS = 35_000;
+const GIT_RPC_TIMEOUT_MS = 60_000;
 
 interface PendingRpcEntry {
   reqId: string;
@@ -51,6 +53,7 @@ interface LiveEdgeNodeSession {
   version?: string;
   bots: NodeBotView[];
   detectedFrameworks: DetectedFramework[];
+  gitEngine?: GitEngineInfo;
   pendingRpcs: Map<string, PendingRpcEntry>;
 }
 
@@ -60,7 +63,24 @@ export interface EdgeNodeRegistryOptions {
   hubVersion?: string;
   defaultRpcTimeoutMs?: number;
   startRpcTimeoutMs?: number;
+  gitRpcTimeoutMs?: number;
   onEvent?: (ev: { nodeId: string; reason: EdgeNodeEventReason }) => void;
+}
+
+function normalizeGitEngineInfo(raw: unknown): GitEngineInfo | undefined {
+  if (!raw || typeof raw !== "object") return undefined;
+  const obj = raw as Record<string, unknown>;
+  const mode = obj.mode === "system" || obj.mode === "builtin" ? obj.mode : null;
+  if (!mode) return undefined;
+  const systemAvailable =
+    typeof obj.systemAvailable === "boolean" ? obj.systemAvailable : mode === "system";
+  const version =
+    typeof obj.version === "string" && obj.version.trim() ? obj.version.trim() : undefined;
+  return {
+    mode,
+    systemAvailable,
+    ...(version ? { version } : {}),
+  };
 }
 
 function getNodeBotId(view: unknown): string {
@@ -139,6 +159,7 @@ export class EdgeNodeRegistry {
   private readonly hubVersion: string;
   private readonly defaultRpcTimeoutMs: number;
   private readonly startRpcTimeoutMs: number;
+  private readonly gitRpcTimeoutMs: number;
   private readonly onEvent?: (ev: { nodeId: string; reason: EdgeNodeEventReason }) => void;
 
   /** Live edge node WS sessions keyed by `pairingId`. */
@@ -151,6 +172,7 @@ export class EdgeNodeRegistry {
     this.hubVersion = opts.hubVersion ?? HUB_VERSION;
     this.defaultRpcTimeoutMs = Math.max(50, opts.defaultRpcTimeoutMs ?? DEFAULT_RPC_TIMEOUT_MS);
     this.startRpcTimeoutMs = Math.max(50, opts.startRpcTimeoutMs ?? START_RPC_TIMEOUT_MS);
+    this.gitRpcTimeoutMs = Math.max(50, opts.gitRpcTimeoutMs ?? GIT_RPC_TIMEOUT_MS);
     this.onEvent = opts.onEvent;
     this.store = new EdgeNodeStore({
       hubDir: opts.hubDir,
@@ -203,6 +225,7 @@ export class EdgeNodeRegistry {
     const detectedFrameworks = online
       ? session!.detectedFrameworks
       : record.detectedFrameworks ?? [];
+    const gitEngine = session?.gitEngine ?? record.gitEngine;
     const lastSeenAt = session?.lastSeenAt ?? record.lastSeenAt;
 
     return {
@@ -219,6 +242,7 @@ export class EdgeNodeRegistry {
       tokenPreview: record.tokenPreview,
       bots,
       detectedFrameworks,
+      ...(gitEngine ? { gitEngine } : {}),
       createdAt: record.createdAt,
       ...(session ? { connectedAt: session.connectedAt } : {}),
       ...(lastSeenAt ? { lastSeenAt } : {}),
@@ -351,6 +375,7 @@ export class EdgeNodeRegistry {
       version: pairing.version,
       bots: pairing.botsSnapshot ? [...pairing.botsSnapshot] : [],
       detectedFrameworks: pairing.detectedFrameworks ? [...pairing.detectedFrameworks] : [],
+      ...(pairing.gitEngine ? { gitEngine: pairing.gitEngine } : {}),
       pendingRpcs: new Map(),
     };
     this.sessions.set(pairingId, session);
@@ -418,6 +443,10 @@ export class EdgeNodeRegistry {
       if (Array.isArray(parsed.detectedFrameworks)) {
         session.detectedFrameworks = parsed.detectedFrameworks as DetectedFramework[];
       }
+      const parsedGitEngine = normalizeGitEngineInfo(parsed.gitEngine);
+      if (parsedGitEngine) {
+        session.gitEngine = parsedGitEngine;
+      }
 
       this.store.updateMetadata(pairingId, {
         nodeId: session.nodeId,
@@ -428,6 +457,7 @@ export class EdgeNodeRegistry {
         version: session.version,
         botsSnapshot: session.bots,
         detectedFrameworks: session.detectedFrameworks,
+        ...(session.gitEngine ? { gitEngine: session.gitEngine } : {}),
         lastSeenAt: nowIso,
       });
 
@@ -494,10 +524,15 @@ export class EdgeNodeRegistry {
         if (Array.isArray(ev.detectedFrameworks)) {
           session.detectedFrameworks = ev.detectedFrameworks as DetectedFramework[];
         }
+        const evGitEngine = normalizeGitEngineInfo(ev.gitEngine);
+        if (evGitEngine) {
+          session.gitEngine = evGitEngine;
+        }
         this.store.updateMetadata(pairingId, {
           name: session.name,
           botsSnapshot: session.bots,
           detectedFrameworks: session.detectedFrameworks,
+          ...(session.gitEngine ? { gitEngine: session.gitEngine } : {}),
           lastSeenAt: nowIso,
         });
         this.emitNodeEvent(pairingId, botsChanged ? "bots_updated" : "info_updated");
@@ -578,9 +613,11 @@ export class EdgeNodeRegistry {
     const effectiveTimeout =
       timeoutMs !== undefined
         ? Math.max(10, Math.floor(timeoutMs))
-        : method === "start_bot" || method === "restart_bot"
-          ? this.startRpcTimeoutMs
-          : this.defaultRpcTimeoutMs;
+        : method === "git_sync" || method === "git_push_branch"
+          ? this.gitRpcTimeoutMs
+          : method === "start_bot" || method === "restart_bot"
+            ? this.startRpcTimeoutMs
+            : this.defaultRpcTimeoutMs;
 
     const reqId = `rpc_${Date.now().toString(36)}_${crypto.randomBytes(4).toString("hex")}`;
 

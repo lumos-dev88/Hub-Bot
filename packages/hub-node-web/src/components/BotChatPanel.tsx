@@ -5,7 +5,9 @@ import {
   ArrowUp,
   Check,
   ChevronRight,
+  FileDiff,
   Folder,
+  GitBranch,
   Loader2,
   Pencil,
   Play,
@@ -13,6 +15,7 @@ import {
   Square,
   Terminal,
 } from "lucide-react";
+import { BotChangesModal } from "@/components/BotChangesModal";
 import { Button } from "@/components/ui/button";
 import { MarkdownMessage } from "@/components/MarkdownMessage";
 import {
@@ -129,8 +132,13 @@ export function BotChatPanel({
   const { bot, runtime } = botView;
   const [draft, setDraft] = useState("");
   const [sending, setSending] = useState(false);
+  const [changesOpenForBotId, setChangesOpenForBotId] = useState<string | null>(
+    null,
+  );
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+
+  const changesOpen = changesOpenForBotId === bot.id;
 
   const isRunning = runtime.status === "running";
   const isStopped = runtime.status === "stopped";
@@ -227,6 +235,22 @@ export function BotChatPanel({
             </span>
           )}
 
+          <Button
+            variant="secondary"
+            size="xs"
+            onClick={() => setChangesOpenForBotId(bot.id)}
+            title="按需查看本机工作区只读变更"
+          >
+            <FileDiff className="h-3.5 w-3.5" />
+            <span>变更</span>
+            {typeof runtime.gitDirtyCount === "number" &&
+              runtime.gitDirtyCount > 0 && (
+                <span className="rounded-full bg-[#FFF4E5] px-1.5 text-[11px] font-semibold text-[#B64400] num">
+                  {runtime.gitDirtyCount}
+                </span>
+              )}
+          </Button>
+
           {!isRunning ? (
             <Button
               variant="secondary"
@@ -281,6 +305,12 @@ export function BotChatPanel({
           <span className="truncate font-mono">{bot.workingDir}</span>
         </div>
         <div className="flex shrink-0 items-center gap-3 num">
+          {runtime.gitBranch && (
+            <span className="inline-flex items-center gap-1 font-mono text-[11.5px] text-[#6E6E73]">
+              <GitBranch className="h-3 w-3 text-[#86868B]" />
+              <span>{runtime.gitBranch}</span>
+            </span>
+          )}
           {runtime.pid ? (
             <span className="font-mono text-[11.5px] text-[#86868B]">
               PID {runtime.pid}
@@ -485,6 +515,12 @@ export function BotChatPanel({
           </div>
         </div>
       </div>
+      <BotChangesModal
+        open={changesOpen}
+        onOpenChange={(next) => setChangesOpenForBotId(next ? bot.id : null)}
+        botId={bot.id}
+        botName={bot.name}
+      />
     </div>
   );
 }

@@ -9,7 +9,6 @@ import (
 	"os"
 	"strings"
 	"sync"
-	"syscall"
 	"testing"
 	"time"
 
@@ -506,8 +505,10 @@ func TestIdleChildCrashReconcilesHealthAndAutoRecoversOnPrompt(t *testing.T) {
 		t.Fatalf("StartBot failed: view=%+v err=%v", started, err)
 	}
 
-	// Simulate unexpected child crash while idle.
-	_ = syscall.Kill(started.Runtime.PID, syscall.SIGKILL)
+	// Simulate unexpected child crash while idle (cross-platform without Unix-only syscall.Kill).
+	if proc, pErr := os.FindProcess(started.Runtime.PID); pErr == nil {
+		_ = proc.Kill()
+	}
 
 	deadline := time.Now().Add(3 * time.Second)
 	var crashedView domain.NodeBotView

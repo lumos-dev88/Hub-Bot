@@ -34,6 +34,7 @@ type HelloPayload struct {
 	Version            string                     `json:"version"`
 	Bots               []domain.NodeBotView       `json:"bots"`
 	DetectedFrameworks []domain.DetectedFramework `json:"detectedFrameworks"`
+	GitEngine          *domain.GitEngineInfo      `json:"gitEngine,omitempty"`
 	TS                 string                     `json:"ts"`
 }
 

@@ -6,6 +6,7 @@ import {
   Copy,
   Eye,
   EyeOff,
+  GitBranch,
   Loader2,
   LogOut,
   RefreshCw,
@@ -14,6 +15,7 @@ import {
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
+import { formatGitEngineLabel } from "@/lib/diff";
 import {
   formatDateTime,
   formatUptime,
@@ -248,7 +250,31 @@ export function SettingsView({
                     : "—"}
                 </dd>
               </div>
-              <div className="sm:col-span-2">
+              <div>
+                <dt className="text-[12px] text-[#6E6E73]">Git 引擎（只读）</dt>
+                <dd className="mt-1 flex flex-wrap items-center gap-2">
+                  {nodeInfo?.gitEngine ? (
+                    <>
+                      <span
+                        data-testid="git-engine-badge"
+                        className="inline-flex items-center gap-1.5 rounded-full bg-white px-2.5 py-0.5 text-[12px] font-medium text-[#1D1D1F] shadow-[inset_0_0_0_1px_#E4E4EA]"
+                      >
+                        <GitBranch className="h-3.5 w-3.5 text-[#6E6E73]" />
+                        <span>{formatGitEngineLabel(nodeInfo.gitEngine)}</span>
+                      </span>
+                      {nodeInfo.gitEngine.mode === "builtin" &&
+                        !nodeInfo.gitEngine.systemAvailable && (
+                          <span className="text-[11.5px] text-[#86868B]">
+                            无系统 git，已自动回退
+                          </span>
+                        )}
+                    </>
+                  ) : (
+                    <span className="text-[12.5px] text-[#86868B]">—</span>
+                  )}
+                </dd>
+              </div>
+              <div>
                 <dt className="text-[12px] text-[#6E6E73]">数据存储目录</dt>
                 <dd className="mt-0.5">
                   {nodeInfo?.dataDir ? (

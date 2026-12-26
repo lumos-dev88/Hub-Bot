@@ -34,6 +34,12 @@ type CommandHandler interface {
 	GetMessages(botID string, limit int) ([]domain.NodeChatMessage, error)
 	EnqueuePrompt(botID string, text string) (string, error)
 	QueryLogs(limit int, botID string, level string) []domain.NodeLogEntry
+	InspectChanges(ctx context.Context, botID string, req domain.InspectChangesRequest) (domain.InspectChangesResult, error)
+	ListFiles(ctx context.Context, botID string, path string, maxDepth int) (domain.ListFilesResult, error)
+	ReadFile(ctx context.Context, botID string, path string, startLine int, endLine int) (domain.ReadFileResult, error)
+	GrepFiles(ctx context.Context, botID string, query string, path string, maxResults int) (domain.GrepFilesResult, error)
+	GitSync(ctx context.Context, botID string, req domain.GitSyncRequest) (domain.GitSyncResult, error)
+	GitPushBranch(ctx context.Context, botID string, req domain.GitPushBranchRequest) (domain.GitPushBranchResult, error)
 	SubscribeNode(fn func(domain.NodeEvent)) func()
 	SubscribeBot(botID string, fn func(domain.BotStreamEvent)) func()
 }
@@ -580,6 +586,99 @@ func (s *uplinkSession) dispatchRPC(ctx context.Context, method string, params j
 			entries = []domain.NodeLogEntry{}
 		}
 		return map[string]any{"entries": entries}, nil
+
+	case "inspect_changes":
+		var p struct {
+			BotID           string `json:"botId"`
+			Path            string `json:"path"`
+			RefreshBaseline bool   `json:"refreshBaseline"`
+		}
+		if err := decodeRPCParams(params, &p); err != nil {
+			return nil, err
+		}
+		botID, err := requireBotID(p.BotID)
+		if err != nil {
+			return nil, err
+		}
+		return s.handler.InspectChanges(ctx, botID, domain.InspectChangesRequest{
+			Path:            p.Path,
+			RefreshBaseline: p.RefreshBaseline,
+		})
+
+	case "list_files":
+		var p struct {
+			BotID    string `json:"botId"`
+			Path     string `json:"path"`
+			MaxDepth int    `json:"maxDepth"`
+		}
+		if err := decodeRPCParams(params, &p); err != nil {
+			return nil, err
+		}
+		botID, err := requireBotID(p.BotID)
+		if err != nil {
+			return nil, err
+		}
+		return s.handler.ListFiles(ctx, botID, p.Path, p.MaxDepth)
+
+	case "read_file":
+		var p struct {
+			BotID     string `json:"botId"`
+			Path      string `json:"path"`
+			StartLine int    `json:"startLine"`
+			EndLine   int    `json:"endLine"`
+		}
+		if err := decodeRPCParams(params, &p); err != nil {
+			return nil, err
+		}
+		botID, err := requireBotID(p.BotID)
+		if err != nil {
+			return nil, err
+		}
+		return s.handler.ReadFile(ctx, botID, p.Path, p.StartLine, p.EndLine)
+
+	case "grep_files":
+		var p struct {
+			BotID      string `json:"botId"`
+			Query      string `json:"query"`
+			Path       string `json:"path"`
+			MaxResults int    `json:"maxResults"`
+		}
+		if err := decodeRPCParams(params, &p); err != nil {
+			return nil, err
+		}
+		botID, err := requireBotID(p.BotID)
+		if err != nil {
+			return nil, err
+		}
+		return s.handler.GrepFiles(ctx, botID, p.Query, p.Path, p.MaxResults)
+
+	case "git_sync":
+		var p struct {
+			BotID string `json:"botId"`
+			domain.GitSyncRequest
+		}
+		if err := decodeRPCParams(params, &p); err != nil {
+			return nil, err
+		}
+		botID, err := requireBotID(p.BotID)
+		if err != nil {
+			return nil, err
+		}
+		return s.handler.GitSync(ctx, botID, p.GitSyncRequest)
+
+	case "git_push_branch":
+		var p struct {
+			BotID string `json:"botId"`
+			domain.GitPushBranchRequest
+		}
+		if err := decodeRPCParams(params, &p); err != nil {
+			return nil, err
+		}
+		botID, err := requireBotID(p.BotID)
+		if err != nil {
+			return nil, err
+		}
+		return s.handler.GitPushBranch(ctx, botID, p.GitPushBranchRequest)
 
 	default:
 		return nil, domain.ValidationError(fmt.Sprintf("unsupported rpc method: %s", method), map[string]any{"field": "method"})

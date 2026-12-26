@@ -27,6 +27,7 @@ import { HUB_COLLAB_GROUP, HUB_CORE_GROUP } from "./groups/core.js";
 import { HUB_SWARM_MAILBOX_GROUP } from "./groups/swarm.js";
 import { HUB_INBOX_GROUP, HUB_SCHEDULE_GROUP, HUB_TODOS_GROUP } from "./groups/productivity.js";
 import { HUB_MEMORY_GROUP, HUB_SCOUT_GROUP, HUB_TABLES_GROUP } from "./groups/workspace-data.js";
+import { HUB_NODES_REVIEW_GROUP } from "./groups/nodes.js";
 import {
   CHANNEL_VOICE_GROUP,
   DEVTAILOR_GROUP,
@@ -61,6 +62,9 @@ export {
   COMMENT_ROW_TOOL, DEFINE_TABLE_SCHEMA_TOOL, GET_ROW_TOOL, LIST_TABLES_TOOL, QUERY_ROWS_TOOL,
   SCOUT_RELEASE_TOOL, SCOUT_RESULT_TOOL, SCOUT_RUN_TOOL, SCOUT_STATUS_TOOL, UPSERT_ROW_TOOL,
 } from "./groups/workspace-data.js";
+export {
+  NODE_GREP_FILES_TOOL, NODE_INSPECT_CHANGES_TOOL, NODE_READ_FILE_TOOL,
+} from "./groups/nodes.js";
 
 // ── Unified Lock Policy & Tool Group Registry ───────────────────────────────
 
@@ -82,6 +86,7 @@ export const BOT_TOOL_GROUPS: readonly BotToolGroup[] = [
   HUB_TABLES_GROUP,
   HUB_MEMORY_GROUP,
   HUB_SCOUT_GROUP,
+  HUB_NODES_REVIEW_GROUP,
   DEVTAILOR_GROUP,
   WECHAT_GROUP,
   DINGTALK_GROUP,

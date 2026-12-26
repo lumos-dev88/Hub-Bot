@@ -64,6 +64,15 @@ func ForbiddenError(msg string) *AppError {
 	}
 }
 
+func ForbiddenErrorWithDetails(msg string, details map[string]any) *AppError {
+	return &AppError{
+		Status:  http.StatusForbidden,
+		Code:    ErrForbidden,
+		Message: msg,
+		Details: details,
+	}
+}
+
 func NotFoundError(msg string) *AppError {
 	return &AppError{
 		Status:  http.StatusNotFound,

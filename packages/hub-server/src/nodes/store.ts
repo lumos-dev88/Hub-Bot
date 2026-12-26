@@ -12,7 +12,7 @@ import crypto from "node:crypto";
 import path from "node:path";
 import { readJsonSafeWithQuarantine, writeJsonAtomicSafe } from "../core/atomic-store.js";
 import { createLogger } from "../core/logger.js";
-import type { DetectedFramework, EdgeNodePairingRecord, NodeBotView } from "./types.js";
+import type { DetectedFramework, EdgeNodePairingRecord, GitEngineInfo, NodeBotView } from "./types.js";
 
 const nodesStoreLogger = createLogger({ module: "nodes" });
 
@@ -173,6 +173,7 @@ export class EdgeNodeStore {
       version?: string;
       botsSnapshot?: NodeBotView[];
       detectedFrameworks?: DetectedFramework[];
+      gitEngine?: GitEngineInfo;
       lastSeenAt?: string;
     },
   ): EdgeNodePairingRecord | null {
@@ -193,6 +194,7 @@ export class EdgeNodeStore {
       ...(patch.version !== undefined && patch.version.trim() ? { version: patch.version.trim() } : {}),
       ...(patch.botsSnapshot !== undefined ? { botsSnapshot: patch.botsSnapshot } : {}),
       ...(patch.detectedFrameworks !== undefined ? { detectedFrameworks: patch.detectedFrameworks } : {}),
+      ...(patch.gitEngine !== undefined ? { gitEngine: patch.gitEngine } : {}),
       ...(patch.lastSeenAt !== undefined ? { lastSeenAt: patch.lastSeenAt } : {}),
     };
 

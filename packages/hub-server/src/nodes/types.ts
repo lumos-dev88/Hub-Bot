@@ -4,6 +4,12 @@
  * Strictly self-contained module with ZERO imports of `bots/manager.ts`.
  */
 
+export interface GitEngineInfo {
+  mode: "system" | "builtin";
+  systemAvailable: boolean;
+  version?: string;
+}
+
 export interface DetectedFramework {
   id: "antigravity" | "opencode" | "custom" | string;
   label: string;
@@ -89,7 +95,13 @@ export type EdgeNodeRpcMethod =
   | "interrupt_bot"
   | "get_messages"
   | "send_prompt"
-  | "get_logs";
+  | "get_logs"
+  | "inspect_changes"
+  | "list_files"
+  | "read_file"
+  | "grep_files"
+  | "git_sync"
+  | "git_push_branch";
 
 export type EdgeNodeEventReason =
   | "paired"
@@ -116,6 +128,7 @@ export interface EdgeNodePairingRecord {
   tokenPreview: string;
   botsSnapshot?: NodeBotView[];
   detectedFrameworks?: DetectedFramework[];
+  gitEngine?: GitEngineInfo;
   createdAt: string;
   lastSeenAt?: string;
 }
@@ -134,6 +147,7 @@ export interface EdgeNodeView {
   tokenPreview: string;
   bots: NodeBotView[];
   detectedFrameworks: DetectedFramework[];
+  gitEngine?: GitEngineInfo;
   createdAt: string;
   connectedAt?: string;
   lastSeenAt?: string;

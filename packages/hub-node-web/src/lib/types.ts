@@ -60,6 +60,14 @@ export interface HubUplinkInfo {
   lastConnectedAt?: string;
 }
 
+export type GitEngineMode = "system" | "builtin";
+
+export interface GitEngineInfo {
+  mode: GitEngineMode;
+  systemAvailable: boolean;
+  version?: string;
+}
+
 export interface NodeInfo {
   nodeId: string;
   name: string;
@@ -76,6 +84,7 @@ export interface NodeInfo {
   };
   hubUplink: HubUplinkInfo;
   detectedFrameworks: DetectedFramework[];
+  gitEngine?: GitEngineInfo;
 }
 
 export interface UpdateNodeConfigPayload {
@@ -133,6 +142,8 @@ export interface NodeBotRuntime {
   currentModelId?: string;
   availableModels?: NodeBotAvailableModel[];
   lastError?: string;
+  gitBranch?: string;
+  gitDirtyCount?: number;
   updatedAt: string;
 }
 
@@ -220,5 +231,35 @@ export type NodeWsConnectionState =
   | "connected"
   | "reconnecting"
   | "closed";
+
+export type ChangedFileStatus =
+  | "added"
+  | "modified"
+  | "deleted"
+  | "untracked"
+  | "renamed";
+
+export interface ChangedFileEntry {
+  path: string;
+  status: ChangedFileStatus;
+  sizeBytes?: number;
+  binary?: boolean;
+}
+
+export interface InspectChangesResult {
+  botId: string;
+  workingDir: string;
+  mode: "git" | "snapshot";
+  gitEngine: GitEngineInfo;
+  branch?: string;
+  baseTime?: string;
+  files: ChangedFileEntry[];
+  totalFiles: number;
+  skippedCount?: number;
+  selectedPath?: string;
+  diff?: string;
+  binary?: boolean;
+  truncated?: boolean;
+}
 
 export type MainViewId = "bots" | "logs" | "settings";

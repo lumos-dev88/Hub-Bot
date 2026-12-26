@@ -10,24 +10,33 @@ import {
 } from "@/lib/auth-api";
 import { hubWs, resetHubWsForTests, type NodeBotStreamEvent } from "@/lib/hub-ws";
 import {
+  apiCreateInternalGitRepo,
   apiCreateRemoteBot,
   apiDeleteRemoteBot,
   apiFetchEdgeNodes,
+  apiFetchInternalGitRepos,
   apiFetchRemoteBotMessages,
   apiFetchRemoteNodeLogs,
+  apiGrepRemoteBotFiles,
+  apiInspectRemoteBotChanges,
   apiInterruptRemoteBot,
+  apiListRemoteBotFiles,
   apiPairEdgeNode,
+  apiPushRemoteBotGitBranch,
+  apiReadRemoteBotFile,
   apiRestartRemoteBot,
   apiRevokeEdgeNode,
   apiSendRemoteBotPrompt,
   apiStartRemoteBot,
   apiStopRemoteBot,
+  apiSyncRemoteBotGit,
   apiUpdateRemoteBot,
   buildHubNodeWsUrl,
   type EdgeNodeView,
   type NodeBotView,
 } from "./api";
 import {
+  EMPTY_INTERNAL_GIT_REPOS,
   EMPTY_REMOTE_STREAM,
   reduceRemoteStreamEvent,
   remoteBotKey,
@@ -526,5 +535,271 @@ describe("HUB-25 — Edge Nodes REST API, single-WS subscribeNodeBot multiplexin
 
     const enHit = filterCommandPaletteItems(items, "hub-node");
     expect(enHit[0]?.action).toEqual({ type: "view", view: "nodes" });
+  });
+
+  test("5) HUB-26 REST endpoints: lazy per-file changes/diff, snapshot refreshBaseline, files/file/grep, internal Git repos & push", async () => {
+    const calls: Array<{ method: string; url: string; body?: unknown }> = [];
+
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      const method = (init?.method ?? "GET").toUpperCase();
+      const body = init?.body ? JSON.parse(String(init.body)) : undefined;
+      calls.push({ method, url, body });
+
+      if (url === "/api/nodes/pair-1/bots/nbot-1/changes" && method === "GET") {
+        return envelopeOk({
+          botId: "nbot-1",
+          workingDir: "/workspace/app",
+          mode: "git",
+          gitEngine: { mode: "builtin", systemAvailable: false },
+          branch: "bot/nbot-1",
+          files: [{ path: "src/app.ts", status: "modified", sizeBytes: 1280 }],
+          totalFiles: 1,
+          skippedCount: 2,
+        });
+      }
+      if (url === "/api/nodes/pair-1/bots/nbot-1/changes?path=src%2Fapp.ts" && method === "GET") {
+        return envelopeOk({
+          botId: "nbot-1",
+          workingDir: "/workspace/app",
+          mode: "git",
+          gitEngine: { mode: "builtin", systemAvailable: false },
+          branch: "bot/nbot-1",
+          files: [{ path: "src/app.ts", status: "modified", sizeBytes: 1280 }],
+          totalFiles: 1,
+          selectedPath: "src/app.ts",
+          diff: "@@ -1,2 +1,2 @@\n-old\n+new\n",
+          binary: false,
+          truncated: false,
+        });
+      }
+      if (url === "/api/nodes/pair-1/bots/nbot-1/changes?refreshBaseline=true" && method === "GET") {
+        return envelopeOk({
+          botId: "nbot-1",
+          workingDir: "/workspace/app",
+          mode: "snapshot",
+          gitEngine: { mode: "builtin", systemAvailable: false },
+          baseTime: "2026-12-26T06:40:00.000Z",
+          files: [],
+          totalFiles: 0,
+        });
+      }
+      if (url === "/api/nodes/pair-1/bots/nbot-1/files?path=src&maxDepth=3" && method === "GET") {
+        return envelopeOk({
+          botId: "nbot-1",
+          root: "src",
+          entries: [{ path: "src/app.ts", name: "app.ts", isDir: false, sizeBytes: 1280 }],
+          truncated: false,
+        });
+      }
+      if (url === "/api/nodes/pair-1/bots/nbot-1/file?path=src%2Fapp.ts&startLine=1&endLine=50" && method === "GET") {
+        return envelopeOk({
+          botId: "nbot-1",
+          path: "src/app.ts",
+          content: "export const ok = true;\n",
+          totalLines: 1,
+          startLine: 1,
+          endLine: 1,
+          truncated: false,
+          binary: false,
+        });
+      }
+      if (url === "/api/nodes/pair-1/bots/nbot-1/file?path=.env" && method === "GET") {
+        return envelopeErr("FORBIDDEN", "敏感文件禁止读取", 403);
+      }
+      if (url === "/api/nodes/pair-1/bots/nbot-1/grep?query=ok&path=src&maxResults=50" && method === "GET") {
+        return envelopeOk({
+          botId: "nbot-1",
+          query: "ok",
+          matches: [{ path: "src/app.ts", line: 1, text: "export const ok = true;" }],
+          truncated: false,
+        });
+      }
+      if (url === "/api/nodes/pair-1/bots/nbot-1/git/sync" && method === "POST") {
+        return envelopeOk({
+          botId: "nbot-1",
+          engine: "builtin",
+          remoteName: "hub-internal",
+          branch: "main",
+          headCommit: "abc1234",
+          synced: true,
+        });
+      }
+      if (url === "/api/nodes/pair-1/bots/nbot-1/git/push" && method === "POST") {
+        return envelopeOk({
+          botId: "nbot-1",
+          engine: "builtin",
+          remoteName: "hub-internal",
+          branch: "bot/nbot-1",
+          commitHash: "def567890abcdef",
+          pushed: true,
+          filesCommitted: 2,
+          skippedFiles: [".env"],
+        });
+      }
+      if (url === "/api/git/repos?workspaceId=ws-default" && method === "GET") {
+        return envelopeOk({
+          repos: [
+            {
+              workspaceId: "ws-default",
+              name: "demo-app",
+              clonePath: "/git/ws-default/demo-app.git",
+              defaultBranch: "main",
+              branches: ["main", "bot/nbot-1"],
+              headCommit: "abc1234",
+              updatedAt: "2026-12-26T06:40:00.000Z",
+            },
+          ],
+        });
+      }
+      if (url === "/api/git/repos" && method === "POST") {
+        return envelopeOk(
+          {
+            repo: {
+              workspaceId: "ws-default",
+              name: "new-repo",
+              clonePath: "/git/ws-default/new-repo.git",
+              defaultBranch: "main",
+              branches: [],
+              updatedAt: "2026-12-26T06:41:00.000Z",
+            },
+          },
+          201,
+        );
+      }
+      return envelopeErr("NOT_FOUND", `unexpected ${method} ${url}`, 404);
+    }) as typeof fetch;
+
+    const listOnly = await apiInspectRemoteBotChanges("pair-1", "nbot-1");
+    expect(listOnly.mode).toBe("git");
+    expect(listOnly.diff).toBeUndefined();
+    expect(listOnly.files).toHaveLength(1);
+
+    const fileDiff = await apiInspectRemoteBotChanges("pair-1", "nbot-1", { path: "src/app.ts" });
+    expect(fileDiff.selectedPath).toBe("src/app.ts");
+    expect(fileDiff.diff).toContain("+new");
+
+    const snap = await apiInspectRemoteBotChanges("pair-1", "nbot-1", { refreshBaseline: true });
+    expect(snap.mode).toBe("snapshot");
+    expect(snap.baseTime).toBe("2026-12-26T06:40:00.000Z");
+
+    expect((await apiListRemoteBotFiles("pair-1", "nbot-1", { path: "src", maxDepth: 3 })).entries).toHaveLength(1);
+    expect((await apiReadRemoteBotFile("pair-1", "nbot-1", { path: "src/app.ts", startLine: 1, endLine: 50 })).content).toContain("ok");
+    expect((await apiGrepRemoteBotFiles("pair-1", "nbot-1", { query: "ok", path: "src", maxResults: 50 })).matches).toHaveLength(1);
+
+    let forbiddenErr: unknown = null;
+    try {
+      await apiReadRemoteBotFile("pair-1", "nbot-1", { path: ".env" });
+    } catch (err) {
+      forbiddenErr = err;
+    }
+    expect(forbiddenErr).toBeInstanceOf(HubApiClientError);
+    expect((forbiddenErr as HubApiClientError).status).toBe(403);
+
+    const syncRes = await apiSyncRemoteBotGit("pair-1", "nbot-1", { repoUrl: "/git/ws-default/demo-app.git" });
+    expect(syncRes.synced).toBe(true);
+    expect(syncRes.engine).toBe("builtin");
+
+    const pushRes = await apiPushRemoteBotGitBranch("pair-1", "nbot-1", {
+      repoUrl: "/git/ws-default/demo-app.git",
+      branch: "bot/nbot-1",
+      commitMessage: "feat: remote review",
+    });
+    expect(pushRes.pushed).toBe(true);
+    expect(pushRes.skippedFiles).toEqual([".env"]);
+
+    const reposRes = await apiFetchInternalGitRepos("ws-default");
+    expect(reposRes.repos[0]?.clonePath).toBe("/git/ws-default/demo-app.git");
+
+    const createdRepo = await apiCreateInternalGitRepo({ workspaceId: "ws-default", name: "new-repo" });
+    expect(createdRepo.repo.name).toBe("new-repo");
+    expect(calls.some((c) => c.url === "/api/git/repos" && c.method === "POST")).toBe(true);
+  });
+
+  test("6) HUB-26 store: internal Git repos CRUD, push, follow-up draft handoff & stable empty refs", async () => {
+    const node = sampleNode("pair-1", true);
+    node.gitEngine = { mode: "builtin", systemAvailable: false };
+
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      const method = (init?.method ?? "GET").toUpperCase();
+      if (url === "/api/nodes") return envelopeOk({ nodes: [node] });
+      if (url === "/api/git/repos?workspaceId=ws-hub" && method === "GET") {
+        return envelopeOk({
+          repos: [
+            {
+              workspaceId: "ws-hub",
+              name: "hub-demo",
+              clonePath: "/git/ws-hub/hub-demo.git",
+              defaultBranch: "main",
+              branches: ["main"],
+              updatedAt: "2026-12-26T06:40:00.000Z",
+            },
+          ],
+        });
+      }
+      if (url === "/api/git/repos" && method === "POST") {
+        return envelopeOk(
+          {
+            repo: {
+              workspaceId: "ws-hub",
+              name: "extra-repo",
+              clonePath: "/git/ws-hub/extra-repo.git",
+              defaultBranch: "main",
+              branches: [],
+              updatedAt: "2026-12-26T06:42:00.000Z",
+            },
+          },
+          201,
+        );
+      }
+      if (url === "/api/nodes/pair-1/bots/nbot-1/git/push" && method === "POST") {
+        return envelopeOk({
+          botId: "nbot-1",
+          engine: "builtin",
+          remoteName: "hub-internal",
+          branch: "bot/nbot-1",
+          commitHash: "1234567890",
+          pushed: true,
+          filesCommitted: 1,
+        });
+      }
+      return envelopeErr("NOT_FOUND", url, 404);
+    }) as typeof fetch;
+
+    const store = useNodesStore.getState();
+    // Stable empty reference guard (prevents React 19 + Zustand v5 #185)
+    expect(store.gitReposByWorkspace["ws-missing"] ?? EMPTY_INTERNAL_GIT_REPOS).toBe(
+      EMPTY_INTERNAL_GIT_REPOS,
+    );
+
+    const fetched = await store.refreshInternalGitRepos("ws-hub");
+    expect(fetched).toHaveLength(1);
+    expect(useNodesStore.getState().gitReposByWorkspace["ws-hub"]?.[0]?.name).toBe("hub-demo");
+
+    const created = await store.createInternalGitRepo({ workspaceId: "ws-hub", name: "extra-repo" });
+    expect(created.name).toBe("extra-repo");
+    expect(useNodesStore.getState().gitReposByWorkspace["ws-hub"]?.map((r) => r.name)).toEqual([
+      "extra-repo",
+      "hub-demo",
+    ]);
+
+    const pushRes = await store.pushRemoteBotGitBranch("pair-1", "nbot-1", {
+      repoUrl: "/git/ws-hub/extra-repo.git",
+      branch: "bot/nbot-1",
+    });
+    expect(pushRes.pushed).toBe(true);
+
+    // Follow-up in chat opens target remote bot and prefills draft
+    store.openRemoteBotChatWithDraft("pair-1", "nbot-1", "请说明 `src/app.ts` 的改动原因：");
+    const nextState = useNodesStore.getState();
+    expect(nextState.activeRemoteBot).toEqual({ nodeId: "pair-1", botId: "nbot-1" });
+    expect(nextState.chatDraftByKey[remoteBotKey("pair-1", "nbot-1")]).toBe(
+      "请说明 `src/app.ts` 的改动原因：",
+    );
+    expect(nextState.draftFocusSeq).toBe(1);
+
+    store.setRemoteChatDraft("pair-1", "nbot-1", "");
+    expect(useNodesStore.getState().chatDraftByKey[remoteBotKey("pair-1", "nbot-1")]).toBe("");
   });
 });

@@ -4,6 +4,7 @@
 
 import type {
   CreateNodeBotPayload,
+  InspectChangesResult,
   NodeBotView,
   NodeChatMessage,
   NodeHealth,
@@ -382,6 +383,40 @@ export function sendBotPromptRest(
       body: JSON.stringify({ text }),
     },
   );
+}
+
+// ── On-Demand Read-Only Workspace Changes Inspection (Zero WS Push) ────────
+
+export interface FetchBotChangesOptions {
+  path?: string;
+  refreshBaseline?: boolean;
+  signal?: AbortSignal;
+}
+
+export async function fetchBotChanges(
+  botId: string,
+  options: FetchBotChangesOptions = {},
+): Promise<InspectChangesResult> {
+  const query = new URLSearchParams();
+  if (options.path) {
+    query.set("path", options.path);
+  }
+  if (options.refreshBaseline) {
+    query.set("refreshBaseline", "true");
+  }
+  const qs = query.toString();
+  const url = nodeApiUrl(
+    `/bots/${encodeURIComponent(botId)}/changes${qs ? `?${qs}` : ""}`,
+  );
+  const data = await requestJson<InspectChangesResult>(url, {
+    ...(options.signal ? { signal: options.signal } : {}),
+  });
+  const files = Array.isArray(data.files) ? data.files : [];
+  return {
+    ...data,
+    files,
+    totalFiles: typeof data.totalFiles === "number" ? data.totalFiles : files.length,
+  };
 }
 
 // ── Local Realtime Logs ────────────────────────────────────────────────────

@@ -57,6 +57,7 @@ import { BotMemoryStore } from "./bot-memory.js";
 import { BotHandoffStore } from "./bot-handoff.js";
 import { QuietHoursStore } from "./quiet-hours.js";
 import { ProjectTableStore } from "./project-tables.js";
+import { InternalGitStore } from "../git/store.js";
 import { EdgeNodeRegistry } from "../nodes/registry.js";
 import { BotStore, type ActivePairCode } from "./store.js";
 import { ScoutService, ensureSafeScoutReposDir, type ScoutTrippedModelView } from "./scout.js";
@@ -514,6 +515,7 @@ export class BotRuntimeManager {
   readonly announcements: WorkspaceAnnouncementStore;
   readonly groupChat: WorkspaceGroupChatStore;
   readonly tables: ProjectTableStore;
+  readonly gitRepos: InternalGitStore;
   readonly edgeNodes: EdgeNodeRegistry;
   readonly memory: BotMemoryStore;
   readonly handoffs: BotHandoffStore;
@@ -661,6 +663,9 @@ export class BotRuntimeManager {
           reason: ev.reason,
         });
       },
+    });
+    this.gitRepos = new InternalGitStore({
+      hubDir: this.store.hubDir,
     });
     this.edgeNodes = new EdgeNodeRegistry({
       hubDir: this.store.hubDir,

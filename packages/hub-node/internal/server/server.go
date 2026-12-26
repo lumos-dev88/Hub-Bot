@@ -50,6 +50,10 @@ func New(opts Options) *Server {
 	mux.HandleFunc("POST /api/bots/{id}/interrupt", s.handleInterruptBot)
 	mux.HandleFunc("GET /api/bots/{id}/messages", s.handleGetMessages)
 	mux.HandleFunc("POST /api/bots/{id}/prompt", s.handlePromptBot)
+	mux.HandleFunc("GET /api/bots/{id}/changes", s.handleInspectChanges)
+	mux.HandleFunc("GET /api/bots/{id}/files", s.handleListFiles)
+	mux.HandleFunc("GET /api/bots/{id}/file", s.handleReadFile)
+	mux.HandleFunc("GET /api/bots/{id}/grep", s.handleGrepFiles)
 
 	// Local realtime logs
 	mux.HandleFunc("GET /api/logs", s.handleGetLogs)
@@ -268,4 +272,88 @@ func (s *Server) handleGetLogs(w http.ResponseWriter, r *http.Request) {
 	writeOK(w, r, http.StatusOK, map[string]any{
 		"entries": entries,
 	})
+}
+
+func (s *Server) handleInspectChanges(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	q := r.URL.Query()
+	refreshRaw := strings.ToLower(strings.TrimSpace(q.Get("refreshBaseline")))
+	refresh := refreshRaw == "true" || refreshRaw == "1"
+	res, err := s.manager.InspectChanges(r.Context(), id, domain.InspectChangesRequest{
+		Path:            q.Get("path"),
+		RefreshBaseline: refresh,
+	})
+	if err != nil {
+		writeError(w, r, err)
+		return
+	}
+	writeOK(w, r, http.StatusOK, res)
+}
+
+func (s *Server) handleListFiles(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	q := r.URL.Query()
+	maxDepth := 0
+	if raw := strings.TrimSpace(q.Get("maxDepth")); raw != "" {
+		parsed, err := strconv.Atoi(raw)
+		if err != nil || parsed < 0 {
+			writeError(w, r, domain.ValidationError("invalid maxDepth parameter", map[string]any{"field": "maxDepth"}))
+			return
+		}
+		maxDepth = parsed
+	}
+	res, err := s.manager.ListFiles(r.Context(), id, q.Get("path"), maxDepth)
+	if err != nil {
+		writeError(w, r, err)
+		return
+	}
+	writeOK(w, r, http.StatusOK, res)
+}
+
+func (s *Server) handleReadFile(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	q := r.URL.Query()
+	var startLine, endLine int
+	if raw := strings.TrimSpace(q.Get("startLine")); raw != "" {
+		parsed, err := strconv.Atoi(raw)
+		if err != nil || parsed < 0 {
+			writeError(w, r, domain.ValidationError("invalid startLine parameter", map[string]any{"field": "startLine"}))
+			return
+		}
+		startLine = parsed
+	}
+	if raw := strings.TrimSpace(q.Get("endLine")); raw != "" {
+		parsed, err := strconv.Atoi(raw)
+		if err != nil || parsed < 0 {
+			writeError(w, r, domain.ValidationError("invalid endLine parameter", map[string]any{"field": "endLine"}))
+			return
+		}
+		endLine = parsed
+	}
+	res, err := s.manager.ReadFile(r.Context(), id, q.Get("path"), startLine, endLine)
+	if err != nil {
+		writeError(w, r, err)
+		return
+	}
+	writeOK(w, r, http.StatusOK, res)
+}
+
+func (s *Server) handleGrepFiles(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	q := r.URL.Query()
+	maxResults := 0
+	if raw := strings.TrimSpace(q.Get("maxResults")); raw != "" {
+		parsed, err := strconv.Atoi(raw)
+		if err != nil || parsed < 0 {
+			writeError(w, r, domain.ValidationError("invalid maxResults parameter", map[string]any{"field": "maxResults"}))
+			return
+		}
+		maxResults = parsed
+	}
+	res, err := s.manager.GrepFiles(r.Context(), id, q.Get("query"), q.Get("path"), maxResults)
+	if err != nil {
+		writeError(w, r, err)
+		return
+	}
+	writeOK(w, r, http.StatusOK, res)
 }

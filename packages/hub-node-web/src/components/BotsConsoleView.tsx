@@ -4,6 +4,7 @@ import {
   ChevronRight,
   Cpu,
   Folder,
+  GitBranch,
   Pencil,
   Play,
   Plus,
@@ -290,7 +291,26 @@ export function BotsConsoleView({
                           {bot.workingDir}
                         </span>
                       </div>
-                      <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[12px] text-[#6E6E73] num">
+                      <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5 text-[12px] text-[#6E6E73] num">
+                        {(runtime.gitBranch ||
+                          (typeof runtime.gitDirtyCount === "number" &&
+                            runtime.gitDirtyCount > 0)) && (
+                          <span className="inline-flex items-center gap-1.5 rounded-full bg-white/85 px-2 py-0.5 text-[11.5px] text-[#424245]">
+                            <GitBranch className="h-3 w-3 shrink-0 text-[#86868B]" />
+                            {runtime.gitBranch ? (
+                              <span className="max-w-[140px] truncate font-mono">
+                                {runtime.gitBranch}
+                              </span>
+                            ) : null}
+                            {typeof runtime.gitDirtyCount === "number" &&
+                              runtime.gitDirtyCount > 0 && (
+                                <span className="font-medium text-[#B64400]">
+                                  {runtime.gitBranch ? "· " : ""}
+                                  {runtime.gitDirtyCount} 处改动
+                                </span>
+                              )}
+                          </span>
+                        )}
                         {(runtime.currentModelId || bot.model) && (
                           <span className="font-mono">
                             模型 {runtime.currentModelId || bot.model}

@@ -229,6 +229,95 @@ func (f *fakeCommandHandler) QueryLogs(limit int, botID string, level string) []
 	return out
 }
 
+func (f *fakeCommandHandler) InspectChanges(_ context.Context, botID string, req domain.InspectChangesRequest) (domain.InspectChangesResult, error) {
+	if _, err := f.GetBot(botID); err != nil {
+		return domain.InspectChangesResult{}, err
+	}
+	if req.Path == ".env" {
+		return domain.InspectChangesResult{}, domain.ForbiddenError("sensitive file forbidden")
+	}
+	return domain.InspectChangesResult{
+		BotID:      botID,
+		Mode:       "git",
+		GitEngine:  domain.GitEngineInfo{Mode: "builtin", SystemAvailable: true, Version: "go-git/v5"},
+		Branch:     "main",
+		Files:      []domain.ChangedFileEntry{{Path: "main.go", Status: "modified"}},
+		TotalFiles: 1,
+		Diff:       "--- a/main.go\n+++ b/main.go\n",
+	}, nil
+}
+
+func (f *fakeCommandHandler) ListFiles(_ context.Context, botID string, relPath string, _ int) (domain.ListFilesResult, error) {
+	if _, err := f.GetBot(botID); err != nil {
+		return domain.ListFilesResult{}, err
+	}
+	return domain.ListFilesResult{
+		BotID:   botID,
+		Root:    relPath,
+		Entries: []domain.FileEntry{{Path: "main.go", Name: "main.go", SizeBytes: 42}},
+	}, nil
+}
+
+func (f *fakeCommandHandler) ReadFile(_ context.Context, botID string, relPath string, _, _ int) (domain.ReadFileResult, error) {
+	if _, err := f.GetBot(botID); err != nil {
+		return domain.ReadFileResult{}, err
+	}
+	if relPath == ".env" {
+		return domain.ReadFileResult{}, domain.ForbiddenError("sensitive file forbidden")
+	}
+	return domain.ReadFileResult{
+		BotID:      botID,
+		Path:       relPath,
+		Content:    "package main",
+		TotalLines: 1,
+		StartLine:  1,
+		EndLine:    1,
+	}, nil
+}
+
+func (f *fakeCommandHandler) GrepFiles(_ context.Context, botID string, query string, _ string, _ int) (domain.GrepFilesResult, error) {
+	if _, err := f.GetBot(botID); err != nil {
+		return domain.GrepFilesResult{}, err
+	}
+	return domain.GrepFilesResult{
+		BotID:   botID,
+		Query:   query,
+		Matches: []domain.GrepMatch{{Path: "main.go", Line: 1, Text: "package main"}},
+	}, nil
+}
+
+func (f *fakeCommandHandler) GitSync(_ context.Context, botID string, req domain.GitSyncRequest) (domain.GitSyncResult, error) {
+	if _, err := f.GetBot(botID); err != nil {
+		return domain.GitSyncResult{}, err
+	}
+	return domain.GitSyncResult{
+		BotID:      botID,
+		Engine:     "builtin",
+		RemoteName: "hub-internal",
+		Branch:     req.Branch,
+		Synced:     true,
+	}, nil
+}
+
+func (f *fakeCommandHandler) GitPushBranch(_ context.Context, botID string, req domain.GitPushBranchRequest) (domain.GitPushBranchResult, error) {
+	if _, err := f.GetBot(botID); err != nil {
+		return domain.GitPushBranchResult{}, err
+	}
+	branch := req.Branch
+	if branch == "" {
+		branch = "bot/" + botID
+	}
+	return domain.GitPushBranchResult{
+		BotID:          botID,
+		Engine:         "builtin",
+		RemoteName:     "hub-internal",
+		Branch:         branch,
+		CommitHash:     "deadbeef",
+		Pushed:         true,
+		FilesCommitted: 1,
+	}, nil
+}
+
 func (f *fakeCommandHandler) SubscribeNode(fn func(domain.NodeEvent)) func() {
 	f.mu.Lock()
 	f.nextSubID++
@@ -607,7 +696,32 @@ func TestUplinkAll12RPCMethodsAndErrorMapping(t *testing.T) {
 	if r := callRPC("r11", "stop_bot", map[string]any{"botId": botID}); r["ok"] != true {
 		t.Fatalf("stop_bot failed: %+v", r)
 	}
-	// 12. delete_bot
+	// 12..17: HUB-26 inspect & git RPCs
+	if r := callRPC("r13", "inspect_changes", map[string]any{"botId": botID}); r["ok"] != true {
+		t.Fatalf("inspect_changes failed: %+v", r)
+	}
+	if r := callRPC("r13f", "inspect_changes", map[string]any{"botId": botID, "path": ".env"}); r["ok"] != false || r["error"].(map[string]any)["code"] != string(domain.ErrForbidden) {
+		t.Fatalf("expected FORBIDDEN on inspect_changes(.env), got %+v", r)
+	}
+	if r := callRPC("r14", "list_files", map[string]any{"botId": botID, "maxDepth": 2}); r["ok"] != true {
+		t.Fatalf("list_files failed: %+v", r)
+	}
+	if r := callRPC("r15", "read_file", map[string]any{"botId": botID, "path": "main.go"}); r["ok"] != true {
+		t.Fatalf("read_file failed: %+v", r)
+	}
+	if r := callRPC("r15f", "read_file", map[string]any{"botId": botID, "path": ".env"}); r["ok"] != false || r["error"].(map[string]any)["code"] != string(domain.ErrForbidden) {
+		t.Fatalf("expected FORBIDDEN on read_file(.env), got %+v", r)
+	}
+	if r := callRPC("r16", "grep_files", map[string]any{"botId": botID, "query": "main"}); r["ok"] != true {
+		t.Fatalf("grep_files failed: %+v", r)
+	}
+	if r := callRPC("r17", "git_sync", map[string]any{"botId": botID, "repoUrl": "/git/ws-default/demo.git", "branch": "main"}); r["ok"] != true {
+		t.Fatalf("git_sync failed: %+v", r)
+	}
+	if r := callRPC("r18", "git_push_branch", map[string]any{"botId": botID, "repoUrl": "/git/ws-default/demo.git"}); r["ok"] != true {
+		t.Fatalf("git_push_branch failed: %+v", r)
+	}
+	// 18. delete_bot
 	if r := callRPC("r12", "delete_bot", map[string]any{"botId": botID}); r["ok"] != true || r["data"].(map[string]any)["deleted"] != true {
 		t.Fatalf("delete_bot failed: %+v", r)
 	}

@@ -8,12 +8,14 @@
  *   - ZERO native `<select>` (Radix Select everywhere); pure linear `×` modal close buttons
  */
 
-import { useEffect, useMemo, useState } from "react";
+import { Suspense, lazy, useEffect, useMemo, useState } from "react";
 import { Dialog as DialogPrimitive } from "radix-ui";
 import {
   Cpu,
+  FileDiff,
   FileText,
   Folder,
+  GitBranch,
   MessageSquare,
   Pencil,
   Play,
@@ -33,6 +35,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
+import { useDesktopStore } from "@/features/desktop/useDesktopStore";
 import type {
   CreateRemoteBotInput,
   EdgeNodeView,
@@ -44,6 +47,10 @@ import { PairNodeModal } from "./PairNodeModal";
 import { RemoteBotChatPanel } from "./RemoteBotChatPanel";
 import { RemoteBotModal } from "./RemoteBotModal";
 import { useNodesStore } from "./useNodesStore";
+
+const RemoteChangesModal = lazy(() =>
+  import("./RemoteChangesModal").then((m) => ({ default: m.RemoteChangesModal })),
+);
 
 export interface EdgeNodesViewProps {
   hubLocked?: boolean;
@@ -99,13 +106,19 @@ export function EdgeNodesView({ hubLocked = false }: EdgeNodesViewProps) {
   const restartRemoteBot = useNodesStore((s) => s.restartRemoteBot);
   const fetchNodeLogs = useNodesStore((s) => s.fetchNodeLogs);
   const openRemoteBotChat = useNodesStore((s) => s.openRemoteBotChat);
+  const openRemoteBotChatWithDraft = useNodesStore((s) => s.openRemoteBotChatWithDraft);
   const closeRemoteBotChat = useNodesStore((s) => s.closeRemoteBotChat);
   const clearError = useNodesStore((s) => s.clearError);
+  const activeWorkspaceId = useDesktopStore((s) => s.activeWorkspaceId) || "ws-default";
 
   const [pairModalOpen, setPairModalOpen] = useState(false);
   const [botModalState, setBotModalState] = useState<{
     node: EdgeNodeView;
     editingBot: NodeBotView | null;
+  } | null>(null);
+  const [changesModalTarget, setChangesModalTarget] = useState<{
+    nodeId: string;
+    botId: string;
   } | null>(null);
   const [revokeTarget, setRevokeTarget] = useState<EdgeNodeView | null>(null);
   const [deleteBotTarget, setDeleteBotTarget] = useState<{
@@ -150,6 +163,15 @@ export function EdgeNodesView({ hubLocked = false }: EdgeNodesViewProps) {
     if (!botView) return null;
     return { node, botView };
   }, [activeRemoteBot, nodes]);
+
+  const activeChangesContext = useMemo(() => {
+    if (!changesModalTarget) return null;
+    const node = nodes.find((n) => n.id === changesModalTarget.nodeId);
+    if (!node) return null;
+    const botView = node.bots.find((b) => b.bot.id === changesModalTarget.botId);
+    if (!botView) return null;
+    return { node, botView };
+  }, [changesModalTarget, nodes]);
 
   const filteredLogs = useMemo(() => {
     if (!logsNode) return [];
@@ -319,6 +341,21 @@ export function EdgeNodesView({ hubLocked = false }: EdgeNodesViewProps) {
                           >
                             {node.online ? "在线" : "离线"}
                           </span>
+                          {node.gitEngine && (
+                            <span
+                              title={
+                                node.gitEngine.mode === "system"
+                                  ? `系统 Git${node.gitEngine.version ? ` (${node.gitEngine.version})` : ""}`
+                                  : "内置纯 Go Git 引擎 (go-git)"
+                              }
+                              className="inline-flex items-center gap-1 rounded-full bg-white px-2 py-0.5 text-[10.5px] font-medium text-[#424245]"
+                            >
+                              <GitBranch className="size-2.5 text-[#6E6E73]" />
+                              <span>
+                                Git: {node.gitEngine.mode === "system" ? "系统" : "内置"}
+                              </span>
+                            </span>
+                          )}
                           {node.label && node.label !== node.name && (
                             <span className="text-xs text-[#6E6E73]">({node.label})</span>
                           )}
@@ -441,6 +478,17 @@ export function EdgeNodesView({ hubLocked = false }: EdgeNodesViewProps) {
                                   <span className="rounded-full bg-[#F5F5F7] px-2 py-0.5 font-mono text-[10.5px] text-[#6E6E73]">
                                     {bot.framework}
                                   </span>
+                                  {runtime.gitBranch && (
+                                    <span className="inline-flex items-center gap-1 rounded-full bg-[#F5F5F7] px-2 py-0.5 font-mono text-[10.5px] text-[#6E6E73]">
+                                      <GitBranch className="size-2.5" />
+                                      <span>{runtime.gitBranch}</span>
+                                      {runtime.gitDirtyCount ? (
+                                        <span className="num font-sans font-medium text-[#B64400]">
+                                          +{runtime.gitDirtyCount}
+                                        </span>
+                                      ) : null}
+                                    </span>
+                                  )}
                                   {runtime.activeTurns > 0 && (
                                     <span className="inline-flex items-center gap-1 rounded-full bg-[#0071E3]/10 px-2 py-0.5 text-[10.5px] font-medium text-[#0071E3]">
                                       <span className="size-1.5 rounded-full bg-[#0071E3] animate-pulse" />
@@ -485,6 +533,20 @@ export function EdgeNodesView({ hubLocked = false }: EdgeNodesViewProps) {
                                   <MessageSquare className="size-3" />
                                   <span>对话</span>
                                 </button>
+
+                                {node.online && (
+                                  <button
+                                    type="button"
+                                    title="查看远程变更与推送内部 Git 分支"
+                                    onClick={() =>
+                                      setChangesModalTarget({ nodeId: node.id, botId: bot.id })
+                                    }
+                                    className="inline-flex h-7 items-center gap-1 rounded-full bg-[#F5F5F7] px-2.5 text-[11.5px] font-medium text-[#424245] transition-colors hover:bg-[#E8E8ED] hover:text-[#1D1D1F]"
+                                  >
+                                    <FileDiff className="size-3 text-[#6E6E73]" />
+                                    <span>变更</span>
+                                  </button>
+                                )}
 
                                 {node.online && (
                                   <>
@@ -597,6 +659,27 @@ export function EdgeNodesView({ hubLocked = false }: EdgeNodesViewProps) {
         onClose={() => setBotModalState(null)}
         onSave={handleSaveRemoteBot}
       />
+
+      {/* Lazy-Loaded Cross-Device Read-Only Code Changes Review Modal (HUB-26) */}
+      {activeChangesContext && (
+        <Suspense fallback={null}>
+          <RemoteChangesModal
+            open
+            workspaceId={activeWorkspaceId}
+            node={activeChangesContext.node}
+            botView={activeChangesContext.botView}
+            hubLocked={hubLocked}
+            onClose={() => setChangesModalTarget(null)}
+            onFollowUpInChat={(nodeId, botId, filePath) => {
+              openRemoteBotChatWithDraft(
+                nodeId,
+                botId,
+                `请说明 \`${filePath}\` 的变更原因与影响范围：`,
+              );
+            }}
+          />
+        </Suspense>
+      )}
 
       {/* Remote Node Logs Modal */}
       <DialogPrimitive.Root
