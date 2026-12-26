@@ -31,10 +31,6 @@ import {
 import { BotDingTalkRunner } from "../channels/dingtalk/index.js";
 import { BotFeishuRunner } from "../channels/feishu/index.js";
 import { consumePendingPostRestartHook, type ActiveBusyBotWarning } from "./hub-restart.js";
-import {
-  DirectoryLeaseManager,
-  type DirectoryLeaseDiagnosticsSnapshot,
-} from "./dir-leases.js";
 import { RestartCoordinator } from "./restart-coordinator.js";
 import { ActionQueueStore } from "./action-queue.js";
 import { WorkspaceAnnouncementStore } from "./announcements.js";
@@ -130,9 +126,9 @@ import {
   buildWorkspaceAnnouncementsBlock,
   buildWorkspaceOnboardingBlock,
   buildWorkspaceScopeBlock,
-  dirsOverlap,
   formatEdgeLeaseDir,
   isFileWriteToolName,
+  leaseKeysOverlap,
 } from "./prompt-builders.js";
 import {
   appendReasoningBlock,
@@ -421,9 +417,8 @@ interface ActiveChannelTurn {
   tools: BotMessageToolCall[];
   pendingTools: Map<string, PendingTurnTool>;
   blocks: BotMessageBlock[];
-  heldWriteDirs?: string[];
-  yieldWriteLeases?: () => void;
-  reacquireWriteLeases?: () => Promise<void>;
+  activeScopeDirs?: string[];
+  readOnlyScope?: boolean;
 }
 
 interface ActiveMailboxWaiter {
@@ -471,6 +466,23 @@ interface ParkedAdapterMeta {
 
 const DEFAULT_IDLE_ADAPTER_PARK_MS = 15 * 60 * 1000;
 
+export interface DirectoryLeaseDiagnosticsSnapshot {
+  active: Array<{
+    dir: string;
+    holderBotId: string;
+    holderBotName: string;
+    acquiredAt: number;
+  }>;
+  waiting: Array<{
+    botId: string;
+    botName: string;
+    dirs: string[];
+    blockedByBotIds: string[];
+    blockedByBotNames: string[];
+    waitingSince: number;
+  }>;
+}
+
 export interface HubDiagnosticsSnapshot {
   ts: string;
   uptimeSeconds: number;
@@ -516,6 +528,10 @@ interface BotSlot {
   lastExternalChannel?: ExternalVoiceChannel;
   queue: Promise<unknown>;
   activeTurns: number;
+  pendingDispatches: number;
+  interruptGeneration: number;
+  stopGeneration: number;
+  forceResetGeneration: number;
   activeTurn: ActiveChannelTurn | null;
   queuedMessages: BotQueuedMessageRecord[];
   queuePausedReason: BotQueuePauseReason | null;
@@ -617,7 +633,6 @@ export class BotRuntimeManager {
   private readonly seenConnectedEdgeNodes = new Set<string>();
   private edgeReconnectGraceTimer: ReturnType<typeof setTimeout> | null = null;
   private crashRecoveryTimer: ReturnType<typeof setTimeout> | null = null;
-  private readonly dirLeases: DirectoryLeaseManager;
   private readonly pendingMailboxWakes = new Set<string>();
   private readonly mailboxWaiters = new Map<string, Set<ActiveMailboxWaiter>>();
   private readonly maxConcurrentGroupWakes: number;
@@ -1006,12 +1021,6 @@ export class BotRuntimeManager {
       logInfo: (msg, ctx) => this.logInfo(msg, ctx),
       logErr: (msg, ctx) => this.logErr(msg, ctx),
     });
-
-    this.dirLeases = new DirectoryLeaseManager({
-      resolveBotName: (botId) => this.store.getBot(botId)?.name || botId,
-      isShuttingDown: () => this.shuttingDown,
-      nowMs: () => this.nowFn().getTime(),
-    });
   }
 
   now(): Date {
@@ -1065,6 +1074,10 @@ export class BotRuntimeManager {
         feishu: null,
         queue: Promise.resolve(),
         activeTurns: 0,
+        pendingDispatches: 0,
+        interruptGeneration: 0,
+        stopGeneration: 0,
+        forceResetGeneration: 0,
         activeTurn: null,
         queuedMessages: [],
         queuePausedReason: null,
@@ -1078,6 +1091,15 @@ export class BotRuntimeManager {
       this.slots.set(botId, slot);
     }
     return slot;
+  }
+
+  private isSlotBusy(slot: BotSlot): boolean {
+    return (
+      slot.activeTurns > 0 ||
+      slot.pendingDispatches > 0 ||
+      slot.drainingQueue ||
+      slot.contextOpInFlight
+    );
   }
 
   // ── DevTailor Gateway Wiring (Zero Circular Dependency) ───────────────────
@@ -1647,16 +1669,21 @@ export class BotRuntimeManager {
 
     const slot = this.slots.get(botId);
     if (slot) {
+      slot.interruptGeneration++;
+      slot.stopGeneration++;
       if (slot.activeTurn) {
         slot.activeTurn.stopping = true;
         slot.activeTurn.interruptedByUser = true;
       }
-      this.wakeDirectoryLeaseWaiters();
+      const hadQueueState = slot.queuedMessages.length > 0 || slot.queuePausedReason !== null;
       slot.queuedMessages = [];
       slot.queuePausedReason = null;
       slot.steerPending = false;
       slot.drainingQueue = false;
       slot.contextOpInFlight = false;
+      if (hadQueueState) {
+        this.emitQueueUpdated(botId);
+      }
       slot.parkedAt = undefined;
       slot.parkedMeta = undefined;
       slot.parkingInFlight = false;
@@ -1681,6 +1708,34 @@ export class BotRuntimeManager {
         }
         slot.adapter = null;
       }
+      if (slot.activeTurns > 0 || slot.pendingDispatches > 0) {
+        const prevQueue = slot.queue;
+        let settled = false;
+        const trackedPrev = prevQueue.then(
+          () => {
+            settled = true;
+          },
+          () => {
+            settled = true;
+          },
+        );
+        let drainTimer: ReturnType<typeof setTimeout> | null = null;
+        await Promise.race([
+          trackedPrev,
+          new Promise<void>((resolve) => {
+            drainTimer = setTimeout(resolve, 1_500);
+            drainTimer.unref?.();
+          }),
+        ]);
+        if (drainTimer) clearTimeout(drainTimer);
+        if (!settled) {
+          slot.forceResetGeneration++;
+          slot.queue = Promise.resolve();
+          slot.activeTurns = 0;
+          slot.pendingDispatches = 0;
+          slot.activeTurn = null;
+        }
+      }
       if (bot) {
         this.logInfo(`Bot 已停止`, { botId });
       }
@@ -1700,7 +1755,6 @@ export class BotRuntimeManager {
       this.crashRecoveryTimer = null;
     }
     this.turnRecovery.clearAllInflightTurns();
-    this.wakeDirectoryLeaseWaiters();
     for (const botId of [...this.mailboxWaiters.keys()]) {
       this.abortMailboxWaitersForBot(botId);
     }
@@ -1750,6 +1804,7 @@ export class BotRuntimeManager {
       if (!slot.adapter || !slot.adapter.health().ok || slot.parkedAt || slot.parkingInFlight) continue;
       if (
         slot.activeTurns > 0 ||
+        slot.pendingDispatches > 0 ||
         slot.activeTurn !== null ||
         slot.contextOpInFlight ||
         slot.drainingQueue ||
@@ -1790,6 +1845,7 @@ export class BotRuntimeManager {
             !slot.adapter.health().ok ||
             slot.parkedAt ||
             slot.activeTurns > 0 ||
+            slot.pendingDispatches > 0 ||
             slot.activeTurn !== null ||
             slot.contextOpInFlight ||
             slot.drainingQueue ||
@@ -1868,7 +1924,8 @@ export class BotRuntimeManager {
   }
 
   hasActiveTurn(botId: string): boolean {
-    return (this.slots.get(botId)?.activeTurns ?? 0) > 0;
+    const slot = this.slots.get(botId);
+    return (slot?.activeTurns ?? 0) + (slot?.pendingDispatches ?? 0) > 0;
   }
 
   listActiveBusyBots(excludeBotId?: string): ActiveBusyBotWarning[] {
@@ -1876,13 +1933,14 @@ export class BotRuntimeManager {
     const result: ActiveBusyBotWarning[] = [];
     for (const [botId, slot] of this.slots.entries()) {
       if (excluded && botId === excluded) continue;
-      if (slot.activeTurns <= 0) continue;
+      const busyTurns = slot.activeTurns + slot.pendingDispatches;
+      if (busyTurns <= 0) continue;
       const bot = this.store.getBot(botId);
       const statusLabel = slot.activeTurn?.statusLabel?.trim() || undefined;
       result.push({
         botId,
         botName: bot?.name ?? botId,
-        activeTurns: slot.activeTurns,
+        activeTurns: busyTurns,
         ...(statusLabel ? { statusLabel } : {}),
       });
     }
@@ -1947,7 +2005,7 @@ export class BotRuntimeManager {
       groupDiscussions: this.groupChatCoordinator.getDiscussionDiagnostics(),
       mcpGateway: this.mcpGateway.getStats(),
       restartRequests: this.restartCoordinator.listRequests(),
-      dirLeases: this.dirLeases.getSnapshot(),
+      dirLeases: { active: [], waiting: [] },
     };
   }
 
@@ -2909,13 +2967,13 @@ export class BotRuntimeManager {
     return this.emitWorkspaceScopeChanged(botId);
   }
 
-  // ── Single-Sandbox Directory Write Leases & Peer Bot Collaboration ────────
+  // ── Lockless Workspace Concurrency Awareness & Peer Bot Collaboration ─────
 
-  getLockedWriteDirs(botId?: string): Array<{ dir: string; holderBotId: string; acquiredAt: number }> {
-    return this.dirLeases.getLockedWriteDirs(botId);
+  getLockedWriteDirs(_botId?: string): Array<{ dir: string; holderBotId: string; acquiredAt: number }> {
+    return [];
   }
 
-  private normalizeLeaseDirs(botId: string, rawDirs: string[]): string[] {
+  private normalizeScopeDirs(botId: string, rawDirs: string[]): string[] {
     const bot = this.store.getBot(botId);
     const edgeNodeId = bot?.executionHost?.kind === "edge" ? bot.executionHost.nodeId : null;
     return [
@@ -2927,39 +2985,29 @@ export class BotRuntimeManager {
     ].sort();
   }
 
-  private findConflictingLeaseHolderNames(
+  private findConcurrentOverlappingBotNames(
     botId: string,
+    workspaceId: string,
     normalizedDirs: string[],
-    callChain: string[],
   ): string[] {
-    return this.dirLeases.findConflictingHolderNames(botId, normalizedDirs, callChain);
-  }
-
-  private formatDirectoryLeaseWaitLabel(holderNames: string[]): string {
-    if (holderNames.length === 1) {
-      return `等待目录写锁（当前由「${holderNames[0]}」占用）…`;
+    if (normalizedDirs.length === 0) return [];
+    const seen = new Set<string>();
+    const names: string[] = [];
+    for (const [otherBotId, otherSlot] of this.slots.entries()) {
+      if (otherBotId === botId) continue;
+      const otherTurn = otherSlot.activeTurn;
+      if (!otherTurn || otherTurn.readOnlyScope || !otherTurn.activeScopeDirs?.length) continue;
+      const otherBot = this.store.getBot(otherBotId);
+      if (!otherBot || otherBot.workspaceId !== workspaceId) continue;
+      const overlaps = normalizedDirs.some((wanted) =>
+        otherTurn.activeScopeDirs!.some((existing) => leaseKeysOverlap(wanted, existing)),
+      );
+      if (overlaps && !seen.has(otherBotId)) {
+        seen.add(otherBotId);
+        names.push(otherBot.name);
+      }
     }
-    if (holderNames.length > 1) {
-      return `等待目录写锁（当前由「${holderNames.slice(0, 2).join("、")}」等占用）…`;
-    }
-    return "等待目录写锁释放…";
-  }
-
-  private wakeDirectoryLeaseWaiters(): void {
-    this.dirLeases.drainQueue();
-  }
-
-  private async acquireDirectoryWriteLeases(
-    botId: string,
-    rawDirs: string[],
-    callChain: string[],
-    opts?: {
-      isAborted?: () => boolean;
-      onWaitingChange?: (holderNames: string[]) => void;
-    },
-  ): Promise<() => void> {
-    const normalizedDirs = this.normalizeLeaseDirs(botId, rawDirs);
-    return await this.dirLeases.acquire(botId, normalizedDirs, callChain, opts);
+    return names;
   }
 
   getActiveTurnCallChain(botId: string): string[] {
@@ -3436,8 +3484,14 @@ export class BotRuntimeManager {
         if (caller.id === target.id && input.enabled === false) {
           throw AppError.forbidden("领导人（leader）禁止停用自身，避免项目失控；如需停用请由管理员在控制台操作");
         }
+        if (caller.id === target.id && input.tier !== undefined && input.tier !== "leader") {
+          throw AppError.forbidden("领导人（leader）禁止降级自身层级，避免部门失控；如需调整请由管理员（L0）操作");
+        }
         if (target.tier === "leader" && caller.id !== target.id) {
           throw AppError.forbidden("无权调整同级其他领导人（leader）的组织信息或启停状态");
+        }
+        if (input.tier === "leader" && target.tier !== "leader") {
+          throw AppError.forbidden("领导人（leader）无权将下属提拔为同级领导人（leader），请由管理员（L0）在控制台操作");
         }
         if (!isBotInLeaderScopeOrUnassigned(this.store, caller.workspaceId, caller.id, target.id)) {
           throw AppError.forbidden("无权调整其他 L1 部门下属员工，请由管理员（L0）跨部门调岗");
@@ -3836,11 +3890,6 @@ export class BotRuntimeManager {
     }
 
     const startedAt = Date.now();
-    const activeTurn = this.slots.get(botId)?.activeTurn ?? null;
-
-    // Invariant A: yield caller's directory write leases BEFORE suspending so subordinate Bots
-    // working on overlapping folders can acquire write leases without deadlocking.
-    activeTurn?.yieldWriteLeases?.();
 
     let settled: { timedOut: boolean; interrupted?: boolean; messages: BotMailboxMessage[] } = {
       timedOut: true,
@@ -3898,9 +3947,6 @@ export class BotRuntimeManager {
     } finally {
       const curTurn = this.slots.get(botId)?.activeTurn;
       if (curTurn) curTurn.lastActivityAt = this.nowFn().getTime();
-      if (!this.shuttingDown && !settled.interrupted && !activeTurn?.stopping && !activeTurn?.interruptedByUser) {
-        await activeTurn?.reacquireWriteLeases?.();
-      }
     }
 
     return {
@@ -4462,7 +4508,7 @@ export class BotRuntimeManager {
     for (const bot of this.store.listBots()) {
       if (!bot.enabled) continue;
       const slot = this.slots.get(bot.id);
-      if (slot && (slot.activeTurns > 0 || slot.contextOpInFlight || slot.drainingQueue)) continue;
+      if (slot && this.isSlotBusy(slot)) continue;
       if (this.pendingMailboxWakes.has(bot.id)) continue;
       if ((this.mailboxWaiters.get(bot.id)?.size ?? 0) > 0) continue;
       if (this.hasEligibleUnreadWakeupMail(bot.id)) {
@@ -5141,17 +5187,27 @@ export class BotRuntimeManager {
     callerBotId?: string,
   ): SwarmTaskRecord {
     const cleanCallerId = callerBotId?.trim();
+    const explicitWorkspaceId = workspaceId?.trim() || undefined;
+    let effectiveWorkspaceId = explicitWorkspaceId;
+
     if (cleanCallerId && cleanCallerId !== "human") {
       const caller = this.store.getBot(cleanCallerId);
       if (!caller) {
         throw AppError.notFound("BOT_NOT_FOUND", `发起方 Bot 不存在: ${cleanCallerId}`);
       }
-      const existingTask = this.store.getSwarmTask(taskId, workspaceId ?? caller.workspaceId);
+      if (explicitWorkspaceId && explicitWorkspaceId !== caller.workspaceId) {
+        throw AppError.forbidden("无权跨项目修改其他工作区的任务状态");
+      }
+      effectiveWorkspaceId = caller.workspaceId;
+      const existingTask = this.store.getSwarmTask(taskId);
       if (existingTask) {
+        if (existingTask.workspaceId !== caller.workspaceId) {
+          throw AppError.forbidden("无权跨项目修改其他工作区的任务状态");
+        }
         const isDirectParticipant =
           existingTask.assigneeBotId === caller.id || existingTask.creatorBotId === caller.id;
         let allowed = isDirectParticipant;
-        if (!allowed && caller.tier === "leader" && caller.workspaceId === existingTask.workspaceId) {
+        if (!allowed && caller.tier === "leader") {
           const assigneeInScope = isBotInLeaderScopeOrUnassigned(
             this.store,
             existingTask.workspaceId,
@@ -5171,7 +5227,7 @@ export class BotRuntimeManager {
               existingTask.creatorBotId,
             );
           allowed = assigneeInScope || creatorInScope;
-        } else if (!allowed && caller.tier === "lead" && caller.workspaceId === existingTask.workspaceId) {
+        } else if (!allowed && caller.tier === "lead") {
           const assigneeBot = this.store.getBot(existingTask.assigneeBotId);
           allowed = Boolean(assigneeBot && assigneeBot.reportsTo === caller.id);
         }
@@ -5181,7 +5237,7 @@ export class BotRuntimeManager {
       }
     }
 
-    let updated = this.store.updateSwarmTask(taskId, patch, workspaceId);
+    let updated = this.store.updateSwarmTask(taskId, patch, effectiveWorkspaceId);
 
     // Self-heal stale active worktree metadata when a completed task's directory was already removed via CLI.
     if (updated.status === "completed" && updated.worktree?.status === "active") {
@@ -5601,7 +5657,7 @@ export class BotRuntimeManager {
     }
 
     const slot = this.getOrCreateSlot(botId);
-    const isBusy = slot.activeTurns > 0 || slot.drainingQueue || slot.contextOpInFlight;
+    const isBusy = this.isSlotBusy(slot);
 
     if (!isBusy && slot.queuedMessages.length === 0 && !slot.queuePausedReason) {
       const dispatchOpts =
@@ -5667,6 +5723,8 @@ export class BotRuntimeManager {
     if (slot.queuedMessages.length === 0) {
       slot.queuePausedReason = null;
       slot.steerPending = false;
+    } else if (!slot.queuedMessages.some((item) => item.deliveryMode === "steer")) {
+      slot.steerPending = false;
     }
     if (removed) {
       this.emitQueueUpdated(botId);
@@ -5700,12 +5758,7 @@ export class BotRuntimeManager {
     if (!slot) return { items: [], pausedReason: null };
     slot.queuePausedReason = null;
     this.emitQueueUpdated(botId);
-    if (
-      slot.activeTurns === 0 &&
-      !slot.drainingQueue &&
-      !slot.contextOpInFlight &&
-      slot.queuedMessages.length > 0
-    ) {
+    if (!this.isSlotBusy(slot) && slot.queuedMessages.length > 0) {
       this.scheduleQueueDrain(botId);
     }
     return this.getBotQueueState(botId);
@@ -5728,7 +5781,7 @@ export class BotRuntimeManager {
     slot.queuePausedReason = null;
     this.emitQueueUpdated(botId);
 
-    if (slot.activeTurns > 0 || slot.drainingQueue || slot.contextOpInFlight) {
+    if (this.isSlotBusy(slot)) {
       slot.steerPending = true;
       await this.interruptBot(botId).catch(() => {});
     } else {
@@ -5740,7 +5793,7 @@ export class BotRuntimeManager {
   private scheduleQueueDrain(botId: string): void {
     const slot = this.slots.get(botId);
     if (!slot || this.shuttingDown) return;
-    if (slot.activeTurns > 0 || slot.drainingQueue || slot.contextOpInFlight) return;
+    if (this.isSlotBusy(slot)) return;
     if (slot.queuePausedReason || slot.queuedMessages.length === 0) return;
 
     const bot = this.store.getBot(botId);
@@ -5750,11 +5803,31 @@ export class BotRuntimeManager {
     if (!next) return;
     slot.drainingQueue = true;
     slot.steerPending = false;
+    const drainStopGen = slot.stopGeneration;
+    const drainInterruptGen = slot.interruptGeneration;
     this.emitQueueUpdated(botId);
 
     queueMicrotask(() => {
-      if (this.shuttingDown) {
+      if (
+        this.shuttingDown ||
+        drainStopGen !== slot.stopGeneration ||
+        !this.store.getBot(botId)?.enabled
+      ) {
+        if (drainStopGen === slot.stopGeneration) {
+          slot.drainingQueue = false;
+        }
+        return;
+      }
+      if (drainInterruptGen !== slot.interruptGeneration) {
         slot.drainingQueue = false;
+        if (slot.queuedMessages.length > 0 && !slot.contextOpInFlight && !this.shuttingDown) {
+          if (slot.steerPending) {
+            this.scheduleQueueDrain(botId);
+          } else {
+            slot.queuePausedReason = "interrupted";
+            this.emitQueueUpdated(botId);
+          }
+        }
         return;
       }
       const dispatchOpts =
@@ -5776,10 +5849,10 @@ export class BotRuntimeManager {
         )
           .catch(() => {})
           .finally(() => {
+            if (drainStopGen !== slot.stopGeneration) return;
             slot.drainingQueue = false;
             if (
-              slot.activeTurns === 0 &&
-              !slot.contextOpInFlight &&
+              !this.isSlotBusy(slot) &&
               slot.queuedMessages.length > 0 &&
               !slot.queuePausedReason &&
               !this.shuttingDown
@@ -5788,7 +5861,9 @@ export class BotRuntimeManager {
             }
           });
       } catch {
-        slot.drainingQueue = false;
+        if (drainStopGen === slot.stopGeneration) {
+          slot.drainingQueue = false;
+        }
       }
     });
   }
@@ -5857,39 +5932,85 @@ export class BotRuntimeManager {
       : adapterUserText;
 
     const slot = this.getOrCreateSlot(botId);
-    const run = async (): Promise<PromptResult> => {
-      const resolvedPromptImages =
-        options?.images && options.images.length > 0
-          ? await this.resolveBotMessageImages(botId, options.images)
-          : [];
-      const publicImages =
-        resolvedPromptImages.length > 0 ? stripImageFilePaths(resolvedPromptImages) : [];
-
-      if (!isInternal && !isPeerBotChannel && text.trim()) {
-        const cmdResult = await this.tryHandleProjectSlashCommand(botId, text, channelReplySink);
-        if (cmdResult) {
-          onEvent?.({ type: "done", finalText: cmdResult.finalText });
-          return cmdResult;
-        }
+    slot.pendingDispatches++;
+    const dispatchInterruptGen = slot.interruptGeneration;
+    const dispatchStopGen = slot.stopGeneration;
+    const dispatchForceResetGen = slot.forceResetGeneration;
+    let pendingReleased = false;
+    const releasePendingDispatch = (): void => {
+      if (pendingReleased) return;
+      pendingReleased = true;
+      if (dispatchForceResetGen === slot.forceResetGeneration) {
+        slot.pendingDispatches = Math.max(0, slot.pendingDispatches - 1);
       }
+    };
 
-      const rawSelectedDirs =
-        options?.scopedDirsOverride !== undefined
-          ? options.scopedDirsOverride
-          : this.store.getSelectedDirs(botId);
-      const editableDirs =
-        bot.executionHost?.kind === "edge"
-          ? [...new Set(rawSelectedDirs.map((d) => d.trim()).filter(Boolean))]
-          : [...new Set(rawSelectedDirs.map((d) => resolveWorkingDir(d)).filter(Boolean))];
-      // Empty folder selection = full global access (NOT read-only); only explicit `options.readOnlyScope` (e.g. `consult`) restricts writes
-      const readOnlyScope = Boolean(options?.readOnlyScope);
-      const scoutHint =
-        !isInternal && channel !== "scout" && channel !== "announcement"
-          ? this.scout.buildPromptHint(bot.workspaceId, {
-              isEdgeBot: bot.executionHost?.kind === "edge",
-            })
-          : undefined;
-      const scopeBlock = buildWorkspaceScopeBlock(editableDirs, readOnlyScope, scoutHint);
+    const run = async (): Promise<PromptResult> => {
+      let turnActivated = false;
+      let turn: ActiveChannelTurn | null = null;
+      let turnVerdict: BotTurnVerdict = "completed";
+
+      try {
+        const isPreAborted = (): boolean =>
+          this.shuttingDown ||
+          dispatchStopGen !== slot.stopGeneration ||
+          dispatchInterruptGen !== slot.interruptGeneration ||
+          !this.store.getBot(botId)?.enabled;
+
+        if (isPreAborted()) {
+          turnVerdict = "interrupted";
+          throw new Error("对话轮次在启动阶段已被用户中断");
+        }
+
+        const resolvedPromptImages =
+          options?.images && options.images.length > 0
+            ? await this.resolveBotMessageImages(botId, options.images)
+            : [];
+        const publicImages =
+          resolvedPromptImages.length > 0 ? stripImageFilePaths(resolvedPromptImages) : [];
+
+        if (!isInternal && !isPeerBotChannel && text.trim()) {
+          const cmdResult = await this.tryHandleProjectSlashCommand(botId, text, channelReplySink);
+          if (cmdResult) {
+            onEvent?.({ type: "done", finalText: cmdResult.finalText });
+            return cmdResult;
+          }
+        }
+
+        if (isPreAborted()) {
+          turnVerdict = "interrupted";
+          throw new Error("对话轮次在启动阶段已被用户中断");
+        }
+
+        const rawSelectedDirs =
+          options?.scopedDirsOverride !== undefined
+            ? options.scopedDirsOverride
+            : this.store.getSelectedDirs(botId);
+        const editableDirs =
+          bot.executionHost?.kind === "edge"
+            ? [...new Set(rawSelectedDirs.map((d) => d.trim()).filter(Boolean))]
+            : [...new Set(rawSelectedDirs.map((d) => resolveWorkingDir(d)).filter(Boolean))];
+        // Empty folder selection = full global access (NOT read-only); only explicit `options.readOnlyScope` (e.g. `consult`) restricts writes
+        const readOnlyScope = Boolean(options?.readOnlyScope);
+        const isSoftHintExempt = readOnlyScope || channel === "group" || channel === "scout";
+        const normalizedScopeDirs = isSoftHintExempt
+          ? []
+          : this.normalizeScopeDirs(botId, editableDirs);
+        const concurrentBotNames = isSoftHintExempt
+          ? []
+          : this.findConcurrentOverlappingBotNames(botId, bot.workspaceId, normalizedScopeDirs);
+        const scoutHint =
+          !isInternal && channel !== "scout" && channel !== "announcement"
+            ? this.scout.buildPromptHint(bot.workspaceId, {
+                isEdgeBot: bot.executionHost?.kind === "edge",
+              })
+            : undefined;
+        const scopeBlock = buildWorkspaceScopeBlock(
+          editableDirs,
+          readOnlyScope,
+          scoutHint,
+          concurrentBotNames,
+        );
 
       const isHumanDirectChat = !isInternal && !isPeerBotChannel;
       const escalationTarget = isHumanDirectChat ? this.resolveEscalationTarget(botId) : null;
@@ -6068,29 +6189,12 @@ export class BotRuntimeManager {
         .join("\n\n");
       const callChain = options?.callChain ?? [botId];
 
-      let currentReleaseLeases: () => void = () => {};
-      let turnActivated = false;
-      let turn: ActiveChannelTurn | null = null;
-      let turnVerdict: BotTurnVerdict = "completed";
-
-      try {
-        const skipWriteLease = readOnlyScope || channel === "group" || channel === "scout";
-        const normalizedLeaseDirs = skipWriteLease
-          ? []
-          : this.normalizeLeaseDirs(botId, editableDirs);
-        const initialLeaseBlockers = skipWriteLease
-          ? []
-          : this.findConflictingLeaseHolderNames(botId, normalizedLeaseDirs, callChain);
-        const initialStatusLabel =
-          initialLeaseBlockers.length > 0
-            ? this.formatDirectoryLeaseWaitLabel(initialLeaseBlockers)
-            : statusLabel;
-
         const turnStartedAt = this.nowFn().getTime();
         slot.lastActivityAt = turnStartedAt;
         slot.drainingQueue = false;
         slot.activeTurns++;
         turnActivated = true;
+        releasePendingDispatch();
         const turnId = `m-${Date.now().toString(36)}-${crypto.randomBytes(3).toString("hex")}`;
         const shouldTrackInflight = !isInternal || Boolean(options?.trackInflight);
         if (shouldTrackInflight) {
@@ -6114,27 +6218,13 @@ export class BotRuntimeManager {
             });
           }
         }
-        const updateTurnStatusLabel = (nextLabel: string | undefined): void => {
-          const curTurn = turn;
-          if (!curTurn || curTurn.statusLabel === nextLabel) return;
-          curTurn.statusLabel = nextLabel;
-          const nowMs = this.nowFn().getTime();
-          curTurn.lastActivityAt = nowMs;
-          slot.lastActivityAt = nowMs;
-          this.emitBotEvent(botId, {
-            type: "turn_status",
-            botId,
-            turnId,
-            ...(nextLabel ? { statusLabel: nextLabel } : {}),
-          });
-        };
         const activeTurn: ActiveChannelTurn = {
           channel,
           botMessageId: turnId,
           sink: channelReplySink,
           toolReplied: false,
           ...(isInternal ? { internal: true } : {}),
-          ...(initialStatusLabel ? { statusLabel: initialStatusLabel } : {}),
+          ...(statusLabel ? { statusLabel } : {}),
           callChain,
           mailHopCount: options?.mailHopCount ?? 0,
           ...(options?.discussionTopicId ? { discussionTopicId: options.discussionTopicId } : {}),
@@ -6153,34 +6243,8 @@ export class BotRuntimeManager {
           tools: [],
           pendingTools: new Map(),
           blocks: [],
-          ...(!skipWriteLease && editableDirs.length > 0
-            ? {
-                heldWriteDirs: editableDirs,
-                yieldWriteLeases: () => {
-                  currentReleaseLeases();
-                  currentReleaseLeases = () => {};
-                },
-                reacquireWriteLeases: async () => {
-                  if (this.shuttingDown || activeTurn.stopping || activeTurn.interruptedByUser) return;
-                  let waited = false;
-                  currentReleaseLeases = await this.acquireDirectoryWriteLeases(
-                    botId,
-                    editableDirs,
-                    callChain,
-                    {
-                      isAborted: () => Boolean(activeTurn.stopping || activeTurn.interruptedByUser),
-                      onWaitingChange: (holders) => {
-                        waited = true;
-                        updateTurnStatusLabel(this.formatDirectoryLeaseWaitLabel(holders));
-                      },
-                    },
-                  );
-                  if (waited) {
-                    updateTurnStatusLabel(statusLabel);
-                  }
-                },
-              }
-            : {}),
+          activeScopeDirs: normalizedScopeDirs,
+          readOnlyScope: isSoftHintExempt,
         };
         turn = activeTurn;
         slot.activeTurn = activeTurn;
@@ -6198,7 +6262,7 @@ export class BotRuntimeManager {
             turnId,
             startedAt: turnStartedAt,
             internal: true,
-            ...(initialStatusLabel ? { statusLabel: initialStatusLabel } : {}),
+            ...(statusLabel ? { statusLabel } : {}),
           });
         } else {
           const storedText = options?.displayText !== undefined ? options.displayText : text;
@@ -6224,7 +6288,7 @@ export class BotRuntimeManager {
             turnId,
             startedAt: turnStartedAt,
             userMessage,
-            ...(initialStatusLabel ? { statusLabel: initialStatusLabel } : {}),
+            ...(statusLabel ? { statusLabel } : {}),
           });
         }
 
@@ -6355,24 +6419,6 @@ export class BotRuntimeManager {
         };
 
         try {
-          if (!skipWriteLease) {
-            let waitedForLease = initialLeaseBlockers.length > 0;
-            currentReleaseLeases = await this.acquireDirectoryWriteLeases(
-              botId,
-              editableDirs,
-              callChain,
-              {
-                isAborted: () => Boolean(activeTurn.stopping || activeTurn.interruptedByUser),
-                onWaitingChange: (holders) => {
-                  waitedForLease = true;
-                  updateTurnStatusLabel(this.formatDirectoryLeaseWaitLabel(holders));
-                },
-              },
-            );
-            if (waitedForLease) {
-              updateTurnStatusLabel(statusLabel);
-            }
-          }
           const wasParked = Boolean(slot.parkedAt);
           if (!slot.adapter) {
             slot.adapter = this.createAdapter(bot);
@@ -6693,7 +6739,10 @@ export class BotRuntimeManager {
         }
         throw preOrTurnErr;
       } finally {
-        slot.drainingQueue = false;
+        releasePendingDispatch();
+        if (dispatchStopGen === slot.stopGeneration) {
+          slot.drainingQueue = false;
+        }
         slot.lastActivityAt = this.nowFn().getTime();
         if (turnActivated && turn) {
           try {
@@ -6702,18 +6751,16 @@ export class BotRuntimeManager {
             // best-effort inflight cleanup
           }
         }
-        try {
-          currentReleaseLeases();
-        } catch {
-          // best-effort lease release
-        }
         if (turn && slot.activeTurn === turn) slot.activeTurn = null;
-        if (turnActivated) {
+        if (turnActivated && dispatchForceResetGen === slot.forceResetGeneration) {
           slot.activeTurns = Math.max(0, slot.activeTurns - 1);
         }
+        const sameGeneration = dispatchStopGen === slot.stopGeneration;
         if (
+          sameGeneration &&
           turnActivated &&
           slot.activeTurns === 0 &&
+          slot.pendingDispatches === 0 &&
           slot.queuedMessages.length === 0 &&
           !this.shuttingDown
         ) {
@@ -6723,7 +6770,15 @@ export class BotRuntimeManager {
             // best-effort drain receipt must never disrupt turn finalization
           }
         }
-        if (slot.activeTurns === 0 && !slot.contextOpInFlight && slot.queuedMessages.length > 0 && !this.shuttingDown) {
+        if (
+          sameGeneration &&
+          slot.activeTurns === 0 &&
+          slot.pendingDispatches === 0 &&
+          !slot.contextOpInFlight &&
+          slot.queuedMessages.length > 0 &&
+          !this.shuttingDown &&
+          this.store.getBot(botId)?.enabled
+        ) {
           if (turnVerdict === "completed" || slot.steerPending) {
             this.scheduleQueueDrain(botId);
           } else {
@@ -7599,7 +7654,10 @@ export class BotRuntimeManager {
     this.cancelPendingTaskRetriesForBot(botId);
 
     const slot = this.slots.get(botId);
-    const hadActiveTurn = Boolean(slot?.activeTurn);
+    if (slot) {
+      slot.interruptGeneration++;
+    }
+    const hadActiveOrPending = Boolean(slot?.activeTurn) || (slot?.pendingDispatches ?? 0) > 0;
     if (slot?.activeTurn) {
       slot.activeTurn.stopping = true;
       slot.activeTurn.interruptedByUser = true;
@@ -7609,8 +7667,7 @@ export class BotRuntimeManager {
         turnId: slot.activeTurn.botMessageId,
       });
     }
-    this.wakeDirectoryLeaseWaiters();
-    if (!slot?.adapter) return hadActiveTurn;
+    if (!slot?.adapter) return hadActiveOrPending;
     await slot.adapter.interrupt();
     return true;
   }

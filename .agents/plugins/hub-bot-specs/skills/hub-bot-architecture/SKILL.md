@@ -1,7 +1,7 @@
 ---
 name: hub-bot-architecture
 description: >-
-  Hub-Bot 核心架构、恒定 Agent Bot 身份（单连续会话与统一时间线）、动态多文件夹工作区作用域（selectedProjectIds + 目录写租约）、单沙箱跨 Bot 协同总线（hub-collab MCP + 共享黑板）、BotAgentAdapter 契约（verifyExecutable 真探活及 ACP / Claude Code / Codex 多目录与 MCP 自动挂载）与 0700/0600 磁盘存储布局规范。当修改运行时管理、适配器、MCP 工具组、自举重启或状态存储时必须先读取本 Skill。
+  Hub-Bot 核心架构、恒定 Agent Bot 身份（单连续会话与统一时间线）、动态多文件夹工作区作用域（selectedProjectIds 无锁并行 + Git Worktree 隔离）、单沙箱跨 Bot 协同总线（hub-collab MCP + 共享黑板）、BotAgentAdapter 契约（verifyExecutable 真探活及 ACP / Claude Code / Codex 多目录与 MCP 自动挂载）与 0700/0600 磁盘存储布局规范。当修改运行时管理、适配器、MCP 工具组、自举重启或状态存储时必须先读取本 Skill。
 ---
 
 # Hub-Bot 核心架构与 Adapter 规范
@@ -13,11 +13,10 @@ description: >-
 1. **顶层项目强隔离 (`Workspace` 项目单切) + 项目内恒定 Agent 身份 (`1 Bot = 1 Session + 1 Timeline`)**：
    - **项目间 100% 隔离（`state/workspaces.json`）**：每个顶层项目（`workspaceId`，默认自动初始化 `ws-default` 无损承接存量资产）拥有各自独立的 `L1 → L2 → L3` 团队、会话句柄、异步信箱、任务看板与共享黑板；MCP 工具（`get_org_chart`、`send_message`、`create_team_task`、`list_team_tasks`、`update_task_status`、`recruit_agent`、`assign_team_role`、`blackboard_*`）严格限定在调用方 Bot 所属 `workspaceId` 内解析与鉴权，跨项目同名岗位零冲突、跨项目 ID 访问直接 `403 FORBIDDEN` 阻断，彻底消除跨项目上下文污染。
    - **项目内多子目录引导（`selectedProjectIds: string[]`）**：在同一个项目内部，每个 `botId` 维护唯一连续会话句柄（`<botId>/session.json`）与统一消息时间线（`<botId>/messages.jsonl`），勾选子文件夹仅引导当前聚焦目录（未勾选 `[]` 即全局工作区访问），同项目内增减子文件夹绝不重置会话。
-2. **Per-Bot FIFO 串行队列 (`slot.queue`) 与公平目录写租约 (`DirectoryLeaseManager` / `dir-leases.ts`)**：
-   - 同一 `botId` 来自任何入口（微信、钉钉、飞书、DevTailor、Web 控制台、`peer-bot`）的 `dispatchPrompt` 在该 Bot 专属 `slot.queue` 上严格串行。
-   - 不同 `botId` 并行执行；当两个独立 Bot 的写回合涉及重叠目录（相同目录或父子目录）时，经独立解耦的 `DirectoryLeaseManager`（`packages/hub-server/src/bots/dir-leases.ts`）按 **Per-Resource 严格 FIFO 公平队列**自动排队防并发写踩踏，同时互不重叠目录与 `isolation: "worktree"` 任务零头阻塞立即并行。
-   - **读写分层免锁边界**：`readOnlyScope`（`consult` / `announcement`）、`group`（群聊讨论）与 `scout`（并发快筛汇总）回合免除目录写租约；父 Bot 同步委托子 Bot 时自动继承父 `callChain` 租约避免自锁。
-   - **等锁显性反馈、可中断与可观测**：`dispatchPrompt` 先持久化用户消息、置 `activeTurns` 并推送 `turn_start` / `turn_status`（`等待目录写锁（当前由「xxx」占用）…`），再等待租约；`interruptBot` 与 `stopAll` 立即唤醒并中止等锁 waiter；`GET /api/diagnostics` 暴露 `dirLeases: { active, waiting }` 实时锁快照。
+2. **Per-Bot FIFO 串行队列 (`slot.queue`)、无锁共享主仓与 Git Worktree 代码隔离**：
+   - 同一 `botId` 来自任何入口（微信、钉钉、飞书、DevTailor、Web 控制台、`peer-bot`）的 `dispatchPrompt` 在该 Bot 专属 `slot.queue` 上严格串行；同 tick 连发通过 `pendingDispatches` 与 `interruptGeneration` 保证入队与 `steer` 抢占确定性。
+   - **彻底废除回合级目录写锁**：不同 `botId` 访问重叠目录时不再互相阻塞（消除跨 Bot 等待与父子嵌套死锁）；共享主仓默认无锁并行服务于只读探索、QA 测试、L1 统筹与群聊，若同工作区有其他非只读 Bot 并发访问重叠目录，仅在 `<workspace_scope>` 注入轻量软并发提示；所有涉及改代码的研发任务默认通过 `create_team_task(..., isolation: "worktree")` 在独立 `bot/*` 分支工作树隔离开发并经 `git_merge_branch` 串行合流（底层仅保留毫秒级 Git 元数据锁 `repoWorktreeLocks` 与裸仓串行 merge）。
+   - 向后兼容：`getLockedWriteDirs()` 返回 `[]`，`GET /api/diagnostics` 保留 `dirLeases: { active: [], waiting: [] }` 字段。
 3. **三层层级蜂群组织 (`leader -> lead -> worker`) 与异步邮箱自动唤醒 (`mailbox.jsonl`)**：
    - 每个 Bot 拥有层级属性 `tier: "leader" | "lead" | "worker"` 与汇报上级 `reportsTo?: string`（防环校验，删除节点自动上移从属关系）。
    - **L1 `leader`（领导人）**拥有 `recruit_agent` / `assign_team_role` 动态建立负责人与分派员工（受 `maxStaffBots=12` 软上限保护）；**L1 `leader` 与 L2 `lead`（负责人）**拥有 `create_team_task` 派单权；全员标配主流训练原生 `send_message` / `check_mailbox` / `get_org_chart` / `list_team_tasks` / `update_task_status`。

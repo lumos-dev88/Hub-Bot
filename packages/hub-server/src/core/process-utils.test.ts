@@ -221,6 +221,10 @@ describe("managed-subprocess", () => {
     });
     expect(res).toEqual({ exited: true, escalated: true });
     expect(isPidAlive(proc.pid)).toBe(false);
+    const reapDeadline = Date.now() + 500;
+    while (isPidAlive(grandchildPid) && Date.now() < reapDeadline) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
     expect(isPidAlive(grandchildPid)).toBe(false);
 
     // Calling again on already-exited process returns immediately without escalation

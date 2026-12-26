@@ -981,14 +981,16 @@ describe("HUB-27 — Unified Edge Employees (RemoteEdgeAdapter, Scoped MCP Auth,
 
     const paired = manager.edgeNodes.pairNode("Linux-Edge");
     let observedEdgeLease: string[] = [];
+    let observedEdgePrompt = "";
     const edgeNode = await connectMockEdgeNode({
       wsBase,
       nodeToken: paired.nodeToken,
       nodeId: "node-linux-lease",
       name: "Linux-Lease-Box",
       os: "linux",
-      onSendPrompt: async ({ botId }, h) => {
+      onSendPrompt: async ({ botId, text }, h) => {
         const turnId = "turn-lease-1";
+        observedEdgePrompt = text;
         setTimeout(() => {
           const allLeases = manager.getLockedWriteDirs();
           observedEdgeLease = allLeases.map((l) => l.dir);
@@ -1040,9 +1042,10 @@ describe("HUB-27 — Unified Edge Employees (RemoteEdgeAdapter, Scoped MCP Auth,
 
     const edgeRes = await manager.dispatchPrompt(edgeBotId, "边缘并发任务", "dashboard", "老板");
     expect(edgeRes.finalText).toBe("edge-done");
-    // Edge bot ran concurrently without waiting for local lease, and carried `edge:<pairingId>:` prefix!
-    expect(observedEdgeLease.some((d) => d.startsWith(`edge:${paired.node.pairingId}:`))).toBe(true);
-    expect(observedEdgeLease.includes(sharedPath)).toBe(true);
+    // HUB-48: Turn-level write leases are abolished (always empty) AND edge/local path namespaces
+    // never cross-trigger soft concurrency hints!
+    expect(observedEdgeLease).toEqual([]);
+    expect(observedEdgePrompt).not.toContain("并发协作提示");
 
     releaseLocalTurn();
     expect((await localPromise).finalText).toBe("local-done");

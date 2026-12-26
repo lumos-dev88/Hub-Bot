@@ -8,6 +8,7 @@ import type { HubServerConfig, WsBotSocketData } from "./bots/types.js";
 import { isLocked, readAuthToken, setLocked, setUnlocked } from "./core/config.js";
 import { runHubDoctor, runHubDoctorFix } from "./core/doctor.js";
 import {
+  AppError,
   apiError,
   apiErrorFromUnknown,
   apiOk,
@@ -473,12 +474,14 @@ export function startHttpServer(
 
         return finish(apiError(requestId, 404, "ROUTE_NOT_FOUND", `未找到接口: ${req.method} ${url.pathname}`));
       } catch (err) {
-        httpLogger.error("Unhandled HTTP exception", {
-          requestId,
-          method: req.method,
-          path: url.pathname,
-          err,
-        });
+        if (!(err instanceof AppError) || err.status >= 500) {
+          httpLogger.error("Unhandled HTTP exception", {
+            requestId,
+            method: req.method,
+            path: url.pathname,
+            err,
+          });
+        }
         return finish(apiErrorFromUnknown(requestId, err));
       }
     },

@@ -48,8 +48,20 @@ const NON_RETRYABLE_ERROR_RE =
 const RETRYABLE_TRANSIENT_RE =
   /(?:network\s+issue|connecting\s+to\s+the\s+server|please\s+try\s+again|timed?\s*out|timeout|ECONNRESET|ETIMEDOUT|ECONNREFUSED|EPIPE|ENOTFOUND|socket\s+hang\s+up|fetch\s+failed|stream\s+disconnected|connection\s+(?:closed|reset|lost|aborted)|unexpected\s+EOF|streamGenerateContent.*EOF|\bEOF\b|overloaded|service\s+unavailable|bad\s+gateway|gateway\s+timeout|rate[_\s-]?limit|too\s+many\s+requests|internal\s+server\s+error|\b429\b|\b502\b|\b503\b|\b504\b|process\s+exited|网络(?:异常|中断|超时|错误)|连接(?:中断|失败|超时)|请重试)/i;
 
+/**
+ * Stricter signatures used when inspecting normal assistant reply text (`classifyUpstreamErrorText`)
+ * so ordinary Chinese status summaries mentioning `403`, `401`, or `timeout` never false-trigger.
+ */
+const UPSTREAM_NON_RETRYABLE_BANNER_RE =
+  /(?:insufficient[_\s-]?quota|quota\s+exceeded|credit\s+balance|billing\s+(?:error|disabled|required)|invalid[_\s-]?api[_\s-]?key|authentication\s+failed|permission\s+denied|\b401\s+unauthorized\b|\b403\s+forbidden\b|\b(?:http|status|error)\s*[:：]?\s*(?:401|403)\b|\bunauthorized\b|\bforbidden\b|\bENOENT\b|stopped\s+during\s+startup|not\s+configured|failed\s+to\s+construct\s+executor|unknown\s+model(?:\s+key|\s+id)?|model\s+not\s+found|invalid\s+model|额度耗尽|余额不足|鉴权失败|未授权|模型不存在|未知模型)/i;
+
+const UPSTREAM_RETRYABLE_BANNER_RE =
+  /(?:there\s+was\s+a\s+network\s+issue|network\s+issue\s+connecting|connecting\s+to\s+the\s+server|please\s+try\s+again|\btimed\s*out\b|\b(?:ECONNRESET|ETIMEDOUT|ECONNREFUSED|EPIPE|ENOTFOUND)\b|socket\s+hang\s+up|fetch\s+failed|stream\s+disconnected|connection\s+(?:closed|reset|lost|aborted)|unexpected\s+EOF|streamGenerateContent[^\n]*\bEOF\b|API\s+error\b[^\n]*(?:\bEOF\b|timed?\s*out|timeout|\b(?:429|502|503|504)\b)|service\s+unavailable|bad\s+gateway|gateway\s+timeout|rate[_\s-]?limit(?:ed|\s+exceeded)?|too\s+many\s+requests|internal\s+server\s+error|\boverloaded\b|\b(?:http|status|error)\s*[:：]?\s*(?:429|502|503|504)\b|\b(?:429|502|503|504)\s+(?:too\s+many|bad\s+gateway|service\s+unavailable|gateway\s+timeout)|process\s+exited|网络(?:异常|中断|超时|错误)|连接(?:中断|失败|超时)|请求超时|服务暂时不可用|请稍后重试|请重试)/i;
+
 const WARNING_BANNER_PREFIX_RE = /^(?:⚠|⚠️|❌|error:|failed:|fatal:)/i;
 const STRICT_TRAILING_WARNING_PREFIX_RE = /^(?:⚠|⚠️|❌)\s*/;
+const BENIGN_WARNING_LINE_RE =
+  /^(?:⚠|⚠️|❌)\s*(?:注意|提示|提醒|警告|说明|摘要|巡检|结论|总结|风险|建议|待办|阻塞|失败用例|未通过|BUG-\d+|TC-\d+|RUN-\d+|HUB-\d+)(?:[\s:：—–-]|$)/i;
 
 export interface UpstreamErrorTextCheck {
   isError: boolean;
@@ -60,11 +72,17 @@ export interface UpstreamErrorTextCheck {
 /**
  * Detects standalone upstream error banners returned as normal assistant text
  * (e.g. Antigravity ACP returning "⚠ There was a network issue connecting to the server, please try again."),
- * as well as mid-turn trailing standalone warning lines appended after earlier tool output.
+ * as well as mid-turn trailing standalone warning lines appended after earlier progress text.
  *
- * Intentionally conservative: long normal responses (> 450 chars without a leading error symbol
- * or a strict trailing `⚠`/`❌` adapter error banner) are never misclassified just because they
- * mention words like "network issue" in prose.
+ * Evaluation order:
+ *   1. Multi-line trailing strict `⚠`/`⚠️`/`❌` adapter error banner (any total length, classified
+ *      strictly on the trailing line itself so earlier prose mentioning `403` never downgrades a
+ *      trailing transient network disconnect).
+ *   2. Short warning/error-prefixed standalone banner (`<= 360` chars and `<= 4` lines), excluding
+ *      ordinary QA/summary note headers (`⚠️ 注意/巡检摘要/BUG-x`).
+ *   3. Short unprefixed standalone upstream error text (`<= 220` chars and `<= 3` lines) matching
+ *      strict HTTP/adapter error signatures so ordinary Chinese replies mentioning `403`/`timeout`
+ *      never false-trigger.
  */
 export function classifyUpstreamErrorText(finalText: string): UpstreamErrorTextCheck {
   const trimmed = (finalText ?? "").trim();
@@ -72,41 +90,56 @@ export function classifyUpstreamErrorText(finalText: string): UpstreamErrorTextC
     return { isError: false, retryable: false, summary: "" };
   }
 
-  const startsWithWarning = WARNING_BANNER_PREFIX_RE.test(trimmed);
-  const isShortBanner = trimmed.length <= 450;
-  if (startsWithWarning || isShortBanner) {
-    const singleLine = trimmed.replace(/\s+/g, " ").slice(0, 240);
-    if (NON_RETRYABLE_ERROR_RE.test(trimmed)) {
-      if (startsWithWarning || trimmed.length <= 240) {
-        return { isError: true, retryable: false, summary: singleLine };
-      }
-      return { isError: false, retryable: false, summary: "" };
-    }
-
-    if (RETRYABLE_TRANSIENT_RE.test(trimmed)) {
-      if (startsWithWarning || trimmed.length <= 220) {
-        return { isError: true, retryable: true, summary: singleLine };
-      }
-      return { isError: false, retryable: false, summary: "" };
-    }
-  }
-
-  // Mid-turn adapter disconnects (e.g. Antigravity ACP) often emit earlier progress text
-  // followed by a standalone trailing line like `⚠ There was a network issue connecting to the server, please try again.`.
   const lines = trimmed
     .split(/\r?\n/)
     .map((line) => line.trim())
     .filter(Boolean);
+
+  // 1. Mid-turn adapter disconnects often append a standalone `⚠`/`❌` error line after progress text.
   if (lines.length >= 2) {
     const trailingLine = lines[lines.length - 1]!;
-    if (trailingLine.length <= 260 && STRICT_TRAILING_WARNING_PREFIX_RE.test(trailingLine)) {
+    if (
+      trailingLine.length <= 260 &&
+      STRICT_TRAILING_WARNING_PREFIX_RE.test(trailingLine) &&
+      !BENIGN_WARNING_LINE_RE.test(trailingLine)
+    ) {
       const summary = trailingLine.replace(/\s+/g, " ").slice(0, 240);
-      if (NON_RETRYABLE_ERROR_RE.test(trailingLine)) {
+      if (UPSTREAM_NON_RETRYABLE_BANNER_RE.test(trailingLine)) {
         return { isError: true, retryable: false, summary };
       }
-      if (RETRYABLE_TRANSIENT_RE.test(trailingLine)) {
+      if (UPSTREAM_RETRYABLE_BANNER_RE.test(trailingLine)) {
         return { isError: true, retryable: true, summary };
       }
+    }
+  }
+
+  // 2. Standalone error/warning-prefixed banner (bounded length & line count, excluding QA notes).
+  const startsWithWarning = WARNING_BANNER_PREFIX_RE.test(trimmed);
+  if (startsWithWarning) {
+    if (
+      trimmed.length <= 360 &&
+      lines.length <= 4 &&
+      !BENIGN_WARNING_LINE_RE.test(lines[0] ?? trimmed)
+    ) {
+      const singleLine = trimmed.replace(/\s+/g, " ").slice(0, 240);
+      if (UPSTREAM_NON_RETRYABLE_BANNER_RE.test(trimmed)) {
+        return { isError: true, retryable: false, summary: singleLine };
+      }
+      if (UPSTREAM_RETRYABLE_BANNER_RE.test(trimmed)) {
+        return { isError: true, retryable: true, summary: singleLine };
+      }
+    }
+    return { isError: false, retryable: false, summary: "" };
+  }
+
+  // 3. Unprefixed short standalone upstream error text (strict error signatures only).
+  if (trimmed.length <= 220 && lines.length <= 3) {
+    const singleLine = trimmed.replace(/\s+/g, " ").slice(0, 240);
+    if (UPSTREAM_NON_RETRYABLE_BANNER_RE.test(trimmed)) {
+      return { isError: true, retryable: false, summary: singleLine };
+    }
+    if (UPSTREAM_RETRYABLE_BANNER_RE.test(trimmed)) {
+      return { isError: true, retryable: true, summary: singleLine };
     }
   }
 

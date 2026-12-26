@@ -8,6 +8,7 @@
  * directory-overlap checks.
  */
 
+import fs from "node:fs";
 import path from "node:path";
 import { resolveWorkingDir } from "../adapters/acp-adapter.js";
 import type {
@@ -20,10 +21,43 @@ import type {
   WorkspaceRecord,
 } from "./types.js";
 
+function normalizeLocalDirForCompare(raw: string): string {
+  let resolved = path.resolve(raw);
+  try {
+    resolved = fs.realpathSync.native(resolved);
+  } catch {
+    // Path may not exist on disk yet: resolve deepest existing ancestor so symlinks
+    // (e.g. macOS /tmp -> /private/tmp) still canonicalize identically.
+    const tail: string[] = [];
+    let cur = resolved;
+    while (true) {
+      const parent = path.dirname(cur);
+      if (parent === cur) break;
+      tail.unshift(path.basename(cur));
+      cur = parent;
+      try {
+        const realAncestor = fs.realpathSync.native(cur);
+        resolved = path.join(realAncestor, ...tail);
+        break;
+      } catch {
+        // climb further
+      }
+    }
+  }
+  if (process.platform === "darwin" || process.platform === "win32") {
+    resolved = resolved.toLowerCase();
+  }
+  return resolved;
+}
+
 export function dirsOverlap(dirA: string, dirB: string): boolean {
-  const a = path.resolve(dirA);
-  const b = path.resolve(dirB);
-  return a === b || a.startsWith(`${b}${path.sep}`) || b.startsWith(`${a}${path.sep}`);
+  const a = normalizeLocalDirForCompare(dirA);
+  const b = normalizeLocalDirForCompare(dirB);
+  if (a === b) return true;
+  const sep = path.sep;
+  const prefixA = a.endsWith(sep) ? a : `${a}${sep}`;
+  const prefixB = b.endsWith(sep) ? b : `${b}${sep}`;
+  return a.startsWith(prefixB) || b.startsWith(prefixA);
 }
 
 const EDGE_LEASE_PREFIX = "edge:";
@@ -86,15 +120,28 @@ export function buildWorkspaceScopeBlock(
   editableDirs: string[],
   readOnlyScope: boolean,
   scoutHint?: string,
+  concurrentBotNames?: string[],
 ): string {
-  const hintLine = scoutHint?.trim() ? `\n${scoutHint.trim()}` : "";
+  const scoutLine = scoutHint?.trim() ? `\n${scoutHint.trim()}` : "";
   if (readOnlyScope) {
     return (
       `<workspace_scope mode="read_only">\n` +
-      `【工作目录边界契约】本轮来自只读协同咨询（consult）。仅允许回答问题与只读查阅代码，严禁创建、修改或删除任何文件。${hintLine}\n` +
+      `【工作目录边界契约】本轮来自只读协同咨询（consult）。仅允许回答问题与只读查阅代码，严禁创建、修改或删除任何文件。${scoutLine}\n` +
       `</workspace_scope>`
     );
   }
+  const extraLines: string[] = [];
+  if (concurrentBotNames && concurrentBotNames.length > 0) {
+    const names = concurrentBotNames.slice(0, 3).join("、");
+    const suffix = concurrentBotNames.length > 3 ? ` 等 ${concurrentBotNames.length} 位队友` : "";
+    extraLines.push(
+      `【并发协作提示（无锁并行）】当前有队友（${names}${suffix}）正并发访问重叠目录，系统已取消目录写锁不再阻塞；只读探索/问答/QA 可直接并行，若需修改代码请务必在独立 Git Worktree 分支（isolation="worktree"）中操作以避免工作区冲突。`,
+    );
+  }
+  if (scoutHint?.trim()) {
+    extraLines.push(scoutHint.trim());
+  }
+  const hintLine = extraLines.length > 0 ? `\n${extraLines.join("\n")}` : "";
   if (editableDirs.length === 0) {
     if (!hintLine) return "";
     return `<workspace_scope mode="global">${hintLine}\n</workspace_scope>`;
@@ -147,10 +194,13 @@ export function buildWorkspaceOnboardingBlock(params: {
     ? "3. 需要了解陌生代码目录、调用链或影响面时，优先调用 hub-bot 的 scout_run 并发只读快筛，再精读关键文件。"
     : "3. 需要了解代码实现时，按项目目录边界按需查阅相关文件。";
 
+  const worktreeStep =
+    "4. 代码隔离规范：共享主仓默认无锁并行，用于只读探索、QA 测试、L1 统筹与群聊；凡涉及修改代码的研发任务，默认使用独立 Git Worktree 分支（create_team_task 传 isolation=\"worktree\"）隔离开发并推送分支提审合流。";
+
   const edgeGitStep =
     bot.executionHost?.kind === "edge"
       ? [
-          "4. 如需将当前项目源码拉取到本机或把本机改动推回中心审查，请直接调用 sync_workspace_repo / push_workspace_branch MCP 工具（零凭证自动走中心安全 Git 通道）。",
+          "5. 如需将当前项目源码拉取到本机或把本机改动推回中心审查，请直接调用 sync_workspace_repo / push_workspace_branch MCP 工具（零凭证自动走中心安全 Git 通道）。",
         ]
       : [];
 
@@ -163,6 +213,7 @@ export function buildWorkspaceOnboardingBlock(params: {
     "1. 先阅读随本轮附带的项目置顶公告（长期规范）、同步群动态及关键黑板契约（blackboard_read）。",
     "2. 查阅团队组织架构与当前任务板（get_org_chart / list_team_tasks）；1v1 派单/汇报走邮箱（send_message），全员公开里程碑或跨端 @点名对齐 发项目同步群（post_group_message），同一事项严禁双发。",
     step3,
+    worktreeStep,
     ...edgeGitStep,
     "注意：若本轮只是普通寒暄、简单问答或明确单点指令，请直接回复，无需主动扫描代码库。",
     `</workspace_onboarding>`,

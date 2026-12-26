@@ -77,6 +77,50 @@ describe("task-watchdog pure classifiers & dedup", () => {
     expect(longReview.length).toBeGreaterThan(450);
     expect(classifyUpstreamErrorText(longReview).isError).toBe(false);
 
+    // BUG-12 TP-3 (len=312): 221~450 char mid-turn progress + trailing network banner MUST trigger retryable error
+    const tp3 =
+      "A".repeat(240) +
+      "\n⚠ There was a network issue connecting to the server, please try again.";
+    expect(tp3.length).toBeGreaterThan(240);
+    expect(tp3.length).toBeLessThan(450);
+    expect(classifyUpstreamErrorText(tp3)).toMatchObject({ isError: true, retryable: true });
+
+    // BUG-12 TP-4 (len=325): 250 char progress mentioning 403 + trailing network banner MUST stay retryable=true
+    const tp4 =
+      "已完成 403 越权用例校验，" +
+      "回归执行中。".repeat(39) +
+      "\n⚠ There was a network issue connecting to the server, please try again.";
+    expect(tp4.length).toBeGreaterThan(240);
+    expect(tp4.length).toBeLessThan(450);
+    expect(classifyUpstreamErrorText(tp4)).toMatchObject({ isError: true, retryable: true });
+
+    // BUG-12 TP-5 (len=99): <=240 char progress mentioning 403 + trailing network banner MUST NOT downgrade to non-retryable
+    const tp5 =
+      "已完成 403 越权用例验证，正在执行下一组回归测试。\n⚠ There was a network issue connecting to the server, please try again.";
+    expect(tp5.length).toBeLessThanOrEqual(240);
+    expect(classifyUpstreamErrorText(tp5)).toMatchObject({ isError: true, retryable: true });
+
+    // BUG-12 FP-5a & FP-5b: normal QA report ending with ⚠️ 注意 / ❌ BUG-1 mentioning timeout MUST NOT false-trigger
+    const fp5a =
+      "本次全量回归已执行完毕，核心链路 100% 通过。\n" +
+      "⚠️ 注意：长连接场景下需重点关注 timeout 边界配置。";
+    expect(classifyUpstreamErrorText(fp5a).isError).toBe(false);
+    const fp5b =
+      "缺陷汇总如下：\n" +
+      "❌ BUG-1：高并发下偶发 timeout，已提交复现脚本待研发处理。";
+    expect(classifyUpstreamErrorText(fp5b).isError).toBe(false);
+
+    // BUG-12 FP-6: long inspection summary starting with ⚠️ 巡检摘要： and mentioning 403/timeout MUST NOT false-trigger
+    const fp6 =
+      "⚠️ 巡检摘要：\n" +
+      "本轮检查覆盖 403 鉴权与 timeout 边界，详细条目如下：\n".repeat(40);
+    expect(fp6.length).toBeGreaterThan(1000);
+    expect(classifyUpstreamErrorText(fp6).isError).toBe(false);
+
+    // BUG-12 FP-7: short normal Chinese status reply mentioning 403 and timeout MUST NOT false-trigger
+    const fp7 = "已完成 403 越权用例与 timeout 边界验证，全部通过并已更新任务单。";
+    expect(classifyUpstreamErrorText(fp7).isError).toBe(false);
+
     expect(isRetryableAdapterError("ACP RPC session/prompt timed out after 300000ms")).toBe(true);
     expect(isRetryableAdapterError("ACP process exited (code=137)")).toBe(true);
     expect(isRetryableAdapterError("401 Unauthorized: invalid api key")).toBe(false);

@@ -120,7 +120,7 @@ const CREATE_TEAM_TASK_ZOD = defineZodMcpTool({
       .enum(["shared", "worktree"])
       .optional()
       .describe(
-        "可选：代码隔离模式（shared=默认共享目录；worktree=自动为本机员工创建独立 git worktree 与 bot/* 分支并置入 guidedDirs 首位；边缘员工则在派单邮件中建议对应 bot/* 分支）",
+        "可选：代码隔离模式（系统已取消共享目录写锁，凡涉及修改代码的研发任务强烈推荐传 worktree，自动为本机员工创建独立 git worktree 与 bot/* 分支并置入 guidedDirs 首位；shared 仅用于只读探索、调研、QA 验证或无需改代码的协同任务；边缘员工传 worktree 时会在派单邮件中建议对应 bot/* 分支）",
       ),
     branchName: z
       .string()
@@ -155,7 +155,7 @@ const RECRUIT_AGENT_ZOD = defineZodMcpTool({
 const ASSIGN_TEAM_ROLE_ZOD = defineZodMcpTool({
   name: "assign_team_role",
   description:
-    "【L1 领导人专属】调整已有员工的组织与基础资料：组织层级（tier）、直属汇报上级（reportsTo）、岗位头衔（roleTitle）、显示名称（name，同项目内唯一）、职责描述（description）以及启停状态（enabled：false=停用并停止运行，true=启用并启动运行；禁止停用自身或修改其他同级领导人，不支持删除员工）。",
+    "【L1 领导人专属】调整已有员工的组织与基础资料：组织层级（tier，仅允许 lead/worker，禁止提拔下属为 leader 或降级自身）、直属汇报上级（reportsTo）、岗位头衔（roleTitle）、显示名称（name，同项目内唯一）、职责描述（description）以及启停状态（enabled：false=停用并停止运行，true=启用并启动运行；禁止停用自身或修改其他同级领导人，不支持删除员工）。",
   schema: z.object({
     targetBotId: requiredTrimmedString("targetBotId").describe("目标 Agent Bot ID 或精确名称"),
     tier: BotRoleTierSchema.optional().describe("可选：新组织层级（leader / lead / worker）"),
