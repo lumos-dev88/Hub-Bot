@@ -8,7 +8,7 @@
  *   - `ProjectRowModal` & `TableSchemaModal`: Radix Dialog modals
  */
 
-import { useCallback, useMemo, useState } from "react";
+import { useCallback, useMemo, useState, type Dispatch, type SetStateAction } from "react";
 import { LayoutList, Plus, X } from "lucide-react";
 import { DEFAULT_WORKSPACE_ID } from "@/features/bots/catalog";
 import { useBotsStore } from "@/features/bots/useBotsStore";
@@ -20,6 +20,8 @@ import type {
 import { ProjectRowModal } from "./ProjectRowModal";
 import { TableSchemaModal } from "./TableSchemaModal";
 import {
+  DEFAULT_TABLE_GROUP_BY,
+  DEFAULT_TABLE_SORT_SPEC,
   filterTableRows,
   findPrimaryChipColumn,
   getVisibleCustomColumns,
@@ -42,15 +44,69 @@ export interface ProjectTablesViewProps {
   onOpenBlackboard?: () => void;
 }
 
-export function ProjectTablesView({
+interface ProjectTablesScopedViewProps extends ProjectTablesViewProps {
+  activeTableId: string | null;
+  viewMode: ProjectTablesViewMode;
+  onViewModeChange: (mode: ProjectTablesViewMode) => void;
+  onlyActive: boolean;
+  onOnlyActiveChange: (next: boolean) => void;
+  hiddenColsByTable: Record<string, string[]>;
+  onHiddenColsByTableChange: Dispatch<SetStateAction<Record<string, string[]>>>;
+  groupCollapseOverrides: Record<string, boolean>;
+  onGroupCollapseOverridesChange: Dispatch<SetStateAction<Record<string, boolean>>>;
+}
+
+export function ProjectTablesView(props: ProjectTablesViewProps) {
+  const tables = useDesktopStore((s) => s.tables);
+  const selectedTableId = useDesktopStore((s) => s.selectedTableId);
+
+  // Cross-table user preferences (persist across table switches)
+  const [viewMode, setViewMode] = useState<ProjectTablesViewMode>("table");
+  const [onlyActive, setOnlyActive] = useState(false);
+  const [hiddenColsByTable, setHiddenColsByTable] = useState<Record<string, string[]>>({});
+  const [groupCollapseOverrides, setGroupCollapseOverrides] = useState<Record<string, boolean>>({});
+
+  const activeTableId = selectedTableId ?? tables[0]?.table.id ?? null;
+
+  // HUB-49 BUG-23: Key table-scoped UI state by activeTableId so ALL table switches
+  // (tab click, deleteTable fallback, navigateToTableRow, ⌘K, workspace switch)
+  // atomically reset searchQuery / statusFilter / chipFilter / groupByMode / sortSpec /
+  // selectedRowIds / newRowDraft / batchConfirmDelete / viewError with zero cross-table leak
+  // while preserving storeLastError from external navigation (e.g. deleted row 404).
+  return (
+    <ProjectTablesScopedView
+      key={activeTableId ?? "__empty__"}
+      {...props}
+      activeTableId={activeTableId}
+      viewMode={viewMode}
+      onViewModeChange={setViewMode}
+      onlyActive={onlyActive}
+      onOnlyActiveChange={setOnlyActive}
+      hiddenColsByTable={hiddenColsByTable}
+      onHiddenColsByTableChange={setHiddenColsByTable}
+      groupCollapseOverrides={groupCollapseOverrides}
+      onGroupCollapseOverridesChange={setGroupCollapseOverrides}
+    />
+  );
+}
+
+function ProjectTablesScopedView({
   workspaceId,
   workspaceName,
+  activeTableId,
+  viewMode,
+  onViewModeChange,
+  onlyActive,
+  onOnlyActiveChange,
+  hiddenColsByTable,
+  onHiddenColsByTableChange,
+  groupCollapseOverrides,
+  onGroupCollapseOverridesChange,
   onNavigateToBot,
   onOpenBlackboard,
-}: ProjectTablesViewProps) {
+}: ProjectTablesScopedViewProps) {
   const tables = useDesktopStore((s) => s.tables);
   const serverViews = useBotsStore((s) => s.serverViews);
-  const selectedTableId = useDesktopStore((s) => s.selectedTableId);
   const selectedTableSchema = useDesktopStore((s) => s.selectedTableSchema);
   const selectedTableRows = useDesktopStore((s) => s.selectedTableRows);
   const selectedRowId = useDesktopStore((s) => s.selectedRowId);
@@ -71,18 +127,12 @@ export function ProjectTablesView({
   const saveTableSchema = useDesktopStore((s) => s.saveTableSchema);
   const deleteTable = useDesktopStore((s) => s.deleteTable);
 
-  // View & toolbar controls
-  const [viewMode, setViewMode] = useState<ProjectTablesViewMode>("table");
-  const [onlyActive, setOnlyActive] = useState(false);
+  // Per-table transient UI state (automatically reset whenever activeTableId changes)
   const [searchQuery, setSearchQuery] = useState("");
   const [statusFilter, setStatusFilter] = useState("all");
-  const [groupByMode, setGroupByMode] = useState("default");
-  const [sortSpec, setSortSpec] = useState<TableSortSpec>({ key: "code", dir: "desc" });
+  const [groupByMode, setGroupByMode] = useState<string>(DEFAULT_TABLE_GROUP_BY);
+  const [sortSpec, setSortSpec] = useState<TableSortSpec>(DEFAULT_TABLE_SORT_SPEC);
   const [chipFilter, setChipFilter] = useState<TableChipFilter | null>(null);
-  const [hiddenColsByTable, setHiddenColsByTable] = useState<Record<string, string[]>>({});
-
-  // Group collapse overrides (scoped by `${tableId}:${groupKey}`) & row selection
-  const [groupCollapseOverrides, setGroupCollapseOverrides] = useState<Record<string, boolean>>({});
   const [selectedRowIds, setSelectedRowIds] = useState<Record<string, boolean>>({});
 
   // Quick row creation, batch actions & Schema modal
@@ -102,7 +152,6 @@ export function ProjectTablesView({
   });
   const [viewError, setViewError] = useState<string | null>(null);
 
-  const activeTableId = selectedTableId ?? tables[0]?.table.id ?? null;
   const schema = selectedTableSchema;
 
   const leaderBots = useMemo(
@@ -217,7 +266,7 @@ export function ProjectTablesView({
   const toggleColumnVisibility = useCallback(
     (colKey: string) => {
       if (!activeTableId) return;
-      setHiddenColsByTable((prev) => {
+      onHiddenColsByTableChange((prev) => {
         const current = prev[activeTableId] ?? [];
         const next = current.includes(colKey)
           ? current.filter((k) => k !== colKey)
@@ -225,7 +274,7 @@ export function ProjectTablesView({
         return { ...prev, [activeTableId]: next };
       });
     },
-    [activeTableId],
+    [activeTableId, onHiddenColsByTableChange],
   );
 
   const handleOpenRow = useCallback(
@@ -405,9 +454,9 @@ export function ProjectTablesView({
         activeTableId={activeTableId}
         schema={schema}
         viewMode={viewMode}
-        onViewModeChange={setViewMode}
+        onViewModeChange={onViewModeChange}
         onlyActive={onlyActive}
-        onOnlyActiveChange={setOnlyActive}
+        onOnlyActiveChange={onOnlyActiveChange}
         activeRowCount={activeRowCount}
         totalRowCount={selectedTableRows.length}
         filteredRowCount={filteredSortedRows.length}
@@ -432,6 +481,8 @@ export function ProjectTablesView({
           setSelectedRowIds({});
           setChipFilter(null);
           setStatusFilter("all");
+          setGroupByMode(DEFAULT_TABLE_GROUP_BY);
+          setSortSpec(DEFAULT_TABLE_SORT_SPEC);
           setSearchQuery("");
           setNewRowDraft({ open: false, title: "" });
           setBatchConfirmDelete(false);
@@ -525,7 +576,7 @@ export function ProjectTablesView({
             onToggleAllVisible={toggleAllVisible}
             onToggleRowSelection={toggleRowSelection}
             onToggleGroupCollapse={(overrideKey, nextCollapsed) =>
-              setGroupCollapseOverrides((prev) => ({ ...prev, [overrideKey]: nextCollapsed }))
+              onGroupCollapseOverridesChange((prev) => ({ ...prev, [overrideKey]: nextCollapsed }))
             }
             onOpenRow={handleOpenRow}
             onChangeStatus={commitInlineStatus}
