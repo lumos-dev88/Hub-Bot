@@ -13,6 +13,7 @@ import {
   pollHealth,
   requestHubRestart,
   runWatchdog,
+  syncSourceIntoRuntime,
   waitForPortFree,
   type LastRestartRecord,
 } from "./hub-restart.js";
@@ -818,5 +819,117 @@ describe("restart_hub MCP tool & watchdog", () => {
     expect(calls[0]).toContain("/com.hub-bot");
     expect(bootstrapAttempts).toBe(3);
     expect(calls.filter((c) => c.startsWith("launchctl bootstrap ")).length).toBe(3);
+  });
+
+  it("syncSourceIntoRuntime prunes deleted files strictly inside src/ while preserving runtime state, config, and node_modules", () => {
+    const hubDir = makeTempDir("hub-restart-prune-hub-");
+    const sourceDir = makeTempDir("hub-restart-prune-src-");
+
+    // Seed staged runtime with active files + stale deleted files + protected top-level files
+    const stagedServer = path.join(hubDir, "package", "packages", "hub-server");
+    const stagedCli = path.join(hubDir, "package", "packages", "hub-cli");
+    fs.mkdirSync(path.join(stagedServer, "src", "bots"), { recursive: true });
+    fs.mkdirSync(path.join(stagedServer, "src", "obsolete"), { recursive: true });
+    fs.mkdirSync(path.join(stagedServer, "node_modules", "dep"), { recursive: true });
+    fs.mkdirSync(path.join(stagedCli, "src"), { recursive: true });
+    fs.mkdirSync(path.join(hubDir, "state"), { recursive: true });
+
+    fs.writeFileSync(path.join(stagedServer, "src", "index.ts"), "export const v = 1;\n", "utf-8");
+    fs.writeFileSync(path.join(stagedServer, "src", "bots", "deleted-legacy.ts"), "export const gone = true;\n", "utf-8");
+    fs.writeFileSync(path.join(stagedServer, "src", "obsolete", "old-module.ts"), "export const old = true;\n", "utf-8");
+    fs.writeFileSync(path.join(stagedServer, "src", "keep.dat"), "unmanaged-binary-fixture", "utf-8");
+    fs.writeFileSync(path.join(stagedServer, "node_modules", "dep", "index.js"), "module.exports = 1;\n", "utf-8");
+    fs.writeFileSync(path.join(stagedCli, "src", "index.ts"), "export const cli = 1;\n", "utf-8");
+    fs.writeFileSync(path.join(stagedCli, "src", "removed-cmd.ts"), "export const removed = true;\n", "utf-8");
+    fs.writeFileSync(path.join(hubDir, "tts-config.json"), '{"provider":"edge"}\n', { mode: 0o600 });
+    fs.writeFileSync(path.join(hubDir, "api-token"), "secret-tok\n", { mode: 0o600 });
+    fs.writeFileSync(path.join(hubDir, "state", "runtime.db"), "sqlite-mock", "utf-8");
+
+    // Seed new source tree WITHOUT deleted-legacy.ts, obsolete/, or removed-cmd.ts
+    fs.mkdirSync(path.join(sourceDir, "packages", "hub-server", "src", "bots"), { recursive: true });
+    fs.mkdirSync(path.join(sourceDir, "packages", "hub-cli", "src"), { recursive: true });
+    fs.writeFileSync(path.join(sourceDir, "packages", "hub-server", "src", "index.ts"), "export const v = 2;\n", "utf-8");
+    fs.writeFileSync(path.join(sourceDir, "packages", "hub-server", "src", "bots", "fresh.ts"), "export const fresh = true;\n", "utf-8");
+    fs.writeFileSync(path.join(sourceDir, "packages", "hub-cli", "src", "index.ts"), "export const cli = 2;\n", "utf-8");
+
+    syncSourceIntoRuntime(sourceDir, hubDir);
+
+    // Synced new files exist
+    expect(fs.readFileSync(path.join(stagedServer, "src", "index.ts"), "utf-8")).toContain("v = 2");
+    expect(fs.existsSync(path.join(stagedServer, "src", "bots", "fresh.ts"))).toBe(true);
+    expect(fs.readFileSync(path.join(stagedCli, "src", "index.ts"), "utf-8")).toContain("cli = 2");
+
+    // Stale deleted source files & empty obsolete directory inside src/ are pruned
+    expect(fs.existsSync(path.join(stagedServer, "src", "bots", "deleted-legacy.ts"))).toBe(false);
+    expect(fs.existsSync(path.join(stagedServer, "src", "obsolete", "old-module.ts"))).toBe(false);
+    expect(fs.existsSync(path.join(stagedServer, "src", "obsolete"))).toBe(false);
+    expect(fs.existsSync(path.join(stagedCli, "src", "removed-cmd.ts"))).toBe(false);
+
+    // Unmanaged files, node_modules, config, and state are untouched
+    expect(fs.existsSync(path.join(stagedServer, "src", "keep.dat"))).toBe(true);
+    expect(fs.existsSync(path.join(stagedServer, "node_modules", "dep", "index.js"))).toBe(true);
+    expect(fs.readFileSync(path.join(hubDir, "tts-config.json"), "utf-8")).toContain("edge");
+    expect(fs.readFileSync(path.join(hubDir, "api-token"), "utf-8")).toContain("secret-tok");
+    expect(fs.readFileSync(path.join(hubDir, "state", "runtime.db"), "utf-8")).toBe("sqlite-mock");
+  });
+
+  it("staged rollback restores deleted v1 src files and prunes newly added failing v2 src files", async () => {
+    const hubDir = makeTempDir("hub-restart-staged-rb-hub-");
+    const sourceDir = makeTempDir("hub-restart-staged-rb-src-");
+    const port = await getFreePort();
+
+    const stagedServerSrc = path.join(hubDir, "package", "packages", "hub-server", "src");
+    const sourceServerSrc = path.join(sourceDir, "packages", "hub-server", "src");
+    const stagedEntry = path.join(stagedServerSrc, "index.ts");
+    const sourceEntry = path.join(sourceServerSrc, "index.ts");
+
+    writeMockHubScript(stagedEntry, "staged-v1-ok");
+    fs.mkdirSync(path.join(stagedServerSrc, "bots"), { recursive: true });
+    fs.writeFileSync(path.join(stagedServerSrc, "bots", "v1-helper.ts"), "export const v1 = true;\n", "utf-8");
+
+    // v2 crashes on boot, removes v1-helper.ts, and introduces v2-broken.ts
+    writeMockHubScript(sourceEntry, "staged-v2-crash", true);
+    fs.mkdirSync(path.join(sourceServerSrc, "bots"), { recursive: true });
+    fs.writeFileSync(path.join(sourceServerSrc, "bots", "v2-broken.ts"), "export const v2 = true;\n", "utf-8");
+
+    const child = spawn(process.execPath, [stagedEntry], {
+      cwd: path.join(hubDir, "package"),
+      env: { ...process.env, HUB_BOT_DIR: hubDir, FORGE_HUB_DIR: hubDir, FORGE_HUB_PORT: String(port) },
+      detached: true,
+      stdio: "ignore",
+    });
+    child.unref();
+    expect(child.pid).toBeTruthy();
+    spawnedPids.add(child.pid!);
+
+    const before = await waitForHealthJson(port);
+    expect(before.version).toBe("staged-v1-ok");
+
+    const accepted = requestHubRestart({
+      confirm: true,
+      reason: "staged rollback prune check",
+      sync: true,
+      sourceDir,
+      hubDir,
+      port,
+      targetPid: child.pid!,
+      delayMs: 50,
+      healthTimeoutMs: 1_500,
+      cooldownMs: 0,
+      useLaunchd: false,
+      enableWechatFallbackScript: false,
+    });
+    expect(accepted.accepted).toBe(true);
+
+    const record = await waitForLastRestart(hubDir, accepted.jobId!, 10_000);
+    if (record.newPid) spawnedPids.add(record.newPid);
+    expect(record.status).toBe("rolled_back");
+    expect(record.rolledBack).toBe(true);
+
+    const recovered = await waitForHealthJson(port);
+    spawnedPids.add(recovered.pid);
+    expect(recovered.version).toBe("staged-v1-ok");
+    expect(fs.existsSync(path.join(stagedServerSrc, "bots", "v1-helper.ts"))).toBe(true);
+    expect(fs.existsSync(path.join(stagedServerSrc, "bots", "v2-broken.ts"))).toBe(false);
   });
 });
