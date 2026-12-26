@@ -746,8 +746,19 @@ function RemoteChangesModalBody({
 
   const targetBranch = botView ? `bot/${botView.bot.id}` : effectivePrBranch || "bot/*";
   const canPush = Boolean(selectedRepo && node?.online && botView && !hubLocked && !pushing);
+  const isBranchAlreadyMerged = Boolean(
+    effectivePrBranch &&
+      prSummary &&
+      (prSummary.aheadCount ?? 0) === 0 &&
+      (prSummary.files?.length ?? 0) === 0,
+  );
   const canMerge = Boolean(
-    effectiveRepoName && effectivePrBranch && !hubLocked && !merging && !deletingBranch,
+    effectiveRepoName &&
+      effectivePrBranch &&
+      !isBranchAlreadyMerged &&
+      !hubLocked &&
+      !merging &&
+      !deletingBranch,
   );
   const isRefreshingActive =
     activeTab === "workspace"
@@ -1237,9 +1248,19 @@ function RemoteChangesModalBody({
 
                   {prSummary && (
                     <div className="flex flex-wrap items-center gap-1.5">
-                      <Badge variant="info" className="num text-[11px]">
-                        领先 +{prSummary.aheadCount ?? 0}
-                      </Badge>
+                      {isBranchAlreadyMerged ? (
+                        <Badge
+                          variant="secondary"
+                          title={`该分支相对 ${prDefaultBranch} 无新增提交与文件差异，可直接删除清理`}
+                          className="bg-[#EAF7EE] text-[11px] font-medium text-[#1D7D38]"
+                        >
+                          已合入 · 可清理
+                        </Badge>
+                      ) : (
+                        <Badge variant="info" className="num text-[11px]">
+                          领先 +{prSummary.aheadCount ?? 0}
+                        </Badge>
+                      )}
                       {(prSummary.behindCount ?? 0) > 0 && (
                         <Badge variant="secondary" className="num text-[11px]">
                           落后 -{prSummary.behindCount}
@@ -1364,6 +1385,7 @@ function RemoteChangesModalBody({
                 deletingBranch={deletingBranch}
                 hubLocked={hubLocked}
                 canMerge={canMerge}
+                branchAlreadyMerged={isBranchAlreadyMerged}
                 onOpenDeleteBranchConfirm={() => setDeleteBranchConfirmOpen(true)}
                 onMergeBranch={() => void handleMergeBranch()}
                 mergeResult={mergeResult}

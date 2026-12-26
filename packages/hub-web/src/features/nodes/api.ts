@@ -481,13 +481,23 @@ export function extractHeadMismatchDetails(err: unknown): HeadMismatchDetails | 
  * Formats an isolated task worktree status into a concise Chinese label and
  * Apple light-first visual tone (zero green dots).
  */
-export function formatWorktreeStatusMeta(status: GitWorktreeView["status"]): {
+export function formatWorktreeStatusMeta(
+  status: GitWorktreeView["status"],
+  opts?: { exists?: boolean; taskStatus?: string },
+): {
   label: string;
   className: string;
   dotClassName: string;
 } {
   switch (status) {
     case "active":
+      if (opts?.exists === false) {
+        return {
+          label: opts.taskStatus === "completed" ? "已完成 · 目录已移除" : "目录已移除",
+          className: "bg-[#FFF8EB] text-[#B64400]",
+          dotClassName: "bg-[#D97706]",
+        };
+      }
       return {
         label: "隔离开发中",
         className: "bg-[#EEF5FE] text-[#0066CC]",

@@ -2226,6 +2226,7 @@ export class BotRuntimeManager {
         branch: opts?.branch?.trim() || source.defaultBranch,
         preserveAheadBare: opts?.preserveAheadBare,
       });
+      this.reconcileCompletedMissingWorktrees(source.workspaceId);
       return {
         mode: "internal",
         workspaceId: source.workspaceId,
@@ -4965,6 +4966,39 @@ export class BotRuntimeManager {
     };
   }
 
+  private reconcileCompletedMissingWorktrees(
+    workspaceId: string,
+    onlyTaskId?: string,
+  ): SwarmTaskRecord | null {
+    const tasks = onlyTaskId
+      ? [this.store.getSwarmTask(onlyTaskId, workspaceId)].filter(
+          (t): t is SwarmTaskRecord => Boolean(t),
+        )
+      : this.store.listSwarmTasks({ workspaceId });
+    let lastUpdated: SwarmTaskRecord | null = null;
+    for (const task of tasks) {
+      if (task.status !== "completed" || task.worktree?.status !== "active") continue;
+      if (fs.existsSync(task.worktree.worktreePath)) continue;
+      lastUpdated = this.store.updateSwarmTask(
+        task.id,
+        {
+          worktree: {
+            ...task.worktree,
+            status: "cleaned",
+            cleanedAt: this.nowFn().toISOString(),
+          },
+        },
+        task.workspaceId,
+      );
+      this.logInfo(`任务已完工且隔离工作树目录已移除，已自动对账标为 cleaned`, {
+        module: "git-worktree",
+        taskId: task.id,
+        branch: task.worktree.branch,
+      });
+    }
+    return lastUpdated;
+  }
+
   async reconcileWorktreesAfterMerge(input: {
     workspaceId: string;
     repoName: string;
@@ -5147,7 +5181,15 @@ export class BotRuntimeManager {
       }
     }
 
-    const updated = this.store.updateSwarmTask(taskId, patch, workspaceId);
+    let updated = this.store.updateSwarmTask(taskId, patch, workspaceId);
+
+    // Self-heal stale active worktree metadata when a completed task's directory was already removed via CLI.
+    if (updated.status === "completed" && updated.worktree?.status === "active") {
+      const reconciled = this.reconcileCompletedMissingWorktrees(updated.workspaceId, updated.id);
+      if (reconciled) {
+        updated = reconciled;
+      }
+    }
 
     // P1 DAG auto-unlock: when a task becomes completed, scan blocked downstream tasks in the same workspace.
     if (updated.status === "completed") {

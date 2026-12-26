@@ -71,7 +71,10 @@ export function RemoteChangesWorktreesStrip({
             </Alert>
           )}
           {worktrees.map((wt) => {
-            const badge = formatWorktreeStatusMeta(wt.status);
+            const badge = formatWorktreeStatusMeta(wt.status, {
+              exists: wt.exists,
+              taskStatus: wt.taskStatus,
+            });
             const isCleaning = cleaningTaskId === wt.taskId;
             const isCurrentBranch = wt.branch === effectivePrBranch;
             return (
@@ -126,7 +129,9 @@ export function RemoteChangesWorktreesStrip({
                       title={
                         hubLocked
                           ? "Hub 已锁定，暂不可清理"
-                          : "安全清理该隔离工作树（脏改动或忙碌时自动拦截）"
+                          : !wt.exists
+                            ? "目录已不存在，点击将工作树状态同步标为已清理"
+                            : "安全清理该隔离工作树（脏改动或忙碌时自动拦截）"
                       }
                       onClick={() => onRequestCleanup(wt)}
                       className="inline-flex h-6 cursor-pointer items-center gap-1 rounded-full bg-white px-2.5 text-[11px] font-medium text-[#6E6E73] shadow-[var(--sh-card)] transition-colors hover:bg-[#FFF1F0] hover:text-[#D70015] disabled:opacity-45"

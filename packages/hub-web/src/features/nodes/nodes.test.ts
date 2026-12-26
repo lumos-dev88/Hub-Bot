@@ -1444,8 +1444,11 @@ describe("HUB-25 — Edge Nodes REST API, single-WS subscribeNodeBot multiplexin
       useNodesStore.getState().worktreesByWorkspace["ws-default"]?.[0]?.status,
     ).toBe("cleaned");
 
-    // 5. Worktree status badge formatting (zero green classes)
+    // 5. Worktree status badge formatting (including ghost removed-directory cue)
     expect(formatWorktreeStatusMeta("active").label).toBe("隔离开发中");
+    expect(formatWorktreeStatusMeta("active", { exists: true, taskStatus: "in_progress" }).label).toBe("隔离开发中");
+    expect(formatWorktreeStatusMeta("active", { exists: false, taskStatus: "completed" }).label).toBe("已完成 · 目录已移除");
+    expect(formatWorktreeStatusMeta("active", { exists: false, taskStatus: "in_progress" }).label).toBe("目录已移除");
     expect(formatWorktreeStatusMeta("merged").label).toBe("已合入");
     expect(formatWorktreeStatusMeta("cleaned").label).toBe("已清理");
   });

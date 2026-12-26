@@ -49,6 +49,7 @@ export interface RemoteChangesPrMergeBarProps {
   deletingBranch: boolean;
   hubLocked: boolean;
   canMerge: boolean;
+  branchAlreadyMerged?: boolean;
   onOpenDeleteBranchConfirm: () => void;
   onMergeBranch: () => void;
   mergeResult: MergeInternalGitBranchResult | null;
@@ -72,6 +73,7 @@ export function RemoteChangesPrMergeBar({
   deletingBranch,
   hubLocked,
   canMerge,
+  branchAlreadyMerged = false,
   onOpenDeleteBranchConfirm,
   onMergeBranch,
   mergeResult,
@@ -131,10 +133,14 @@ export function RemoteChangesPrMergeBar({
             type="button"
             disabled={!effectivePrBranch || hubLocked || merging || deletingBranch}
             onClick={onOpenDeleteBranchConfirm}
-            className="inline-flex h-8 cursor-pointer items-center gap-1 rounded-full bg-white px-3 text-xs font-medium text-[#6E6E73] shadow-[var(--sh-card)] transition-colors hover:bg-[#FFF1F0] hover:text-[#D70015] disabled:opacity-45"
+            className={`inline-flex h-8 cursor-pointer items-center gap-1 rounded-full px-3 text-xs font-medium shadow-[var(--sh-card)] transition-colors disabled:opacity-45 ${
+              branchAlreadyMerged
+                ? "bg-[#FFF1F0] text-[#D70015] hover:bg-[#FFE4E2]"
+                : "bg-white text-[#6E6E73] hover:bg-[#FFF1F0] hover:text-[#D70015]"
+            }`}
           >
             <Trash2 className="size-3.5" />
-            <span>删除分支</span>
+            <span>{branchAlreadyMerged ? "清理已合入分支" : "删除分支"}</span>
           </button>
 
           <Button
@@ -146,7 +152,9 @@ export function RemoteChangesPrMergeBar({
                 ? "Hub 已锁定，禁止合入"
                 : !effectivePrBranch
                   ? "请选择待审 bot/* 分支"
-                  : `串行合入 ${effectivePrBranch} 至 ${prDefaultBranch}${reviewedHeadSha ? ` (expectedHeadSha=${reviewedHeadSha.slice(0, 7)})` : ""}`
+                  : branchAlreadyMerged
+                    ? `该分支相对 ${prDefaultBranch} 无新增提交，已合入，可直接清理分支`
+                    : `串行合入 ${effectivePrBranch} 至 ${prDefaultBranch}${reviewedHeadSha ? ` (expectedHeadSha=${reviewedHeadSha.slice(0, 7)})` : ""}`
             }
             onClick={onMergeBranch}
             className="h-8 rounded-full px-4"

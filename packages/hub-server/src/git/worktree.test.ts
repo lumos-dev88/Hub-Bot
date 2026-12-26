@@ -718,5 +718,17 @@ describe("HUB-39 expectedHeadSha fence, createTeamTaskAsync, MCP visibility & RE
     expect(edgeMail[0]!.body).toContain("bot/win-fix");
     expect(edgeMail[0]!.body).toContain("sync_workspace_repo");
     expect(edgeMail[0]!.body).toContain("push_workspace_branch");
+
+    // 12. Self-healing on task completion: if CLI already removed a worktree directory,
+    //     updateTeamTask(completed) automatically reconciles worktree.status -> "cleaned",
+    //     while a completed task whose directory STILL exists on disk remains "active".
+    fs.rmSync(m1.worktree!.worktreePath, { recursive: true, force: true });
+    const completedMissing = manager.updateTeamTask(m1.id, { status: "completed" }, "ws-default", leader.id);
+    expect(completedMissing.worktree?.status).toBe("cleaned");
+    expect(completedMissing.worktree?.cleanedAt).toBeTruthy();
+
+    expect(fs.existsSync(m2.worktree!.worktreePath)).toBe(true);
+    const completedStillExists = manager.updateTeamTask(m2.id, { status: "completed" }, "ws-default", leader.id);
+    expect(completedStillExists.worktree?.status).toBe("active");
   });
 });
