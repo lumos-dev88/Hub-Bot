@@ -112,6 +112,32 @@ describe("autoscroll, duration formatting, turn status priority & block folding"
     const slow30 = deriveActiveTurnLine({ ...EMPTY_STREAM, isStreaming: true }, 34);
     expect(slow30.tone).toBe("warn");
     expect(slow30.showStopButton).toBe(true);
+
+    const leaseWait0 = deriveActiveTurnLine(
+      {
+        ...EMPTY_STREAM,
+        isStreaming: true,
+        statusLabel: "等待目录写锁（当前由「测试负责人」占用）…",
+      },
+      2,
+    );
+    expect(leaseWait0.label).toBe("等待目录写锁（当前由「测试负责人」占用）…");
+    expect(leaseWait0.tone).toBe("blue");
+    expect(leaseWait0.showStopButton).toBe(true);
+
+    const leaseWait35 = deriveActiveTurnLine(
+      {
+        ...EMPTY_STREAM,
+        isStreaming: true,
+        statusLabel: "等待目录写锁（当前由「测试负责人」占用）…",
+      },
+      35,
+    );
+    expect(leaseWait35.label).toContain("等待目录写锁（当前由「测试负责人」占用）…");
+    expect(leaseWait35.label).toContain("已等待 35s");
+    expect(leaseWait35.label).not.toContain("上游模型响应较慢");
+    expect(leaseWait35.tone).toBe("warn");
+    expect(leaseWait35.showStopButton).toBe(true);
   });
 
   it("folds interleaved reasoning, tool calls, and pre-final notes into workSteps while preserving final prose", () => {

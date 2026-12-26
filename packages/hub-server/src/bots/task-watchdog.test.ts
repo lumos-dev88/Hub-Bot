@@ -61,6 +61,15 @@ describe("task-watchdog pure classifiers & dedup", () => {
     expect(eofBanner.isError).toBe(true);
     expect(eofBanner.retryable).toBe(true);
 
+    // Mid-turn trailing Antigravity network disconnect banner after progress prose MUST trigger retryable error
+    const midTurnDisconnect =
+      "已将 task-my4my3ce-e1128e 置为 in_progress，四项默认全仓门禁已全部通过（737 pass / 0 fail）。正在后台执行专项复测，完成后更新台账并汇报。\n" +
+      "⚠ There was a network issue connecting to the server, please try again.";
+    const midTurnCheck = classifyUpstreamErrorText(midTurnDisconnect);
+    expect(midTurnCheck.isError).toBe(true);
+    expect(midTurnCheck.retryable).toBe(true);
+    expect(midTurnCheck.summary).toContain("network issue");
+
     // Long normal review report quoting the phrase "network issue" must NOT false-trigger
     const longReview =
       "已完成代码审查与验证：".repeat(45) +

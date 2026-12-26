@@ -717,6 +717,13 @@ export type BotWsEvent =
       durationMs?: number;
       seq?: number;
     }
+  | {
+      type: "turn_status";
+      botId: string;
+      turnId?: string;
+      statusLabel?: string;
+      seq?: number;
+    }
   | { type: "turn_stopping"; botId: string; turnId?: string; seq?: number }
   | { type: "turn_end"; botId: string; botMessage: ServerBotMessage; seq?: number }
   | {

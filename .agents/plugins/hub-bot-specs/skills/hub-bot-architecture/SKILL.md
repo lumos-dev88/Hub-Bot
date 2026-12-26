@@ -13,9 +13,11 @@ description: >-
 1. **顶层项目强隔离 (`Workspace` 项目单切) + 项目内恒定 Agent 身份 (`1 Bot = 1 Session + 1 Timeline`)**：
    - **项目间 100% 隔离（`state/workspaces.json`）**：每个顶层项目（`workspaceId`，默认自动初始化 `ws-default` 无损承接存量资产）拥有各自独立的 `L1 → L2 → L3` 团队、会话句柄、异步信箱、任务看板与共享黑板；MCP 工具（`get_org_chart`、`send_message`、`create_team_task`、`list_team_tasks`、`update_task_status`、`recruit_agent`、`assign_team_role`、`blackboard_*`）严格限定在调用方 Bot 所属 `workspaceId` 内解析与鉴权，跨项目同名岗位零冲突、跨项目 ID 访问直接 `403 FORBIDDEN` 阻断，彻底消除跨项目上下文污染。
    - **项目内多子目录引导（`selectedProjectIds: string[]`）**：在同一个项目内部，每个 `botId` 维护唯一连续会话句柄（`<botId>/session.json`）与统一消息时间线（`<botId>/messages.jsonl`），勾选子文件夹仅引导当前聚焦目录（未勾选 `[]` 即全局工作区访问），同项目内增减子文件夹绝不重置会话。
-2. **Per-Bot FIFO 串行队列 (`slot.queue`) 与目录写租约 (`activeDirLeases`)**：
+2. **Per-Bot FIFO 串行队列 (`slot.queue`) 与公平目录写租约 (`DirectoryLeaseManager` / `dir-leases.ts`)**：
    - 同一 `botId` 来自任何入口（微信、钉钉、飞书、DevTailor、Web 控制台、`peer-bot`）的 `dispatchPrompt` 在该 Bot 专属 `slot.queue` 上严格串行。
-   - 不同 `botId` 并行执行；当两个独立 Bot 的写回合（`!readOnlyScope`）涉及重叠目录（相同目录或父子目录）时，通过 `acquireDirectoryWriteLeases` 自动排队防并发写踩踏（只读回合不阻塞；父 Bot 同步委托子 Bot `delegate_edit` 时自动继承父调用链租约避免自锁）。
+   - 不同 `botId` 并行执行；当两个独立 Bot 的写回合涉及重叠目录（相同目录或父子目录）时，经独立解耦的 `DirectoryLeaseManager`（`packages/hub-server/src/bots/dir-leases.ts`）按 **Per-Resource 严格 FIFO 公平队列**自动排队防并发写踩踏，同时互不重叠目录与 `isolation: "worktree"` 任务零头阻塞立即并行。
+   - **读写分层免锁边界**：`readOnlyScope`（`consult` / `announcement`）、`group`（群聊讨论）与 `scout`（并发快筛汇总）回合免除目录写租约；父 Bot 同步委托子 Bot 时自动继承父 `callChain` 租约避免自锁。
+   - **等锁显性反馈、可中断与可观测**：`dispatchPrompt` 先持久化用户消息、置 `activeTurns` 并推送 `turn_start` / `turn_status`（`等待目录写锁（当前由「xxx」占用）…`），再等待租约；`interruptBot` 与 `stopAll` 立即唤醒并中止等锁 waiter；`GET /api/diagnostics` 暴露 `dirLeases: { active, waiting }` 实时锁快照。
 3. **三层层级蜂群组织 (`leader -> lead -> worker`) 与异步邮箱自动唤醒 (`mailbox.jsonl`)**：
    - 每个 Bot 拥有层级属性 `tier: "leader" | "lead" | "worker"` 与汇报上级 `reportsTo?: string`（防环校验，删除节点自动上移从属关系）。
    - **L1 `leader`（领导人）**拥有 `recruit_agent` / `assign_team_role` 动态建立负责人与分派员工（受 `maxStaffBots=12` 软上限保护）；**L1 `leader` 与 L2 `lead`（负责人）**拥有 `create_team_task` 派单权；全员标配主流训练原生 `send_message` / `check_mailbox` / `get_org_chart` / `list_team_tasks` / `update_task_status`。

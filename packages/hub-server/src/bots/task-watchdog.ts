@@ -49,6 +49,7 @@ const RETRYABLE_TRANSIENT_RE =
   /(?:network\s+issue|connecting\s+to\s+the\s+server|please\s+try\s+again|timed?\s*out|timeout|ECONNRESET|ETIMEDOUT|ECONNREFUSED|EPIPE|ENOTFOUND|socket\s+hang\s+up|fetch\s+failed|stream\s+disconnected|connection\s+(?:closed|reset|lost|aborted)|unexpected\s+EOF|streamGenerateContent.*EOF|\bEOF\b|overloaded|service\s+unavailable|bad\s+gateway|gateway\s+timeout|rate[_\s-]?limit|too\s+many\s+requests|internal\s+server\s+error|\b429\b|\b502\b|\b503\b|\b504\b|process\s+exited|网络(?:异常|中断|超时|错误)|连接(?:中断|失败|超时)|请重试)/i;
 
 const WARNING_BANNER_PREFIX_RE = /^(?:⚠|⚠️|❌|error:|failed:|fatal:)/i;
+const STRICT_TRAILING_WARNING_PREFIX_RE = /^(?:⚠|⚠️|❌)\s*/;
 
 export interface UpstreamErrorTextCheck {
   isError: boolean;
@@ -57,11 +58,13 @@ export interface UpstreamErrorTextCheck {
 }
 
 /**
- * Detects short standalone upstream error banners returned as normal assistant text
- * (e.g. Antigravity ACP returning "⚠ There was a network issue connecting to the server, please try again.").
+ * Detects standalone upstream error banners returned as normal assistant text
+ * (e.g. Antigravity ACP returning "⚠ There was a network issue connecting to the server, please try again."),
+ * as well as mid-turn trailing standalone warning lines appended after earlier tool output.
  *
- * Intentionally conservative: long normal responses (> 450 chars without a leading error symbol)
- * are never misclassified just because they mention words like "network issue" in prose.
+ * Intentionally conservative: long normal responses (> 450 chars without a leading error symbol
+ * or a strict trailing `⚠`/`❌` adapter error banner) are never misclassified just because they
+ * mention words like "network issue" in prose.
  */
 export function classifyUpstreamErrorText(finalText: string): UpstreamErrorTextCheck {
   const trimmed = (finalText ?? "").trim();
@@ -71,23 +74,40 @@ export function classifyUpstreamErrorText(finalText: string): UpstreamErrorTextC
 
   const startsWithWarning = WARNING_BANNER_PREFIX_RE.test(trimmed);
   const isShortBanner = trimmed.length <= 450;
-  if (!startsWithWarning && !isShortBanner) {
-    return { isError: false, retryable: false, summary: "" };
+  if (startsWithWarning || isShortBanner) {
+    const singleLine = trimmed.replace(/\s+/g, " ").slice(0, 240);
+    if (NON_RETRYABLE_ERROR_RE.test(trimmed)) {
+      if (startsWithWarning || trimmed.length <= 240) {
+        return { isError: true, retryable: false, summary: singleLine };
+      }
+      return { isError: false, retryable: false, summary: "" };
+    }
+
+    if (RETRYABLE_TRANSIENT_RE.test(trimmed)) {
+      if (startsWithWarning || trimmed.length <= 220) {
+        return { isError: true, retryable: true, summary: singleLine };
+      }
+      return { isError: false, retryable: false, summary: "" };
+    }
   }
 
-  const singleLine = trimmed.replace(/\s+/g, " ").slice(0, 240);
-  if (NON_RETRYABLE_ERROR_RE.test(trimmed)) {
-    if (startsWithWarning || trimmed.length <= 240) {
-      return { isError: true, retryable: false, summary: singleLine };
+  // Mid-turn adapter disconnects (e.g. Antigravity ACP) often emit earlier progress text
+  // followed by a standalone trailing line like `⚠ There was a network issue connecting to the server, please try again.`.
+  const lines = trimmed
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+  if (lines.length >= 2) {
+    const trailingLine = lines[lines.length - 1]!;
+    if (trailingLine.length <= 260 && STRICT_TRAILING_WARNING_PREFIX_RE.test(trailingLine)) {
+      const summary = trailingLine.replace(/\s+/g, " ").slice(0, 240);
+      if (NON_RETRYABLE_ERROR_RE.test(trailingLine)) {
+        return { isError: true, retryable: false, summary };
+      }
+      if (RETRYABLE_TRANSIENT_RE.test(trailingLine)) {
+        return { isError: true, retryable: true, summary };
+      }
     }
-    return { isError: false, retryable: false, summary: "" };
-  }
-
-  if (RETRYABLE_TRANSIENT_RE.test(trimmed)) {
-    if (startsWithWarning || trimmed.length <= 220) {
-      return { isError: true, retryable: true, summary: singleLine };
-    }
-    return { isError: false, retryable: false, summary: "" };
   }
 
   return { isError: false, retryable: false, summary: "" };

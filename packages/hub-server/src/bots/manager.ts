@@ -31,6 +31,10 @@ import {
 import { BotDingTalkRunner } from "../channels/dingtalk/index.js";
 import { BotFeishuRunner } from "../channels/feishu/index.js";
 import { consumePendingPostRestartHook, type ActiveBusyBotWarning } from "./hub-restart.js";
+import {
+  DirectoryLeaseManager,
+  type DirectoryLeaseDiagnosticsSnapshot,
+} from "./dir-leases.js";
 import { RestartCoordinator } from "./restart-coordinator.js";
 import { ActionQueueStore } from "./action-queue.js";
 import { WorkspaceAnnouncementStore } from "./announcements.js";
@@ -129,7 +133,6 @@ import {
   dirsOverlap,
   formatEdgeLeaseDir,
   isFileWriteToolName,
-  leaseKeysOverlap,
 } from "./prompt-builders.js";
 import {
   appendReasoningBlock,
@@ -444,12 +447,6 @@ interface TurnSettlementSummary {
   delegatedParentTaskIds: Set<string>;
 }
 
-interface ActiveDirectoryLease {
-  dir: string;
-  holderBotId: string;
-  acquiredAt: number;
-}
-
 export type ExternalVoiceChannel = "wechat" | "dingtalk" | "feishu";
 
 export interface SendChannelVoiceOptions {
@@ -508,6 +505,7 @@ export interface HubDiagnosticsSnapshot {
   };
   mcpGateway: McpGatewayStats;
   restartRequests: RestartRequestRecord[];
+  dirLeases: DirectoryLeaseDiagnosticsSnapshot;
 }
 
 interface BotSlot {
@@ -619,8 +617,7 @@ export class BotRuntimeManager {
   private readonly seenConnectedEdgeNodes = new Set<string>();
   private edgeReconnectGraceTimer: ReturnType<typeof setTimeout> | null = null;
   private crashRecoveryTimer: ReturnType<typeof setTimeout> | null = null;
-  private readonly activeDirLeases: ActiveDirectoryLease[] = [];
-  private readonly dirLeaseWaiters: Array<() => void> = [];
+  private readonly dirLeases: DirectoryLeaseManager;
   private readonly pendingMailboxWakes = new Set<string>();
   private readonly mailboxWaiters = new Map<string, Set<ActiveMailboxWaiter>>();
   private readonly maxConcurrentGroupWakes: number;
@@ -1008,6 +1005,12 @@ export class BotRuntimeManager {
         this.dispatchPrompt(botId, promptText, "group", sender, undefined, undefined, opts),
       logInfo: (msg, ctx) => this.logInfo(msg, ctx),
       logErr: (msg, ctx) => this.logErr(msg, ctx),
+    });
+
+    this.dirLeases = new DirectoryLeaseManager({
+      resolveBotName: (botId) => this.store.getBot(botId)?.name || botId,
+      isShuttingDown: () => this.shuttingDown,
+      nowMs: () => this.nowFn().getTime(),
     });
   }
 
@@ -1644,6 +1647,11 @@ export class BotRuntimeManager {
 
     const slot = this.slots.get(botId);
     if (slot) {
+      if (slot.activeTurn) {
+        slot.activeTurn.stopping = true;
+        slot.activeTurn.interruptedByUser = true;
+      }
+      this.wakeDirectoryLeaseWaiters();
       slot.queuedMessages = [];
       slot.queuePausedReason = null;
       slot.steerPending = false;
@@ -1692,6 +1700,7 @@ export class BotRuntimeManager {
       this.crashRecoveryTimer = null;
     }
     this.turnRecovery.clearAllInflightTurns();
+    this.wakeDirectoryLeaseWaiters();
     for (const botId of [...this.mailboxWaiters.keys()]) {
       this.abortMailboxWaitersForBot(botId);
     }
@@ -1938,6 +1947,7 @@ export class BotRuntimeManager {
       groupDiscussions: this.groupChatCoordinator.getDiscussionDiagnostics(),
       mcpGateway: this.mcpGateway.getStats(),
       restartRequests: this.restartCoordinator.listRequests(),
+      dirLeases: this.dirLeases.getSnapshot(),
     };
   }
 
@@ -2901,71 +2911,54 @@ export class BotRuntimeManager {
   // ── Single-Sandbox Directory Write Leases & Peer Bot Collaboration ────────
 
   getLockedWriteDirs(botId?: string): Array<{ dir: string; holderBotId: string; acquiredAt: number }> {
-    return botId
-      ? this.activeDirLeases.filter((l) => l.holderBotId === botId).map((l) => ({ ...l }))
-      : this.activeDirLeases.map((l) => ({ ...l }));
+    return this.dirLeases.getLockedWriteDirs(botId);
   }
 
-  private async acquireDirectoryWriteLeases(
-    botId: string,
-    rawDirs: string[],
-    callChain: string[],
-  ): Promise<() => void> {
+  private normalizeLeaseDirs(botId: string, rawDirs: string[]): string[] {
     const bot = this.store.getBot(botId);
     const edgeNodeId = bot?.executionHost?.kind === "edge" ? bot.executionHost.nodeId : null;
-    const normalizedDirs = [
+    return [
       ...new Set(
         rawDirs
           .map((d) => (edgeNodeId ? formatEdgeLeaseDir(edgeNodeId, d) : resolveWorkingDir(d)))
           .filter(Boolean),
       ),
     ].sort();
-    if (normalizedDirs.length === 0) {
-      return () => {};
+  }
+
+  private findConflictingLeaseHolderNames(
+    botId: string,
+    normalizedDirs: string[],
+    callChain: string[],
+  ): string[] {
+    return this.dirLeases.findConflictingHolderNames(botId, normalizedDirs, callChain);
+  }
+
+  private formatDirectoryLeaseWaitLabel(holderNames: string[]): string {
+    if (holderNames.length === 1) {
+      return `等待目录写锁（当前由「${holderNames[0]}」占用）…`;
     }
-
-    const inheritedHolders = new Set(callChain);
-    const hasConflict = (): boolean => {
-      for (const wanted of normalizedDirs) {
-        for (const existing of this.activeDirLeases) {
-          if (existing.holderBotId === botId || inheritedHolders.has(existing.holderBotId)) {
-            continue;
-          }
-          if (leaseKeysOverlap(wanted, existing.dir)) {
-            return true;
-          }
-        }
-      }
-      return false;
-    };
-
-    while (hasConflict()) {
-      await new Promise<void>((resolve) => {
-        this.dirLeaseWaiters.push(resolve);
-      });
+    if (holderNames.length > 1) {
+      return `等待目录写锁（当前由「${holderNames.slice(0, 2).join("、")}」等占用）…`;
     }
+    return "等待目录写锁释放…";
+  }
 
-    const now = Date.now();
-    const acquired: ActiveDirectoryLease[] = normalizedDirs.map((dir) => ({
-      dir,
-      holderBotId: botId,
-      acquiredAt: now,
-    }));
-    this.activeDirLeases.push(...acquired);
+  private wakeDirectoryLeaseWaiters(): void {
+    this.dirLeases.drainQueue();
+  }
 
-    let released = false;
-    return () => {
-      if (released) return;
-      released = true;
-      for (const item of acquired) {
-        const idx = this.activeDirLeases.indexOf(item);
-        if (idx >= 0) this.activeDirLeases.splice(idx, 1);
-      }
-      const waiters = this.dirLeaseWaiters.splice(0, this.dirLeaseWaiters.length);
-      for (const wake of waiters) {
-        wake();
-      }
-    };
+  private async acquireDirectoryWriteLeases(
+    botId: string,
+    rawDirs: string[],
+    callChain: string[],
+    opts?: {
+      isAborted?: () => boolean;
+      onWaitingChange?: (holderNames: string[]) => void;
+    },
+  ): Promise<() => void> {
+    const normalizedDirs = this.normalizeLeaseDirs(botId, rawDirs);
+    return await this.dirLeases.acquire(botId, normalizedDirs, callChain, opts);
   }
 
   getActiveTurnCallChain(botId: string): string[] {
@@ -6039,9 +6032,17 @@ export class BotRuntimeManager {
       let turnVerdict: BotTurnVerdict = "completed";
 
       try {
-        currentReleaseLeases = readOnlyScope
-          ? () => {}
-          : await this.acquireDirectoryWriteLeases(botId, editableDirs, callChain);
+        const skipWriteLease = readOnlyScope || channel === "group" || channel === "scout";
+        const normalizedLeaseDirs = skipWriteLease
+          ? []
+          : this.normalizeLeaseDirs(botId, editableDirs);
+        const initialLeaseBlockers = skipWriteLease
+          ? []
+          : this.findConflictingLeaseHolderNames(botId, normalizedLeaseDirs, callChain);
+        const initialStatusLabel =
+          initialLeaseBlockers.length > 0
+            ? this.formatDirectoryLeaseWaitLabel(initialLeaseBlockers)
+            : statusLabel;
 
         const turnStartedAt = this.nowFn().getTime();
         slot.lastActivityAt = turnStartedAt;
@@ -6071,13 +6072,27 @@ export class BotRuntimeManager {
             });
           }
         }
+        const updateTurnStatusLabel = (nextLabel: string | undefined): void => {
+          const curTurn = turn;
+          if (!curTurn || curTurn.statusLabel === nextLabel) return;
+          curTurn.statusLabel = nextLabel;
+          const nowMs = this.nowFn().getTime();
+          curTurn.lastActivityAt = nowMs;
+          slot.lastActivityAt = nowMs;
+          this.emitBotEvent(botId, {
+            type: "turn_status",
+            botId,
+            turnId,
+            ...(nextLabel ? { statusLabel: nextLabel } : {}),
+          });
+        };
         const activeTurn: ActiveChannelTurn = {
           channel,
           botMessageId: turnId,
           sink: channelReplySink,
           toolReplied: false,
           ...(isInternal ? { internal: true } : {}),
-          ...(statusLabel ? { statusLabel } : {}),
+          ...(initialStatusLabel ? { statusLabel: initialStatusLabel } : {}),
           callChain,
           mailHopCount: options?.mailHopCount ?? 0,
           ...(options?.discussionTopicId ? { discussionTopicId: options.discussionTopicId } : {}),
@@ -6096,7 +6111,7 @@ export class BotRuntimeManager {
           tools: [],
           pendingTools: new Map(),
           blocks: [],
-          ...(!readOnlyScope && editableDirs.length > 0
+          ...(!skipWriteLease && editableDirs.length > 0
             ? {
                 heldWriteDirs: editableDirs,
                 yieldWriteLeases: () => {
@@ -6105,7 +6120,22 @@ export class BotRuntimeManager {
                 },
                 reacquireWriteLeases: async () => {
                   if (this.shuttingDown || activeTurn.stopping || activeTurn.interruptedByUser) return;
-                  currentReleaseLeases = await this.acquireDirectoryWriteLeases(botId, editableDirs, callChain);
+                  let waited = false;
+                  currentReleaseLeases = await this.acquireDirectoryWriteLeases(
+                    botId,
+                    editableDirs,
+                    callChain,
+                    {
+                      isAborted: () => Boolean(activeTurn.stopping || activeTurn.interruptedByUser),
+                      onWaitingChange: (holders) => {
+                        waited = true;
+                        updateTurnStatusLabel(this.formatDirectoryLeaseWaitLabel(holders));
+                      },
+                    },
+                  );
+                  if (waited) {
+                    updateTurnStatusLabel(statusLabel);
+                  }
                 },
               }
             : {}),
@@ -6126,7 +6156,7 @@ export class BotRuntimeManager {
             turnId,
             startedAt: turnStartedAt,
             internal: true,
-            ...(statusLabel ? { statusLabel } : {}),
+            ...(initialStatusLabel ? { statusLabel: initialStatusLabel } : {}),
           });
         } else {
           const storedText = options?.displayText !== undefined ? options.displayText : text;
@@ -6152,6 +6182,7 @@ export class BotRuntimeManager {
             turnId,
             startedAt: turnStartedAt,
             userMessage,
+            ...(initialStatusLabel ? { statusLabel: initialStatusLabel } : {}),
           });
         }
 
@@ -6282,6 +6313,24 @@ export class BotRuntimeManager {
         };
 
         try {
+          if (!skipWriteLease) {
+            let waitedForLease = initialLeaseBlockers.length > 0;
+            currentReleaseLeases = await this.acquireDirectoryWriteLeases(
+              botId,
+              editableDirs,
+              callChain,
+              {
+                isAborted: () => Boolean(activeTurn.stopping || activeTurn.interruptedByUser),
+                onWaitingChange: (holders) => {
+                  waitedForLease = true;
+                  updateTurnStatusLabel(this.formatDirectoryLeaseWaitLabel(holders));
+                },
+              },
+            );
+            if (waitedForLease) {
+              updateTurnStatusLabel(statusLabel);
+            }
+          }
           const wasParked = Boolean(slot.parkedAt);
           if (!slot.adapter) {
             slot.adapter = this.createAdapter(bot);
@@ -6536,21 +6585,32 @@ export class BotRuntimeManager {
           Boolean(turn.interruptedByUser) || /cancelled|canceled|aborted|interrupted/i.test(errText);
         turnVerdict = isUserInterrupted ? "interrupted" : "failed";
         const finalizedBlocks = finalizeTurnBlocks(turn.blocks, "error", completedAt);
-        slot.lastError = err instanceof Error ? err.message : errText;
-        this.logErr(`对话轮次执行失败: ${slot.lastError}`, {
-          botId,
-          channel,
-          turnId,
-          durationMs: Math.max(0, completedAt - turnStartedAt),
-        });
-        this.emitBotEvent(botId, { type: "error", botId, code: "BOT_ERROR", message: slot.lastError });
+        const failureMessage = err instanceof Error ? err.message : errText;
+        if (isUserInterrupted) {
+          slot.lastError = undefined;
+          this.logInfo(`对话轮次已中断: ${failureMessage}`, {
+            botId,
+            channel,
+            turnId,
+            durationMs: Math.max(0, completedAt - turnStartedAt),
+          });
+        } else {
+          slot.lastError = failureMessage;
+          this.logErr(`对话轮次执行失败: ${slot.lastError}`, {
+            botId,
+            channel,
+            turnId,
+            durationMs: Math.max(0, completedAt - turnStartedAt),
+          });
+          this.emitBotEvent(botId, { type: "error", botId, code: "BOT_ERROR", message: slot.lastError });
+        }
         const botMessage = this.store.appendMessage(botId, {
           role: "bot",
           channel,
           sender: bot.name,
           text: isUserInterrupted
             ? turn.streamText.trim() || "本轮已停止"
-            : `执行失败：${slot.lastError}`,
+            : `执行失败：${failureMessage}`,
           ...(threadTaskId ? { threadTaskId } : {}),
           ...(turn.reasoningText.trim() ? { reasoning: turn.reasoningText.trim() } : {}),
           meta: isUserInterrupted ? `${bot.framework}${channel ? ` · ${channel}` : ""}` : "error",
@@ -7497,6 +7557,7 @@ export class BotRuntimeManager {
     this.cancelPendingTaskRetriesForBot(botId);
 
     const slot = this.slots.get(botId);
+    const hadActiveTurn = Boolean(slot?.activeTurn);
     if (slot?.activeTurn) {
       slot.activeTurn.stopping = true;
       slot.activeTurn.interruptedByUser = true;
@@ -7506,7 +7567,8 @@ export class BotRuntimeManager {
         turnId: slot.activeTurn.botMessageId,
       });
     }
-    if (!slot?.adapter) return false;
+    this.wakeDirectoryLeaseWaiters();
+    if (!slot?.adapter) return hadActiveTurn;
     await slot.adapter.interrupt();
     return true;
   }

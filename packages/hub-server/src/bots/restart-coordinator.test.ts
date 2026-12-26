@@ -839,12 +839,17 @@ describe("HUB-44 — Multi-L1 Coordinated Safe Restart Gate & Active-Turn Drain 
 
     const reqId = manager.restartCoordinator.listRequests()[0]!.id;
 
-    // Peer L1 approves -> request becomes ready
+    // Peer L1 approves -> wait for peer L1's wakeup turn to drain cleanly -> request is ready
     const approveRes = await callToolForBot(mkCtx(leaderB.id), "respond_restart_request", {
       requestId: reqId,
       decision: "approve",
     });
     expect(approveRes?.isError).toBeUndefined();
+    await waitFor(
+      () =>
+        !manager.hasActiveTurn(leaderB.id) &&
+        manager.restartCoordinator.listRequests()[0]?.status === "ready",
+    );
     expect(manager.restartCoordinator.listRequests()[0]?.status).toBe("ready");
 
     // LeaderA re-calls restart_hub WITHOUT requestId and WITHOUT repeating sync -> executes seamlessly & preserves sync=true!

@@ -143,6 +143,21 @@ describe("useBotsStore", () => {
     expect(typeof state.streamStateByBot.b1.startedAt).toBe("number");
     const startedAt = state.streamStateByBot.b1.startedAt;
 
+    store.applyWsEvent("b1", {
+      type: "turn_status",
+      botId: "b1",
+      statusLabel: "等待目录写锁（当前由「测试负责人」占用）…",
+    });
+    expect(useBotsStore.getState().streamStateByBot.b1.statusLabel).toBe(
+      "等待目录写锁（当前由「测试负责人」占用）…",
+    );
+
+    store.applyWsEvent("b1", {
+      type: "turn_status",
+      botId: "b1",
+    });
+    expect(useBotsStore.getState().streamStateByBot.b1.statusLabel).toBeUndefined();
+
     store.applyWsEvent("b1", { type: "reasoning_delta", botId: "b1", text: "先检查目录" });
     store.applyWsEvent("b1", { type: "tool_start", botId: "b1", toolId: "t1", name: "ls" });
     store.applyWsEvent("b1", {

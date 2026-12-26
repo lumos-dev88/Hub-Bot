@@ -564,6 +564,23 @@ export function reduceBotWsEvent(
     };
   }
 
+  if (event.type === "turn_status") {
+    const current = state.streamStateByBot[botId];
+    if (!current || !current.isStreaming) return {};
+    const nextStream: BotStreamViewState = { ...current };
+    if (event.statusLabel) {
+      nextStream.statusLabel = event.statusLabel;
+    } else {
+      delete nextStream.statusLabel;
+    }
+    return {
+      streamStateByBot: {
+        ...state.streamStateByBot,
+        [botId]: nextStream,
+      },
+    };
+  }
+
   if (event.type === "turn_stopping") {
     const current = state.streamStateByBot[botId];
     if (!current || !current.isStreaming) return {};

@@ -144,7 +144,7 @@ export function BotSidebar({
             ? "思考中…"
             : liveStream?.text
               ? "输出回复中…"
-              : "等待响应…"
+              : liveStream?.statusLabel || "等待响应…"
       : null;
 
     const subtitleParts: string[] = [];
