@@ -2,6 +2,7 @@ import React, { Component, Suspense, lazy, useEffect, useMemo, useState } from "
 import {
   HUB_AUTH_EVENT,
   authenticateDashboard,
+  fetchDashboardAuthSession,
   fetchHealth,
   setDashboardBearerToken,
   type HubHealthInfo,
@@ -181,6 +182,7 @@ function HubAuthCard(props: {
 
 export default function App() {
   const [health, setHealth] = useState<HubHealthInfo | null>(null);
+  const [authChecked, setAuthChecked] = useState(false);
   const [authRequired, setAuthRequired] = useState(false);
   const [authError, setAuthError] = useState("");
   const [authUsername, setAuthUsername] = useState("admin");
@@ -216,9 +218,12 @@ export default function App() {
     [selectedBotId, serverViews, effectiveWorkspaceId],
   );
 
+  const readyForSession = authChecked && !authRequired;
+
   useEffect(() => {
     const handler = (event: Event) => {
       const detail = (event as CustomEvent<{ required?: boolean; message?: string }>).detail ?? {};
+      setAuthChecked(true);
       setAuthRequired(Boolean(detail.required));
       setAuthError(detail.required ? (detail.message ?? "") : "");
       if (!detail.required) setAuthBusy(false);
@@ -227,7 +232,21 @@ export default function App() {
     return () => window.removeEventListener(HUB_AUTH_EVENT, handler);
   }, []);
 
+  // HUB-47 BUG-6: Single read-only session probe before booting polling/WS/workbench (0 unauthenticated 401s)
   useEffect(() => {
+    let cancelled = false;
+    void fetchDashboardAuthSession().then((session) => {
+      if (cancelled) return;
+      setAuthRequired(session.authRequired && !session.authenticated);
+      setAuthChecked(true);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!readyForSession) return;
     let cancelled = false;
     const poll = () =>
       void fetchHealth().then((info) => {
@@ -239,12 +258,15 @@ export default function App() {
       cancelled = true;
       clearInterval(timer);
     };
-  }, []);
+  }, [readyForSession]);
 
-  useEffect(() => (authRequired ? undefined : startPolling(8_000)), [authRequired, startPolling]);
   useEffect(
-    () => (authRequired || !effectiveBotId ? undefined : connectSelectedBot(effectiveBotId)),
-    [authRequired, effectiveBotId, connectSelectedBot],
+    () => (readyForSession ? startPolling(8_000) : undefined),
+    [readyForSession, startPolling],
+  );
+  useEffect(
+    () => (readyForSession && effectiveBotId ? connectSelectedBot(effectiveBotId) : undefined),
+    [readyForSession, effectiveBotId, connectSelectedBot],
   );
 
   function openBotModal(bot: BotConfig | null = null, step: 1 | 2 = 1) {
@@ -268,10 +290,11 @@ export default function App() {
     setAuthPassword("");
     setAuthBusy(false);
     setAuthError("");
+    setAuthChecked(true);
     setAuthRequired(false);
   }
 
-  if (authRequired) {
+  if (authChecked && authRequired) {
     return (
       <HubAuthCard
         username={authUsername}
@@ -285,7 +308,7 @@ export default function App() {
     );
   }
 
-  if (!health) {
+  if (!authChecked || !health) {
     return (
       <div className="flex h-full flex-col items-center justify-center gap-4 bg-[#F5F5F7]">
         <div className="grid size-14 place-items-center rounded-[18px] bg-[#1D1D1F] text-[24px] font-semibold text-white shadow-[var(--sh-card)]">
