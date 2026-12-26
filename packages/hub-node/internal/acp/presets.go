@@ -80,6 +80,18 @@ func ResolveLaunchSpec(bot domain.NodeBotRecord) (string, []string, map[string]s
 		} else {
 			args = append([]string(nil), preset.Args...)
 		}
+		if bot.Framework == domain.FrameworkAntigravity && bot.EffectiveSkipPermissions() {
+			hasFlag := false
+			for _, a := range args {
+				if a == "--dangerously-skip-permissions" {
+					hasFlag = true
+					break
+				}
+			}
+			if !hasFlag {
+				args = append(args, "--dangerously-skip-permissions")
+			}
+		}
 		extra := make(map[string]string, len(preset.ExtraEnv))
 		for k, v := range preset.ExtraEnv {
 			extra[k] = v

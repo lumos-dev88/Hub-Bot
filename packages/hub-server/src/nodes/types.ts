@@ -42,6 +42,7 @@ export interface NodeBotRecord {
   args?: string[];
   workingDir: string;
   model?: string;
+  skipPermissions?: boolean;
   enabled: boolean;
   mcpServers?: NodeMcpServerSpec[];
   createdAt: string;

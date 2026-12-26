@@ -1901,6 +1901,7 @@ export class BotRuntimeManager {
         }
       }
 
+      const effectiveSkipPermissions = input.frameworkConfig?.skipPermissions ?? true;
       // Create center BotRecord first to obtain canonical `centerBotId` for `/mcp/bots/:id`
       const centerRecord = this.store.createBot({
         ...input,
@@ -1908,6 +1909,7 @@ export class BotRuntimeManager {
         frameworkConfig: {
           ...(input.frameworkConfig ?? {}),
           workingDir,
+          skipPermissions: effectiveSkipPermissions,
           ...(effectiveModel ? { model: effectiveModel } : {}),
         },
       });
@@ -1925,6 +1927,7 @@ export class BotRuntimeManager {
             ...(command ? { command } : {}),
             ...(args && args.length > 0 ? { args } : {}),
             ...(effectiveModel ? { model: effectiveModel } : {}),
+            skipPermissions: effectiveSkipPermissions,
             enabled: centerRecord.enabled,
             mcpServers: [buildEdgeHubMcpSpec(centerRecord.id)],
           },
@@ -2080,6 +2083,8 @@ export class BotRuntimeManager {
       frameworkConfig: {
         ...(remote.bot.workingDir ? { workingDir: remote.bot.workingDir } : {}),
         ...(remote.bot.model ? { model: remote.bot.model } : {}),
+        skipPermissions:
+          typeof remote.bot.skipPermissions === "boolean" ? remote.bot.skipPermissions : true,
       },
       executionHost: {
         kind: "edge",
@@ -2150,13 +2155,68 @@ export class BotRuntimeManager {
       before.framework !== updated.framework ||
       JSON.stringify(before.frameworkConfig) !== JSON.stringify(updated.frameworkConfig);
 
+    const { model: beforeModel, ...beforeRest } = before.frameworkConfig;
+    const { model: afterModel, ...afterRest } = updated.frameworkConfig;
+    const onlyModelChanged =
+      before.framework === updated.framework &&
+      beforeModel !== afterModel &&
+      JSON.stringify(beforeRest) === JSON.stringify(afterRest);
+
+    // Sync config changes for edge employees to the remote hub-node
+    const edgeHost = updated.executionHost?.kind === "edge" ? updated.executionHost : null;
+    const willHotSwapModel =
+      onlyModelChanged &&
+      Boolean(afterModel?.trim()) &&
+      Boolean(this.slots.get(botId)?.adapter?.health().ok) &&
+      Boolean(this.slots.get(botId)?.adapter?.setModel);
+    if (edgeHost && !willHotSwapModel) {
+      const rpcPatch: Record<string, unknown> = { botId: edgeHost.remoteBotId };
+      let hasRemotePatch = false;
+      if (patch.name !== undefined && before.name !== updated.name) {
+        rpcPatch.name = updated.name;
+        hasRemotePatch = true;
+      }
+      if (patch.description !== undefined && before.description !== updated.description) {
+        rpcPatch.description = updated.description;
+        hasRemotePatch = true;
+      }
+      if (before.framework !== updated.framework) {
+        rpcPatch.framework = updated.framework;
+        hasRemotePatch = true;
+      }
+      if (
+        updated.frameworkConfig.workingDir !== before.frameworkConfig.workingDir &&
+        updated.frameworkConfig.workingDir?.trim()
+      ) {
+        rpcPatch.workingDir = updated.frameworkConfig.workingDir.trim();
+        hasRemotePatch = true;
+      }
+      if (updated.frameworkConfig.model !== before.frameworkConfig.model) {
+        rpcPatch.model = updated.frameworkConfig.model?.trim() ?? "";
+        hasRemotePatch = true;
+      }
+      if (updated.frameworkConfig.skipPermissions !== before.frameworkConfig.skipPermissions) {
+        rpcPatch.skipPermissions = Boolean(updated.frameworkConfig.skipPermissions);
+        hasRemotePatch = true;
+      }
+      if (patch.enabled !== undefined && before.enabled !== updated.enabled) {
+        rpcPatch.enabled = updated.enabled;
+        hasRemotePatch = true;
+      }
+      if (hasRemotePatch && this.edgeNodes.getNodeView(edgeHost.nodeId)?.online) {
+        try {
+          await this.edgeNodes.callRpc(edgeHost.nodeId, "update_bot", rpcPatch);
+        } catch (err) {
+          this.logErr(`同步边缘员工 ${botId} 配置至远端失败: ${String(err)}`, {
+            botId,
+            nodeId: edgeHost.nodeId,
+            remoteBotId: edgeHost.remoteBotId,
+          });
+        }
+      }
+    }
+
     if (frameworkChanged && this.slots.has(botId)) {
-      const { model: beforeModel, ...beforeRest } = before.frameworkConfig;
-      const { model: afterModel, ...afterRest } = updated.frameworkConfig;
-      const onlyModelChanged =
-        before.framework === updated.framework &&
-        beforeModel !== afterModel &&
-        JSON.stringify(beforeRest) === JSON.stringify(afterRest);
       const slot = this.slots.get(botId);
 
       if (onlyModelChanged && afterModel?.trim() && slot?.adapter?.health().ok && slot.adapter.setModel) {

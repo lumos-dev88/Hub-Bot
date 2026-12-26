@@ -135,6 +135,18 @@ func (a *Adapter) Start(ctx context.Context, opts domain.RunnerStartOptions) err
 	if len(args) == 0 && len(opts.Args) > 0 {
 		args = append([]string(nil), opts.Args...)
 	}
+	if a.cfg.Framework == domain.FrameworkAntigravity && opts.SkipPermissions {
+		hasFlag := false
+		for _, arg := range args {
+			if arg == "--dangerously-skip-permissions" {
+				hasFlag = true
+				break
+			}
+		}
+		if !hasFlag {
+			args = append(args, "--dangerously-skip-permissions")
+		}
+	}
 	a.mu.Unlock()
 
 	resolvedPath, err := VerifyExecutable(cmdName)
@@ -754,6 +766,10 @@ func (a *Adapter) handlePermissionRequest(rawID json.RawMessage, rawParams json.
 			OptionID string `json:"optionId"`
 			Kind     string `json:"kind"`
 		} `json:"options"`
+		ToolCall *struct {
+			Title      string `json:"title"`
+			ToolCallID string `json:"toolCallId"`
+		} `json:"toolCall"`
 	}
 	_ = json.Unmarshal(rawParams, &params)
 
@@ -775,9 +791,17 @@ func (a *Adapter) handlePermissionRequest(rawID json.RawMessage, rawParams json.
 	autoAllow := a.skipPermissions
 	a.mu.Unlock()
 
+	toolLabel := "tool"
+	if params.ToolCall != nil && strings.TrimSpace(params.ToolCall.Title) != "" {
+		toolLabel = strings.TrimSpace(params.ToolCall.Title)
+	}
+
 	chosen := denyOpt
 	if autoAllow {
 		chosen = allowOpt
+		a.emitLog(domain.LogDebug, fmt.Sprintf("[acp:%s] permission request (%s) -> auto-allowed", a.cfg.Framework, toolLabel))
+	} else {
+		a.emitLog(domain.LogWarn, fmt.Sprintf("[acp:%s] permission request (%s) -> denied (skipPermissions=false)", a.cfg.Framework, toolLabel))
 	}
 
 	var outcome map[string]any

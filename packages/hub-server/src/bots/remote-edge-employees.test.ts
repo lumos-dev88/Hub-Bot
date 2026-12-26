@@ -1046,5 +1046,22 @@ describe("HUB-27 — Unified Edge Employees (RemoteEdgeAdapter, Scoped MCP Auth,
 
     releaseLocalTurn();
     expect((await localPromise).finalText).toBe("local-done");
+
+    // 3. Verify skipPermissions defaults to true on edge create_bot & forwards updates via update_bot RPC
+    const createRpc = edgeNode.rpcLog.find((r) => r.method === "create_bot");
+    expect(createRpc?.params?.skipPermissions).toBe(true);
+    expect(store.getBot(edgeBotId)?.frameworkConfig.skipPermissions).toBe(true);
+
+    await manager.updateBot(edgeBotId, {
+      frameworkConfig: {
+        ...store.getBot(edgeBotId)!.frameworkConfig,
+        skipPermissions: false,
+      },
+    });
+    const updateRpc = [...edgeNode.rpcLog]
+      .reverse()
+      .find((r) => r.method === "update_bot");
+    expect(updateRpc?.params?.skipPermissions).toBe(false);
+    expect(store.getBot(edgeBotId)?.frameworkConfig.skipPermissions).toBe(false);
   });
 });

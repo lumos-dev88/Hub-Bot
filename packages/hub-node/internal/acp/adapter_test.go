@@ -48,6 +48,7 @@ func runMockACPServer() {
 	var (
 		mu             sync.Mutex
 		activeCancelCh chan struct{}
+		permRespCh     chan string
 		currentModel   = "mock-default"
 	)
 
@@ -59,11 +60,32 @@ func runMockACPServer() {
 			continue
 		}
 		var req struct {
-			ID     json.RawMessage        `json:"id"`
-			Method string                 `json:"method"`
-			Params map[string]any         `json:"params"`
+			ID     json.RawMessage `json:"id"`
+			Method string          `json:"method"`
+			Params map[string]any  `json:"params"`
+			Result map[string]any  `json:"result"`
 		}
 		if err := json.Unmarshal([]byte(line), &req); err != nil {
+			continue
+		}
+
+		// Handle response to server-initiated permission request
+		if req.Method == "" && len(req.ID) > 0 && req.Result != nil {
+			chosen := ""
+			if outcome, ok := req.Result["outcome"].(map[string]any); ok {
+				if opt, ok := outcome["optionId"].(string); ok {
+					chosen = opt
+				}
+			}
+			mu.Lock()
+			ch := permRespCh
+			mu.Unlock()
+			if ch != nil {
+				select {
+				case ch <- chosen:
+				default:
+				}
+			}
 			continue
 		}
 
@@ -140,6 +162,56 @@ func runMockACPServer() {
 					}
 					mu.Unlock()
 				}()
+
+				if promptText == "check_permission" {
+					pCh := make(chan string, 1)
+					mu.Lock()
+					permRespCh = pCh
+					mu.Unlock()
+					defer func() {
+						mu.Lock()
+						if permRespCh == pCh {
+							permRespCh = nil
+						}
+						mu.Unlock()
+					}()
+
+					send(map[string]any{
+						"jsonrpc": "2.0",
+						"id":      9001,
+						"method":  "session/request_permission",
+						"params": map[string]any{
+							"toolCall": map[string]any{"toolCallId": "tc-perm", "title": "MCP Tool blackboard_read"},
+							"options": []map[string]any{
+								{"optionId": "opt-allow", "kind": "allow_once"},
+								{"optionId": "opt-deny", "kind": "reject_once"},
+							},
+						},
+					})
+
+					outcomeText := "perm:timeout"
+					select {
+					case chosen := <-pCh:
+						outcomeText = "perm:" + chosen
+					case <-time.After(3 * time.Second):
+					}
+					send(map[string]any{
+						"jsonrpc": "2.0",
+						"method":  "session/update",
+						"params": map[string]any{
+							"update": map[string]any{
+								"sessionUpdate": "agent_message_chunk",
+								"content":       map[string]any{"type": "text", "text": outcomeText},
+							},
+						},
+					})
+					send(map[string]any{
+						"jsonrpc": "2.0",
+						"id":      reqID,
+						"result":  map[string]any{"stopReason": "end_turn"},
+					})
+					return
+				}
 
 				if promptText == "check_env" {
 					leaked := []string{}
@@ -428,13 +500,62 @@ func TestDetectFrameworksAndResolveSpec(t *testing.T) {
 	}
 
 	cmd, args, _, err := ResolveLaunchSpec(domain.NodeBotRecord{Framework: domain.FrameworkAntigravity})
-	if err != nil || cmd != "agy" || len(args) != 1 || args[0] != "acp" {
-		t.Fatalf("unexpected antigravity spec: cmd=%q args=%v err=%v", cmd, args, err)
+	if err != nil || cmd != "agy" || len(args) != 2 || args[0] != "acp" || args[1] != "--dangerously-skip-permissions" {
+		t.Fatalf("unexpected default antigravity spec: cmd=%q args=%v err=%v", cmd, args, err)
+	}
+	skipFalse := false
+	cmd2, args2, _, err := ResolveLaunchSpec(domain.NodeBotRecord{Framework: domain.FrameworkAntigravity, SkipPermissions: &skipFalse})
+	if err != nil || cmd2 != "agy" || len(args2) != 1 || args2[0] != "acp" {
+		t.Fatalf("unexpected fail-closed antigravity spec: cmd=%q args=%v err=%v", cmd2, args2, err)
 	}
 	if _, _, _, err := ResolveLaunchSpec(domain.NodeBotRecord{Framework: domain.FrameworkCustom}); err == nil {
 		t.Fatal("expected error for custom framework without command")
 	}
 	_ = fmt.Sprintf("verified %d presets", len(detected))
+}
+
+func TestAdapterPermissionRequestHandling(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. SkipPermissions=true -> selects allow_once
+	allowAdapter := newMockAdapter(t, nil)
+	if err := allowAdapter.Start(ctx, domain.RunnerStartOptions{
+		BotID:           "nbot-perm-allow",
+		Framework:       domain.FrameworkCustom,
+		WorkingDir:      t.TempDir(),
+		SkipPermissions: true,
+	}); err != nil {
+		t.Fatalf("allowAdapter Start failed: %v", err)
+	}
+	defer func() { _ = allowAdapter.Stop(ctx) }()
+
+	allowRes, err := allowAdapter.SendPrompt(ctx, domain.PromptInput{TurnID: "t-allow", Text: "check_permission"}, nil)
+	if err != nil {
+		t.Fatalf("allowAdapter SendPrompt failed: %v", err)
+	}
+	if allowRes.FinalText != "perm:opt-allow" {
+		t.Fatalf("expected perm:opt-allow when SkipPermissions=true, got %q", allowRes.FinalText)
+	}
+
+	// 2. SkipPermissions=false -> selects reject_once (fail-closed)
+	denyAdapter := newMockAdapter(t, nil)
+	if err := denyAdapter.Start(ctx, domain.RunnerStartOptions{
+		BotID:           "nbot-perm-deny",
+		Framework:       domain.FrameworkCustom,
+		WorkingDir:      t.TempDir(),
+		SkipPermissions: false,
+	}); err != nil {
+		t.Fatalf("denyAdapter Start failed: %v", err)
+	}
+	defer func() { _ = denyAdapter.Stop(ctx) }()
+
+	denyRes, err := denyAdapter.SendPrompt(ctx, domain.PromptInput{TurnID: "t-deny", Text: "check_permission"}, nil)
+	if err != nil {
+		t.Fatalf("denyAdapter SendPrompt failed: %v", err)
+	}
+	if denyRes.FinalText != "perm:opt-deny" {
+		t.Fatalf("expected perm:opt-deny when SkipPermissions=false, got %q", denyRes.FinalText)
+	}
 }
 
 func TestAdapterForwardsMCPServersWithAuthHeaders(t *testing.T) {

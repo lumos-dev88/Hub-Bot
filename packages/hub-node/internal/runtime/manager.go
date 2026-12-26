@@ -467,21 +467,26 @@ func (m *Manager) CreateBot(req domain.CreateBotRequest) (domain.NodeBotView, er
 	if req.Enabled != nil {
 		enabled = *req.Enabled
 	}
+	skipPermissions := true
+	if req.SkipPermissions != nil {
+		skipPermissions = *req.SkipPermissions
+	}
 
 	now := nowISO()
 	rec := domain.NodeBotRecord{
-		ID:          store.NewID("nbot"),
-		Name:        name,
-		Description: strings.TrimSpace(req.Description),
-		Framework:   req.Framework,
-		Command:     command,
-		Args:        append([]string(nil), req.Args...),
-		WorkingDir:  workingDir,
-		Model:       strings.TrimSpace(req.Model),
-		Enabled:     enabled,
-		MCPServers:  copyMCPServers(req.MCPServers),
-		CreatedAt:   now,
-		UpdatedAt:   now,
+		ID:              store.NewID("nbot"),
+		Name:            name,
+		Description:     strings.TrimSpace(req.Description),
+		Framework:       req.Framework,
+		Command:         command,
+		Args:            append([]string(nil), req.Args...),
+		WorkingDir:      workingDir,
+		Model:           strings.TrimSpace(req.Model),
+		SkipPermissions: &skipPermissions,
+		Enabled:         enabled,
+		MCPServers:      copyMCPServers(req.MCPServers),
+		CreatedAt:       now,
+		UpdatedAt:       now,
 	}
 
 	if err := m.store.SaveBot(rec); err != nil {
@@ -553,6 +558,10 @@ func (m *Manager) UpdateBot(ctx context.Context, botID string, req domain.Update
 			modelChanged = true
 		}
 		next.Model = newModel
+	}
+	if req.SkipPermissions != nil {
+		v := *req.SkipPermissions
+		next.SkipPermissions = &v
 	}
 	if req.Enabled != nil {
 		next.Enabled = *req.Enabled
@@ -762,6 +771,7 @@ func (m *Manager) startSlot(ctx context.Context, slot *botSlot) error {
 		Args:            append([]string(nil), rec.Args...),
 		WorkingDir:      rec.WorkingDir,
 		Model:           rec.Model,
+		SkipPermissions: rec.EffectiveSkipPermissions(),
 		ResumeSessionID: prevSessionID,
 		MCPServers:      resolveRuntimeMCPServers(rec.MCPServers, m.currentGitAuth(), m.logger, rec.ID),
 		Log: func(level domain.LogLevel, msg string) {
@@ -1107,6 +1117,11 @@ func (m *Manager) executeTurn(slot *botSlot, turn queuedTurn) {
 	slot.mu.Unlock()
 
 	if err != nil {
+		for i := range toolsCopy {
+			if toolsCopy[i].Status == "running" {
+				toolsCopy[i].Status = "error"
+			}
+		}
 		if wasInterrupted || errors.Is(err, context.Canceled) {
 			msg := domain.NodeChatMessage{
 				ID:        store.NewID("msg"),
@@ -1132,6 +1147,11 @@ func (m *Manager) executeTurn(slot *botSlot, turn queuedTurn) {
 		return
 	}
 
+	for i := range toolsCopy {
+		if toolsCopy[i].Status == "running" {
+			toolsCopy[i].Status = "done"
+		}
+	}
 	finalText := strings.TrimSpace(res.FinalText)
 	if finalText == "" {
 		finalText = accText

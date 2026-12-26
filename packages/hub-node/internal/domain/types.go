@@ -70,18 +70,28 @@ type NodeMcpServerSpec struct {
 
 // NodeBotRecord is the persisted configuration of a Bot on this edge node.
 type NodeBotRecord struct {
-	ID          string              `json:"id" yaml:"id"`
-	Name        string              `json:"name" yaml:"name"`
-	Description string              `json:"description" yaml:"description"`
-	Framework   FrameworkID         `json:"framework" yaml:"framework"`
-	Command     string              `json:"command,omitempty" yaml:"command,omitempty"`
-	Args        []string            `json:"args,omitempty" yaml:"args,omitempty"`
-	WorkingDir  string              `json:"workingDir" yaml:"workingDir"`
-	Model       string              `json:"model,omitempty" yaml:"model,omitempty"`
-	Enabled     bool                `json:"enabled" yaml:"enabled"`
-	MCPServers  []NodeMcpServerSpec `json:"mcpServers,omitempty" yaml:"mcpServers,omitempty"`
-	CreatedAt   string              `json:"createdAt" yaml:"createdAt"`
-	UpdatedAt   string              `json:"updatedAt" yaml:"updatedAt"`
+	ID              string              `json:"id" yaml:"id"`
+	Name            string              `json:"name" yaml:"name"`
+	Description     string              `json:"description" yaml:"description"`
+	Framework       FrameworkID         `json:"framework" yaml:"framework"`
+	Command         string              `json:"command,omitempty" yaml:"command,omitempty"`
+	Args            []string            `json:"args,omitempty" yaml:"args,omitempty"`
+	WorkingDir      string              `json:"workingDir" yaml:"workingDir"`
+	Model           string              `json:"model,omitempty" yaml:"model,omitempty"`
+	SkipPermissions *bool               `json:"skipPermissions,omitempty" yaml:"skipPermissions,omitempty"`
+	Enabled         bool                `json:"enabled" yaml:"enabled"`
+	MCPServers      []NodeMcpServerSpec `json:"mcpServers,omitempty" yaml:"mcpServers,omitempty"`
+	CreatedAt       string              `json:"createdAt" yaml:"createdAt"`
+	UpdatedAt       string              `json:"updatedAt" yaml:"updatedAt"`
+}
+
+// EffectiveSkipPermissions returns whether ACP permission requests are auto-approved.
+// Headless edge Bots default to true when unset unless explicitly configured to false.
+func (r NodeBotRecord) EffectiveSkipPermissions() bool {
+	if r.SkipPermissions == nil {
+		return true
+	}
+	return *r.SkipPermissions
 }
 
 // BotModelOption describes a model reported by an AgentRunner.
@@ -254,28 +264,30 @@ type HubUplinkPatch struct {
 
 // CreateBotRequest is the body of POST /api/bots.
 type CreateBotRequest struct {
-	Name        string              `json:"name"`
-	Description string              `json:"description,omitempty"`
-	Framework   FrameworkID         `json:"framework"`
-	Command     string              `json:"command,omitempty"`
-	Args        []string            `json:"args,omitempty"`
-	WorkingDir  string              `json:"workingDir"`
-	Model       string              `json:"model,omitempty"`
-	Enabled     *bool               `json:"enabled,omitempty"`
-	MCPServers  []NodeMcpServerSpec `json:"mcpServers,omitempty"`
+	Name            string              `json:"name"`
+	Description     string              `json:"description,omitempty"`
+	Framework       FrameworkID         `json:"framework"`
+	Command         string              `json:"command,omitempty"`
+	Args            []string            `json:"args,omitempty"`
+	WorkingDir      string              `json:"workingDir"`
+	Model           string              `json:"model,omitempty"`
+	SkipPermissions *bool               `json:"skipPermissions,omitempty"`
+	Enabled         *bool               `json:"enabled,omitempty"`
+	MCPServers      []NodeMcpServerSpec `json:"mcpServers,omitempty"`
 }
 
 // UpdateBotRequest is the body of PATCH /api/bots/:id.
 type UpdateBotRequest struct {
-	Name        *string              `json:"name,omitempty"`
-	Description *string              `json:"description,omitempty"`
-	Framework   *FrameworkID         `json:"framework,omitempty"`
-	Command     *string              `json:"command,omitempty"`
-	Args        *[]string            `json:"args,omitempty"`
-	WorkingDir  *string              `json:"workingDir,omitempty"`
-	Model       *string              `json:"model,omitempty"`
-	Enabled     *bool                `json:"enabled,omitempty"`
-	MCPServers  *[]NodeMcpServerSpec `json:"mcpServers,omitempty"`
+	Name            *string              `json:"name,omitempty"`
+	Description     *string              `json:"description,omitempty"`
+	Framework       *FrameworkID         `json:"framework,omitempty"`
+	Command         *string              `json:"command,omitempty"`
+	Args            *[]string            `json:"args,omitempty"`
+	WorkingDir      *string              `json:"workingDir,omitempty"`
+	Model           *string              `json:"model,omitempty"`
+	SkipPermissions *bool                `json:"skipPermissions,omitempty"`
+	Enabled         *bool                `json:"enabled,omitempty"`
+	MCPServers      *[]NodeMcpServerSpec `json:"mcpServers,omitempty"`
 }
 
 // NodeEvent is broadcast inside WS node_event frames.
