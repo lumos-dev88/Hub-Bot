@@ -19,6 +19,7 @@
  */
 
 import fs from "node:fs";
+import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { execFileSync, spawn } from "node:child_process";
@@ -141,6 +142,26 @@ interface WatchdogJobSpec {
   enableWechatFallbackScript: boolean;
   hasResumeHook?: boolean;
   startedAtMs?: number;
+}
+
+export interface WatchdogRuntimeDeps {
+  execFileSyncImpl?: typeof execFileSync;
+  launchdPlistPath?: string;
+  launchdBootstrapRetries?: number;
+  launchdBootstrapRetryDelayMs?: number;
+  fetchImpl?: typeof fetch;
+}
+
+interface LaunchAgentTarget {
+  domain: string;
+  label: string;
+  fullLabel: string;
+  plist: string;
+}
+
+export interface PollHealthOptions {
+  excludePid?: number;
+  expectedPid?: number;
 }
 
 export interface PendingPostRestartHook {
@@ -535,18 +556,80 @@ async function stopPidGracefully(pid: number, timeoutMs: number): Promise<void> 
   await waitForPidExit(pid, 2_000);
 }
 
+async function canBindHostPort(host: string, port: number): Promise<boolean> {
+  return await new Promise<boolean>((resolve) => {
+    const srv = net.createServer();
+    srv.unref();
+    srv.once("error", () => {
+      resolve(false);
+    });
+    srv.listen({ host, port, exclusive: true }, () => {
+      srv.close(() => resolve(true));
+    });
+  });
+}
+
+async function canBindPort(port: number): Promise<boolean> {
+  if (!Number.isInteger(port) || port <= 0 || port > 65535) return true;
+  // On macOS/BSD with default SO_REUSEADDR, binding 0.0.0.0 can succeed while 127.0.0.1 is
+  // bound (and vice versa). Check sequentially so the two probes never conflict with each other.
+  if (!(await canBindHostPort("127.0.0.1", port))) return false;
+  return await canBindHostPort("0.0.0.0", port);
+}
+
+export async function waitForPortFree(port: number, timeoutMs: number): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (await canBindPort(port)) return true;
+    await Bun.sleep(100);
+  }
+  return await canBindPort(port);
+}
+
+function extractHealthPid(body: Record<string, unknown>): number | undefined {
+  const topPid = body.pid;
+  if (typeof topPid === "number" && Number.isInteger(topPid) && topPid > 0) {
+    return topPid;
+  }
+  const data = body.data;
+  if (data && typeof data === "object") {
+    const dataPid = (data as Record<string, unknown>).pid;
+    if (typeof dataPid === "number" && Number.isInteger(dataPid) && dataPid > 0) {
+      return dataPid;
+    }
+  }
+  return undefined;
+}
+
 export async function pollHealth(
   healthUrl: string,
   timeoutMs: number,
   fetchImpl: typeof fetch = fetch,
+  opts?: PollHealthOptions,
 ): Promise<boolean> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
+    // If we directly spawned a child process and it already exited (e.g. EADDRINUSE / boot crash),
+    // fail fast instead of waiting out the full timeout or misattributing a dying old process.
+    if (opts?.expectedPid && !isPidAlive(opts.expectedPid)) {
+      return false;
+    }
     try {
       const res = await fetchImpl(healthUrl, { signal: AbortSignal.timeout(1_500) });
       if (res.ok) {
-        const body = (await res.json().catch(() => null)) as { ok?: unknown } | null;
-        if (body !== null && body.ok === true) return true;
+        const body = (await res.json().catch(() => null)) as Record<string, unknown> | null;
+        if (body !== null && body.ok === true) {
+          const reportedPid = extractHealthPid(body);
+          if (opts?.excludePid && reportedPid === opts.excludePid) {
+            // Still hitting the shutting-down old Hub instance; keep waiting.
+          } else if (opts?.expectedPid && reportedPid !== undefined && reportedPid !== opts.expectedPid) {
+            // Hitting a different process than the freshly spawned child; keep waiting.
+          } else if (opts?.expectedPid && !isPidAlive(opts.expectedPid)) {
+            return false;
+          } else {
+            return true;
+          }
+        }
       }
     } catch {
       // not up yet
@@ -556,30 +639,72 @@ export async function pollHealth(
   return false;
 }
 
-function startHubProcess(job: WatchdogJobSpec): number | undefined {
+function resolveActiveLaunchAgent(
+  job: WatchdogJobSpec,
+  deps?: WatchdogRuntimeDeps,
+): LaunchAgentTarget | null {
+  if (!job.useLaunchd || job.startCommand) return null;
+  if (!deps?.launchdPlistPath && os.platform() !== "darwin") return null;
+
+  const uid = os.userInfo().uid;
+  const domain = `gui/${uid}`;
+
+  if (deps?.launchdPlistPath) {
+    if (!fs.existsSync(deps.launchdPlistPath)) return null;
+    const label = path.basename(deps.launchdPlistPath, ".plist");
+    return { domain, label, fullLabel: `${domain}/${label}`, plist: deps.launchdPlistPath };
+  }
+
   const launchAgentsDir = path.join(os.homedir(), "Library", "LaunchAgents");
   const plistCandidates: Array<{ label: string; plist: string }> = [
     { label: "com.hub-bot", plist: path.join(launchAgentsDir, "com.hub-bot.plist") },
     { label: "com.forge-hub", plist: path.join(launchAgentsDir, "com.forge-hub.plist") },
   ];
-  if (job.useLaunchd && os.platform() === "darwin" && !job.startCommand) {
-    const active = plistCandidates.find((c) => fs.existsSync(c.plist));
-    if (active) {
-      const uid = os.userInfo().uid;
-      const domain = `gui/${uid}`;
-      const fullLabel = `${domain}/${active.label}`;
+  const active = plistCandidates.find((c) => fs.existsSync(c.plist));
+  if (!active) return null;
+  return {
+    domain,
+    label: active.label,
+    fullLabel: `${domain}/${active.label}`,
+    plist: active.plist,
+  };
+}
+
+function bootoutLaunchAgent(
+  agent: LaunchAgentTarget | null,
+  deps?: WatchdogRuntimeDeps,
+): void {
+  if (!agent) return;
+  const execFn = deps?.execFileSyncImpl ?? execFileSync;
+  try {
+    execFn("launchctl", ["bootout", agent.fullLabel], { stdio: "ignore" });
+  } catch {
+    // ignore if not currently loaded
+  }
+}
+
+async function startHubProcess(
+  job: WatchdogJobSpec,
+  agent: LaunchAgentTarget | null,
+  deps?: WatchdogRuntimeDeps,
+): Promise<number | undefined> {
+  if (agent) {
+    const execFn = deps?.execFileSyncImpl ?? execFileSync;
+    const maxRetries = Math.max(1, deps?.launchdBootstrapRetries ?? 6);
+    const retryDelayMs = Math.max(20, deps?.launchdBootstrapRetryDelayMs ?? 350);
+
+    for (let attempt = 0; attempt < maxRetries; attempt++) {
       try {
-        execFileSync("launchctl", ["bootout", fullLabel], { stdio: "ignore" });
-      } catch {
-        // ignore if not loaded
-      }
-      try {
-        execFileSync("launchctl", ["bootstrap", domain, active.plist], { stdio: "ignore" });
+        execFn("launchctl", ["bootstrap", agent.domain, agent.plist], { stdio: "ignore" });
         return undefined;
       } catch {
-        // fall through to direct detached spawn
+        if (attempt + 1 < maxRetries) {
+          await Bun.sleep(retryDelayMs);
+        }
       }
     }
+    // All launchctl bootstrap retries exhausted: ensure port is free before falling back to direct spawn.
+    await waitForPortFree(job.port, 2_000);
   }
 
   const targets = resolveRuntimeSyncTargets(job.hubDir);
@@ -792,7 +917,10 @@ function releaseOwnedLock(lockPath: string, jobId: string): void {
   }
 }
 
-export async function runWatchdog(job: WatchdogJobSpec): Promise<LastRestartRecord> {
+export async function runWatchdog(
+  job: WatchdogJobSpec,
+  deps?: WatchdogRuntimeDeps,
+): Promise<LastRestartRecord> {
   const startedAtMs =
     typeof job.startedAtMs === "number" && Number.isFinite(job.startedAtMs)
       ? job.startedAtMs
@@ -817,14 +945,27 @@ export async function runWatchdog(job: WatchdogJobSpec): Promise<LastRestartReco
       backupRuntimeFiles(job.hubDir, job.backupDir);
     }
 
+    const launchAgent = resolveActiveLaunchAgent(job, deps);
+    const fetchFn = deps?.fetchImpl ?? fetch;
+
+    // Unload launchd job BEFORE stopping the old PID so KeepAlive cannot race-respawn
+    // an interim process during sync / shutdown.
+    if (launchAgent) {
+      bootoutLaunchAgent(launchAgent, deps);
+    }
+
     await stopPidGracefully(job.targetPid, job.stopTimeoutMs);
+    await waitForPortFree(job.port, Math.min(Math.max(job.stopTimeoutMs, 2_000), 10_000));
 
     if (job.sync && job.sourceDir) {
       syncSourceIntoRuntime(job.sourceDir, job.hubDir);
     }
 
-    const newPid = startHubProcess(job);
-    const healthy = await pollHealth(job.healthUrl, job.healthTimeoutMs);
+    const newPid = await startHubProcess(job, launchAgent, deps);
+    const healthy = await pollHealth(job.healthUrl, job.healthTimeoutMs, fetchFn, {
+      excludePid: job.targetPid,
+      ...(newPid ? { expectedPid: newPid } : {}),
+    });
 
     if (healthy) {
       record = {
@@ -838,15 +979,22 @@ export async function runWatchdog(job: WatchdogJobSpec): Promise<LastRestartReco
         ...(newPid ? { newPid } : {}),
       };
     } else {
-      // Kill failed candidate before rolling back
+      // Unload / kill failed candidate and wait for port release before rolling back
+      if (launchAgent) {
+        bootoutLaunchAgent(launchAgent, deps);
+      }
       if (newPid) {
         await stopPidGracefully(newPid, 2_000);
       }
+      await waitForPortFree(job.port, 5_000);
       if (job.sync && fs.existsSync(job.backupDir)) {
         restoreRuntimeBackup(job.backupDir, job.hubDir);
       }
-      const rollbackPid = startHubProcess(job);
-      const recovered = await pollHealth(job.healthUrl, job.healthTimeoutMs);
+      const rollbackPid = await startHubProcess(job, launchAgent, deps);
+      const recovered = await pollHealth(job.healthUrl, job.healthTimeoutMs, fetchFn, {
+        excludePid: job.targetPid,
+        ...(rollbackPid ? { expectedPid: rollbackPid } : {}),
+      });
       record = {
         jobId: job.jobId,
         reason: job.reason,

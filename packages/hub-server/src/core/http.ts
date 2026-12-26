@@ -54,6 +54,7 @@ export type ApiErrorCode =
   | "TTS_NOT_CONFIGURED"
   | "TTS_UPSTREAM_ERROR"
   | "ADAPTER_ERROR"
+  | "SERVICE_UNAVAILABLE"
   | "INTERNAL_ERROR";
 
 export interface ApiErrorDetail {

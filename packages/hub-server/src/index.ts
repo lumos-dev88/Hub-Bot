@@ -23,6 +23,7 @@ import { resolveDevTailorPort, resolveHubHost, resolveHubPort } from "./core/env
 import { drainQueuedWrites } from "./core/write-queue.js";
 import { startHttpServer } from "./http-server.js";
 import { closeAllBotWebSockets } from "./routes/bots.js";
+import { markHubShuttingDown } from "./routes/health.js";
 import { getBotManager } from "./bots/manager.js";
 
 function loadServerConfig(): HubServerConfig {
@@ -107,6 +108,7 @@ async function main() {
       log(`收到重复停机信号 ${signal}，正在等待首次停机流程完成...`);
       return shutdownPromise;
     }
+    markHubShuttingDown();
     shutdownPromise = (async () => {
       const uptime = Math.round(process.uptime());
       log("────────────────────────────────────────");

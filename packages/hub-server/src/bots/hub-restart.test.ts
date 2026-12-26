@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { spawn } from "node:child_process";
 import { handleBotMcpRequest } from "../mcp/mcp-endpoint.js";
+import { handleHealth, markHubShuttingDown, resetHubShuttingDownForTest } from "../routes/health.js";
 import { BotRuntimeManager } from "./manager.js";
 import { BotStore } from "./store.js";
 import {
@@ -12,6 +13,7 @@ import {
   pollHealth,
   requestHubRestart,
   runWatchdog,
+  waitForPortFree,
   type LastRestartRecord,
 } from "./hub-restart.js";
 import type { BotAgentAdapter, BotStreamEvent } from "./types.js";
@@ -693,5 +695,128 @@ describe("restart_hub MCP tool & watchdog", () => {
     expect(savedLock.startedAt).toBe(fixedStartedAtMs);
     expect(typeof savedLock.completedAt).toBe("number");
     expect(savedLock.completedAt!).toBeGreaterThan(fixedStartedAtMs);
+  });
+
+  it("handleHealth includes process.pid when healthy and returns 503 SERVICE_UNAVAILABLE once shutting down", async () => {
+    try {
+      resetHubShuttingDownForTest();
+      const okRes = handleHealth("req-health-1");
+      expect(okRes.status).toBe(200);
+      const okBody = (await okRes.json()) as { ok: boolean; data: { pid: number } };
+      expect(okBody.ok).toBe(true);
+      expect(okBody.data.pid).toBe(process.pid);
+
+      markHubShuttingDown();
+      const downRes = handleHealth("req-health-2");
+      expect(downRes.status).toBe(503);
+      const downBody = (await downRes.json()) as { ok: boolean; error: { code: string } };
+      expect(downBody.ok).toBe(false);
+      expect(downBody.error.code).toBe("SERVICE_UNAVAILABLE");
+    } finally {
+      resetHubShuttingDownForTest();
+    }
+  });
+
+  it("pollHealth ignores dying old PID responses and fails fast when expectedPid already exited", async () => {
+    // 1. Old PID still answering 200 -> must NOT be mistaken for healthy new Hub
+    const hitOldPid = await pollHealth(
+      "http://127.0.0.1:9999/health",
+      150,
+      (async () => Response.json({ ok: true, data: { pid: 17410 } }, { status: 200 })) as unknown as typeof fetch,
+      { excludePid: 17410 },
+    );
+    expect(hitOldPid).toBe(false);
+
+    // 2. Directly spawned child already crashed (dead PID) -> fail immediately even if old PID answers 200
+    const started = Date.now();
+    const deadChild = await pollHealth(
+      "http://127.0.0.1:9999/health",
+      5_000,
+      (async () => Response.json({ ok: true, data: { pid: 17410 } }, { status: 200 })) as unknown as typeof fetch,
+      { excludePid: 17410, expectedPid: 999999999 },
+    );
+    expect(deadChild).toBe(false);
+    expect(Date.now() - started).toBeLessThan(500);
+
+    // 3. New PID answers 200 -> succeeds
+    const hitNewPid = await pollHealth(
+      "http://127.0.0.1:9999/health",
+      500,
+      (async () => Response.json({ ok: true, data: { pid: process.pid } }, { status: 200 })) as unknown as typeof fetch,
+      { excludePid: 17410, expectedPid: process.pid },
+    );
+    expect(hitNewPid).toBe(true);
+  });
+
+  it("waitForPortFree waits until an occupied port is released", async () => {
+    const port = await getFreePort();
+    const blocker = net.createServer();
+    await new Promise<void>((resolve, reject) => {
+      blocker.once("error", reject);
+      blocker.listen(port, "127.0.0.1", () => resolve());
+    });
+
+    // Still occupied within short timeout -> false
+    expect(await waitForPortFree(port, 120)).toBe(false);
+
+    // Release port after 120ms -> waitForPortFree succeeds
+    setTimeout(() => {
+      blocker.close();
+    }, 120);
+    expect(await waitForPortFree(port, 2_000)).toBe(true);
+  });
+
+  it("runWatchdog unloads launchd via bootout BEFORE stopping/syncing and retries transient bootstrap errors", async () => {
+    const hubDir = makeTempDir("forge-restart-launchd-");
+    const plistPath = path.join(hubDir, "com.hub-bot.plist");
+    fs.writeFileSync(plistPath, "<plist/>", "utf-8");
+    const port = await getFreePort();
+
+    const calls: string[] = [];
+    let bootstrapAttempts = 0;
+
+    const record = await runWatchdog(
+      {
+        jobId: "rst-launchd-1",
+        reason: "launchd bootout before bootstrap with retry",
+        hubDir,
+        port,
+        healthUrl: `http://127.0.0.1:${port}/health`,
+        targetPid: 999999998,
+        delayMs: 10,
+        stopTimeoutMs: 200,
+        healthTimeoutMs: 1_000,
+        sync: false,
+        backupDir: path.join(hubDir, ".restart-backup"),
+        useLaunchd: true,
+        bunPath: process.execPath,
+        enableWechatFallbackScript: false,
+      },
+      {
+        launchdPlistPath: plistPath,
+        launchdBootstrapRetries: 4,
+        launchdBootstrapRetryDelayMs: 20,
+        execFileSyncImpl: ((cmd: string, args?: readonly string[]) => {
+          const op = `${cmd} ${(args ?? []).join(" ")}`;
+          calls.push(op);
+          if (args?.[0] === "bootstrap") {
+            bootstrapAttempts++;
+            if (bootstrapAttempts < 3) {
+              throw new Error("Bootstrap failed: 5: Input/output error");
+            }
+          }
+          return Buffer.from("");
+        }) as unknown as typeof import("node:child_process").execFileSync,
+        fetchImpl: (async () =>
+          Response.json({ ok: true, data: { pid: process.pid } }, { status: 200 })) as unknown as typeof fetch,
+      },
+    );
+
+    expect(record.status).toBe("restarted");
+    expect(record.newPid).toBeUndefined(); // Managed by launchd, did NOT fall through to direct spawn
+    expect(calls[0]).toContain("launchctl bootout gui/");
+    expect(calls[0]).toContain("/com.hub-bot");
+    expect(bootstrapAttempts).toBe(3);
+    expect(calls.filter((c) => c.startsWith("launchctl bootstrap ")).length).toBe(3);
   });
 });

@@ -11,6 +11,15 @@ import { getBotManager, type BotRuntimeManager } from "../bots/manager.js";
 
 const startedAt = new Date().toISOString();
 const VALID_LOG_LEVELS = new Set<LogLevel>(["debug", "info", "warn", "error"]);
+let hubShuttingDown = false;
+
+export function markHubShuttingDown(): void {
+  hubShuttingDown = true;
+}
+
+export function resetHubShuttingDownForTest(): void {
+  hubShuttingDown = false;
+}
 
 const L0RestartBodySchema = z.object({
   confirm: z.boolean({ error: "字段 confirm 必须是布尔值" }),
@@ -35,9 +44,13 @@ export function parseLogLevelParam(raw: string | null): LogLevel | undefined {
 }
 
 export function handleHealth(requestId: string): Response {
+  if (hubShuttingDown) {
+    return apiError(requestId, 503, "SERVICE_UNAVAILABLE", "Hub 正在优雅停机中");
+  }
   return apiOk(requestId, {
     name: HUB_NAME,
     version: HUB_VERSION,
+    pid: process.pid,
     uptime: Math.round(process.uptime()),
     locked: isLocked(),
   });
