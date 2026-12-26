@@ -140,12 +140,18 @@ const RECRUIT_AGENT_ZOD = defineZodMcpTool({
 const ASSIGN_TEAM_ROLE_ZOD = defineZodMcpTool({
   name: "assign_team_role",
   description:
-    "【L1 领导人专属】调整已有 Agent 的组织层级（lead / worker）、直属汇报上级（reportsTo）或岗位头衔（roleTitle）。",
+    "【L1 领导人专属】调整已有员工的组织与基础资料：组织层级（tier）、直属汇报上级（reportsTo）、岗位头衔（roleTitle）、显示名称（name，同项目内唯一）、职责描述（description）以及启停状态（enabled：false=停用并停止运行，true=启用并启动运行；禁止停用自身或修改其他同级领导人，不支持删除员工）。",
   schema: z.object({
     targetBotId: requiredTrimmedString("targetBotId").describe("目标 Agent Bot ID 或精确名称"),
-    tier: BotRoleTierSchema.optional().describe("可选：新组织层级"),
+    tier: BotRoleTierSchema.optional().describe("可选：新组织层级（leader / lead / worker）"),
     reportsTo: z.string().optional().describe("可选：新直属上级 Bot ID 或名称"),
     roleTitle: z.string().optional().describe("可选：新岗位头衔"),
+    name: z.string().optional().describe("可选：新显示名称（1..64 字符，同项目内不可重名）"),
+    description: z.string().optional().describe("可选：新职责描述（0..2000 字符）"),
+    enabled: z
+      .boolean()
+      .optional()
+      .describe("可选：启停状态（false=停用并停止运行，true=启用并启动运行；禁止停用自身）"),
   }),
 });
 
@@ -464,6 +470,9 @@ export const HUB_SWARM_MAILBOX_GROUP: BotToolGroup = {
           tier: parsed.data.tier,
           reportsTo: parsed.data.reportsTo,
           roleTitle: parsed.data.roleTitle,
+          name: parsed.data.name,
+          description: parsed.data.description,
+          enabled: parsed.data.enabled,
         });
         return {
           content: [
@@ -474,8 +483,12 @@ export const HUB_SWARM_MAILBOX_GROUP: BotToolGroup = {
                   updated: true,
                   botId: updated.bot.id,
                   name: updated.bot.name,
+                  enabled: updated.bot.enabled,
+                  status: updated.runtime.status,
+                  ...(updated.runtime.lastError ? { lastError: updated.runtime.lastError } : {}),
                   tier: updated.bot.tier,
-                  roleTitle: updated.bot.roleTitle,
+                  roleTitle: updated.bot.roleTitle ?? null,
+                  description: updated.bot.description,
                   reportsTo: updated.bot.reportsTo ?? null,
                 },
                 null,

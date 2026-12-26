@@ -286,6 +286,9 @@ export interface AssignTeamRoleInput {
   tier?: BotRoleTier;
   reportsTo?: string;
   roleTitle?: string;
+  name?: string;
+  description?: string;
+  enabled?: boolean;
 }
 
 export interface CreateTeamTaskInput {
@@ -3319,30 +3322,84 @@ export class BotRuntimeManager {
     if (this.isHubLockedFn()) {
       throw AppError.locked("Hub 当前处于紧急锁定状态，禁止调整团队架构或汇报关系");
     }
-    let callerWorkspaceId: string | undefined;
+
+    const hasAnyMutation =
+      input.tier !== undefined ||
+      input.reportsTo !== undefined ||
+      input.roleTitle !== undefined ||
+      input.name !== undefined ||
+      input.description !== undefined ||
+      input.enabled !== undefined;
+    if (!hasAnyMutation) {
+      throw AppError.badRequest(
+        "至少提供一项待调整字段（tier / reportsTo / roleTitle / name / description / enabled）",
+        "VALIDATION_ERROR",
+      );
+    }
+
+    let caller: BotRecord | null = null;
+    let target: BotRecord | null = null;
     if (callerBotId !== "human") {
-      const caller = this.store.getBot(callerBotId);
+      caller = this.store.getBot(callerBotId);
       if (!caller) throw AppError.notFound("BOT_NOT_FOUND", `发起方 Bot 不存在: ${callerBotId}`);
       if (caller.tier === "worker") {
         throw AppError.forbidden("专职员工（worker）无权调整团队架构或汇报关系");
       }
-      callerWorkspaceId = caller.workspaceId;
-      const target = this.resolveBotInWorkspaceOrThrow(input.targetBotId, caller.workspaceId, "目标 Bot");
+      target = this.resolveBotInWorkspaceOrThrow(input.targetBotId, caller.workspaceId, "目标 Bot");
       if (caller.tier === "lead") {
         if (target.reportsTo !== caller.id) {
-          throw AppError.forbidden(`负责人「${caller.name}」仅可调整直属员工的岗位头衔`);
+          throw AppError.forbidden(`负责人「${caller.name}」仅可调整直属员工的岗位头衔或职责描述`);
         }
         if ((input.tier && input.tier !== "worker") || (input.reportsTo && input.reportsTo !== caller.id)) {
           throw AppError.forbidden("负责人（lead）不能升格他人层级或变更上级汇报线，请上报领导人（leader）");
         }
+        if (input.name !== undefined || input.enabled !== undefined) {
+          throw AppError.forbidden("负责人（lead）无权改名或停用/启用员工，请上报领导人（leader）");
+        }
+      } else if (caller.tier === "leader") {
+        if (caller.id === target.id && input.enabled === false) {
+          throw AppError.forbidden("领导人（leader）禁止停用自身，避免项目失控；如需停用请由管理员在控制台操作");
+        }
+        if (target.tier === "leader" && caller.id !== target.id) {
+          throw AppError.forbidden("无权调整同级其他领导人（leader）的组织信息或启停状态");
+        }
+      }
+    } else {
+      target = this.store.findBotByIdOrName(input.targetBotId);
+    }
+
+    if (!target) {
+      throw AppError.notFound("BOT_NOT_FOUND", `目标 Bot 不存在: ${input.targetBotId}`);
+    }
+
+    let trimmedName: string | undefined;
+    if (input.name !== undefined) {
+      trimmedName = input.name.trim();
+      if (!trimmedName || trimmedName.length > 64) {
+        throw AppError.badRequest("Bot 名称不能为空且最多 64 个字符", "VALIDATION_ERROR", {
+          field: "name",
+        });
+      }
+      const duplicate = this.store
+        .listBots(target.workspaceId)
+        .find((b) => b.id !== target.id && b.name.trim().toLowerCase() === trimmedName!.toLowerCase());
+      if (duplicate) {
+        throw AppError.conflict(
+          "CONFLICT",
+          `当前项目内已存在同名员工「${duplicate.name}」，请换用其他名称`,
+          { field: "name", existingBotId: duplicate.id },
+        );
       }
     }
 
-    const target = callerWorkspaceId
-      ? this.resolveBotInWorkspaceOrThrow(input.targetBotId, callerWorkspaceId, "目标 Bot")
-      : this.store.findBotByIdOrName(input.targetBotId);
-    if (!target) {
-      throw AppError.notFound("BOT_NOT_FOUND", `目标 Bot 不存在: ${input.targetBotId}`);
+    let trimmedDescription: string | undefined;
+    if (input.description !== undefined) {
+      trimmedDescription = input.description.trim();
+      if (trimmedDescription.length > 2000) {
+        throw AppError.badRequest("职责描述（description）最多 2000 个字符", "VALIDATION_ERROR", {
+          field: "description",
+        });
+      }
     }
 
     let resolvedReportsTo = input.reportsTo;
@@ -3356,11 +3413,64 @@ export class BotRuntimeManager {
       resolvedReportsTo = mgr.id;
     }
 
-    return await this.updateBot(target.id, {
+    const patch: Partial<BotDraftInput> = {
       ...(input.tier !== undefined ? { tier: input.tier } : {}),
       ...(resolvedReportsTo !== undefined ? { reportsTo: resolvedReportsTo } : {}),
       ...(input.roleTitle !== undefined ? { roleTitle: input.roleTitle } : {}),
+      ...(trimmedName !== undefined ? { name: trimmedName } : {}),
+      ...(trimmedDescription !== undefined ? { description: trimmedDescription } : {}),
+      ...(input.enabled !== undefined ? { enabled: input.enabled } : {}),
+    };
+
+    let view = await this.updateBot(target.id, patch);
+
+    if (input.enabled === false) {
+      const hadAdapter = Boolean(this.slots.get(target.id)?.adapter);
+      const stopped = await this.stopBot(target.id, false, true);
+      if (!hadAdapter && target.executionHost?.kind === "edge") {
+        const edgeHost = target.executionHost;
+        const nodeView = this.edgeNodes.getNodeView(edgeHost.nodeId);
+        const remoteRunning = nodeView?.bots.some(
+          (b) => b.bot?.id === edgeHost.remoteBotId && b.runtime?.status === "running",
+        );
+        if (nodeView?.online && remoteRunning) {
+          await this.edgeNodes
+            .callRpc(edgeHost.nodeId, "stop_bot", { botId: edgeHost.remoteBotId })
+            .catch((err) => {
+              this.logErr(`停用边缘员工 ${target.id} 时停止远端 Bot 失败: ${String(err)}`, {
+                botId: target.id,
+                nodeId: edgeHost.nodeId,
+                remoteBotId: edgeHost.remoteBotId,
+              });
+            });
+        }
+      }
+      if (stopped) view = stopped;
+    } else if (input.enabled === true) {
+      const currentlyHealthy = Boolean(this.slots.get(target.id)?.adapter?.health().ok);
+      if (!currentlyHealthy) {
+        view = await this.startBot(target.id);
+      }
+    }
+
+    if (target.executionHost?.kind === "edge") {
+      this.emitGlobalEvent({
+        type: "edge_node_updated",
+        ts: this.nowFn().toISOString(),
+        nodeId: target.executionHost.nodeId,
+        reason: "bots_updated",
+      });
+    }
+
+    this.logInfo(`调整团队成员配置: ${view.bot.name} (${Object.keys(patch).join(", ")})`, {
+      callerBotId,
+      botId: view.bot.id,
+      enabled: view.bot.enabled,
+      status: view.runtime.status,
+      fields: Object.keys(patch),
     });
+
+    return view;
   }
 
   sendMailboxMessage(input: SendMailboxInput): SendMailboxResult {
