@@ -249,6 +249,18 @@ export function optionalBoolean(body: Record<string, unknown>, field: string): b
   return val;
 }
 
+/**
+ * Safely decodes a URI path/query segment, converting malformed percent-encoding
+ * (`URIError`) into a unified HTTP 400 `VALIDATION_ERROR` instead of leaking 500.
+ */
+export function safeDecodeUriComponent(raw: string, field = "path"): string {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    throw AppError.badRequest(`URL 参数 ${field} 编码不合法`, "VALIDATION_ERROR", { field });
+  }
+}
+
 export function optionalNumber(body: Record<string, unknown>, field: string): number | undefined {
   const val = body[field];
   if (val === undefined || val === null) return undefined;

@@ -19,8 +19,8 @@ function jsonRpcOk(id: unknown, result: unknown): Response {
   return Response.json({ jsonrpc: "2.0", id, result });
 }
 
-function jsonRpcErr(id: unknown, code: number, message: string): Response {
-  return Response.json({ jsonrpc: "2.0", id, error: { code, message } });
+function jsonRpcErr(id: unknown, code: number, message: string, status = 200): Response {
+  return Response.json({ jsonrpc: "2.0", id, error: { code, message } }, { status });
 }
 
 export async function handleBotMcpRequest(
@@ -47,11 +47,26 @@ export async function handleBotMcpRequest(
     return new Response("Method Not Allowed", { status: 405 });
   }
 
-  let msg: { jsonrpc?: string; id?: unknown; method?: string; params?: Record<string, unknown> };
+  let raw: unknown;
   try {
-    msg = (await req.json()) as typeof msg;
+    raw = await req.json();
   } catch {
     return jsonRpcErr(null, -32700, "Parse error");
+  }
+
+  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
+    return jsonRpcErr(null, -32600, "Invalid Request", 400);
+  }
+
+  const msg = raw as {
+    jsonrpc?: unknown;
+    id?: unknown;
+    method?: unknown;
+    params?: Record<string, unknown>;
+  };
+
+  if (typeof msg.method !== "string" || !msg.method.trim()) {
+    return jsonRpcErr(msg.id ?? null, -32600, "Invalid Request", 400);
   }
 
   if (msg.id === undefined || msg.id === null) {

@@ -19,6 +19,7 @@ import {
   apiErrorFromUnknown,
   apiOk,
   resolveRequestId,
+  safeDecodeUriComponent,
 } from "../core/http.js";
 import {
   McpMountModeSchema,
@@ -127,7 +128,7 @@ export async function handleMcpRoutes(
   const botMcpToolsMatch = /^\/bots\/([^/]+)\/mcp-tools$/.exec(routePath);
   if (botMcpToolsMatch && method === "GET") {
     try {
-      const botId = decodeURIComponent(botMcpToolsMatch[1]!);
+      const botId = safeDecodeUriComponent(botMcpToolsMatch[1]!, "botId");
       const bot = manager.store.getBot(botId);
       if (!bot) {
         throw AppError.notFound("BOT_NOT_FOUND", `Bot 不存在: ${botId}`);
@@ -186,7 +187,7 @@ export async function handleMcpRoutes(
     const testMatch = /^\/mcp\/servers\/([^/]+)\/test$/.exec(routePath);
     if (testMatch && method === "POST") {
       assertNotLocked(manager);
-      const id = decodeURIComponent(testMatch[1]!);
+      const id = safeDecodeUriComponent(testMatch[1]!, "id");
       const result = await manager.mcpGateway.testServer(id);
       return apiOk(requestId, result);
     }
@@ -194,7 +195,7 @@ export async function handleMcpRoutes(
     // GET /api/mcp/servers/:id/tools(?refresh=1)
     const toolsMatch = /^\/mcp\/servers\/([^/]+)\/tools$/.exec(routePath);
     if (toolsMatch && method === "GET") {
-      const id = decodeURIComponent(toolsMatch[1]!);
+      const id = safeDecodeUriComponent(toolsMatch[1]!, "id");
       const refreshRaw = url.searchParams.get("refresh")?.trim().toLowerCase();
       const refresh = refreshRaw === "1" || refreshRaw === "true";
       const result = await manager.mcpGateway.getServerToolsView(id, refresh);
@@ -204,7 +205,7 @@ export async function handleMcpRoutes(
     // PATCH / DELETE /api/mcp/servers/:id
     const itemMatch = /^\/mcp\/servers\/([^/]+)$/.exec(routePath);
     if (itemMatch) {
-      const id = decodeURIComponent(itemMatch[1]!);
+      const id = safeDecodeUriComponent(itemMatch[1]!, "id");
       if (method === "PATCH") {
         assertNotLocked(manager);
         const body = await parseBodyWithSchema(req, UpdateMcpServerBodySchema);

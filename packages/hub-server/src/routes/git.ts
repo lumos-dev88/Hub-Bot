@@ -11,6 +11,7 @@ import {
   apiErrorFromUnknown,
   apiOk,
   resolveRequestId,
+  safeDecodeUriComponent,
 } from "../core/http.js";
 import {
   nullishToUndefined,
@@ -76,7 +77,7 @@ export async function handleGitManagementRoutes(
       if (manager.isHubLocked()) {
         throw AppError.locked("Hub 当前处于紧急锁定状态，禁止清理隔离 worktree");
       }
-      const taskId = decodeURIComponent(worktreeItemMatch[1]!);
+      const taskId = safeDecodeUriComponent(worktreeItemMatch[1]!, "taskId");
       const force = url.searchParams.get("force")?.trim().toLowerCase() === "true";
       const result = await manager.cleanupTaskWorktree(taskId, { force });
       return apiOk(requestId, result);
@@ -141,8 +142,8 @@ export async function handleGitManagementRoutes(
       if (manager.isHubLocked()) {
         throw AppError.locked("Hub 当前处于紧急锁定状态，禁止删除内部 Git 仓库");
       }
-      const workspaceId = decodeURIComponent(repoItemMatch[1]!);
-      const repo = decodeURIComponent(repoItemMatch[2]!);
+      const workspaceId = safeDecodeUriComponent(repoItemMatch[1]!, "workspaceId");
+      const repo = safeDecodeUriComponent(repoItemMatch[2]!, "repo");
       const result = await manager.gitRepos.deleteRepo(workspaceId, repo);
       return apiOk(requestId, result);
     }
@@ -150,8 +151,8 @@ export async function handleGitManagementRoutes(
     // GET /api/git/repos/:workspaceId/:repo/branches
     const branchesMatch = /^\/git\/repos\/([^/]+)\/([^/]+)\/branches$/.exec(routePath);
     if (branchesMatch && method === "GET") {
-      const workspaceId = decodeURIComponent(branchesMatch[1]!);
-      const repo = decodeURIComponent(branchesMatch[2]!);
+      const workspaceId = safeDecodeUriComponent(branchesMatch[1]!, "workspaceId");
+      const repo = safeDecodeUriComponent(branchesMatch[2]!, "repo");
       const result = await manager.gitRepos.listBranches(workspaceId, repo);
       return apiOk(requestId, result);
     }
@@ -159,8 +160,8 @@ export async function handleGitManagementRoutes(
     // GET /api/git/repos/:workspaceId/:repo/diff?base=&head=&path=
     const diffMatch = /^\/git\/repos\/([^/]+)\/([^/]+)\/diff$/.exec(routePath);
     if (diffMatch && method === "GET") {
-      const workspaceId = decodeURIComponent(diffMatch[1]!);
-      const repo = decodeURIComponent(diffMatch[2]!);
+      const workspaceId = safeDecodeUriComponent(diffMatch[1]!, "workspaceId");
+      const repo = safeDecodeUriComponent(diffMatch[2]!, "repo");
       const base = url.searchParams.get("base")?.trim() || "";
       const head = url.searchParams.get("head")?.trim() || "";
       const filePath = url.searchParams.get("path")?.trim() || undefined;
@@ -176,8 +177,8 @@ export async function handleGitManagementRoutes(
       if (manager.isHubLocked()) {
         throw AppError.locked("Hub 当前处于紧急锁定状态，禁止合流内部 Git 分支");
       }
-      const workspaceId = decodeURIComponent(mergeMatch[1]!);
-      const repo = decodeURIComponent(mergeMatch[2]!);
+      const workspaceId = safeDecodeUriComponent(mergeMatch[1]!, "workspaceId");
+      const repo = safeDecodeUriComponent(mergeMatch[2]!, "repo");
       const body = await parseBodyWithSchema(req, MergeGitBranchBodySchema);
 
       let syncBackToLocalDir: string | undefined;
@@ -242,8 +243,8 @@ export async function handleGitManagementRoutes(
       if (manager.isHubLocked()) {
         throw AppError.locked("Hub 当前处于紧急锁定状态，禁止删除内部 Git 分支");
       }
-      const workspaceId = decodeURIComponent(deleteBranchMatch[1]!);
-      const repo = decodeURIComponent(deleteBranchMatch[2]!);
+      const workspaceId = safeDecodeUriComponent(deleteBranchMatch[1]!, "workspaceId");
+      const repo = safeDecodeUriComponent(deleteBranchMatch[2]!, "repo");
       const branchName = url.searchParams.get("name")?.trim() || "";
       const result = await manager.gitRepos.deleteBranch(workspaceId, repo, branchName);
       return apiOk(requestId, result);

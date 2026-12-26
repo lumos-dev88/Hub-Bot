@@ -7,12 +7,19 @@ import type { Server } from "bun";
 import type { HubServerConfig, WsBotSocketData } from "./bots/types.js";
 import { isLocked, readAuthToken, setLocked, setUnlocked } from "./core/config.js";
 import { runHubDoctor, runHubDoctorFix } from "./core/doctor.js";
-import { apiError, apiErrorFromUnknown, apiOk, resolveRequestId } from "./core/http.js";
+import {
+  apiError,
+  apiErrorFromUnknown,
+  apiOk,
+  resolveRequestId,
+  safeDecodeUriComponent,
+} from "./core/http.js";
 import {
   HttpIdempotencyCache,
   IDEMPOTENCY_KEY_HEADER,
   IDEMPOTENT_REPLAY_HEADER,
   buildIdempotencyCacheKey,
+  computeRequestBodyFingerprint,
   validateIdempotencyKey,
 } from "./core/idempotency.js";
 import { createLogger } from "./core/logger.js";
@@ -46,6 +53,7 @@ import { getBotManager, type BotRuntimeManager } from "./bots/manager.js";
 import { handleBotMcpRequest } from "./mcp/mcp-endpoint.js";
 import {
   handleDashboardAuth,
+  handleDashboardAuthSession,
   handleDashboardLogout,
   hasDashboardSession,
   isDashboardStaticRequest,
@@ -177,6 +185,7 @@ export function startHttpServer(
       const botMcpMatch = BOT_MCP_ROUTE_RE.exec(routePath);
       const isBotMcpReq = Boolean(botMcpMatch);
       const isPublicHealthCheck = req.method === "GET" && routePath === "/health";
+      const isDashboardAuthSessionReq = req.method === "GET" && routePath === "/auth/session";
       const isDashboardAuthReq = req.method === "POST" && routePath === "/dashboard-auth";
       const isDashboardLogoutReq = req.method === "POST" && routePath === "/dashboard-logout";
       const hasDashboardCookie = hasDashboardSession(req, apiToken);
@@ -231,6 +240,7 @@ export function startHttpServer(
         !isEdgeNodeWsUpgrade &&
         !isGitSmartHttpReq &&
         !isPublicHealthCheck &&
+        !isDashboardAuthSessionReq &&
         !isStaticAsset &&
         !isDashboardAuthReq &&
         !isDashboardLogoutReq
@@ -329,6 +339,7 @@ export function startHttpServer(
         }
 
         // Dashboard Auth
+        if (isDashboardAuthSessionReq) return finish(handleDashboardAuthSession(req, apiToken, requestId));
         if (isDashboardAuthReq) return finish(await handleDashboardAuth(req, apiToken, requestId));
         if (isDashboardLogoutReq) return finish(handleDashboardLogout(requestId));
 
@@ -368,7 +379,7 @@ export function startHttpServer(
           if (req.method === "POST" && cancelRestartMatch) {
             return await handleCancelRestartRequest(
               req,
-              decodeURIComponent(cancelRestartMatch[1]!),
+              safeDecodeUriComponent(cancelRestartMatch[1]!, "requestId"),
               requestId,
               manager,
             );
@@ -428,13 +439,26 @@ export function startHttpServer(
             : null;
 
         if (idempotencyKey) {
-          const cacheKey = buildIdempotencyCacheKey(upperMethod, routePath, idempotencyKey);
-          const response = await idempotencyCache.execute(cacheKey, async () => {
-            const matched = await dispatchBusinessRoutes();
-            return (
-              matched ?? apiError(requestId, 404, "ROUTE_NOT_FOUND", `未找到接口: ${req.method} ${url.pathname}`)
-            );
-          });
+          const requestFingerprint = await computeRequestBodyFingerprint(
+            req,
+            idempotencyCache.maxBodyBytes,
+          );
+          const cacheKey = buildIdempotencyCacheKey(
+            upperMethod,
+            `${routePath}${url.search}`,
+            idempotencyKey,
+          );
+          const response = await idempotencyCache.execute(
+            cacheKey,
+            async () => {
+              const matched = await dispatchBusinessRoutes();
+              return (
+                matched ??
+                apiError(requestId, 404, "ROUTE_NOT_FOUND", `未找到接口: ${req.method} ${url.pathname}`)
+              );
+            },
+            { requestFingerprint, requestId },
+          );
           return finish(response);
         }
 

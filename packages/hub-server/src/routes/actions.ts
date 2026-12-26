@@ -8,6 +8,7 @@ import {
   apiErrorFromUnknown,
   apiOk,
   resolveRequestId,
+  safeDecodeUriComponent,
 } from "../core/http.js";
 import {
   ActionItemCategorySchema,
@@ -107,7 +108,7 @@ export async function handleActionRoutes(
     }
 
     const segments = routePath.split("/").filter(Boolean); // ["actions", actionId, ("reply")?]
-    const actionId = segments[1] ? decodeURIComponent(segments[1]) : "";
+    const actionId = segments[1] ? safeDecodeUriComponent(segments[1], "actionId") : "";
     if (!actionId) {
       throw AppError.badRequest("缺少 actionId", "VALIDATION_ERROR", { field: "actionId" });
     }

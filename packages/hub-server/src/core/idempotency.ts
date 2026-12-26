@@ -5,6 +5,9 @@
  * for mutating HTTP requests carrying a valid `X-Idempotency-Key` header.
  */
 
+import crypto from "node:crypto";
+import { apiError } from "./http.js";
+
 export const IDEMPOTENCY_KEY_HEADER = "X-Idempotency-Key";
 export const IDEMPOTENT_REPLAY_HEADER = "X-Idempotent-Replay";
 
@@ -37,12 +40,23 @@ export interface HttpIdempotencyCacheOptions {
   now?: () => number;
 }
 
+export interface IdempotencyExecuteOptions {
+  requestFingerprint?: string;
+  requestId?: string;
+}
+
 interface CachedResponseSnapshot {
   status: number;
   statusText: string;
   headers: Array<[string, string]>;
   body: Uint8Array;
   expiresAt: number;
+  requestFingerprint?: string;
+}
+
+interface InFlightEntry {
+  promise: Promise<InFlightOutcome>;
+  requestFingerprint?: string;
 }
 
 type InFlightOutcome =
@@ -62,9 +76,80 @@ export function validateIdempotencyKey(raw: string | null | undefined): string |
   return trimmed;
 }
 
-/** Builds a canonical cache key scoped by HTTP method, route path, and idempotency header key. */
+/** Builds a canonical cache key scoped by HTTP method, route path (+ optional query string), and idempotency header key. */
 export function buildIdempotencyCacheKey(method: string, routePath: string, headerKey: string): string {
   return `${method.toUpperCase()}:${routePath}:${headerKey}`;
+}
+
+/**
+ * Computes a bounded SHA-256 fingerprint of a Request body using `req.clone()`.
+ * Returns `undefined` if the body exceeds `maxBodyBytes` (to prevent memory bloat on large streams).
+ */
+export async function computeRequestBodyFingerprint(
+  req: Request,
+  maxBodyBytes: number = DEFAULT_IDEMPOTENCY_MAX_BODY_BYTES,
+): Promise<string | undefined> {
+  if (req.body === null) {
+    return crypto.createHash("sha256").update("").digest("hex");
+  }
+  const contentLengthRaw = req.headers.get("Content-Length");
+  if (contentLengthRaw !== null) {
+    const declaredLength = Number(contentLengthRaw);
+    if (Number.isFinite(declaredLength) && declaredLength > maxBodyBytes) {
+      return undefined;
+    }
+  }
+  let cloned: Request;
+  try {
+    cloned = req.clone();
+  } catch {
+    return undefined;
+  }
+  const bodyStream = cloned.body;
+  if (!bodyStream) {
+    return crypto.createHash("sha256").update("").digest("hex");
+  }
+  let reader: ReadableStreamDefaultReader<Uint8Array>;
+  try {
+    reader = bodyStream.getReader();
+  } catch {
+    return undefined;
+  }
+  const hash = crypto.createHash("sha256");
+  let totalBytes = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      const chunk = value instanceof Uint8Array ? value : new Uint8Array(value);
+      totalBytes += chunk.byteLength;
+      if (totalBytes > maxBodyBytes) {
+        try {
+          await reader.cancel();
+        } catch {
+          // ignore
+        }
+        return undefined;
+      }
+      hash.update(chunk);
+    }
+    return hash.digest("hex");
+  } catch {
+    return undefined;
+  }
+}
+
+function hasFingerprintMismatch(existingFp?: string, incomingFp?: string): boolean {
+  return existingFp !== undefined && incomingFp !== undefined && existingFp !== incomingFp;
+}
+
+function buildIdempotencyConflictResponse(requestId?: string): Response {
+  return apiError(
+    requestId ?? "req_idempotency_conflict",
+    409,
+    "CONFLICT",
+    "同一 X-Idempotency-Key 不能用于不同的请求体，请更换幂等键",
+  );
 }
 
 function isBodylessStatus(status: number): boolean {
@@ -156,7 +241,11 @@ async function captureResponseIfBounded(
   response: Response,
   maxBodyBytes: number,
 ): Promise<CapturedResponseResult> {
-  if (response.status === 101 || isStreamingContentType(response.headers.get("Content-Type"))) {
+  if (
+    response.status >= 500 ||
+    response.status === 101 ||
+    isStreamingContentType(response.headers.get("Content-Type"))
+  ) {
     return { cacheable: false, response };
   }
 
@@ -224,7 +313,7 @@ export class HttpIdempotencyCache {
   private readonly now: () => number;
 
   private readonly completed = new Map<string, CachedResponseSnapshot>();
-  private readonly inFlight = new Map<string, Promise<InFlightOutcome>>();
+  private readonly inFlight = new Map<string, InFlightEntry>();
 
   constructor(options: HttpIdempotencyCacheOptions = {}) {
     this.ttlMs = Math.max(1, options.ttlMs ?? DEFAULT_IDEMPOTENCY_TTL_MS);
@@ -263,19 +352,33 @@ export class HttpIdempotencyCache {
     }
   }
 
-  async execute(key: string, fn: () => Promise<Response>): Promise<Response> {
+  async execute(
+    key: string,
+    fn: () => Promise<Response>,
+    opts?: IdempotencyExecuteOptions,
+  ): Promise<Response> {
+    const incomingFingerprint = opts?.requestFingerprint;
     while (true) {
       this.pruneExpired();
 
       const cached = this.completed.get(key);
       if (cached) {
+        if (hasFingerprintMismatch(cached.requestFingerprint, incomingFingerprint)) {
+          return buildIdempotencyConflictResponse(opts?.requestId);
+        }
         return buildReplayResponse(cached);
       }
 
       const pending = this.inFlight.get(key);
       if (pending) {
-        const outcome = await pending;
+        if (hasFingerprintMismatch(pending.requestFingerprint, incomingFingerprint)) {
+          return buildIdempotencyConflictResponse(opts?.requestId);
+        }
+        const outcome = await pending.promise;
         if (outcome.kind === "cached" && outcome.snapshot.expiresAt > this.now()) {
+          if (hasFingerprintMismatch(outcome.snapshot.requestFingerprint, incomingFingerprint)) {
+            return buildIdempotencyConflictResponse(opts?.requestId);
+          }
           return buildReplayResponse(outcome.snapshot);
         }
         if (outcome.kind === "uncacheable") {
@@ -289,7 +392,10 @@ export class HttpIdempotencyCache {
       const inFlightPromise = new Promise<InFlightOutcome>((resolve) => {
         resolveInFlight = resolve;
       });
-      this.inFlight.set(key, inFlightPromise);
+      this.inFlight.set(key, {
+        promise: inFlightPromise,
+        ...(incomingFingerprint !== undefined ? { requestFingerprint: incomingFingerprint } : {}),
+      });
 
       let settled = false;
       const settle = (outcome: InFlightOutcome): void => {
@@ -314,6 +420,7 @@ export class HttpIdempotencyCache {
           headers: extractReplayableHeaders(captured.response.headers),
           body: captured.body,
           expiresAt: this.now() + this.ttlMs,
+          ...(incomingFingerprint !== undefined ? { requestFingerprint: incomingFingerprint } : {}),
         };
 
         this.pruneExpired();
