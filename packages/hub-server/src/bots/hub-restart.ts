@@ -412,6 +412,32 @@ function isExistingFile(filePath: string): boolean {
   }
 }
 
+function isSymbolicLinkPath(filePath: string): boolean {
+  try {
+    return fs.lstatSync(filePath).isSymbolicLink();
+  } catch {
+    return false;
+  }
+}
+
+function copyFileNoFollow(srcPath: string, dstPath: string): void {
+  if (isSymbolicLinkPath(dstPath)) {
+    fs.unlinkSync(dstPath);
+  }
+  const tmpPath = `${dstPath}.sync.${process.pid}.${Math.random().toString(36).slice(2, 8)}`;
+  try {
+    fs.copyFileSync(srcPath, tmpPath);
+    fs.renameSync(tmpPath, dstPath);
+  } catch (err) {
+    try {
+      fs.unlinkSync(tmpPath);
+    } catch {
+      // ignore cleanup failure
+    }
+    throw err;
+  }
+}
+
 function pruneStaleSyncedTree(srcDir: string, dstDir: string): void {
   const prune = (srcCur: string | null, dstCur: string) => {
     for (const entry of fs.readdirSync(dstCur, { withFileTypes: true })) {
@@ -447,10 +473,14 @@ function pruneStaleSyncedTree(srcDir: string, dstDir: string): void {
 
 function copyFilteredServerTree(srcRoot: string, dstRoot: string, opts?: { pruneSrc?: boolean }): void {
   const walk = (srcDir: string, dstDir: string, isTopLevel: boolean) => {
+    if (!isTopLevel && isSymbolicLinkPath(dstDir)) {
+      fs.unlinkSync(dstDir);
+    }
     fs.mkdirSync(dstDir, { recursive: true });
     for (const entry of fs.readdirSync(srcDir, { withFileTypes: true })) {
       if (isTopLevel && SYNC_SKIP_DIRS.has(entry.name)) continue;
       if (entry.name.startsWith(".restart-")) continue;
+      if (entry.isSymbolicLink()) continue;
       const srcPath = path.join(srcDir, entry.name);
       const dstPath = path.join(dstDir, entry.name);
       if (entry.isDirectory()) {
@@ -459,7 +489,7 @@ function copyFilteredServerTree(srcRoot: string, dstRoot: string, opts?: { prune
       } else if (entry.isFile()) {
         if (isTopLevel && SYNC_SKIP_NAMES.has(entry.name)) continue;
         if (!shouldSyncSourceFile(entry.name)) continue;
-        fs.copyFileSync(srcPath, dstPath);
+        copyFileNoFollow(srcPath, dstPath);
       }
     }
   };
@@ -468,7 +498,7 @@ function copyFilteredServerTree(srcRoot: string, dstRoot: string, opts?: { prune
   if (opts?.pruneSrc) {
     const srcSubdir = path.join(srcRoot, "src");
     const dstSubdir = path.join(dstRoot, "src");
-    if (isExistingDir(srcSubdir) && isExistingDir(dstSubdir)) {
+    if (isExistingDir(srcSubdir) && isExistingDir(dstSubdir) && !isSymbolicLinkPath(dstSubdir)) {
       pruneStaleSyncedTree(srcSubdir, dstSubdir);
     }
   }

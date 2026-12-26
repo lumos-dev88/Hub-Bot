@@ -932,4 +932,45 @@ describe("restart_hub MCP tool & watchdog", () => {
     expect(fs.existsSync(path.join(stagedServerSrc, "bots", "v1-helper.ts"))).toBe(true);
     expect(fs.existsSync(path.join(stagedServerSrc, "bots", "v2-broken.ts"))).toBe(false);
   });
+
+  it("BUG-24: syncSourceIntoRuntime refuses to overwrite outside targets through colliding file or directory symlinks", () => {
+    const hubDir = makeTempDir("hub-restart-bug24-hub-");
+    const sourceDir = makeTempDir("hub-restart-bug24-src-");
+    const outsideDir = makeTempDir("hub-restart-bug24-outside-");
+
+    // Outside sensitive targets that must NEVER be overwritten or written into
+    const outsideFile = path.join(outsideDir, "overwrite-victim.ts");
+    fs.writeFileSync(outsideFile, "OUTSIDE_VICTIM_ORIGINAL\n", "utf-8");
+    const outsideSubdir = path.join(outsideDir, "victim-dir");
+    fs.mkdirSync(outsideSubdir, { recursive: true });
+    const outsideNested = path.join(outsideSubdir, "nested.ts");
+    fs.writeFileSync(outsideNested, "OUTSIDE_DIR_ORIGINAL\n", "utf-8");
+
+    // Staged runtime has colliding file symlink AND colliding directory symlink inside src/
+    const stagedServerSrc = path.join(hubDir, "package", "packages", "hub-server", "src");
+    fs.mkdirSync(stagedServerSrc, { recursive: true });
+    const collidingFile = path.join(stagedServerSrc, "colliding-file.ts");
+    fs.symlinkSync(outsideFile, collidingFile);
+    const collidingDir = path.join(stagedServerSrc, "bots");
+    fs.symlinkSync(outsideSubdir, collidingDir);
+
+    // Source tree contains active regular files at the colliding paths
+    const sourceServerSrc = path.join(sourceDir, "packages", "hub-server", "src");
+    fs.mkdirSync(path.join(sourceServerSrc, "bots"), { recursive: true });
+    fs.writeFileSync(path.join(sourceServerSrc, "colliding-file.ts"), "export const fresh = 2;\n", "utf-8");
+    fs.writeFileSync(path.join(sourceServerSrc, "bots", "nested.ts"), "export const nested = 2;\n", "utf-8");
+
+    syncSourceIntoRuntime(sourceDir, hubDir);
+
+    // Outside targets MUST remain completely untouched
+    expect(fs.readFileSync(outsideFile, "utf-8")).toBe("OUTSIDE_VICTIM_ORIGINAL\n");
+    expect(fs.readFileSync(outsideNested, "utf-8")).toBe("OUTSIDE_DIR_ORIGINAL\n");
+
+    // Runtime paths are replaced cleanly with regular file/directory containing the synced source
+    expect(fs.lstatSync(collidingFile).isSymbolicLink()).toBe(false);
+    expect(fs.readFileSync(collidingFile, "utf-8")).toBe("export const fresh = 2;\n");
+    expect(fs.lstatSync(collidingDir).isSymbolicLink()).toBe(false);
+    expect(fs.lstatSync(collidingDir).isDirectory()).toBe(true);
+    expect(fs.readFileSync(path.join(collidingDir, "nested.ts"), "utf-8")).toBe("export const nested = 2;\n");
+  });
 });
