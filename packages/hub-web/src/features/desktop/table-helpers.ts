@@ -18,6 +18,9 @@ export interface TableSortSpec {
   dir: TableSortDir;
 }
 
+export const DEFAULT_TABLE_GROUP_BY = "default" as const;
+export const DEFAULT_TABLE_SORT_SPEC: TableSortSpec = { key: "code", dir: "desc" };
+
 export interface TableChipFilter {
   key: string;
   value: string;

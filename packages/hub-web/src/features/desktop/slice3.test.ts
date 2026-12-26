@@ -43,7 +43,7 @@ function mockFetch(
   }) as typeof fetch;
 }
 
-function makeSchema(): ProjectTableSchema {
+function makeSchema(overrides: Partial<ProjectTableSchema> = {}): ProjectTableSchema {
   return {
     id: "roadmap",
     workspaceId: "ws-hub",
@@ -87,6 +87,7 @@ function makeSchema(): ProjectTableSchema {
     createdByName: "项目架构师",
     createdAt: "2026-12-25T07:00:00.000Z",
     updatedAt: "2026-12-25T08:00:00.000Z",
+    ...overrides,
   };
 }
 
@@ -522,5 +523,311 @@ describe("Phase 6 Slice 3 (HUB-7) — AI Multi-Dimensional Tables & Row Detail M
     expect(
       filterTableRows([rActive, rDone, rReview], schema, { onlyActive: false }).map((r) => r.code),
     ).toEqual(["HUB-1", "HUB-2", "HUB-3"]);
+  });
+
+  test("4) HUB-49 F1: selectTable & refreshTables cross-generation race guard, stale clearing & workspace-switch loadingTables reset", async () => {
+    const roadmapSchema = makeSchema({ id: "roadmap", name: "需求研发表", codePrefix: "HUB" });
+    const bugsSchema = makeSchema({ id: "qa-bugs", name: "缺陷追踪表", codePrefix: "BUG" });
+    const roadmapRow = makeRow({ id: "row-1", tableId: "roadmap", code: "HUB-1", title: "路线图项" });
+    const bugRow = makeRow({ id: "bug-1", tableId: "qa-bugs", code: "BUG-1", title: "缺陷项" });
+
+    let resolveSlowRefreshList: ((res: Response) => void) | null = null;
+    let holdFirstList = true;
+
+    mockFetch((url, init) => {
+      const method = (init?.method ?? "GET").toUpperCase();
+      if (url === "/api/workspaces/ws-hub/tables" && method === "GET") {
+        if (holdFirstList) {
+          holdFirstList = false;
+          return new Promise<Response>((resolve) => {
+            resolveSlowRefreshList = resolve;
+          });
+        }
+        return envelopeOk({
+          workspaceId: "ws-hub",
+          tables: [
+            { table: roadmapSchema, totalRows: 1, statusCounts: { active: 1 } },
+            { table: bugsSchema, totalRows: 1, statusCounts: { active: 1 } },
+          ],
+        });
+      }
+      if (url === "/api/workspaces/ws-hub/tables/roadmap/rows" && method === "GET") {
+        return envelopeOk({ workspaceId: "ws-hub", table: roadmapSchema, rows: [roadmapRow] });
+      }
+      if (url === "/api/workspaces/ws-hub/tables/qa-bugs/rows" && method === "GET") {
+        return envelopeOk({ workspaceId: "ws-hub", table: bugsSchema, rows: [bugRow] });
+      }
+      if (url === "/api/workspaces/ws-old/tables" && method === "GET") {
+        return envelopeOk({
+          workspaceId: "ws-old",
+          tables: [{ table: roadmapSchema, totalRows: 1, statusCounts: { active: 1 } }],
+        });
+      }
+      throw new Error(`Unexpected request: ${method} ${url}`);
+    });
+
+    // Pre-populate roadmap state so we can verify selectTable clears stale schema/rows immediately
+    useDesktopStore.setState({
+      activeWorkspaceId: "ws-hub",
+      selectedTableId: "roadmap",
+      selectedTableSchema: roadmapSchema,
+      selectedTableRows: [roadmapRow],
+    });
+
+    // Start slow refreshTables("ws-hub"), then immediately switch to qa-bugs via selectTable
+    const slowRefresh = useDesktopStore.getState().refreshTables("ws-hub");
+    const selectPromise = useDesktopStore.getState().selectTable("ws-hub", "qa-bugs");
+
+    // Synchronously cleared stale schema & rows while fetching qa-bugs
+    expect(useDesktopStore.getState().selectedTableId).toBe("qa-bugs");
+    expect(useDesktopStore.getState().selectedTableSchema).toBeNull();
+    expect(useDesktopStore.getState().selectedTableRows).toEqual([]);
+
+    await selectPromise;
+    expect(useDesktopStore.getState().selectedTableId).toBe("qa-bugs");
+    expect(useDesktopStore.getState().selectedTableSchema?.id).toBe("qa-bugs");
+    expect(useDesktopStore.getState().selectedTableRows.map((r) => r.id)).toEqual(["bug-1"]);
+
+    // Resolve stale refreshTables for roadmap -> must be ignored by cross-incremented sliceGen.tables!
+    resolveSlowRefreshList!(
+      envelopeOk({
+        workspaceId: "ws-hub",
+        tables: [
+          { table: roadmapSchema, totalRows: 1, statusCounts: { active: 1 } },
+          { table: bugsSchema, totalRows: 1, statusCounts: { active: 1 } },
+        ],
+      }),
+    );
+    await slowRefresh;
+    expect(useDesktopStore.getState().selectedTableId).toBe("qa-bugs");
+    expect(useDesktopStore.getState().selectedTableSchema?.id).toBe("qa-bugs");
+    expect(useDesktopStore.getState().selectedTableRows.map((r) => r.id)).toEqual(["bug-1"]);
+
+    // Workspace-switch early exit resets loadingTables: false instead of sticking at true
+    useDesktopStore.setState({ activeWorkspaceId: "ws-new", loadingTables: false });
+    await useDesktopStore.getState().refreshTables("ws-old");
+    expect(useDesktopStore.getState().loadingTables).toBe(false);
+    expect(useDesktopStore.getState().activeWorkspaceId).toBe("ws-new");
+  });
+
+  test("5) HUB-49 F1: openTableRowDetail clears stale detail on cache miss/mismatch & refreshTables guards stale openTableRowDetail", async () => {
+    const roadmapSchema = makeSchema({ id: "roadmap" });
+    const bugsSchema = makeSchema({ id: "qa-bugs", name: "缺陷表", codePrefix: "BUG" });
+    const rowA = makeRow({ id: "row-a", tableId: "roadmap", code: "HUB-10", title: "旧行 A" });
+    const rowAFresh = makeRow({ id: "row-a", tableId: "roadmap", code: "HUB-10", title: "WS 最新行 A" });
+    const bugRow = makeRow({ id: "bug-5", tableId: "qa-bugs", code: "BUG-5", title: "缺陷行 5" });
+
+    let resolveSlowDetail: ((res: Response) => void) | null = null;
+    let holdFirstRowAGet = true;
+
+    mockFetch((url) => {
+      if (url === "/api/workspaces/ws-hub/tables") {
+        return envelopeOk({
+          workspaceId: "ws-hub",
+          tables: [{ table: roadmapSchema, totalRows: 1, statusCounts: { active: 1 } }],
+        });
+      }
+      if (url === "/api/workspaces/ws-hub/tables/roadmap/rows") {
+        return envelopeOk({ workspaceId: "ws-hub", table: roadmapSchema, rows: [rowAFresh] });
+      }
+      if (url === "/api/workspaces/ws-hub/tables/roadmap/rows/row-a") {
+        if (holdFirstRowAGet) {
+          holdFirstRowAGet = false;
+          return new Promise<Response>((resolve) => {
+            resolveSlowDetail = resolve;
+          });
+        }
+        return envelopeOk({
+          workspaceId: "ws-hub",
+          table: roadmapSchema,
+          row: rowAFresh,
+          linkedTasks: [],
+        });
+      }
+      if (url === "/api/workspaces/ws-hub/tables/qa-bugs/rows/bug-5") {
+        return envelopeOk({
+          workspaceId: "ws-hub",
+          table: bugsSchema,
+          row: bugRow,
+          linkedTasks: [],
+        });
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    });
+
+    // Seed an open detail for row-a on roadmap
+    useDesktopStore.setState({
+      activeWorkspaceId: "ws-hub",
+      selectedTableId: "roadmap",
+      selectedTableSchema: roadmapSchema,
+      selectedTableRows: [rowA],
+      selectedRowId: "row-a",
+      selectedRowDetail: {
+        workspaceId: "ws-hub",
+        table: roadmapSchema,
+        row: rowA,
+        linkedTasks: [],
+      },
+    });
+
+    // Opening a row from another table (cache miss / schema mismatch) must clear stale detail immediately!
+    const openOtherPromise = useDesktopStore
+      .getState()
+      .openTableRowDetail("ws-hub", "qa-bugs", "bug-5");
+    expect(useDesktopStore.getState().selectedRowDetail).toBeNull();
+    await openOtherPromise;
+    expect(useDesktopStore.getState().selectedRowDetail?.row.id).toBe("bug-5");
+
+    // In-flight slow openTableRowDetail must NOT overwrite fresher detail loaded by refreshTables
+    useDesktopStore.setState({
+      selectedTableId: "roadmap",
+      selectedTableSchema: roadmapSchema,
+      selectedTableRows: [rowA],
+      selectedRowId: "row-a",
+    });
+    const slowOpen = useDesktopStore.getState().openTableRowDetail("ws-hub", "roadmap", "row-a");
+    await useDesktopStore.getState().refreshTables("ws-hub");
+    expect(useDesktopStore.getState().selectedRowDetail?.row.title).toBe("WS 最新行 A");
+
+    resolveSlowDetail!(
+      envelopeOk({
+        workspaceId: "ws-hub",
+        table: roadmapSchema,
+        row: rowA,
+        linkedTasks: [],
+      }),
+    );
+    await slowOpen;
+    expect(useDesktopStore.getState().selectedRowDetail?.row.title).toBe("WS 最新行 A");
+  });
+
+  test("6) HUB-49 F1: handleGlobalEvent filters cross-workspace events while keeping personal todos/timers", async () => {
+    const requestedUrls: string[] = [];
+    mockFetch((url) => {
+      requestedUrls.push(url);
+      if (url.startsWith("/api/todos")) {
+        return envelopeOk({
+          date: "2026-12-27",
+          today: [],
+          overdue: [],
+          starred: [],
+          upcoming: [],
+          completed: [],
+          counts: { open: 0, overdue: 0, completedToday: 0, total: 0 },
+        });
+      }
+      if (url.startsWith("/api/timers")) {
+        return envelopeOk({ timers: [] });
+      }
+      throw new Error(`Unexpected request: ${url}`);
+    });
+
+    const store = useDesktopStore.getState();
+    useDesktopStore.setState({ activeWorkspaceId: "ws-hub" });
+
+    // Cross-workspace events must all be ignored (0 fetches)
+    store.handleGlobalEvent("ws-hub", {
+      type: "action_updated",
+      ts: "2026-12-27T02:20:00.000Z",
+      workspaceId: "ws-other",
+      reason: "pushed",
+    });
+    store.handleGlobalEvent("ws-hub", {
+      type: "todo_updated",
+      ts: "2026-12-27T02:20:01.000Z",
+      scope: "workspace",
+      workspaceId: "ws-other",
+      reason: "created",
+    });
+    store.handleGlobalEvent("ws-hub", {
+      type: "timer_updated",
+      ts: "2026-12-27T02:20:02.000Z",
+      scope: "workspace",
+      workspaceId: "ws-other",
+      reason: "created",
+    });
+    store.handleGlobalEvent("ws-hub", {
+      type: "table_updated",
+      ts: "2026-12-27T02:20:03.000Z",
+      workspaceId: "ws-other",
+      tableId: "roadmap",
+      reason: "row_updated",
+    });
+    await new Promise((r) => setTimeout(r, 15));
+    expect(requestedUrls).toEqual([]);
+
+    // Personal-scope todo_updated (workspaceId omitted) still triggers refresh
+    store.handleGlobalEvent("ws-hub", {
+      type: "todo_updated",
+      ts: "2026-12-27T02:20:05.000Z",
+      scope: "personal",
+      reason: "created",
+    });
+    await new Promise((r) => setTimeout(r, 15));
+    expect(requestedUrls.some((u) => u.startsWith("/api/todos"))).toBe(true);
+  });
+
+  test("7) HUB-49 F1/F2: navigateToTableRow atomically switches view, table & opens row detail (and degrades cleanly on 404 row)", async () => {
+    const bugsSchema = makeSchema({ id: "qa-bugs", name: "缺陷追踪表", codePrefix: "BUG" });
+    const bugRow = makeRow({ id: "bug-5", tableId: "qa-bugs", code: "BUG-5", title: "表格视图漏行" });
+
+    mockFetch((url) => {
+      if (url === "/api/workspaces/ws-hub/tables") {
+        return envelopeOk({
+          workspaceId: "ws-hub",
+          tables: [{ table: bugsSchema, totalRows: 1, statusCounts: { active: 1 } }],
+        });
+      }
+      if (url === "/api/workspaces/ws-hub/tables/qa-bugs/rows") {
+        return envelopeOk({ workspaceId: "ws-hub", table: bugsSchema, rows: [bugRow] });
+      }
+      if (url === "/api/workspaces/ws-hub/tables/qa-bugs/rows/bug-5") {
+        return envelopeOk({
+          workspaceId: "ws-hub",
+          table: bugsSchema,
+          row: bugRow,
+          linkedTasks: [
+            {
+              id: "task-bug-5",
+              title: "修 BUG-5",
+              status: "completed",
+              assigneeBotId: "bot-fe",
+              assigneeBotName: "hub前端",
+              updatedAt: "2026-12-27T00:15:00.000Z",
+            },
+          ],
+        });
+      }
+      if (url === "/api/workspaces/ws-hub/tables/qa-bugs/rows/row-deleted") {
+        return Response.json(
+          { ok: false, error: { code: "NOT_FOUND", message: "该记录行已删除" }, requestId: "req-404" },
+          { status: 404 },
+        );
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    });
+
+    useDesktopStore.setState({ activeWorkspaceId: "ws-hub", activeView: "actions" });
+
+    // Atomic navigation directly opens tables view + qa-bugs + bug-5 detail with linkedTasks
+    await useDesktopStore.getState().navigateToTableRow("ws-hub", "qa-bugs", "bug-5");
+    const state = useDesktopStore.getState();
+    expect(state.activeView).toBe("tables");
+    expect(state.selectedTableId).toBe("qa-bugs");
+    expect(state.selectedTableRows.map((r) => r.id)).toEqual(["bug-5"]);
+    expect(state.selectedRowId).toBe("bug-5");
+    expect(state.selectedRowDetail?.row.code).toBe("BUG-5");
+    expect(state.selectedRowDetail?.linkedTasks).toHaveLength(1);
+    expect(state.loadingTables).toBe(false);
+    expect(state.loadingRowDetail).toBe(false);
+
+    // Deleted row 404 keeps target table loaded while clearing row modal & surfacing lastError
+    await useDesktopStore.getState().navigateToTableRow("ws-hub", "qa-bugs", "row-deleted");
+    const after404 = useDesktopStore.getState();
+    expect(after404.selectedTableId).toBe("qa-bugs");
+    expect(after404.selectedTableRows.map((r) => r.id)).toEqual(["bug-5"]);
+    expect(after404.selectedRowId).toBeNull();
+    expect(after404.selectedRowDetail).toBeNull();
+    expect(after404.lastError).toContain("该记录行已删除");
   });
 });

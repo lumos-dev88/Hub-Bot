@@ -192,14 +192,24 @@ export function BotsWorkbench({
     return () => window.removeEventListener("keydown", onKeyDown);
   }, []);
   const actionsPreview = useDesktopStore((s) => s.actionsPreview);
-  const selectTable = useDesktopStore((s) => s.selectTable);
-  const openTableRowDetail = useDesktopStore((s) => s.openTableRowDetail);
+  const navigateToTableRow = useDesktopStore((s) => s.navigateToTableRow);
   const openActionDetail = useDesktopStore((s) => s.openActionDetail);
   const connectWorkspaceEvents = useDesktopStore((s) => s.connectWorkspaceEvents);
 
   const effectiveWorkspaceId = useMemo(
     () => resolveSelectedWorkspaceId(selectedWorkspaceId, workspaces, serverViews),
     [selectedWorkspaceId, workspaces, serverViews],
+  );
+
+  const handleNavigateToTableRow = useCallback(
+    (ref: { workspaceId?: string; tableId: string; rowId?: string }) => {
+      const targetWsId = ref.workspaceId?.trim() || effectiveWorkspaceId;
+      void navigateToTableRow(targetWsId, ref.tableId, ref.rowId);
+      if (targetWsId !== effectiveWorkspaceId) {
+        selectWorkspace(targetWsId);
+      }
+    },
+    [effectiveWorkspaceId, navigateToTableRow, selectWorkspace],
   );
   const activeWorkspace = useMemo(
     () => workspaces.find((w) => w.workspace.id === effectiveWorkspaceId)?.workspace ?? null,
@@ -476,10 +486,7 @@ export function BotsWorkbench({
             <ActionsView
               workspaceId={effectiveWorkspaceId}
               workspaceName={activeWorkspace?.name ?? "当前项目"}
-              onNavigateToTable={(tableId) => {
-                void selectTable(effectiveWorkspaceId, tableId);
-                setActiveView("tables");
-              }}
+              onNavigateToTable={handleNavigateToTableRow}
             />
           </Suspense>
         ) : activeView === "my-day" ? (
@@ -803,9 +810,11 @@ export function BotsWorkbench({
                   onOpenEdit={() => onOpenEdit(bot, 2)}
                   onNavigateToActions={() => setActiveView("actions")}
                   onNavigateToTableRow={(tableId, rowId) => {
-                    void selectTable(effectiveWorkspaceId, tableId);
-                    void openTableRowDetail(effectiveWorkspaceId, tableId, rowId);
-                    setActiveView("tables");
+                    handleNavigateToTableRow({
+                      workspaceId: effectiveWorkspaceId,
+                      tableId,
+                      rowId,
+                    });
                   }}
                 />
               )}
@@ -852,9 +861,11 @@ export function BotsWorkbench({
                 selectBot(action.botId);
                 setActiveView("chat");
               } else if (action.type === "row") {
-                void selectTable(effectiveWorkspaceId, action.tableId);
-                void openTableRowDetail(effectiveWorkspaceId, action.tableId, action.rowId);
-                setActiveView("tables");
+                handleNavigateToTableRow({
+                  workspaceId: effectiveWorkspaceId,
+                  tableId: action.tableId,
+                  rowId: action.rowId,
+                });
               } else if (action.type === "blackboard") {
                 setBlackboardOpen(true);
               }
